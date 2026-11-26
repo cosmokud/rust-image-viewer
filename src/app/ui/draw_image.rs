@@ -934,48 +934,49 @@ impl ImageViewer {
             .frame(egui::Frame::NONE.fill(self.background_color32()))
             .show(root_ui, |ui| {
                 // Determine which texture to use and get dimensions
-                let (active_texture, display_dims) = if let Some(ref texture) = self.video_texture {
-                    // Video mode (or video placeholder while the next video is loading)
-                    // Once the real player is active, size/center against the source dimensions
-                    // so high-resolution videos that are decoded to a smaller working texture
-                    // still fill their intended floating window without apparent black bars.
-                    // While we are still showing a retained placeholder, stick to the placeholder
-                    // texture dimensions so the temporary frame does not jump/stretch.
-                    let dims = if self.retained_media_placeholder_visible {
-                        self.video_texture_dims.or_else(|| {
-                            self.video_player.as_ref().and_then(|p| {
-                                let dims = p.dimensions();
-                                (dims.0 > 0 && dims.1 > 0).then_some(dims)
+                let (active_texture, display_dims, is_video_texture) =
+                    if let Some(ref texture) = self.video_texture {
+                        // Video mode (or video placeholder while the next video is loading)
+                        // Once the real player is active, size/center against the source dimensions
+                        // so high-resolution videos that are decoded to a smaller working texture
+                        // still fill their intended floating window without apparent black bars.
+                        // While we are still showing a retained placeholder, stick to the placeholder
+                        // texture dimensions so the temporary frame does not jump/stretch.
+                        let dims = if self.retained_media_placeholder_visible {
+                            self.video_texture_dims.or_else(|| {
+                                self.video_player.as_ref().and_then(|p| {
+                                    let dims = p.dimensions();
+                                    (dims.0 > 0 && dims.1 > 0).then_some(dims)
+                                })
                             })
-                        })
-                    } else {
-                        self.video_player
-                            .as_ref()
-                            .and_then(|p| {
-                                let dims = p.dimensions();
-                                (dims.0 > 0 && dims.1 > 0).then_some(dims)
-                            })
-                            .or(self.video_texture_dims)
-                    };
-                    (Some(texture), dims)
-                } else if let Some(ref texture) = self.texture {
-                    // Image mode
-                    let dims = if self.retained_media_placeholder_visible {
-                        self.image_texture_dims
-                    } else if let Some(img) = self.image.as_ref() {
-                        let frame = img.current_frame_data();
-                        if Self::solo_texture_dims_match_frame(self.image_texture_dims, frame) {
-                            Some(img.display_dimensions())
                         } else {
-                            None
-                        }
+                            self.video_player
+                                .as_ref()
+                                .and_then(|p| {
+                                    let dims = p.dimensions();
+                                    (dims.0 > 0 && dims.1 > 0).then_some(dims)
+                                })
+                                .or(self.video_texture_dims)
+                        };
+                        (Some(texture), dims, true)
+                    } else if let Some(ref texture) = self.texture {
+                        // Image mode
+                        let dims = if self.retained_media_placeholder_visible {
+                            self.image_texture_dims
+                        } else if let Some(img) = self.image.as_ref() {
+                            let frame = img.current_frame_data();
+                            if Self::solo_texture_dims_match_frame(self.image_texture_dims, frame) {
+                                Some(img.display_dimensions())
+                            } else {
+                                None
+                            }
+                        } else {
+                            self.image_texture_dims
+                        };
+                        (Some(texture), dims, false)
                     } else {
-                        self.image_texture_dims
+                        (None, None, false)
                     };
-                    (Some(texture), dims)
-                } else {
-                    (None, None)
-                };
 
                 if let (Some(texture), Some((img_w, img_h))) = (active_texture, display_dims) {
                     let available = ui.available_rect_before_wrap();
@@ -1025,25 +1026,64 @@ impl ImageViewer {
                     let image_rect = egui::Rect::from_center_size(center, display_size);
 
                     let final_rect = image_rect;
-
-                    if precise_rotation_degrees.abs() < 0.01 && !flip_horizontal && !flip_vertical {
-                        ui.painter().image(
-                            texture.id(),
-                            final_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
+                    let texture_id = texture.id();
+                    let texture_size = texture.size();
+                    let is_animated_image = self.image.as_ref().is_some_and(|img| {
+                        self.current_media_type == Some(MediaType::Image) && img.is_animated()
+                    });
+                    let texture_filter = if is_animated_image {
+                        self.config.texture_filter_animated
                     } else {
-                        paint_rotated_texture(
-                            ui.painter(),
-                            texture.id(),
-                            center,
-                            base_display_size,
-                            precise_rotation_degrees.to_radians(),
-                            flip_horizontal,
-                            flip_vertical,
-                            egui::Color32::WHITE,
+                        self.config.texture_filter_static
+                    };
+                    let rotation_steps_opt =
+                        crate::wgpu_shaders::scaling::exact_rotation_steps_from_degrees(
+                            precise_rotation_degrees,
                         );
+                    let painted_with_shader = !is_video_texture
+                        && rotation_steps_opt.is_some_and(|rotation_steps| {
+                            crate::wgpu_shaders::scaling::paint_scaled_image(
+                                ctx,
+                                ui.painter(),
+                                self.wgpu_render_state.as_ref(),
+                                texture_id,
+                                Some(texture_size),
+                                self.solo_texture_updated_this_frame,
+                                final_rect,
+                                rotation_steps,
+                                flip_horizontal,
+                                flip_vertical,
+                                texture_filter,
+                                egui::Color32::WHITE,
+                            )
+                        });
+
+                    if !painted_with_shader {
+                        if precise_rotation_degrees.abs() < 0.01
+                            && !flip_horizontal
+                            && !flip_vertical
+                        {
+                            ui.painter().image(
+                                texture_id,
+                                final_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        } else {
+                            paint_rotated_texture(
+                                ui.painter(),
+                                texture_id,
+                                center,
+                                base_display_size,
+                                precise_rotation_degrees.to_radians(),
+                                flip_horizontal,
+                                flip_vertical,
+                                egui::Color32::WHITE,
+                            );
+                        }
                     }
 
                     let folder_entry_path = self

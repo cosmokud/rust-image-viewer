@@ -1,0 +1,994 @@
+//! High-quality GPU image scaling shader and `egui-wgpu` `PaintCallback` implementation.
+
+use std::borrow::Cow;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use eframe::{egui, egui_wgpu, epaint, wgpu};
+use lru::LruCache;
+
+use crate::config::TextureFilter;
+
+/// Embedded WGSL source for high-quality image scaling.
+pub const SCALING_WGSL: &str = include_str!("scaling.wgsl");
+
+const UNIFORM_SIZE_BYTES: usize = 64;
+const INITIAL_UNIFORM_BUFFER_SLOTS: usize = 64;
+const DEFAULT_BIND_GROUP_CACHE_CAP: usize = 128;
+const BIND_GROUP_STALE_PASS_THRESHOLD: u64 = 16;
+
+/// Filter mode passed into `scaling.wgsl`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalingFilterMode {
+    /// 4x4 Catmull-Rom bicubic interpolation for magnification and mild scaling.
+    CatmullRom = 0,
+    /// Adaptive Lanczos3 for 1x..=4x minification.
+    Lanczos3 = 1,
+    /// Hardware mipmapped linear (when mipmaps exist) or 8x8 Lanczos2 fallback (> 4x minify).
+    ExtremeMinify = 2,
+    /// Fast hardware linear/1:1 sample when source and destination match 1:1.
+    Exact1To1 = 3,
+    /// Crisp nearest-neighbor sampling when explicitly configured by the user.
+    Nearest = 4,
+}
+
+/// Clipped destination rect and its corresponding texture sub-UV bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClippedSubUv {
+    pub clipped_rect: egui::Rect,
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+}
+
+/// Uniform payload matching `ScalingUniforms` in `scaling.wgsl` (64 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScalingUniforms {
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+    pub tex_size: [f32; 2],
+    pub dst_size: [f32; 2],
+    pub rotation_steps: u32,
+    pub flip_h: u32,
+    pub flip_v: u32,
+    pub filter_mode: u32,
+    pub tint_alpha: f32,
+    pub has_mipmaps: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ScalingUniforms>() == UNIFORM_SIZE_BYTES);
+
+impl ScalingUniforms {
+    /// Serializes the uniform struct into little-endian bytes without unsafe casts.
+    pub fn to_bytes(&self) -> [u8; UNIFORM_SIZE_BYTES] {
+        let mut out = [0u8; UNIFORM_SIZE_BYTES];
+        out[0..4].copy_from_slice(&self.uv_min[0].to_le_bytes());
+        out[4..8].copy_from_slice(&self.uv_min[1].to_le_bytes());
+        out[8..12].copy_from_slice(&self.uv_max[0].to_le_bytes());
+        out[12..16].copy_from_slice(&self.uv_max[1].to_le_bytes());
+        out[16..20].copy_from_slice(&self.tex_size[0].to_le_bytes());
+        out[20..24].copy_from_slice(&self.tex_size[1].to_le_bytes());
+        out[24..28].copy_from_slice(&self.dst_size[0].to_le_bytes());
+        out[28..32].copy_from_slice(&self.dst_size[1].to_le_bytes());
+        out[32..36].copy_from_slice(&self.rotation_steps.to_le_bytes());
+        out[36..40].copy_from_slice(&self.flip_h.to_le_bytes());
+        out[40..44].copy_from_slice(&self.flip_v.to_le_bytes());
+        out[44..48].copy_from_slice(&self.filter_mode.to_le_bytes());
+        out[48..52].copy_from_slice(&self.tint_alpha.to_le_bytes());
+        out[52..56].copy_from_slice(&self.has_mipmaps.to_le_bytes());
+        out[56..60].copy_from_slice(&self._pad0.to_le_bytes());
+        out[60..64].copy_from_slice(&self._pad1.to_le_bytes());
+        out
+    }
+}
+
+/// Maps an angle in degrees to an exact 90-degree clockwise step (`0..=3`), or `None` for
+/// arbitrary angles that must fall back to rotated-quad mesh painting.
+pub fn exact_rotation_steps_from_degrees(degrees: f32) -> Option<u8> {
+    if !degrees.is_finite() {
+        return None;
+    }
+    let normalized = (degrees + 180.0).rem_euclid(360.0) - 180.0;
+    if normalized.abs() < 0.01 {
+        Some(0)
+    } else if (normalized - 90.0).abs() < 0.01 {
+        Some(1)
+    } else if (normalized.abs() - 180.0).abs() < 0.01 {
+        Some(2)
+    } else if (normalized + 90.0).abs() < 0.01 {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Chooses the appropriate scaling filter mode from user filter preference, texture dimensions,
+/// physical destination dimensions, and 90-degree rotation step.
+pub fn select_scaling_filter_mode(
+    texture_filter: TextureFilter,
+    tex_size: (u32, u32),
+    dst_size_px: (f32, f32),
+    rotation_steps: u8,
+) -> ScalingFilterMode {
+    if texture_filter == TextureFilter::Nearest {
+        return ScalingFilterMode::Nearest;
+    }
+    if tex_size.0 == 0 || tex_size.1 == 0 || dst_size_px.0 <= 0.0 || dst_size_px.1 <= 0.0 {
+        return ScalingFilterMode::Exact1To1;
+    }
+
+    let (src_w, src_h) = if (rotation_steps & 1) != 0 {
+        (tex_size.1 as f32, tex_size.0 as f32)
+    } else {
+        (tex_size.0 as f32, tex_size.1 as f32)
+    };
+
+    if (src_w - dst_size_px.0).abs() <= 0.5 && (src_h - dst_size_px.1).abs() <= 0.5 {
+        return ScalingFilterMode::Exact1To1;
+    }
+
+    let minify_ratio = (src_w / dst_size_px.0).max(src_h / dst_size_px.1);
+    if minify_ratio <= 1.0 {
+        ScalingFilterMode::CatmullRom
+    } else if minify_ratio <= 4.0 {
+        ScalingFilterMode::Lanczos3
+    } else {
+        ScalingFilterMode::ExtremeMinify
+    }
+}
+
+/// Applies inverse 90-degree clockwise rotation and horizontal/vertical flip to normalized
+/// screen-quad coordinates in `[0.0, 1.0]^2`, returning texture-space coordinates.
+pub fn apply_rotation_and_flip_point(
+    q: [f32; 2],
+    rotation_steps: u8,
+    flip_h: bool,
+    flip_v: bool,
+) -> [f32; 2] {
+    let mut r = match rotation_steps & 3 {
+        0 => q,
+        1 => [q[1], 1.0 - q[0]],
+        2 => [1.0 - q[0], 1.0 - q[1]],
+        _ => [1.0 - q[1], q[0]],
+    };
+    if flip_h {
+        r[0] = 1.0 - r[0];
+    }
+    if flip_v {
+        r[1] = 1.0 - r[1];
+    }
+    r
+}
+
+/// Intersects `final_rect` with `clip_rect` and computes the exact texture-space `(uv_min, uv_max)`
+/// sub-rectangle covering `clipped_rect`, accounting for 90-degree rotation steps and flips.
+///
+/// Returns `None` if either rect is non-positive or the intersection has zero area.
+pub fn compute_clipped_sub_uv(
+    final_rect: egui::Rect,
+    clip_rect: egui::Rect,
+    rotation_steps: u8,
+    flip_h: bool,
+    flip_v: bool,
+) -> Option<ClippedSubUv> {
+    if !final_rect.is_positive()
+        || final_rect.width() <= 0.0
+        || final_rect.height() <= 0.0
+        || !clip_rect.is_positive()
+    {
+        return None;
+    }
+
+    let clipped_rect = final_rect.intersect(clip_rect);
+    if !clipped_rect.is_positive() || clipped_rect.width() <= 0.0 || clipped_rect.height() <= 0.0 {
+        return None;
+    }
+
+    let inv_w = 1.0 / final_rect.width();
+    let inv_h = 1.0 / final_rect.height();
+
+    let sx0 = ((clipped_rect.min.x - final_rect.min.x) * inv_w).clamp(0.0, 1.0);
+    let sx1 = ((clipped_rect.max.x - final_rect.min.x) * inv_w).clamp(0.0, 1.0);
+    let sy0 = ((clipped_rect.min.y - final_rect.min.y) * inv_h).clamp(0.0, 1.0);
+    let sy1 = ((clipped_rect.max.y - final_rect.min.y) * inv_h).clamp(0.0, 1.0);
+
+    let p0 = apply_rotation_and_flip_point([sx0, sy0], rotation_steps, flip_h, flip_v);
+    let p1 = apply_rotation_and_flip_point([sx1, sy1], rotation_steps, flip_h, flip_v);
+
+    Some(ClippedSubUv {
+        clipped_rect,
+        uv_min: [p0[0].min(p1[0]), p0[1].min(p1[1])],
+        uv_max: [p0[0].max(p1[0]), p0[1].max(p1[1])],
+    })
+}
+
+struct CachedTextureBindGroup {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    last_used_pass: u64,
+}
+
+/// GPU pipeline, uniform ring staging, and cached per-texture bind groups registered in
+/// `egui_wgpu::CallbackResources`.
+pub struct ScalingPipelineResources {
+    pipeline: wgpu::RenderPipeline,
+    uniform_bind_group_layout: wgpu::BindGroupLayout,
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
+    uniform_buffer: wgpu::Buffer,
+    uniform_buffer_capacity: u64,
+    uniform_bind_group: wgpu::BindGroup,
+    uniform_stride: u32,
+    staging_data: Vec<u8>,
+    needs_upload: bool,
+    pass_counter: u64,
+    bind_groups: LruCache<egui::TextureId, CachedTextureBindGroup>,
+}
+
+impl ScalingPipelineResources {
+    /// Builds the scaling render pipeline matching `egui`'s exact `target_format` and
+    /// premultiplied-alpha `BlendState`.
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("riv_scaling_shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SCALING_WGSL)),
+        });
+
+        let uniform_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("riv_scaling_uniform_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(UNIFORM_SIZE_BYTES as u64),
+                    },
+                    count: None,
+                }],
+            });
+
+        let texture_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("riv_scaling_texture_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            multisampled: false,
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("riv_scaling_pipeline_layout"),
+            bind_group_layouts: &[
+                Some(&uniform_bind_group_layout),
+                Some(&texture_bind_group_layout),
+            ],
+            immediate_size: 0,
+        });
+
+        let fragment_entry = if target_format.is_srgb() {
+            "fs_main_linear"
+        } else {
+            "fs_main_gamma"
+        };
+
+        // Match egui-wgpu's exact premultiplied-alpha BlendState (renderer.rs:443-454).
+        let blend_state = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("riv_scaling_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                unclipped_depth: false,
+                conservative: false,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::default(),
+                polygon_mode: wgpu::PolygonMode::default(),
+                strip_index_format: None,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(fragment_entry),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(blend_state),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("riv_scaling_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(16) as usize;
+        let uniform_stride = align_up(UNIFORM_SIZE_BYTES, min_align) as u32;
+        let uniform_buffer_capacity =
+            (uniform_stride as u64) * (INITIAL_UNIFORM_BUFFER_SLOTS as u64);
+
+        let (uniform_buffer, uniform_bind_group) = Self::create_uniform_buffer_and_bind_group(
+            device,
+            &uniform_bind_group_layout,
+            uniform_buffer_capacity,
+        );
+
+        Self {
+            pipeline,
+            uniform_bind_group_layout,
+            texture_bind_group_layout,
+            linear_sampler,
+            uniform_buffer,
+            uniform_buffer_capacity,
+            uniform_bind_group,
+            uniform_stride,
+            staging_data: Vec::with_capacity((uniform_stride as usize) * 8),
+            needs_upload: false,
+            pass_counter: 0,
+            bind_groups: LruCache::new(NonZeroUsize::new(DEFAULT_BIND_GROUP_CACHE_CAP).unwrap()),
+        }
+    }
+
+    fn create_uniform_buffer_and_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        capacity: u64,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("riv_scaling_uniform_buffer"),
+            size: capacity,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("riv_scaling_uniform_bind_group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(UNIFORM_SIZE_BYTES as u64),
+                }),
+            }],
+        });
+        (buffer, bind_group)
+    }
+
+    fn push_uniforms(&mut self, uniforms: &ScalingUniforms) -> u32 {
+        let offset = self.staging_data.len() as u32;
+        let stride = self.uniform_stride as usize;
+        self.staging_data.resize(offset as usize + stride, 0);
+        let bytes = uniforms.to_bytes();
+        self.staging_data[offset as usize..offset as usize + UNIFORM_SIZE_BYTES]
+            .copy_from_slice(&bytes);
+        self.needs_upload = true;
+        offset
+    }
+
+    fn ensure_texture_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        texture_id: egui::TextureId,
+        texture: &wgpu::Texture,
+    ) {
+        if let Some(cached) = self.bind_groups.get_mut(&texture_id) {
+            if cached.texture == *texture {
+                cached.last_used_pass = self.pass_counter;
+                return;
+            }
+        }
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("riv_scaling_texture_bind_group"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+
+        let entry = CachedTextureBindGroup {
+            texture: texture.clone(),
+            bind_group,
+            last_used_pass: self.pass_counter,
+        };
+
+        if self.bind_groups.contains(&texture_id) {
+            self.bind_groups.put(texture_id, entry);
+            return;
+        }
+
+        while self.bind_groups.len() >= self.bind_groups.cap().get() {
+            if self
+                .bind_groups
+                .peek_lru()
+                .is_some_and(|(_, v)| v.last_used_pass < self.pass_counter)
+            {
+                self.bind_groups.pop_lru();
+            } else {
+                let expanded =
+                    NonZeroUsize::new(self.bind_groups.cap().get().saturating_add(16)).unwrap();
+                self.bind_groups.resize(expanded);
+                break;
+            }
+        }
+
+        self.bind_groups.put(texture_id, entry);
+    }
+
+    fn flush_uploads_and_prune(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.needs_upload {
+            return;
+        }
+        let required = self.staging_data.len() as u64;
+        if required > self.uniform_buffer_capacity {
+            let new_cap = self
+                .uniform_buffer_capacity
+                .saturating_mul(2)
+                .max(required.next_power_of_two());
+            let (new_buf, new_bg) = Self::create_uniform_buffer_and_bind_group(
+                device,
+                &self.uniform_bind_group_layout,
+                new_cap,
+            );
+            self.uniform_buffer = new_buf;
+            self.uniform_bind_group = new_bg;
+            self.uniform_buffer_capacity = new_cap;
+        }
+
+        if !self.staging_data.is_empty() {
+            queue.write_buffer(&self.uniform_buffer, 0, &self.staging_data);
+            self.staging_data.clear();
+        }
+        self.needs_upload = false;
+        self.pass_counter = self.pass_counter.wrapping_add(1);
+
+        let pass_now = self.pass_counter;
+        let stale_keys: Vec<egui::TextureId> = self
+            .bind_groups
+            .iter()
+            .filter_map(|(id, cached)| {
+                (pass_now.saturating_sub(cached.last_used_pass) > BIND_GROUP_STALE_PASS_THRESHOLD)
+                    .then_some(*id)
+            })
+            .collect();
+        for key in stale_keys {
+            self.bind_groups.pop(&key);
+        }
+
+        if self.bind_groups.cap().get() > DEFAULT_BIND_GROUP_CACHE_CAP
+            && self.bind_groups.len() <= DEFAULT_BIND_GROUP_CACHE_CAP
+        {
+            self.bind_groups
+                .resize(NonZeroUsize::new(DEFAULT_BIND_GROUP_CACHE_CAP).unwrap());
+        }
+    }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
+
+/// Registers [`ScalingPipelineResources`] in `render_state.renderer`'s `callback_resources`
+/// once at startup so the first frame has zero shader-compilation hitch.
+pub fn register_scaling_resources(render_state: &egui_wgpu::RenderState) {
+    let mut renderer = render_state.renderer.write();
+    if !renderer
+        .callback_resources
+        .contains::<ScalingPipelineResources>()
+    {
+        let resources =
+            ScalingPipelineResources::new(&render_state.device, render_state.target_format);
+        renderer.callback_resources.insert(resources);
+    }
+}
+
+struct ScalingPaintCallback {
+    texture_id: egui::TextureId,
+    texture: wgpu::Texture,
+    final_rect: egui::Rect,
+    clipped_sub_uv: ClippedSubUv,
+    rotation_steps: u8,
+    flip_h: bool,
+    flip_v: bool,
+    texture_filter: TextureFilter,
+    tint_alpha: f32,
+    target_format: wgpu::TextureFormat,
+    uniform_offset: AtomicU32,
+}
+
+impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if !callback_resources.contains::<ScalingPipelineResources>() {
+            callback_resources.insert(ScalingPipelineResources::new(device, self.target_format));
+        }
+
+        let resources = callback_resources
+            .get_mut::<ScalingPipelineResources>()
+            .expect("ScalingPipelineResources inserted above");
+
+        let ppp = screen_descriptor.pixels_per_point.max(0.01);
+        let dst_size_px = (
+            (self.final_rect.width() * ppp).max(1.0),
+            (self.final_rect.height() * ppp).max(1.0),
+        );
+        let tex_w = self.texture.width().max(1);
+        let tex_h = self.texture.height().max(1);
+        let filter_mode = select_scaling_filter_mode(
+            self.texture_filter,
+            (tex_w, tex_h),
+            dst_size_px,
+            self.rotation_steps,
+        );
+
+        let uniforms = ScalingUniforms {
+            uv_min: self.clipped_sub_uv.uv_min,
+            uv_max: self.clipped_sub_uv.uv_max,
+            tex_size: [tex_w as f32, tex_h as f32],
+            dst_size: [dst_size_px.0, dst_size_px.1],
+            rotation_steps: u32::from(self.rotation_steps & 3),
+            flip_h: u32::from(self.flip_h),
+            flip_v: u32::from(self.flip_v),
+            filter_mode: filter_mode as u32,
+            tint_alpha: self.tint_alpha.clamp(0.0, 1.0),
+            has_mipmaps: u32::from(self.texture.mip_level_count() > 1),
+            _pad0: 0,
+            _pad1: 0,
+        };
+
+        let offset = resources.push_uniforms(&uniforms);
+        self.uniform_offset.store(offset, Ordering::Relaxed);
+        resources.ensure_texture_bind_group(device, self.texture_id, &self.texture);
+
+        Vec::new()
+    }
+
+    fn finish_prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(resources) = callback_resources.get_mut::<ScalingPipelineResources>() {
+            resources.flush_uploads_and_prune(device, queue);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: epaint::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        let Some(resources) = callback_resources.get::<ScalingPipelineResources>() else {
+            return;
+        };
+        let Some(cached_tex) = resources.bind_groups.peek(&self.texture_id) else {
+            return;
+        };
+        if cached_tex.texture != self.texture {
+            return;
+        }
+
+        let offset = self.uniform_offset.load(Ordering::Relaxed);
+        render_pass.set_pipeline(&resources.pipeline);
+        render_pass.set_bind_group(0, &resources.uniform_bind_group, &[offset]);
+        render_pass.set_bind_group(1, &cached_tex.bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+}
+
+/// Paints an axis-aligned (or 90°-step rotated + H/V flipped) image via the WGSL scaling shader.
+///
+/// Returns `true` when handled (including when completely clipped offscreen), or `false` when the
+/// caller should fall back to standard `egui` painting (headless mode, newly uploaded/updated
+/// textures pending `TexturesDelta`, or non-uniform RGB tints).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_scaled_image(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    render_state: Option<&egui_wgpu::RenderState>,
+    texture_id: egui::TextureId,
+    expected_tex_size: Option<[usize; 2]>,
+    texture_updated_this_frame: bool,
+    final_rect: egui::Rect,
+    rotation_steps: u8,
+    flip_h: bool,
+    flip_v: bool,
+    texture_filter: TextureFilter,
+    tint: egui::Color32,
+) -> bool {
+    let Some(render_state) = render_state else {
+        return false;
+    };
+
+    // Only pure white-alpha tints match premultiplied `tint_alpha` without RGB channel modulation.
+    if !(tint.r() == tint.a() && tint.g() == tint.a() && tint.b() == tint.a()) {
+        return false;
+    }
+
+    let clip_rect = painter.clip_rect().intersect(ctx.content_rect());
+    let Some(clipped_sub_uv) =
+        compute_clipped_sub_uv(final_rect, clip_rect, rotation_steps, flip_h, flip_v)
+    else {
+        return !final_rect.is_positive()
+            || final_rect.width() <= 0.0
+            || final_rect.height() <= 0.0
+            || clip_rect.is_positive();
+    };
+
+    if texture_updated_this_frame {
+        ctx.request_repaint();
+        return false;
+    }
+
+    let gpu_texture = render_state
+        .renderer
+        .read()
+        .texture(&texture_id)
+        .and_then(|t| t.texture.clone());
+
+    let Some(gpu_texture) = gpu_texture else {
+        ctx.request_repaint();
+        return false;
+    };
+
+    if let Some([exp_w, exp_h]) = expected_tex_size {
+        if gpu_texture.width() as usize != exp_w || gpu_texture.height() as usize != exp_h {
+            ctx.request_repaint();
+            return false;
+        }
+    }
+
+    let callback = egui_wgpu::Callback::new_paint_callback(
+        clipped_sub_uv.clipped_rect,
+        ScalingPaintCallback {
+            texture_id,
+            texture: gpu_texture,
+            final_rect,
+            clipped_sub_uv,
+            rotation_steps: rotation_steps & 3,
+            flip_h,
+            flip_v,
+            texture_filter,
+            tint_alpha: f32::from(tint.a()) / 255.0,
+            target_format: render_state.target_format,
+            uniform_offset: AtomicU32::new(0),
+        },
+    );
+
+    painter.add(egui::Shape::Callback(callback));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_uv_close(actual: [f32; 2], expected: [f32; 2]) {
+        assert!(
+            (actual[0] - expected[0]).abs() < 1e-5 && (actual[1] - expected[1]).abs() < 1e-5,
+            "expected UV {:?}, got {:?}",
+            expected,
+            actual
+        );
+    }
+
+    #[test]
+    fn wgsl_shader_parses_and_validates_with_naga() {
+        let module = wgpu::naga::front::wgsl::parse_str(SCALING_WGSL)
+            .expect("scaling.wgsl must parse cleanly with Naga WGSL frontend");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        let info = validator
+            .validate(&module)
+            .expect("scaling.wgsl must pass Naga full validation");
+
+        let entry_names: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|ep| ep.name.as_str())
+            .collect();
+        assert_eq!(module.entry_points.len(), 3);
+        assert!(entry_names.contains(&"vs_main"));
+        assert!(entry_names.contains(&"fs_main_gamma"));
+        assert!(entry_names.contains(&"fs_main_linear"));
+        assert!(!info.get_entry_point(1).sampling_set.is_empty());
+        assert!(!info.get_entry_point(2).sampling_set.is_empty());
+    }
+
+    #[test]
+    fn scaling_filter_mode_selection_covers_all_regimes() {
+        // Exact 1:1 -> fast path (including 0.5px rounding tolerance & 90° rotation)
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (1920, 1080), (1920.0, 1080.0), 0),
+            ScalingFilterMode::Exact1To1
+        );
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (1920, 1080), (1080.4, 1919.6), 1),
+            ScalingFilterMode::Exact1To1
+        );
+
+        // Magnification -> Catmull-Rom
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (800, 600), (1600.0, 1200.0), 0),
+            ScalingFilterMode::CatmullRom
+        );
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (800, 600), (1200.0, 1600.0), 3),
+            ScalingFilterMode::CatmullRom
+        );
+
+        // Downscaling (1x < r <= 4x) -> Adaptive Lanczos3
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (2000, 1000), (1000.0, 500.0), 0),
+            ScalingFilterMode::Lanczos3
+        );
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (4000, 2000), (1000.0, 500.0), 2),
+            ScalingFilterMode::Lanczos3
+        );
+
+        // Extreme minification (> 4x) -> Mipmapped linear / Lanczos2 fallback
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (4001, 2000), (1000.0, 500.0), 0),
+            ScalingFilterMode::ExtremeMinify
+        );
+        assert_eq!(
+            select_scaling_filter_mode(TextureFilter::Linear, (8000, 4000), (500.0, 1000.0), 1),
+            ScalingFilterMode::ExtremeMinify
+        );
+
+        // Nearest user setting overrides everything
+        for dst in [(1920.0, 1080.0), (3840.0, 2160.0), (200.0, 100.0)] {
+            assert_eq!(
+                select_scaling_filter_mode(TextureFilter::Nearest, (1920, 1080), dst, 0),
+                ScalingFilterMode::Nearest
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_sub_uv_unclipped_and_offscreen() {
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
+        let full = egui::Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(900.0, 650.0));
+
+        let unclipped = compute_clipped_sub_uv(full, screen, 0, false, false).unwrap();
+        assert_eq!(unclipped.clipped_rect, full);
+        assert_uv_close(unclipped.uv_min, [0.0, 0.0]);
+        assert_uv_close(unclipped.uv_max, [1.0, 1.0]);
+
+        let offscreen =
+            egui::Rect::from_min_max(egui::pos2(2000.0, 0.0), egui::pos2(2500.0, 500.0));
+        assert!(compute_clipped_sub_uv(offscreen, screen, 0, false, false).is_none());
+    }
+
+    #[test]
+    fn clipped_sub_uv_zoomed_pan_and_flips() {
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 800.0));
+        // 2000x1600 rect panned so visible region covers [0.25..0.75] x [0.125..0.625] in screen space
+        let final_rect =
+            egui::Rect::from_min_max(egui::pos2(-500.0, -200.0), egui::pos2(1500.0, 1400.0));
+
+        let normal = compute_clipped_sub_uv(final_rect, clip, 0, false, false).unwrap();
+        assert_eq!(normal.clipped_rect, clip);
+        assert_uv_close(normal.uv_min, [0.25, 0.125]);
+        assert_uv_close(normal.uv_max, [0.75, 0.625]);
+
+        let flip_h = compute_clipped_sub_uv(final_rect, clip, 0, true, false).unwrap();
+        assert_uv_close(flip_h.uv_min, [0.25, 0.125]);
+        assert_uv_close(flip_h.uv_max, [0.75, 0.625]);
+
+        // Asymmetric pan on X: visible screen X in [0.1..0.4]
+        let asym = egui::Rect::from_min_max(egui::pos2(-100.0, 0.0), egui::pos2(900.0, 800.0));
+        let asym_clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 800.0));
+
+        let no_flip = compute_clipped_sub_uv(asym, asym_clip, 0, false, false).unwrap();
+        assert_uv_close(no_flip.uv_min, [0.1, 0.0]);
+        assert_uv_close(no_flip.uv_max, [0.4, 1.0]);
+
+        let h_flipped = compute_clipped_sub_uv(asym, asym_clip, 0, true, false).unwrap();
+        assert_uv_close(h_flipped.uv_min, [0.6, 0.0]);
+        assert_uv_close(h_flipped.uv_max, [0.9, 1.0]);
+
+        let v_flipped = compute_clipped_sub_uv(asym, asym_clip, 0, false, true).unwrap();
+        assert_uv_close(v_flipped.uv_min, [0.1, 0.0]);
+        assert_uv_close(v_flipped.uv_max, [0.4, 1.0]);
+    }
+
+    #[test]
+    fn clipped_sub_uv_all_rotations_and_corners() {
+        // Screen rect is 1000x1000, clipped to sx in [0.2, 0.8], sy in [0.1, 0.6]
+        let final_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 1000.0));
+        let clip_rect =
+            egui::Rect::from_min_max(egui::pos2(200.0, 100.0), egui::pos2(800.0, 600.0));
+
+        // 0°: u = sx in [0.2, 0.8], v = sy in [0.1, 0.6]
+        let r0 = compute_clipped_sub_uv(final_rect, clip_rect, 0, false, false).unwrap();
+        assert_uv_close(r0.uv_min, [0.2, 0.1]);
+        assert_uv_close(r0.uv_max, [0.8, 0.6]);
+
+        // 90° CW: u = sy in [0.1, 0.6], v = 1 - sx in [0.2, 0.8]
+        let r90 = compute_clipped_sub_uv(final_rect, clip_rect, 1, false, false).unwrap();
+        assert_uv_close(r90.uv_min, [0.1, 0.2]);
+        assert_uv_close(r90.uv_max, [0.6, 0.8]);
+
+        // 180°: u = 1 - sx in [0.2, 0.8], v = 1 - sy in [0.4, 0.9]
+        let r180 = compute_clipped_sub_uv(final_rect, clip_rect, 2, false, false).unwrap();
+        assert_uv_close(r180.uv_min, [0.2, 0.4]);
+        assert_uv_close(r180.uv_max, [0.8, 0.9]);
+
+        // 270° CW: u = 1 - sy in [0.4, 0.9], v = sx in [0.2, 0.8]
+        let r270 = compute_clipped_sub_uv(final_rect, clip_rect, 3, false, false).unwrap();
+        assert_uv_close(r270.uv_min, [0.4, 0.2]);
+        assert_uv_close(r270.uv_max, [0.9, 0.8]);
+
+        // Verify shader corner evaluation (`mix(uv_min, uv_max, apply_rotation_and_flip(quad_uv))`)
+        // matches direct screen->tex mapping at all 4 corners for every rotation & flip combo.
+        for rot in 0..4u8 {
+            for flip_h in [false, true] {
+                for flip_v in [false, true] {
+                    let sub =
+                        compute_clipped_sub_uv(final_rect, clip_rect, rot, flip_h, flip_v).unwrap();
+                    for (qx, sx) in [(0.0f32, 0.2f32), (1.0f32, 0.8f32)] {
+                        for (qy, sy) in [(0.0f32, 0.1f32), (1.0f32, 0.6f32)] {
+                            let expected =
+                                apply_rotation_and_flip_point([sx, sy], rot, flip_h, flip_v);
+                            let t = apply_rotation_and_flip_point([qx, qy], rot, flip_h, flip_v);
+                            let actual = [
+                                sub.uv_min[0] + (sub.uv_max[0] - sub.uv_min[0]) * t[0],
+                                sub.uv_min[1] + (sub.uv_max[1] - sub.uv_min[1]) * t[1],
+                            ];
+                            assert_uv_close(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_rotation_steps_parses_cardinal_angles() {
+        assert_eq!(exact_rotation_steps_from_degrees(0.0), Some(0));
+        assert_eq!(exact_rotation_steps_from_degrees(360.0), Some(0));
+        assert_eq!(exact_rotation_steps_from_degrees(90.0), Some(1));
+        assert_eq!(exact_rotation_steps_from_degrees(180.0), Some(2));
+        assert_eq!(exact_rotation_steps_from_degrees(-180.0), Some(2));
+        assert_eq!(exact_rotation_steps_from_degrees(-90.0), Some(3));
+        assert_eq!(exact_rotation_steps_from_degrees(270.0), Some(3));
+        assert_eq!(exact_rotation_steps_from_degrees(15.0), None);
+        assert_eq!(exact_rotation_steps_from_degrees(f32::NAN), None);
+    }
+
+    #[test]
+    fn uniform_serialization_matches_wgsl_layout() {
+        let u = ScalingUniforms {
+            uv_min: [0.25, 0.5],
+            uv_max: [0.75, 1.0],
+            tex_size: [1920.0, 1080.0],
+            dst_size: [960.0, 540.0],
+            rotation_steps: 2,
+            flip_h: 1,
+            flip_v: 0,
+            filter_mode: 1,
+            tint_alpha: 0.75,
+            has_mipmaps: 1,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let bytes = u.to_bytes();
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.25);
+        assert_eq!(f32::from_le_bytes(bytes[12..16].try_into().unwrap()), 1.0);
+        assert_eq!(
+            f32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            1920.0
+        );
+        assert_eq!(f32::from_le_bytes(bytes[28..32].try_into().unwrap()), 540.0);
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(bytes[44..48].try_into().unwrap()), 1);
+        assert_eq!(f32::from_le_bytes(bytes[48..52].try_into().unwrap()), 0.75);
+        assert_eq!(u32::from_le_bytes(bytes[52..56].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn paint_scaled_image_headless_and_offscreen_safety() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 200.0));
+        let mut fallback_triggered = false;
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Headless (render_state = None) must fall back cleanly to egui painter.
+            fallback_triggered = !paint_scaled_image(
+                ui.ctx(),
+                ui.painter(),
+                None,
+                egui::TextureId::Managed(1),
+                Some([200, 200]),
+                false,
+                rect,
+                0,
+                false,
+                false,
+                TextureFilter::Linear,
+                egui::Color32::WHITE,
+            );
+        });
+        output.textures_delta.clear();
+
+        assert!(fallback_triggered);
+    }
+}

@@ -61,7 +61,9 @@ impl ImageViewer {
                 reset_filter,
                 &policy,
             );
-            if let Some(path) = entry_path.as_deref().filter(|_| slot.is_some()) {
+            let was_existing_slot = slot.is_some();
+            if let Some(path) = entry_path.as_deref().filter(|_| was_existing_slot) {
+                self.manga_anim_updated_this_frame.insert(idx);
                 let _ = self
                     .manga_texture_cache
                     .update_texture(idx, path, uploaded.handle, w, h);

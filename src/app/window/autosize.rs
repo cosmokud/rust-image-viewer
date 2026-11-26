@@ -9,6 +9,7 @@ impl ImageViewer {
     /// Update texture for current frame (handles both images and video)
     /// Returns true if a repaint is needed for animations
     pub(crate) fn update_texture(&mut self, ctx: &egui::Context) -> bool {
+        self.solo_texture_updated_this_frame = false;
         let mut needs_repaint = false;
         let mut activate_deferred_video_swap = false;
         let mut solo_displayed_video_position = None;
@@ -214,6 +215,7 @@ impl ImageViewer {
                 self.texture = Some(uploaded.handle);
                 self.image_texture_dims = Some((w, h));
                 self.texture_frame = img.current_frame_index();
+                self.solo_texture_updated_this_frame = true;
             }
 
             // Only request repaint for animated images that are not paused

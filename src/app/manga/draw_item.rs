@@ -284,12 +284,33 @@ impl ImageViewer {
                     .get_texture_info_for_path(idx, path)
             }) {
                 let draw_rect = gallery_fit_rect(image_rect, tex_w, tex_h);
-                ui.painter().image(
+                let texture_filter = if is_animated_image {
+                    self.config.texture_filter_animated
+                } else {
+                    self.config.texture_filter_static
+                };
+                let updated_this_frame = self.manga_anim_updated_this_frame.contains(&idx);
+                if !crate::wgpu_shaders::scaling::paint_scaled_image(
+                    ui.ctx(),
+                    ui.painter(),
+                    self.wgpu_render_state.as_ref(),
                     texture_id,
+                    Some([tex_w as usize, tex_h as usize]),
+                    updated_this_frame,
                     draw_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    0,
+                    false,
+                    false,
+                    texture_filter,
                     egui::Color32::WHITE,
-                );
+                ) {
+                    ui.painter().image(
+                        texture_id,
+                        draw_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
 
                 // Show loading spinner only for the focused animated image.
                 let is_focused_anim = self.manga_focused_anim_index == Some(idx);
@@ -376,12 +397,35 @@ impl ImageViewer {
                             .image_texture_dims
                             .map(|(w, h)| gallery_fit_rect(image_rect, w, h))
                             .unwrap_or(image_rect);
-                        ui.painter().image(
+                        let texture_filter = if is_animated_image {
+                            self.config.texture_filter_animated
+                        } else {
+                            self.config.texture_filter_static
+                        };
+                        if !crate::wgpu_shaders::scaling::paint_scaled_image(
+                            ui.ctx(),
+                            ui.painter(),
+                            self.wgpu_render_state.as_ref(),
                             texture.id(),
+                            Some(texture.size()),
+                            self.solo_texture_updated_this_frame,
                             draw_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            0,
+                            false,
+                            false,
+                            texture_filter,
                             egui::Color32::WHITE,
-                        );
+                        ) {
+                            ui.painter().image(
+                                texture.id(),
+                                draw_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
@@ -530,6 +574,8 @@ impl ImageViewer {
         );
 
         let policy = self.manga_upload_policy(idx, retry_media_type, (tex_w, tile_height));
+        let tile_filter = self.config.texture_filter_static;
+        let wgpu_render_state = &self.wgpu_render_state;
         let mut uploads_left = self.manga_tile_uploads_left;
         let mut any_pending = false;
 
@@ -614,7 +660,22 @@ impl ImageViewer {
                         egui::pos2(draw_rect.right(), tile_y1),
                     );
                     if let Some(tex) = slot.gpu.as_ref() {
-                        painter.image(tex.id(), tile_rect, full_uv, egui::Color32::WHITE);
+                        if !crate::wgpu_shaders::scaling::paint_scaled_image(
+                            &ctx,
+                            painter,
+                            wgpu_render_state.as_ref(),
+                            tex.id(),
+                            Some(tex.size()),
+                            false,
+                            tile_rect,
+                            0,
+                            false,
+                            false,
+                            tile_filter,
+                            egui::Color32::WHITE,
+                        ) {
+                            painter.image(tex.id(), tile_rect, full_uv, egui::Color32::WHITE);
+                        }
                     } else {
                         painter.rect_filled(tile_rect, 0.0, egui::Color32::from_gray(30));
                     }

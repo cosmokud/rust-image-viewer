@@ -13,6 +13,7 @@ impl ImageViewer {
     /// thumbnail from the normal manga loader pipeline.
     pub(crate) fn manga_update_animated_textures(&mut self, ctx: &egui::Context) -> bool {
         crate::diag::note_stage("anim_stream");
+        self.manga_anim_updated_this_frame.clear();
         if self.mode().is_solo() {
             return false;
         }
@@ -334,7 +335,9 @@ impl ImageViewer {
                         // The GPU refused the frame; every later frame will be refused too.
                         anim_render_failed.push(idx);
                     }
-                    if let Some(path) = entry_path.as_deref().filter(|_| slot.is_some()) {
+                    let was_existing_slot = slot.is_some();
+                    if let Some(path) = entry_path.as_deref().filter(|_| was_existing_slot) {
+                        self.manga_anim_updated_this_frame.insert(idx);
                         let _ = self.manga_texture_cache.update_texture(
                             idx,
                             path,

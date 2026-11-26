@@ -396,6 +396,12 @@ pub(crate) struct ImageViewer {
     /// Maximum supported texture side for the active GPU backend.
     /// Used to prevent crashes when attempting to upload oversized images.
     pub(crate) max_texture_side: u32,
+    /// Shared egui-wgpu render state for custom WGSL scaling/video shaders (`None` in headless tests).
+    pub(crate) wgpu_render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// True during the frame in which `self.texture` was created or updated in-place via `.set()`.
+    pub(crate) solo_texture_updated_this_frame: bool,
+    /// Manga item indices whose animated texture was updated in-place via `.set()` this frame.
+    pub(crate) manga_anim_updated_this_frame: HashSet<usize>,
 
     /// Apply startup window mode (floating/fullscreen) exactly once.
     pub(crate) startup_window_mode_applied: bool,
@@ -1167,6 +1173,9 @@ impl Default for ImageViewer {
             maximize_restore_anchor: None,
             scale_restore_in_flight: false,
             max_texture_side: 8192,
+            wgpu_render_state: None,
+            solo_texture_updated_this_frame: false,
+            manga_anim_updated_this_frame: HashSet::new(),
             startup_window_mode_applied: false,
             pending_window_title: None,
             resize_direction: ResizeDirection::None,

@@ -195,6 +195,12 @@ impl ImageViewer {
         // Mark the start of the hidden startup period.
         viewer.startup_hide_started_at = Instant::now();
 
+        // Capture egui-wgpu render state and register custom WGSL scaling pipeline resources.
+        viewer.wgpu_render_state = cc.wgpu_render_state.clone();
+        if let Some(ref render_state) = viewer.wgpu_render_state {
+            crate::wgpu_shaders::scaling::register_scaling_resources(render_state);
+        }
+
         // Determine the maximum texture size supported by the active wgpu device;
         // oversized textures can trigger wgpu validation errors.
         let queried_max_texture_side = cc

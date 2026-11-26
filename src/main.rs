@@ -55,6 +55,8 @@ mod video_thumbnail;
 
 mod viewer_mode;
 
+mod wgpu_shaders;
+
 mod window_geometry;
 
 #[cfg(target_os = "windows")]
