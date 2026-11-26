@@ -448,6 +448,7 @@ impl MangaLoader {
                     gif_filter: request_gif_filter,
                     priority,
                     queued_at: Instant::now(),
+                    allow_vertical_tiling: !self.last_layout.is_grid(),
                 });
             }
         }

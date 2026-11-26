@@ -132,6 +132,7 @@ impl MangaLoader {
             gif_filter: request_gif_filter,
             priority: -200_000,
             queued_at: Instant::now(),
+            allow_vertical_tiling: !self.last_layout.is_grid(),
         };
 
         let send_result = match self.urgent_request_tx.try_send(req.clone()) {

@@ -50,6 +50,8 @@ pub struct DecodedImage {
     pub path: PathBuf,
     /// Pre-converted egui `ColorImage` built on a worker thread for zero-copy upload.
     pub color_image: Option<Arc<egui::ColorImage>>,
+    /// Vertical tile strips for tall strip/webtoon images (when `color_image` is `None`).
+    pub tiles: Option<Vec<DecodedTile>>,
     pub width: u32,
     pub height: u32,
     /// Original dimensions from file header (may differ from texture dims if downscaled)
@@ -72,15 +74,30 @@ pub struct DecodedImage {
 
 impl DecodedImage {
     pub fn is_empty(&self) -> bool {
-        self.color_image
+        let single_empty = self
+            .color_image
             .as_ref()
-            .map_or(true, |img| img.pixels.is_empty())
+            .map_or(true, |img| img.pixels.is_empty());
+        let tiles_empty = self.tiles.as_ref().map_or(true, |tiles| {
+            tiles.is_empty() || tiles.iter().all(|t| t.color_image.pixels.is_empty())
+        });
+        single_empty && tiles_empty
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        let single_bytes = self
+            .color_image
+            .as_ref()
+            .map_or(0, |img| img.pixels.len().saturating_mul(4));
+        let tile_bytes: usize = self
+            .tiles
+            .as_ref()
+            .map_or(0, |tiles| tiles.iter().map(|t| t.rgba_byte_len()).sum());
+        single_bytes.saturating_add(tile_bytes)
     }
 
     pub fn rgba_byte_len(&self) -> usize {
-        self.color_image
-            .as_ref()
-            .map_or(0, |img| img.pixels.len().saturating_mul(4))
+        self.memory_bytes()
     }
 }
 
@@ -98,6 +115,9 @@ pub struct LoadRequest {
     pub gif_filter: FilterType,
     pub priority: i32, // Lower = higher priority
     pub queued_at: Instant,
+    /// True in strip/tall mode where tall static images slice into vertical tiles instead of
+    /// downscaling height to `max_texture_side`.
+    pub allow_vertical_tiling: bool,
 }
 
 #[derive(Clone)]

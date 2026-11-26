@@ -32,6 +32,16 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
+    /// Decode static image RGBA pixels without constructing a full-frame `ColorImage`.
+    /// Used by tall vertical tiling so worker threads can slice directly into per-tile
+    /// `ColorImage` strips without allocating a redundant full-page `ColorImage` first.
+    pub(crate) fn load_static_raw_rgba(
+        path: &Path,
+        max_texture_side: Option<u32>,
+    ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+        decode_static_primary(path, max_texture_side)
+    }
+
     /// Load a static image (JPG, PNG, WEBP, etc.)
     pub(crate) fn load_static(
         path: &Path,

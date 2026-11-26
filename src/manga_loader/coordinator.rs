@@ -190,7 +190,16 @@ impl MangaLoader {
                         // re-requested itself for the session.
                         let deferred = decoded.deferred;
 
-                        let loaded_side = decoded.width.max(decoded.height);
+                        let loaded_side = if decoded.tiles.is_some() {
+                            if decoded.width >= decoded.original_width && decoded.original_width > 0
+                            {
+                                decoded.width.max(decoded.height)
+                            } else {
+                                decoded.requested_side.max(decoded.width)
+                            }
+                        } else {
+                            decoded.width.max(decoded.height)
+                        };
 
                         match result_tx.try_send(decoded) {
                             Ok(_) => {

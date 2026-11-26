@@ -793,6 +793,10 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_texture_missing_since: HashMap<usize, Instant>,
     /// Placeholder-spinner budget left in the current frame.
     pub(crate) manga_placeholder_spinners_left: usize,
+    /// Per-frame GPU upload budget left for lazy vertical tiles.
+    pub(crate) manga_tile_uploads_left: usize,
+    /// Set when visible/prefetch tiles remained un-uploaded after exhausting the per-frame budget.
+    pub(crate) manga_tile_uploads_pending_repaint: bool,
     /// Textures uploaded by the last `manga_process_pending_loads` pass (diag trace).
     pub(crate) manga_uploads_last_pass: usize,
     /// Items drained by that pass and its wall time, always reported in the frame line.
@@ -1347,6 +1351,8 @@ impl Default for ImageViewer {
             manga_demand_pump_at: Instant::now(),
             manga_texture_missing_since: HashMap::new(),
             manga_placeholder_spinners_left: Self::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME,
+            manga_tile_uploads_left: Self::MANGA_TILE_UPLOAD_MAX_PER_FRAME,
+            manga_tile_uploads_pending_repaint: false,
             manga_uploads_last_pass: 0,
             manga_upload_items_last_pass: 0,
             manga_upload_ms_last_pass: 0.0,
@@ -1544,6 +1550,15 @@ impl ImageViewer {
 
     /// Animated spinners allowed per frame: a screen of them must not cost the frame rate.
     pub(crate) const MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME: usize = 64;
+
+    /// Maximum lazy vertical tile GPU uploads permitted per frame.
+    pub(crate) const MANGA_TILE_UPLOAD_MAX_PER_FRAME: usize = 4;
+
+    /// Extra vertical tiles to prefetch above and below the visible viewport.
+    pub(crate) const MANGA_TILE_PREFETCH_MARGIN: usize = 1;
+
+    /// Viewport-height multiplier beyond which tiled GPU handles are evicted (`slot.gpu = None`).
+    pub(crate) const MANGA_TILE_EVICT_VIEWPORT_PADDING: f32 = 2.0;
 
     pub(crate) const MANGA_PLACEHOLDER_SPINNER_REPAINT: Duration = Duration::from_millis(16);
 

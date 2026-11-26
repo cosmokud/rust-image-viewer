@@ -45,16 +45,105 @@ pub struct MangaTextureCache {
     pub(crate) pinned_indices: HashSet<usize>,
 }
 
+/// One horizontal strip slot inside a vertically-tiled manga texture entry.
+/// `source` remains in RAM for instant GPU re-upload when scrolling back; `gpu` is lazily
+/// created for visible tiles and evicted (`None`) when far outside the viewport.
+#[derive(Clone)]
+pub struct MangaTileSlot {
+    pub y_start: u32,
+    pub height: u32,
+    pub source: Arc<egui::ColorImage>,
+    pub gpu: Option<egui::TextureHandle>,
+}
+
+/// Vertically tiled representation of a tall static manga/webtoon page.
+#[derive(Clone)]
+pub struct TiledMangaTexture {
+    pub tile_height: u32,
+    pub slots: Vec<MangaTileSlot>,
+}
+
+#[derive(Clone)]
+pub(crate) enum MangaTextureKind {
+    Single(egui::TextureHandle),
+    Tiled(TiledMangaTexture),
+}
+
 #[derive(Clone)]
 pub(crate) struct MangaTextureEntry {
     pub(crate) path: PathBuf,
-    pub(crate) texture: egui::TextureHandle,
+    pub(crate) kind: MangaTextureKind,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) media_type: MangaMediaType,
 }
 
+impl MangaTextureEntry {
+    pub(crate) fn texture(&self) -> Option<&egui::TextureHandle> {
+        match &self.kind {
+            MangaTextureKind::Single(texture) => Some(texture),
+            MangaTextureKind::Tiled(_) => None,
+        }
+    }
+
+    pub(crate) fn tiled(&self) -> Option<&TiledMangaTexture> {
+        match &self.kind {
+            MangaTextureKind::Single(_) => None,
+            MangaTextureKind::Tiled(tiled) => Some(tiled),
+        }
+    }
+
+    pub(crate) fn tiled_mut(&mut self) -> Option<&mut TiledMangaTexture> {
+        match &mut self.kind {
+            MangaTextureKind::Single(_) => None,
+            MangaTextureKind::Tiled(tiled) => Some(tiled),
+        }
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+}
+
 impl MangaTextureCache {
+    fn peek_entry(&self, index: usize) -> Option<&MangaTextureEntry> {
+        self.pinned_entries
+            .get(&index)
+            .or_else(|| self.unpinned_entries.peek(&index))
+    }
+
+    fn get_entry_bump(&mut self, index: usize) -> Option<&MangaTextureEntry> {
+        if self.pinned_entries.contains_key(&index) {
+            self.pinned_entries.get(&index)
+        } else {
+            self.unpinned_entries.get(&index)
+        }
+    }
+
+    fn get_entry_mut_bump(&mut self, index: usize) -> Option<&mut MangaTextureEntry> {
+        if self.pinned_entries.contains_key(&index) {
+            self.pinned_entries.get_mut(&index)
+        } else {
+            self.unpinned_entries.get_mut(&index)
+        }
+    }
+
+    fn insert_entry(&mut self, index: usize, entry: MangaTextureEntry) -> Vec<usize> {
+        if self.pinned_indices.contains(&index) {
+            self.unpinned_entries.pop(&index);
+            self.pinned_entries.insert(index, entry);
+        } else {
+            self.pinned_entries.remove(&index);
+            self.unpinned_entries.put(index, entry);
+        }
+
+        self.evict_to_capacity()
+    }
+
     pub(crate) fn total_entries(&self) -> usize {
         self.pinned_entries.len() + self.unpinned_entries.len()
     }
@@ -122,20 +211,14 @@ impl MangaTextureCache {
         index: usize,
         path: &Path,
     ) -> Option<(egui::TextureId, u32, u32)> {
-        if let Some(entry) = self.pinned_entries.get(&index) {
-            return (entry.path.as_path() == path).then_some((
-                entry.texture.id(),
-                entry.width,
-                entry.height,
-            ));
-        }
-
-        self.unpinned_entries.get(&index).and_then(|entry| {
-            (entry.path.as_path() == path).then_some((
-                entry.texture.id(),
-                entry.width,
-                entry.height,
-            ))
+        self.get_entry_bump(index).and_then(|entry| {
+            (entry.path.as_path() == path)
+                .then(|| {
+                    entry
+                        .texture()
+                        .map(|tex| (tex.id(), entry.width(), entry.height()))
+                })
+                .flatten()
         })
     }
 
@@ -144,14 +227,23 @@ impl MangaTextureCache {
         index: usize,
         path: &Path,
     ) -> Option<(u32, u32)> {
-        self.pinned_entries
-            .get(&index)
-            .and_then(|entry| (entry.path.as_path() == path).then_some((entry.width, entry.height)))
-            .or_else(|| {
-                self.unpinned_entries.peek(&index).and_then(|entry| {
-                    (entry.path.as_path() == path).then_some((entry.width, entry.height))
-                })
-            })
+        self.peek_entry(index).and_then(|entry| {
+            (entry.path.as_path() == path).then_some((entry.width(), entry.height()))
+        })
+    }
+
+    pub fn get_entry_dimensions_for_path(
+        &mut self,
+        index: usize,
+        path: &Path,
+    ) -> Option<(u32, u32, bool)> {
+        self.get_entry_bump(index).and_then(|entry| {
+            (entry.path.as_path() == path).then_some((
+                entry.width(),
+                entry.height(),
+                entry.tiled().is_some(),
+            ))
+        })
     }
 
     pub fn get_texture_handle_info_for_path(
@@ -159,36 +251,104 @@ impl MangaTextureCache {
         index: usize,
         path: &Path,
     ) -> Option<(egui::TextureHandle, u32, u32, MangaMediaType)> {
-        if let Some(entry) = self.pinned_entries.get(&index) {
-            return (entry.path.as_path() == path).then_some((
-                entry.texture.clone(),
-                entry.width,
-                entry.height,
-                entry.media_type,
-            ));
-        }
-
-        self.unpinned_entries.get(&index).and_then(|entry| {
-            (entry.path.as_path() == path).then_some((
-                entry.texture.clone(),
-                entry.width,
-                entry.height,
-                entry.media_type,
-            ))
+        self.get_entry_bump(index).and_then(|entry| {
+            (entry.path.as_path() == path)
+                .then(|| {
+                    entry
+                        .texture()
+                        .map(|tex| (tex.clone(), entry.width(), entry.height(), entry.media_type))
+                })
+                .flatten()
         })
     }
 
-    pub fn contains_for_path(&self, index: usize, path: &Path) -> bool {
-        self.pinned_entries
-            .get(&index)
-            .is_some_and(|entry| entry.path.as_path() == path)
-            || self
-                .unpinned_entries
-                .peek(&index)
-                .is_some_and(|entry| entry.path.as_path() == path)
+    pub fn get_tiled_entry_mut_for_path(
+        &mut self,
+        index: usize,
+        path: &Path,
+    ) -> Option<(u32, u32, &mut TiledMangaTexture)> {
+        self.get_entry_mut_bump(index).and_then(|entry| {
+            if entry.path.as_path() != path {
+                return None;
+            }
+            let width = entry.width();
+            let height = entry.height();
+            entry.tiled_mut().map(|tiled| (width, height, tiled))
+        })
     }
 
-    /// Insert a texture into the cache with explicit media type.
+    pub fn peek_tiled_metrics(&self, index: usize) -> Option<(u32, u32)> {
+        self.peek_entry(index).and_then(|entry| {
+            entry
+                .tiled()
+                .map(|tiled| (entry.height(), tiled.tile_height))
+        })
+    }
+
+    pub fn peek_tiled_dimensions_for_path(
+        &self,
+        index: usize,
+        path: &Path,
+    ) -> Option<(u32, u32, u32)> {
+        self.peek_entry(index).and_then(|entry| {
+            if entry.path.as_path() != path {
+                return None;
+            }
+            entry
+                .tiled()
+                .map(|tiled| (entry.width(), entry.height(), tiled.tile_height))
+        })
+    }
+
+    pub fn tiled_indices(&self) -> Vec<usize> {
+        let mut indices = Vec::new();
+        for (&idx, entry) in &self.pinned_entries {
+            if entry.tiled().is_some() {
+                indices.push(idx);
+            }
+        }
+        for (&idx, entry) in &self.unpinned_entries {
+            if entry.tiled().is_some() {
+                indices.push(idx);
+            }
+        }
+        indices
+    }
+
+    pub fn evict_tiled_gpu_handles_except(
+        &mut self,
+        index: usize,
+        keep_range: Option<std::ops::RangeInclusive<usize>>,
+    ) -> usize {
+        let Some(entry) = self
+            .pinned_entries
+            .get_mut(&index)
+            .or_else(|| self.unpinned_entries.peek_mut(&index))
+        else {
+            return 0;
+        };
+        let Some(tiled) = entry.tiled_mut() else {
+            return 0;
+        };
+
+        let mut freed = 0usize;
+        for (slot_idx, slot) in tiled.slots.iter_mut().enumerate() {
+            let keep = keep_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&slot_idx));
+            if !keep && slot.gpu.take().is_some() {
+                freed += 1;
+            }
+        }
+        freed
+    }
+
+    pub fn contains_for_path(&self, index: usize, path: &Path) -> bool {
+        self.peek_entry(index)
+            .is_some_and(|entry| entry.path.as_path() == path)
+    }
+
+    /// Insert a single texture into the cache with explicit media type.
     /// Returns evicted indices if cache was full.
     pub fn insert_with_type(
         &mut self,
@@ -201,21 +361,35 @@ impl MangaTextureCache {
     ) -> Vec<usize> {
         let entry = MangaTextureEntry {
             path,
-            texture,
+            kind: MangaTextureKind::Single(texture),
             width,
             height,
             media_type,
         };
 
-        if self.pinned_indices.contains(&index) {
-            self.unpinned_entries.pop(&index);
-            self.pinned_entries.insert(index, entry);
-        } else {
-            self.pinned_entries.remove(&index);
-            self.unpinned_entries.put(index, entry);
-        }
+        self.insert_entry(index, entry)
+    }
 
-        self.evict_to_capacity()
+    /// Insert a vertically-tiled tall texture entry into the cache.
+    /// Returns evicted indices if cache was full.
+    pub fn insert_tiled(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        tiled: TiledMangaTexture,
+        width: u32,
+        height: u32,
+        media_type: MangaMediaType,
+    ) -> Vec<usize> {
+        let entry = MangaTextureEntry {
+            path,
+            kind: MangaTextureKind::Tiled(tiled),
+            width,
+            height,
+            media_type,
+        };
+
+        self.insert_entry(index, entry)
     }
 
     /// Update an existing texture in the cache (for video frame updates).
@@ -228,27 +402,16 @@ impl MangaTextureCache {
         width: u32,
         height: u32,
     ) -> bool {
-        if let Some(entry) = self.pinned_entries.get_mut(&index) {
-            if entry.path.as_path() != path {
-                return false;
-            }
-            entry.texture = texture;
-            entry.width = width;
-            entry.height = height;
-            return true;
+        let Some(entry) = self.get_entry_mut_bump(index) else {
+            return false;
+        };
+        if entry.path.as_path() != path {
+            return false;
         }
-
-        if let Some(entry) = self.unpinned_entries.get_mut(&index) {
-            if entry.path.as_path() != path {
-                return false;
-            }
-            entry.texture = texture;
-            entry.width = width;
-            entry.height = height;
-            return true;
-        }
-
-        false
+        entry.kind = MangaTextureKind::Single(texture);
+        entry.width = width;
+        entry.height = height;
+        true
     }
 
     /// Remove an entry from the cache.

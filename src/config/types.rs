@@ -73,7 +73,9 @@ impl TextureFilter {
         } else {
             None
         };
-        self.to_egui_options().with_mipmap_mode(mipmap_mode)
+        let mut options = self.to_egui_options().with_mipmap_mode(mipmap_mode);
+        options.wrap_mode = egui::TextureWrapMode::ClampToEdge;
+        options
     }
 }
 

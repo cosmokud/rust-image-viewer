@@ -346,6 +346,27 @@ impl ImageViewer {
                         navigation_active_for_visible_retry,
                     );
                 }
+            } else if let Some((path, (tex_w, tex_h, tile_height))) =
+                media_path.as_deref().and_then(|path| {
+                    self.manga_texture_cache
+                        .peek_tiled_dimensions_for_path(idx, path)
+                        .map(|dims| (path, dims))
+                })
+            {
+                requested_retry |= self.draw_tiled_manga_image_item(
+                    ui,
+                    idx,
+                    path,
+                    image_rect,
+                    tex_w,
+                    tex_h,
+                    tile_height,
+                    gallery_mode,
+                    retry_media_type,
+                    final_retry_target_side,
+                    final_retry_dims,
+                    navigation_active_for_visible_retry,
+                );
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-image fullscreen.
                 // Keeps only the strip-entry image visible while manga textures are still loading.
@@ -447,5 +468,182 @@ impl ImageViewer {
         }
 
         requested_retry
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tiled_manga_image_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        idx: usize,
+        path: &Path,
+        image_rect: egui::Rect,
+        tex_w: u32,
+        tex_h: u32,
+        tile_height: u32,
+        gallery_mode: bool,
+        retry_media_type: MangaMediaType,
+        final_retry_target_side: u32,
+        final_retry_dims: (u32, u32),
+        navigation_active_for_visible_retry: bool,
+    ) -> bool {
+        let draw_rect = if !gallery_mode || tex_w == 0 || tex_h == 0 {
+            image_rect
+        } else {
+            let fitted = Self::fit_size_preserving_aspect(
+                egui::vec2(tex_w as f32, tex_h as f32),
+                image_rect.size(),
+            );
+            egui::Rect::from_center_size(image_rect.center(), fitted)
+        };
+
+        let ctx = ui.ctx().clone();
+        let viewport_top = 0.0f32;
+        let viewport_bottom = ctx.content_rect().height().max(1.0);
+
+        let strict_visible = visible_tile_range(
+            draw_rect.top(),
+            draw_rect.height(),
+            viewport_top,
+            viewport_bottom,
+            tex_h,
+            tile_height,
+            0,
+        );
+        let upload_range = visible_tile_range(
+            draw_rect.top(),
+            draw_rect.height(),
+            viewport_top,
+            viewport_bottom,
+            tex_h,
+            tile_height,
+            Self::MANGA_TILE_PREFETCH_MARGIN,
+        );
+        let keep_range = eviction_keep_tile_range(
+            draw_rect.top(),
+            draw_rect.height(),
+            viewport_top,
+            viewport_bottom,
+            tex_h,
+            tile_height,
+            Self::MANGA_TILE_EVICT_VIEWPORT_PADDING,
+            Self::MANGA_TILE_PREFETCH_MARGIN,
+        );
+
+        let policy = self.manga_upload_policy(idx, retry_media_type, (tex_w, tile_height));
+        let mut uploads_left = self.manga_tile_uploads_left;
+        let mut any_pending = false;
+
+        if let Some((_, _, tiled)) = self
+            .manga_texture_cache
+            .get_tiled_entry_mut_for_path(idx, path)
+        {
+            for (slot_idx, slot) in tiled.slots.iter_mut().enumerate() {
+                let keep = keep_range
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&slot_idx));
+                if !keep {
+                    slot.gpu = None;
+                }
+            }
+
+            let mut upload_slot = |tile_idx: usize, slot: &mut MangaTileSlot| {
+                if slot.gpu.is_some() {
+                    return;
+                }
+                let slot_w = slot.source.size[0] as u32;
+                let slot_h = slot.source.size[1] as u32;
+                if slot_w == 0 || slot_h == 0 {
+                    return;
+                }
+                if uploads_left == 0 {
+                    any_pending = true;
+                    return;
+                }
+                let uploaded = crate::texture_upload::upload(
+                    &ctx,
+                    &format!("manga_{idx}_tile_{tile_idx}"),
+                    None,
+                    crate::texture_upload::PixelSource::ColorImage(&slot.source),
+                    (slot_w, slot_h),
+                    &policy,
+                );
+                slot.gpu = Some(uploaded.handle);
+                uploads_left -= 1;
+            };
+
+            // Prioritize visible tiles before +1 prefetch margin tiles.
+            if let Some(ref visible_range) = strict_visible {
+                for tile_idx in visible_range.clone() {
+                    if let Some(slot) = tiled.slots.get_mut(tile_idx) {
+                        upload_slot(tile_idx, slot);
+                    }
+                }
+            }
+            if let Some(ref prefetch_range) = upload_range {
+                for tile_idx in prefetch_range.clone() {
+                    if strict_visible
+                        .as_ref()
+                        .is_some_and(|visible_range| visible_range.contains(&tile_idx))
+                    {
+                        continue;
+                    }
+                    if let Some(slot) = tiled.slots.get_mut(tile_idx) {
+                        upload_slot(tile_idx, slot);
+                    }
+                }
+            }
+
+            if let Some(ref visible_range) = strict_visible {
+                let total_h_f = tex_h.max(1) as f64;
+                let rect_top_f = draw_rect.top() as f64;
+                let rect_h_f = draw_rect.height() as f64;
+                let painter = ui.painter();
+                let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+                for tile_idx in visible_range.clone() {
+                    let Some(slot) = tiled.slots.get(tile_idx) else {
+                        continue;
+                    };
+                    let tile_y0 =
+                        (rect_top_f + rect_h_f * (slot.y_start as f64 / total_h_f)) as f32;
+                    let tile_y1 = (rect_top_f
+                        + rect_h_f * ((slot.y_start + slot.height) as f64 / total_h_f))
+                        as f32;
+                    let tile_rect = egui::Rect::from_min_max(
+                        egui::pos2(draw_rect.left(), tile_y0),
+                        egui::pos2(draw_rect.right(), tile_y1),
+                    );
+                    if let Some(tex) = slot.gpu.as_ref() {
+                        painter.image(tex.id(), tile_rect, full_uv, egui::Color32::WHITE);
+                    } else {
+                        painter.rect_filled(tile_rect, 0.0, egui::Color32::from_gray(30));
+                    }
+                }
+            }
+        }
+
+        self.manga_tile_uploads_left = uploads_left;
+        if any_pending {
+            self.manga_tile_uploads_pending_repaint = true;
+            ctx.request_repaint();
+        }
+
+        if self.manga_texture_upgrade_needed(
+            tex_w,
+            tex_h,
+            final_retry_dims.0,
+            final_retry_dims.1,
+            retry_media_type,
+        ) {
+            self.manga_request_retry_for_visible_item(
+                idx,
+                final_retry_target_side,
+                true,
+                retry_media_type,
+                navigation_active_for_visible_retry,
+            )
+        } else {
+            false
+        }
     }
 }

@@ -41,6 +41,39 @@ pub fn oversized_payload_reason(
     None
 }
 
+/// Validates a vertically-tiled payload per tile against `max_texture_side` and checks that
+/// the aggregate RGBA footprint stays within `MAX_UPLOAD_RGBA_BYTES`.
+pub fn oversized_tiled_payload_reason(
+    tiles: &[crate::manga_loader::DecodedTile],
+    total_rgba_bytes: usize,
+    max_texture_side: u32,
+) -> Option<String> {
+    if tiles.is_empty() {
+        return Some("tiled payload has no tiles".to_string());
+    }
+    if total_rgba_bytes > MAX_UPLOAD_RGBA_BYTES {
+        return Some(format!(
+            "rgba {} MiB exceeds the {} MiB upload ceiling",
+            total_rgba_bytes / (1024 * 1024),
+            MAX_UPLOAD_RGBA_BYTES / (1024 * 1024)
+        ));
+    }
+    for (idx, tile) in tiles.iter().enumerate() {
+        let size = (tile.width(), tile.height);
+        if size.0 == 0 || size.1 == 0 {
+            return Some(format!(
+                "tile {} has empty dimensions {}x{}",
+                idx, size.0, size.1
+            ));
+        }
+        if let Some(reason) = oversized_payload_reason(size, tile.rgba_byte_len(), max_texture_side)
+        {
+            return Some(format!("tile {}: {}", idx, reason));
+        }
+    }
+    None
+}
+
 /// What the pixels are. Selects the filter source and the mipmap gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadKind {
@@ -757,6 +790,54 @@ mod tests {
         let data = image_data(PixelSource::ColorImage(&arc), (2, 2));
         match data {
             egui::ImageData::Color(passed) => assert!(Arc::ptr_eq(&arc, &passed)),
+        }
+    }
+
+    #[test]
+    fn oversized_tiled_payload_validates_each_tile_against_max_texture_side() {
+        let tile = |w: u32, h: u32| crate::manga_loader::DecodedTile {
+            y_start: 0,
+            height: h,
+            color_image: rgba_vec_to_color_image(w, h, vec![255; (w * h * 4) as usize]),
+        };
+
+        // Total height 10_000 > max_texture_side 4096, but each tile <= 2048 so it passes.
+        let tiles = vec![
+            tile(64, 2048),
+            tile(64, 2048),
+            tile(64, 2048),
+            tile(64, 2048),
+            tile(64, 1808),
+        ];
+        let total_bytes: usize = tiles.iter().map(|t| t.rgba_byte_len()).sum();
+        assert_eq!(
+            oversized_tiled_payload_reason(&tiles, total_bytes, 4096),
+            None
+        );
+
+        // A tile exceeding max_texture_side is refused.
+        let bad_tiles = vec![tile(64, 2048), tile(64, 4097)];
+        let bad_bytes: usize = bad_tiles.iter().map(|t| t.rgba_byte_len()).sum();
+        let reason = oversized_tiled_payload_reason(&bad_tiles, bad_bytes, 4096)
+            .expect("tile exceeding max_texture_side must be rejected");
+        assert!(reason.contains("texture side"));
+
+        // Aggregate exceeding MAX_UPLOAD_RGBA_BYTES is refused.
+        let ceiling_reason =
+            oversized_tiled_payload_reason(&tiles, MAX_UPLOAD_RGBA_BYTES + 4, 8192)
+                .expect("aggregate over upload ceiling must be rejected");
+        assert!(ceiling_reason.contains("upload ceiling"));
+    }
+
+    #[test]
+    fn texture_options_use_clamp_to_edge() {
+        for filter in [TextureFilter::Nearest, TextureFilter::Linear] {
+            for mipmap in [false, true] {
+                assert_eq!(
+                    filter.to_egui_options_with_mipmap(mipmap).wrap_mode,
+                    egui::TextureWrapMode::ClampToEdge
+                );
+            }
         }
     }
 

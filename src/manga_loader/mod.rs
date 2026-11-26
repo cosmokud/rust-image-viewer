@@ -27,6 +27,7 @@
 //! | Per-index backoff and bookkeeping | [`backoff`] |
 //! | Video-thumbnail revive scheduler | [`revive`] |
 //! | Visible-tile retries | [`retry_visible`] |
+//! | Tall strip tiling math & slicing | [`tiling`] |
 //! | Uploaded texture LRU | [`texture_cache`] |
 
 #![allow(unused_imports)]
@@ -54,6 +55,7 @@ pub(crate) mod states;
 pub(crate) mod take;
 pub(crate) mod tests;
 pub(crate) mod texture_cache;
+pub(crate) mod tiling;
 pub(crate) mod trace;
 pub(crate) mod types;
 
@@ -80,5 +82,6 @@ pub(crate) use states::*;
 pub(crate) use take::*;
 pub(crate) use tests::*;
 pub(crate) use texture_cache::*;
+pub(crate) use tiling::*;
 pub(crate) use trace::*;
 pub(crate) use types::*;

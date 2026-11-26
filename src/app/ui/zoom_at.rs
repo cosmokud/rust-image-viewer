@@ -143,9 +143,9 @@ impl ImageViewer {
             .cloned()
             .and_then(|path| {
                 self.manga_texture_cache
-                    .get_texture_info_for_path(index, path.as_path())
+                    .get_entry_dimensions_for_path(index, path.as_path())
             })
-            .map(|(_, tex_w, tex_h)| (tex_w, tex_h))
+            .map(|(tex_w, tex_h, _)| (tex_w, tex_h))
             .unwrap_or((0, 0));
         let desired_texture_dims = self.manga_bucket_dimensions_for_side(
             index,
