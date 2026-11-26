@@ -89,7 +89,6 @@ impl Config {
             vsync: true,
             use_hardware_acceleration: true,
             enable_d3d12: true,
-            enable_cuda: true,
             metadata_cache_max_size_mb: 1024,
             masonry_metadata_ram_cache_limit_mb: 2048,
             max_decode_megapixels: 256,

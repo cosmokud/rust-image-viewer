@@ -1,4 +1,4 @@
-//! Hardware acceleration capability probes (D3D12, CUDA) and runtime availability.
+//! Hardware acceleration capability probes (D3D12) and runtime availability.
 
 #![allow(unused_imports)]
 
@@ -27,28 +27,6 @@ use std::time::{Duration, Instant};
 pub struct VideoAccelerationCapabilities {
     pub hardware_decode_available: bool,
     pub d3d12_available: bool,
-    pub cuda_available: bool,
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn detect_cuda_driver_available() -> bool {
-    try_load_library_windows("nvcuda.dll")
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn detect_cuda_driver_available() -> bool {
-    pub(crate) const CUDA_DRIVER_CANDIDATES: &[&str] = &[
-        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
-        "/usr/lib64/libcuda.so.1",
-        "/usr/lib/wsl/lib/libcuda.so.1",
-        "/usr/local/cuda/lib64/libcuda.so.1",
-    ];
-
-    CUDA_DRIVER_CANDIDATES
-        .iter()
-        .any(|candidate| Path::new(candidate).exists())
-        || std::env::var_os("CUDA_PATH").is_some()
-        || std::env::var_os("CUDA_HOME").is_some()
 }
 
 #[cfg(target_os = "windows")]
@@ -66,20 +44,12 @@ pub fn detect_video_acceleration_capabilities() -> VideoAccelerationCapabilities
     *CAPS.get_or_init(|| {
         let hardware_decode_available = gstreamer_runtime_available();
         let d3d12_available = hardware_decode_available && detect_d3d12_decode_available();
-        let cuda_available = hardware_decode_available && detect_cuda_driver_available();
 
         VideoAccelerationCapabilities {
             hardware_decode_available,
             d3d12_available,
-            cuda_available,
         }
     })
-}
-
-// Kept as a capability probe for diagnostics: nothing in the app reads it any more.
-#[allow(dead_code)]
-pub fn cuda_acceleration_available() -> bool {
-    detect_video_acceleration_capabilities().cuda_available
 }
 
 #[cfg(target_os = "windows")]

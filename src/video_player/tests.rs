@@ -38,11 +38,11 @@ mod tests {
             Some("vp8dec")
         );
         assert_eq!(
-            software_fallback_for("nvav1dec", |name| name == "dav1ddec"),
+            software_fallback_for("d3d11av1dec", |name| name == "dav1ddec"),
             Some("dav1ddec")
         );
         assert_eq!(
-            software_fallback_for("nvav1dec", |name| name == "avdec_av1"),
+            software_fallback_for("d3d11av1dec", |name| name == "avdec_av1"),
             Some("avdec_av1")
         );
         // Unknown factory: no family, no fallback claim.
@@ -109,19 +109,16 @@ mod tests {
     #[test]
     pub(crate) fn decoder_fallback_tier_order_is_stable() {
         // Guard against accidentally reordering the demotion tiers: d3d12 first, then
-        // d3d11, then CUDA/software. Any timeout beyond the tiers must not recurse.
+        // d3d11/software. Any timeout beyond the tiers must not recurse.
         assert_eq!(D3D12_DECODER_FACTORIES.len(), 6);
         assert_eq!(D3D11_DECODER_FACTORIES.len(), 6);
-        assert_eq!(CUDA_DECODER_FACTORIES.len(), 6);
         assert!(D3D12_DECODER_FACTORIES.contains(&"d3d12av1dec"));
         assert!(D3D11_DECODER_FACTORIES.contains(&"d3d11av1dec"));
-        assert!(CUDA_DECODER_FACTORIES.contains(&"nvav1dec"));
 
         // AV1-specific demotion list must cover every AV1 hardware decoder.
-        assert_eq!(AV1_HARDWARE_DECODER_FACTORIES.len(), 3);
+        assert_eq!(AV1_HARDWARE_DECODER_FACTORIES.len(), 2);
         assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"d3d12av1dec"));
         assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"d3d11av1dec"));
-        assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"nvav1dec"));
     }
 
     #[cfg(target_os = "windows")]
@@ -131,7 +128,7 @@ mod tests {
         // d3d12av1dec stability demotion must come after the D3D12 ranks.
         let d3d12_available = detect_video_acceleration_capabilities().d3d12_available;
         std::env::remove_var("GST_PLUGIN_FEATURE_RANK");
-        apply_decoder_preference_windows(true, false, false, true);
+        apply_decoder_preference_windows(true, false, true);
         let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
             .expect("ranks must be set in hardware-preferred mode");
         if d3d12_available {

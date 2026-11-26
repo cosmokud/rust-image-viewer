@@ -67,7 +67,6 @@ impl VideoPlayer {
         initial_volume: f64,
         prefer_hardware_decode: bool,
         disable_hardware_decode: bool,
-        enable_cuda_decode: bool,
         enable_d3d12_decode: bool,
         source_dimensions: Option<(u32, u32)>,
         output_dimensions: Option<(u32, u32)>,
@@ -75,7 +74,6 @@ impl VideoPlayer {
         apply_decoder_preference_windows(
             prefer_hardware_decode,
             disable_hardware_decode,
-            enable_cuda_decode,
             enable_d3d12_decode,
         );
         Self::ensure_init()?;

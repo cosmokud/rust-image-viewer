@@ -50,12 +50,8 @@ impl ImageViewer {
 
         self.stash.preview.request_id = self.stash.preview.request_id.saturating_add(1);
         let request_id = self.stash.preview.request_id;
-        let (
-            prefer_hardware_decode,
-            disable_hardware_decode,
-            enable_cuda_decode,
-            enable_d3d12_decode,
-        ) = self.effective_video_decoder_preferences();
+        let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
+            self.effective_video_decoder_preferences();
 
         self.stash
             .preview
@@ -68,7 +64,6 @@ impl ImageViewer {
                 initial_volume: 1.0,
                 prefer_hardware_decode,
                 disable_hardware_decode,
-                enable_cuda_decode,
                 enable_d3d12_decode,
                 output_bounds: Some((STASH_PREVIEW_TEXTURE_SIDE, STASH_PREVIEW_TEXTURE_SIDE)),
             });

@@ -91,12 +91,8 @@ impl ImageViewer {
         } else {
             self.config.video_default_volume
         };
-        let (
-            prefer_hardware_decode,
-            disable_hardware_decode,
-            enable_cuda_decode,
-            enable_d3d12_decode,
-        ) = self.effective_video_decoder_preferences();
+        let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
+            self.effective_video_decoder_preferences();
         let output_bounds = self.async_video_output_bounds_for_solo();
 
         self.pending_media_load = Some(PendingMediaLoad {
@@ -122,7 +118,6 @@ impl ImageViewer {
             initial_volume,
             prefer_hardware_decode,
             disable_hardware_decode,
-            enable_cuda_decode,
             enable_d3d12_decode,
             output_bounds,
             resume_position_secs: saved_position,

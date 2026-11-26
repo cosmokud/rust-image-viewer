@@ -704,11 +704,11 @@ D3D12 extraction lives in `d3d12.rs`.
 - Infer the GStreamer prefix from the loaded DLL, search `PATH` and common installs, prepend
   `bin`/plugin dirs, set `GST_PLUGIN_SCANNER`, and point `GST_REGISTRY` at a writable per-user
   path.
-- Ranks via `GST_PLUGIN_FEATURE_RANK`: D3D12 first, D3D11 next, CUDA optional, the D3D12 AV1
+- Ranks via `GST_PLUGIN_FEATURE_RANK`: D3D12 first, D3D11 next, the D3D12 AV1
   decoder deliberately below D3D11 AV1 (it has hung pipelines on some NVIDIA drivers). Ranks are
   applied before any `gst::init` and re-applied on live features afterwards, because probe
   workers may initialize GStreamer first.
-- Hardware tiers demote under pressure — `d3d12 → d3d11 → cuda → software` — for the rest of the
+- Hardware tiers demote under pressure — `d3d12 → d3d11 → software` — for the rest of the
   session, with a 60 s cooldown before a demoted factory can be reinstated.
 
 Every blocking GStreamer call (`set_state`, seek, query) goes through

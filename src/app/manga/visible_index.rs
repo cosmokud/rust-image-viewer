@@ -58,19 +58,13 @@ impl ImageViewer {
 
         let decode_text = {
             let caps = detect_video_acceleration_capabilities();
-            let (
-                prefer_hardware_decode,
-                disable_hardware_decode,
-                enable_cuda_decode,
-                enable_d3d12_decode,
-            ) = self.effective_video_decoder_preferences();
+            let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
+                self.effective_video_decoder_preferences();
 
             let active_decode = if disable_hardware_decode || !caps.hardware_decode_available {
                 "SW"
             } else if enable_d3d12_decode {
                 "HW+D3D12"
-            } else if enable_cuda_decode {
-                "HW+CUDA"
             } else if prefer_hardware_decode {
                 "HW"
             } else {
@@ -78,14 +72,13 @@ impl ImageViewer {
             };
 
             format!(
-                " | DEC {} (hw:{} cuda:{})",
+                " | DEC {} (hw:{})",
                 active_decode,
                 if caps.hardware_decode_available {
                     "on"
                 } else {
                     "off"
                 },
-                if caps.cuda_available { "on" } else { "off" },
             )
         };
         text.push_str(&decode_text);

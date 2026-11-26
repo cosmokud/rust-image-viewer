@@ -1168,7 +1168,6 @@ pub(crate) enum MediaLoadRequest {
         initial_volume: f64,
         prefer_hardware_decode: bool,
         disable_hardware_decode: bool,
-        enable_cuda_decode: bool,
         enable_d3d12_decode: bool,
         output_bounds: Option<(u32, u32)>,
         resume_position_secs: Option<f64>,

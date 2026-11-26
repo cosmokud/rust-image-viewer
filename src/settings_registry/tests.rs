@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 145);
+        assert_eq!(SETTINGS.len(), 144);
         for (tab, expected) in [
             (SettingsTab::General, 5),
             (SettingsTab::Appearance, 2),
@@ -89,7 +89,7 @@ mod tests {
             (SettingsTab::Window, 11),
             (SettingsTab::Files, 6),
             (SettingsTab::Video, 11),
-            (SettingsTab::Performance, 18),
+            (SettingsTab::Performance, 17),
             (SettingsTab::Shortcuts, 65),
         ] {
             assert_eq!(tab_count(tab), expected, "{tab:?}");

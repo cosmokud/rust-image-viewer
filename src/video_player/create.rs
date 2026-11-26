@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 /// wedged decoder would block the media-load worker forever, making next/previous
 /// navigation appear dead. Each attempt is bounded by the player's internal timeouts;
 /// when an attempt fails with a timeout, the corresponding hardware tier is demoted and
-/// playback is retried (d3d12 → d3d11 → CUDA → software). Demotions are reinstated after
+/// playback is retried (d3d12 → d3d11 → software). Demotions are reinstated after
 /// `DEMOTION_COOLDOWN`, so a wedged file cannot pin software decoding for the session.
 pub fn create_video_player_with_fallback<F>(
     path: &Path,
@@ -39,7 +39,6 @@ pub fn create_video_player_with_fallback<F>(
     initial_volume: f64,
     prefer_hardware_decode: bool,
     disable_hardware_decode: bool,
-    enable_cuda_decode: bool,
     enable_d3d12_decode: bool,
     source_dimensions: Option<(u32, u32)>,
     output_dimensions: Option<(u32, u32)>,
@@ -65,7 +64,6 @@ where
                 initial_volume,
                 prefer_hardware_decode,
                 disable_hardware_decode,
-                enable_cuda_decode,
                 enable_d3d12_decode,
                 source_dimensions,
                 output_dimensions,

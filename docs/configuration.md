@@ -70,7 +70,6 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `show_fps_update_interval_ms` | `500`   | Diagnostics overlay refresh cadence in milliseconds.      |
 | `use_hardware_acceleration`   | `true`  | Master switch for hardware-accelerated paths.             |
 | `enable_d3d12`                | `true`  | Prefer D3D12 decoders (falls back to D3D11).              |
-| `enable_cuda`                 | `true`  | Enable CUDA decoder preference where supported.           |
 | `max_decode_megapixels`       | `256`   | Largest still image the decoder opens, in decimal megapixels (`width x height / 1,000,000`); raise it for 150-200 MP panoramas, lower it to cap RAM. The Settings slider covers 8-1024; typing in the number box or editing this key accepts any larger value (e.g. `10000`) as it stands. |
 | `large_decode_threshold_megapixels` | `64` | Images above this size count as large: they take the limited slots below and are the ones checked against free RAM. Slider 8-256; typed or hand-edited values are honoured as they stand. |
 | `parallel_large_decodes`      | `1`     | How many images above the threshold may decode at once. 1 bounds the peak memory of a gallery sweep; raise it on a big-RAM machine. |

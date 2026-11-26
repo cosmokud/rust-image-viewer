@@ -182,8 +182,6 @@ pub struct Config {
     pub use_hardware_acceleration: bool,
     /// Prefer GStreamer D3D12 video decoders on Windows when available.
     pub enable_d3d12: bool,
-    /// Enable CUDA acceleration path when runtime support is available.
-    pub enable_cuda: bool,
 
     /// Maximum size for metadata_cache.redb in MiB.
     /// This covers persistent metadata (dimensions, file type, animation).

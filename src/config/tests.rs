@@ -239,3 +239,17 @@ pub(crate) fn decode_limits_in_config_ini_are_not_limited_to_the_slider_range() 
     assert_eq!(below.max_decode_megapixels, 1);
     assert_eq!(below.large_decode_threshold_megapixels, 1);
 }
+
+/// Old `config.ini` files may still contain the retired CUDA keys; parsing them must silently
+/// ignore those keys without dropping surrounding Performance settings.
+#[test]
+pub(crate) fn retired_cuda_keys_in_ini_are_silently_ignored() {
+    let config = Config::parse_ini(
+        "[Performance]\nenable_cuda = true\ncuda = false\ncuda_acceleration = true\nenable_d3d12 = false\n",
+    );
+    assert!(!config.enable_d3d12);
+    assert_eq!(
+        crate::settings_registry::setting_index_for_key("enable_cuda"),
+        None
+    );
+}

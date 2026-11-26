@@ -75,16 +75,12 @@ pub(crate) fn override_reason(factory_name: &str) -> Option<&'static str> {
     None
 }
 
-/// Demote the next still-ranked hardware-decoder tier (D3D12 → D3D11 → CUDA). Returns false when
+/// Demote the next still-ranked hardware-decoder tier (D3D12 → D3D11). Returns false when
 /// no tier had a demotable factory left (only software decoders remain).
 pub(crate) fn demote_next_hardware_tier() -> bool {
     // A cooldown may have reinstated an earlier tier: always reconsider from D3D12.
     reinstate_stale_demotions();
-    for factories in [
-        D3D12_DECODER_FACTORIES,
-        D3D11_DECODER_FACTORIES,
-        CUDA_DECODER_FACTORIES,
-    ] {
+    for factories in [D3D12_DECODER_FACTORIES, D3D11_DECODER_FACTORIES] {
         if !factories
             .iter()
             .any(|factory| live_decoder_rank(factory) > gst::Rank::NONE)
@@ -106,8 +102,7 @@ pub(crate) fn demote_next_hardware_tier() -> bool {
 /// of these, so they are demoted to software (dav1d) without touching the D3D12/D3D11
 /// H.264/H.265/VP8/VP9 decoders that work fine on the affected machines. (On non-Windows
 /// platforms these factories do not exist and the demotion is a no-op.)
-pub(crate) const AV1_HARDWARE_DECODER_FACTORIES: &[&str] =
-    &["d3d12av1dec", "d3d11av1dec", "nvav1dec"];
+pub(crate) const AV1_HARDWARE_DECODER_FACTORIES: &[&str] = &["d3d12av1dec", "d3d11av1dec"];
 
 pub(crate) fn demote_av1_hardware_tiers() {
     reinstate_stale_demotions();

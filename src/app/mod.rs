@@ -967,22 +967,18 @@ pub(crate) fn apply_decoder_preferences_from_config(config: &Config) {
     crate::image_loader::set_memory_guard_enabled(config.decode_memory_guard);
     let hardware_available = detect_video_acceleration_capabilities().hardware_decode_available;
     if !config.use_hardware_acceleration || !hardware_available {
-        crate::video_player::apply_decoder_preference_windows(false, true, false, false);
+        crate::video_player::apply_decoder_preference_windows(false, true, false);
         return;
     }
 
     let disable_hardware_decode = config.video_disable_hardware_decode;
     let prefer_hardware_decode = config.video_prefer_hardware_decode;
-    let enable_cuda_decode = !disable_hardware_decode
-        && config.enable_cuda
-        && detect_video_acceleration_capabilities().cuda_available;
     let enable_d3d12_decode = !disable_hardware_decode
         && config.enable_d3d12
         && detect_video_acceleration_capabilities().d3d12_available;
     crate::video_player::apply_decoder_preference_windows(
         prefer_hardware_decode,
         disable_hardware_decode,
-        enable_cuda_decode,
         enable_d3d12_decode,
     );
 }

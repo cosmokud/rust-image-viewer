@@ -136,12 +136,8 @@ impl ImageViewer {
 
         let saved_position = self.manga_video_preview_resume_by_path.get(&path).copied();
 
-        let (
-            prefer_hardware_decode,
-            disable_hardware_decode,
-            enable_cuda_decode,
-            enable_d3d12_decode,
-        ) = self.effective_video_decoder_preferences();
+        let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
+            self.effective_video_decoder_preferences();
         self.manga_video_load_coordinator
             .submit(MangaFocusedVideoLoadRequest {
                 request_id,
@@ -151,7 +147,6 @@ impl ImageViewer {
                 initial_volume,
                 prefer_hardware_decode,
                 disable_hardware_decode,
-                enable_cuda_decode,
                 enable_d3d12_decode,
                 output_bounds,
                 autoplay,

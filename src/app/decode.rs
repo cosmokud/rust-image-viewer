@@ -120,20 +120,13 @@ impl ImageViewer {
         detect_video_acceleration_capabilities().hardware_decode_available
     }
 
-    pub(crate) fn use_cuda_decode_enabled(&self) -> bool {
-        self.use_hardware_acceleration_enabled()
-            && self.config.enable_cuda
-            && detect_video_acceleration_capabilities().cuda_available
-    }
-
-    pub(crate) fn effective_video_decoder_preferences(&self) -> (bool, bool, bool, bool) {
+    pub(crate) fn effective_video_decoder_preferences(&self) -> (bool, bool, bool) {
         if !self.use_hardware_acceleration_enabled() {
-            return (false, true, false, false);
+            return (false, true, false);
         }
 
         let disable_hardware_decode = self.config.video_disable_hardware_decode;
         let prefer_hardware_decode = self.config.video_prefer_hardware_decode;
-        let enable_cuda_decode = !disable_hardware_decode && self.use_cuda_decode_enabled();
         let enable_d3d12_decode = !disable_hardware_decode
             && self.config.enable_d3d12
             && detect_video_acceleration_capabilities().d3d12_available;
@@ -141,7 +134,6 @@ impl ImageViewer {
         (
             prefer_hardware_decode,
             disable_hardware_decode,
-            enable_cuda_decode,
             enable_d3d12_decode,
         )
     }
