@@ -235,7 +235,7 @@ impl ImageViewer {
         } else {
             8.0
         };
-        egui::Area::new(egui::Id::new("fps_overlay"))
+        egui::Area::new(egui::Id::unique("fps_overlay"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, y_offset))
             .show(ctx, |ui| {

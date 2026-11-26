@@ -19,7 +19,7 @@ impl ImageViewer {
             }
         }
 
-        ctx.screen_rect().size()
+        ctx.content_rect().size()
     }
 
     pub(crate) fn apply_maximized_layout_for_current_image(&mut self, ctx: &egui::Context) {
@@ -100,7 +100,7 @@ impl ImageViewer {
         // Get dimensions from either image or video
         if let Some((img_w, img_h)) = self.media_display_dimensions() {
             if img_w > 0 && img_h > 0 {
-                let viewport_bounds = ctx.screen_rect().size().max(egui::vec2(1.0, 1.0));
+                let viewport_bounds = ctx.content_rect().size().max(egui::vec2(1.0, 1.0));
                 let target_bounds = if self.fullscreen_layout_ready(ctx) {
                     viewport_bounds
                 } else {

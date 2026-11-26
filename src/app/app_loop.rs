@@ -1,4 +1,4 @@
-//! `eframe::App::update` and `clear_color`: the per-frame driver.
+//! `eframe::App::logic`, `ui`, and `clear_color`: the per-frame driver.
 //!
 //! Everything here is the ordering of one frame: consume async results, upload
 //! what matters, apply window geometry once, then draw. The subsystems it calls
@@ -10,7 +10,20 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl eframe::App for ImageViewer {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.raw.viewport().minimized.unwrap_or(false)) {
+            self.cancel_floating_zoom_stage_immediately();
+            if let Some(ref mut player) = self.video_player {
+                if player.is_playing() {
+                    player.pause_async();
+                }
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_owned = ui.ctx().clone();
+        let ctx = &ctx_owned;
         // Only read the clock for the trace: a disabled frame must not pay for it.
         let frame_started = crate::diag::enabled().then(Instant::now);
         crate::diag::note_frame_start();
@@ -50,7 +63,7 @@ impl eframe::App for ImageViewer {
             return;
         }
 
-        // Uncloak only after the previous post-resize frame has finished swap_buffers().
+        // Uncloak only after the previous post-resize frame has finished presenting.
         self.maybe_uncloak_startup_window();
 
         // ============ SINGLE INSTANCE: CHECK FOR INCOMING FILES ============
@@ -78,12 +91,7 @@ impl eframe::App for ImageViewer {
         // The frame the app painted last, kept to stand over a resize that covers a display.
         #[cfg(target_os = "windows")]
         if self.transition_cover.is_none() {
-            let painted = ctx.input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                    _ => None,
-                })
-            });
+            let painted = self.pending_transition_screenshot.lock().take();
             if let Some(image) = painted {
                 let [width, height] = image.size;
                 // In the layout the copying needs, and off the placement's path: the frame is
@@ -114,9 +122,9 @@ impl eframe::App for ImageViewer {
         self.refresh_last_known_monitor_size(ctx);
 
         // Keep our cached screen size in sync with the real viewport.
-        // Manga mode uses this for layout/scroll math; if it drifts from `ctx.screen_rect()`,
+        // Manga mode uses this for layout/scroll math; if it drifts from `ctx.content_rect()`,
         // you can get clamping oscillations and visible jitter.
-        self.screen_size = ctx.screen_rect().size();
+        self.screen_size = ctx.content_rect().size();
 
         self.track_display_scale_change(ctx);
 
@@ -174,7 +182,8 @@ impl eframe::App for ImageViewer {
         // Handle file drops.
         ctx.input(|i| {
             if !i.raw.dropped_files.is_empty() {
-                if let Some(path) = i.raw.dropped_files[0].path.clone() {
+                let path = i.raw.dropped_files[0].path().to_path_buf();
+                if !path.as_os_str().is_empty() {
                     // Layout will be applied via `image_changed`.
                     self.load_image(&path);
                 }
@@ -276,7 +285,7 @@ impl eframe::App for ImageViewer {
                 self.offset = egui::Vec2::ZERO;
                 if let Some((img_w, img_h)) = self.media_display_dimensions() {
                     if img_w > 0 && img_h > 0 {
-                        let viewport_bounds = ctx.screen_rect().size().max(egui::vec2(1.0, 1.0));
+                        let viewport_bounds = ctx.content_rect().size().max(egui::vec2(1.0, 1.0));
                         let monitor = self.monitor_size_points(ctx);
                         let target_bounds = egui::vec2(
                             monitor.x.max(viewport_bounds.x),
@@ -632,7 +641,7 @@ impl eframe::App for ImageViewer {
         let draw_animation_active = if skip_drawing {
             false
         } else {
-            self.draw_image(ctx)
+            self.draw_image(ui)
         };
         crate::diag::note_stage("draw");
 
@@ -682,7 +691,7 @@ impl eframe::App for ImageViewer {
             && self.startup_window_shown
             && !skip_drawing
         {
-            self.note_startup_reveal_frame_painted(ctx.screen_rect().size());
+            self.note_startup_reveal_frame_painted(ctx.content_rect().size());
         }
 
         // Determine if we need continuous repainting.
@@ -976,7 +985,7 @@ impl eframe::App for ImageViewer {
                     "fullscreen={} masonry={} screen={:?} inner={:?} outer={:?} os={:?}",
                     self.mode().is_fullscreen(),
                     self.mode().is_masonry(),
-                    ctx.screen_rect().size(),
+                    ctx.content_rect().size(),
                     inner,
                     outer,
                     crate::windows_env::window_rect(self.resolved_main_hwnd()).map(|rect| (

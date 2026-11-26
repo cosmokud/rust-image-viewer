@@ -58,16 +58,18 @@ impl ImageViewer {
 
     /// Draw the main image
     /// Returns true if animation is in progress and requires repaint
-    pub(crate) fn draw_image(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn draw_image(&mut self, root_ui: &mut egui::Ui) -> bool {
         // In manga mode, delegate to the manga-specific drawing routine
         if self.mode().is_strip() {
             self.floating_primary_double_click.clear_all();
             #[cfg(target_os = "windows")]
             crate::windows_env::clear_main_primary_mouse_events();
-            return self.draw_manga_mode(ctx);
+            return self.draw_manga_mode(root_ui);
         }
 
-        let screen_rect = ctx.screen_rect();
+        let ctx_owned = root_ui.ctx().clone();
+        let ctx = &ctx_owned;
+        let screen_rect = ctx.content_rect();
         let mut animation_active = false;
         let title_bar_height = self.top_controls_visible_height();
         let title_ui_blocking = self.title_bar_ui_blocking();
@@ -159,6 +161,7 @@ impl ImageViewer {
                         unit,
                         delta,
                         modifiers,
+                        ..
                     } = e
                     else {
                         continue;
@@ -289,6 +292,7 @@ impl ImageViewer {
                             unit,
                             delta,
                             modifiers,
+                            ..
                         } = e
                         {
                             if modifiers.ctrl || modifiers.shift || modifiers.alt {
@@ -927,8 +931,8 @@ impl ImageViewer {
 
         // Draw the image or video
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(self.background_color32()))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(self.background_color32()))
+            .show(root_ui, |ui| {
                 // Determine which texture to use and get dimensions
                 let (active_texture, display_dims) = if let Some(ref texture) = self.video_texture {
                     // Video mode (or video placeholder while the next video is loading)

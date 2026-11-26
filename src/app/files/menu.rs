@@ -60,8 +60,8 @@ impl ImageViewer {
         target_index: usize,
     ) -> f32 {
         let labels = self.file_action_menu_labels(target_index);
-        let font_id = egui::TextStyle::Body.resolve(ctx.style().as_ref());
-        let widest_label = ctx.fonts(|fonts| {
+        let font_id = egui::TextStyle::Body.resolve(ctx.global_style().as_ref());
+        let widest_label = ctx.fonts_mut(|fonts| {
             labels
                 .iter()
                 .map(|label| {

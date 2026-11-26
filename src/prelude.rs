@@ -93,5 +93,3 @@ pub(crate) use windows::{
     Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
     Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
 };
-
-pub(crate) use eframe::glow::HasContext;

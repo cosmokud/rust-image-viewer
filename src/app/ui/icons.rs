@@ -147,8 +147,12 @@ impl ImageViewer {
             };
 
             ui.painter().rect_filled(rect, 8.0, fill);
-            ui.painter()
-                .rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, stroke_color));
+            ui.painter().rect_stroke(
+                rect,
+                8.0,
+                egui::Stroke::new(1.0_f32, stroke_color),
+                egui::StrokeKind::Middle,
+            );
 
             let icon_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 17.0, rect.center().y),

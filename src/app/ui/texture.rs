@@ -245,7 +245,7 @@ impl ImageViewer {
             return;
         }
 
-        let screen_width = ctx.screen_rect().width();
+        let screen_width = ctx.content_rect().width();
         let (mark_file_key, _) = self.active_mark_shortcuts();
         let mark_file_pressed = ctx.input(|input| {
             !input.modifiers.ctrl
@@ -276,7 +276,7 @@ impl ImageViewer {
                 .or_else(|| i.pointer.hover_pos())
                 .is_none()
         }) {
-            self.live_cursor_pos_in_window(ctx, ctx.screen_rect())
+            self.live_cursor_pos_in_window(ctx, ctx.content_rect())
         } else {
             None
         };
@@ -294,8 +294,9 @@ impl ImageViewer {
                 .interact_pos()
                 .or_else(|| input.pointer.hover_pos())
                 .or(live_pointer_fallback);
+            let content_rect = input.content_rect();
             let pointer_over_shortcut_ui =
-                self.pointer_over_shortcut_blocking_ui(pointer_pos, input.screen_rect);
+                self.pointer_over_shortcut_blocking_ui(pointer_pos, content_rect);
 
             if self.mode().is_solo()
                 && self.action_binding_triggered(Action::GotoFile, input, ctrl, shift, alt)
@@ -306,7 +307,7 @@ impl ImageViewer {
                         .current_media_path()
                         .as_ref()
                         .is_some_and(|path| self.is_folder_navigation_entry_path(path.as_path()))
-                        && self.point_over_current_media(pos, input.screen_rect)
+                        && self.point_over_current_media(pos, content_rect)
                     {
                         goto_bound_folder_traverse_requested = true;
                         return;
@@ -324,7 +325,7 @@ impl ImageViewer {
 
             if secondary_clicked && ctrl && self.mode().is_solo() && !pointer_over_shortcut_ui {
                 ctrl_secondary_single_file_menu_pos =
-                    Some(pointer_pos.unwrap_or(input.screen_rect.center()));
+                    Some(pointer_pos.unwrap_or(content_rect.center()));
                 return;
             }
 
@@ -491,9 +492,7 @@ impl ImageViewer {
                         self.action_uses_binding(Action::GotoFile, InputBinding::MouseRight);
 
                     if select_area_uses_right_click && self.mode().is_solo() {
-                        if let Some(action) =
-                            self.right_click_black_bar_action(pos, input.screen_rect)
-                        {
+                        if let Some(action) = self.right_click_black_bar_action(pos, content_rect) {
                             actions_to_run.push(action);
                             right_click_navigated = true;
                             return;
@@ -509,7 +508,7 @@ impl ImageViewer {
                         right_click_navigated = true;
                     } else if self.mode().is_solo()
                         && goto_file_uses_right_click
-                        && self.point_over_current_media(pos, input.screen_rect)
+                        && self.point_over_current_media(pos, content_rect)
                     {
                         right_click_toggle_fullscreen = true;
                         return;
@@ -571,7 +570,7 @@ impl ImageViewer {
                     .hover_pos()
                     .or_else(|| input.pointer.interact_pos())
                     .or(live_pointer_fallback);
-                if self.pointer_over_shortcut_blocking_ui(pointer_pos, input.screen_rect) {
+                if self.pointer_over_shortcut_blocking_ui(pointer_pos, input.content_rect()) {
                     return false;
                 }
 

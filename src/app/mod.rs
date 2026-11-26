@@ -424,6 +424,10 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_viewer_rect: Option<crate::window_geometry::Rect>,
     /// The frame the app painted last, kept to stand over a resize that covers a display.
     pub(crate) transition_cover: Option<(usize, usize, Vec<u32>)>,
+    /// Screenshot delivered asynchronously by `egui::Context::request_screenshot` for `transition_cover`.
+    #[cfg(target_os = "windows")]
+    pub(crate) pending_transition_screenshot:
+        std::sync::Arc<parking_lot::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
     /// Frames spent waiting for that frame to arrive before the resize goes ahead without it.
     pub(crate) transition_cover_waits: u8,
     /// The next placement shows another mode, and is covered even if it stays inside the window's
@@ -1170,6 +1174,8 @@ impl Default for ImageViewer {
             #[cfg(target_os = "windows")]
             pending_viewer_rect: None,
             transition_cover: None,
+            #[cfg(target_os = "windows")]
+            pending_transition_screenshot: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             transition_cover_waits: 0,
             cover_next_placement: false,
             floating_size_cap: None,

@@ -350,7 +350,7 @@ fn try_color_image_from_opaque_rgba_bytes(
     let color_ptr = pixels_vec.as_mut_ptr() as *mut egui::Color32;
     let pixels = unsafe { Vec::from_raw_parts(color_ptr, color_len, color_cap) };
 
-    Ok(egui::ColorImage { size, pixels })
+    Ok(egui::ColorImage::new(size, pixels))
 }
 
 #[cfg(test)]

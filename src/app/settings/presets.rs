@@ -148,11 +148,11 @@ impl ImageViewer {
                         SETTINGS_INPUT_HEIGHT,
                     );
                     let mut output = egui::TextEdit::singleline(&mut draft)
-                        .margin(egui::Margin::symmetric(TEXT_FIELD_PADDING_X, 0.0))
+                        .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                         .min_size(egui::vec2(0.0, SETTINGS_INPUT_HEIGHT))
                         .desired_width(full)
                         .hint_text("preset name")
-                        .vertical_align(egui::Align::Center)
+                        .align(egui::Align2::LEFT_CENTER)
                         .layouter(&mut layouter)
                         .show(ui);
                     tame_triple_click(ui, &mut output);
@@ -191,11 +191,11 @@ impl ImageViewer {
                     SETTINGS_INPUT_HEIGHT,
                 );
                 let mut output = egui::TextEdit::singleline(&mut self.settings.new_name)
-                    .margin(egui::Margin::symmetric(TEXT_FIELD_PADDING_X, 0.0))
+                    .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                     .min_size(egui::vec2(0.0, SETTINGS_INPUT_HEIGHT))
                     .hint_text("new preset name")
                     .desired_width(full)
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .layouter(&mut layouter)
                     .show(ui);
                 tame_triple_click(ui, &mut output);
@@ -222,7 +222,7 @@ impl ImageViewer {
         let widths: Vec<f32> = SettingsTabSlot::ALL
             .iter()
             .map(|slot| {
-                ui.fonts(|fonts| {
+                ui.fonts_mut(|fonts| {
                     fonts
                         .layout_no_wrap(slot.label().to_owned(), font.clone(), UI_TEXT)
                         .size()
@@ -275,7 +275,7 @@ impl ImageViewer {
 
             let response = ui.interact(
                 rect,
-                egui::Id::new(("settings_tab", index)),
+                egui::Id::unique(("settings_tab", index)),
                 egui::Sense::click(),
             );
             let is_active = self.settings.tab == *slot;

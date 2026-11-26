@@ -25,7 +25,7 @@ pub(crate) fn paint_mark_chip(
     );
 
     painter.rect_filled(chip_rect, 10.0, fill);
-    painter.rect_stroke(chip_rect, 10.0, stroke);
+    painter.rect_stroke(chip_rect, 10.0, stroke, egui::StrokeKind::Middle);
     painter.galley(
         chip_rect.center() - galley.rect.size() * 0.5,
         galley,

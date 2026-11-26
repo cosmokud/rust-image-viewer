@@ -117,7 +117,7 @@ Children reach the fields through `use crate::app::*;`.
 src/app/
   mod.rs                  ImageViewer struct + consts + Default + Drop + child wiring
   bootstrap.rs            main(): diagnostics, single instance, pre-window sizing, run_native
-  app_loop.rs             impl eframe::App: update() and clear_color()
+  app_loop.rs             impl eframe::App: logic(), ui() and clear_color()
   state.rs                owned state types (menus, modals, layouts, snapshots)
   cache_state.rs          decoded-image / texture cache entries and byte limits
   core_state.rs           small cross-cutting queries (list signature, exit locks)
@@ -161,7 +161,7 @@ Quick index of the hot entry points:
 
 | Question | Location |
 | --- | --- |
-| What runs each frame, in what order? | `src/app/app_loop.rs` (`impl eframe::App::update`) |
+| What runs each frame, in what order? | `src/app/app_loop.rs` (`impl eframe::App::{logic, ui}`) |
 | Where does a file get opened? | `src/app/media/load.rs` (`load_media`, `load_media_internal`) |
 | Where is next/prev decided? | `src/app/navigation.rs` |
 | Where is the solo texture uploaded? | `src/app/ui/texture.rs` (`update_texture`) |
@@ -224,13 +224,13 @@ Sizing happens *before* `run_native` to avoid a flash of a default-sized window.
   `start_visible = !gstreamer_available`); real placement waits for dimensions or first-frame
   readiness (`ImageViewer::show_window_if_ready`). The window is not parked at
   `(-10000, -10000)`, so OS and egui rect bookkeeping stay valid. `init_viewer` cloaks the HWND
-  (`windows_env::set_window_cloaked`, `DWMWA_CLOAK`) before frame 1, because eframe 0.29 calls
-  `set_visible(true)` unconditionally on its first frame. Startup then places the window with a
+  (`windows_env::set_window_cloaked`, `DWMWA_CLOAK`) before frame 1, because eframe calls
+  `set_visible(true)` unconditionally after frame 1. Startup then places the window with a
   synchronous `windows_env::set_window_rect` after `windows_env::clear_posted_window_rect`, so an
   async `WM_PLACE_RECT` queued earlier cannot overwrite the startup rectangle.
 - **Reveal**: `show_window_if_ready` returns true on the exact frame it sets
   `startup_window_shown`, and arms `StartupRevealState`. Every later frame records
-  `note_startup_reveal_frame_painted(screen_rect().size())`; `maybe_uncloak_startup_window` runs at
+  `note_startup_reveal_frame_painted(content_rect().size())`; `maybe_uncloak_startup_window` runs at
   the top of the frame *after* one at the target size has swapped
   (`STARTUP_REVEAL_SIZE_TOLERANCE_PT = 2.0`), falling back to
   `STARTUP_REVEAL_MAX_MISMATCHED_FRAMES = 3` painted frames or the
@@ -245,10 +245,12 @@ window on a scaled display and push the title-bar buttons off screen.
 
 ### 3.3 `NativeOptions`
 
-`renderer: Glow`, `vsync` from config, `multisampling: 0`, `depth_buffer: 0`, `stencil_buffer: 0`,
-`with_decorations(false)`, `with_transparent(false)`, icon from `build_app_icon()`,
-`with_visible(start_visible)`, min inner size 200×150, pre-computed inner size and position,
-`with_drag_and_drop(true)`.
+`renderer: Wgpu` (`DX12 | VULKAN` on Windows, `PRIMARY | GL` elsewhere), `wgpu_options` with
+`SurfaceConfig::LOW_LATENCY` (present mode from `config.vsync`) and `device_descriptor` requesting
+adapter resolution limits (`max_texture_dimension_2d`), `multisampling: 0`, `depth_buffer: 0`,
+`stencil_buffer: 0`, `with_decorations(false)`, `with_transparent(false)`, icon from
+`build_app_icon()`, `with_visible(start_visible)`, min inner size 48×48, pre-computed inner size
+and position, `with_drag_and_drop(true)`.
 
 The app draws its own title bar, so there are no native decorations. MSAA/depth/stencil are
 dropped because the frame is 2D UI plus one media texture.
@@ -261,8 +263,9 @@ groups a Start-Menu launch and a file-association launch under one button.
 ### 3.4 `ImageViewer::new` / `init_viewer` (`src/app/mod.rs`, `src/app/decode.rs`)
 
 `init_viewer` stores the single-instance receiver and installs the wake callback, captures the
-runtime `MAX_TEXTURE_SIZE` from the GL backend, applies background visuals from config, adjusts
-double-click timing, and issues the first `load_image` / `load_media_internal`.
+runtime `max_texture_dimension_2d` from `wgpu_render_state.device.limits()`, applies background
+visuals from config, adjusts double-click timing, and issues the first `load_image` /
+`load_media_internal`.
 
 ### 3.5 Multi-monitor geometry
 
@@ -279,8 +282,9 @@ double-click timing, and issues the first `load_image` / `load_media_internal`.
 
 ## 4. The frame loop (`src/app/app_loop.rs`)
 
-`impl eframe::App::update` is the heartbeat. The order is deliberate; it is biased toward
-"consume async results, upload what matters, then draw the correct geometry once".
+`impl eframe::App::ui` (plus `logic` for minimized-state pausing) is the heartbeat. The order is
+deliberate; it is biased toward "consume async results, upload what matters, then draw the correct
+geometry once".
 
 1. **Exit short-circuit.** Window close / confirmed exit / shortcut → `begin_fast_app_exit`;
    if `should_short_circuit_frame_for_exit`, send the close viewport commands and return.
@@ -289,7 +293,7 @@ double-click timing, and issues the first `load_image` / `load_media_internal`.
    solo probe results, solo media load, folder placeholder preview scans and thumbnail loads,
    focused manga-video load (skipped while in strip), audio track switches, file-size probes,
    then `ensure_current_file_size_label`.
-4. **Sync geometry**: monitor size, `self.screen_size = ctx.screen_rect().size()`,
+4. **Sync geometry**: monitor size, `self.screen_size = ctx.content_rect().size()`,
    `track_display_scale_change`, `enforce_floating_window_buttons_on_display`.
 5. **Minimized guard**: pause a playing video, return without requesting a repaint.
 6. FPS sampling, lazy Windows CJK font install (only if the filename needs it), one-shot startup
@@ -373,7 +377,7 @@ Code: `src/app/media/swap.rs` (capture/drop/freeze), `src/app/ui/texture.rs` (ap
 ### 5.4 Solo image path
 
 1. Compute the expected display size, then a texture side through the shared LOD buckets, clamped
-   to source size and `MAX_TEXTURE_SIZE`.
+   to source size and `max_texture_side`.
 2. Try `decoded_image_cache` (a `moka::sync::Cache` keyed by path + file stamp + side bucket,
    weighted, `DECODED_IMAGE_CACHE_MAX_BYTES = 384 MiB`, entries above 96 MiB skipped).
 3. Otherwise ask `MediaLoadCoordinator` for an async first-frame decode, which directly captures
@@ -510,7 +514,7 @@ Code: `src/manga_loader/retry.rs`, `src/manga_loader/retry_visible.rs`, `src/app
 
 Shared buckets `96,128,192,256,384,512,768,1024,1536,2048,3072,4096`
 (`manga_loader/constants.rs::LOD_SIDE_BUCKETS`). Requests round up to the next bucket, are
-clamped to source size and `MAX_TEXTURE_SIZE`, and the loader tracks the highest side loaded per
+clamped to source size and `max_texture_side`, and the loader tracks the highest side loaded per
 index to skip redundant work.
 
 Policy knobs in `ImageViewer` (`src/app/mod.rs` consts):
@@ -1048,7 +1052,9 @@ active Criterion harness; `benches/` is present but empty.
 | --- | --- |
 | `eframe` | Application shell, renderer integration, viewport commands |
 | `egui` | Widgets, input, texture handles, geometry, custom title bar |
+| `egui-wgpu` | `egui` `wgpu` renderer integration (`RenderState`, `WgpuConfiguration`) |
 | `egui_extras` | SVG/icon loaders for `include_image!` |
+| `wgpu` | Cross-platform GPU abstraction (DX12 / Vulkan on Windows) |
 | `tokio` | Shared background runtime, OS-thread fallback |
 | `tracing`, `tracing-subscriber` | Structured runtime diagnostics |
 | `puffin` | Optional profiling scopes (`RIV_PUFFIN`) |

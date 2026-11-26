@@ -195,17 +195,13 @@ impl ImageViewer {
         // Mark the start of the hidden startup period.
         viewer.startup_hide_started_at = Instant::now();
 
-        // Determine the maximum texture size supported by the active backend.
-        // This viewer uses eframe's OpenGL (glow) integration; oversized textures can crash.
+        // Determine the maximum texture size supported by the active wgpu device;
+        // oversized textures can trigger wgpu validation errors.
         let queried_max_texture_side = cc
-            .gl
+            .wgpu_render_state
             .as_ref()
-            .and_then(|gl| unsafe {
-                gl.get_parameter_i32(eframe::glow::MAX_TEXTURE_SIZE)
-                    .try_into()
-                    .ok()
-            })
-            .filter(|side: &u32| *side >= 512);
+            .map(|render_state| render_state.device.limits().max_texture_dimension_2d)
+            .filter(|side| *side >= 512);
 
         // Fall back to a modern-safe default when the backend cannot report limits.
         viewer.max_texture_side = queried_max_texture_side.unwrap_or(8192);
@@ -236,7 +232,7 @@ impl ImageViewer {
                     viewer.main_hwnd = hwnd;
                     let native_hwnd = hwnd as winapi::shared::windef::HWND;
                     crate::windows_env::install_scale_change_guard(native_hwnd);
-                    // Cloak before frame 1: eframe 0.29 unconditionally calls set_visible(true) on first frame.
+                    // Cloak before frame 1: eframe unconditionally calls set_visible(true) after frame 1.
                     if !start_visible {
                         viewer.startup_window_cloaked =
                             crate::windows_env::set_window_cloaked(native_hwnd, true);

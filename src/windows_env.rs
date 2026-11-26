@@ -429,7 +429,7 @@ fn erase_window_background(hwnd: HWND, hdc: winapi::shared::windef::HDC) -> bool
         let have_client = GetClientRect(hwnd, &mut client) != 0;
         if have_client {
             FillRect(hdc, &client, brush);
-            // A drawing-context fill is only worth doing if it reaches the surface an OpenGL
+            // A drawing-context fill is only worth doing if it reaches the surface a GPU-backed
             // window is composited from: the pixel is read back to say that it did.
             let readback = if fs_trace_enabled() {
                 use winapi::um::wingdi::GetPixel;

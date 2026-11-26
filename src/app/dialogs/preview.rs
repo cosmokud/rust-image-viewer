@@ -78,10 +78,10 @@ impl ImageViewer {
         dimensions_label: &str,
     ) {
         let render_chip = |ui: &mut egui::Ui, text: &str| {
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(UI_SURFACE)
-                .rounding(6.0)
-                .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new(text).color(UI_TEXT).size(11.5));
                 });
@@ -102,17 +102,17 @@ impl ImageViewer {
         request_focus: bool,
     ) {
         // Two fills instead of a stroke: the same border trick the Settings cards use.
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(UI_BORDER)
-            .rounding(12.0)
-            .inner_margin(egui::Margin::same(1.0))
+            .corner_radius(12.0)
+            .inner_margin(1)
             .show(ui, |ui| {
                 // The card is a row, not a chip: it spans the dialog's full width.
                 ui.set_min_width(ui.available_width());
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(UI_WINDOW)
-                    .rounding(11.0)
-                    .inner_margin(egui::Margin::same(11.0))
+                    .corner_radius(11.0)
+                    .inner_margin(11)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -128,10 +128,7 @@ impl ImageViewer {
                                             DIALOG_TEXT_FIELD_HEIGHT,
                                         );
                                         let mut output = egui::TextEdit::singleline(draft_name)
-                                            .margin(egui::Margin::symmetric(
-                                                TEXT_FIELD_PADDING_X,
-                                                0.0,
-                                            ))
+                                            .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                                             .min_size(egui::vec2(0.0, DIALOG_TEXT_FIELD_HEIGHT))
                                             .desired_width(ui.available_width().max(180.0))
                                             .clip_text(false)

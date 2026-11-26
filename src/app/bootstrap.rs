@@ -151,21 +151,13 @@ pub(crate) fn main() -> eframe::Result<()> {
     // Configure native options
     //
     // IMPORTANT NOTE ON VRAM USAGE:
-    // This application uses OpenGL (via eframe/glow) for hardware-accelerated rendering.
-    // OpenGL requires a GPU context which allocates a base amount of VRAM (~10-20MB) for:
-    // - Framebuffers (front/back buffers for double-buffering)
+    // This application uses wgpu (DX12/Vulkan on Windows) via eframe/egui-wgpu for
+    // hardware-accelerated rendering, which allocates a base amount of VRAM for:
+    // - Swapchain surfaces (front/back buffers)
     // - Default font texture atlas
-    // - Shader programs
+    // - Shader pipelines
     //
-    // To achieve TRUE ZERO VRAM (like XnViewMP), the application would need to be rewritten
-    // to use pure software rendering (GDI/GDI+ on Windows), which would:
-    // - Eliminate all GPU acceleration
-    // - Make zooming/panning less smooth
-    // - Increase CPU usage for rendering
-    // - Require a complete architectural rewrite
-    //
-    // The current optimizations minimize VRAM usage as much as possible while retaining
-    // hardware acceleration benefits:
+    // The current configuration minimizes VRAM usage while retaining GPU acceleration:
     // - No MSAA (multisampling)
     // - No depth buffer
     // - No stencil buffer
@@ -174,13 +166,48 @@ pub(crate) fn main() -> eframe::Result<()> {
     // - Smart repaint scheduling (no repainting when idle)
     //
     // Note: We don't set fullscreen in the viewport to avoid triggering NVIDIA GSYNC
+    let mut surface_config = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
+    surface_config.present_mode = if config.vsync {
+        eframe::wgpu::PresentMode::AutoVsync
+    } else {
+        eframe::wgpu::PresentMode::AutoNoVsync
+    };
+
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    #[cfg(target_os = "windows")]
+    {
+        wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env()
+            .unwrap_or(eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env()
+            .unwrap_or(eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL);
+    }
+    wgpu_setup.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+            eframe::wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            eframe::wgpu::Limits::default()
+        };
+        eframe::wgpu::DeviceDescriptor {
+            label: Some("rust-image-viewer wgpu device"),
+            required_limits: base_limits.using_resolution(adapter.limits()),
+            ..Default::default()
+        }
+    });
+
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        surface: surface_config,
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+        ..Default::default()
+    };
+
     let options = eframe::NativeOptions {
         // Keep the renderer lightweight at idle. This viewer renders 2D UI + a single image/video
         // texture; MSAA and a depth buffer are not required for perceptible quality.
-        renderer: eframe::Renderer::Glow,
-        // Configurable via [Settings].vsync in the preset .ini (default: true).
-        // Keep enabled by default for smoother presentation and no tearing.
-        vsync: config.vsync,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         // VRAM/GPU optimization: Disable MSAA and depth buffer (not needed for 2D image viewer)
         // This reduces GPU memory allocation significantly
         multisampling: 0,

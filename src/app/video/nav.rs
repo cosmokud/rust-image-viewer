@@ -79,23 +79,18 @@ impl ImageViewer {
 
     pub(crate) fn video_track_popup_active(&self, ctx: &egui::Context) -> bool {
         let solo_popup_open = self.video_player.is_some()
-            && ctx.memory(|mem| {
-                mem.is_popup_open(Self::solo_video_audio_popup_id())
-                    || mem.is_popup_open(Self::solo_video_subtitle_popup_id())
-            });
+            && (egui::Popup::is_id_open(ctx, Self::solo_video_audio_popup_id())
+                || egui::Popup::is_id_open(ctx, Self::solo_video_subtitle_popup_id()));
 
         let manga_popup_open = self.manga_focused_video_index.is_some_and(|video_idx| {
-            ctx.memory(|mem| {
-                mem.is_popup_open(Self::manga_video_audio_popup_id(video_idx))
-                    || mem.is_popup_open(Self::manga_video_subtitle_popup_id(video_idx))
-            })
+            egui::Popup::is_id_open(ctx, Self::manga_video_audio_popup_id(video_idx))
+                || egui::Popup::is_id_open(ctx, Self::manga_video_subtitle_popup_id(video_idx))
         });
 
-        let solo_webp_popup_open =
-            ctx.memory(|mem| mem.is_popup_open(Self::solo_webp_fps_popup_id()));
+        let solo_webp_popup_open = egui::Popup::is_id_open(ctx, Self::solo_webp_fps_popup_id());
 
         let manga_webp_popup_open = self.manga_focused_anim_index.is_some_and(|gif_idx| {
-            ctx.memory(|mem| mem.is_popup_open(Self::manga_webp_fps_popup_id(gif_idx)))
+            egui::Popup::is_id_open(ctx, Self::manga_webp_fps_popup_id(gif_idx))
         });
 
         solo_popup_open || manga_popup_open || solo_webp_popup_open || manga_webp_popup_open

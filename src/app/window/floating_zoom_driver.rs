@@ -140,7 +140,7 @@ impl ImageViewer {
         if !regular_scroll_zoom_bound || !self.is_floating_zoom_stage_eligible(ctx) {
             return (false, false);
         }
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let pointer_pos = ctx
             .input(|i| i.pointer.hover_pos())
             .or_else(|| self.live_cursor_pos_in_window(ctx, screen_rect));
@@ -274,7 +274,7 @@ impl ImageViewer {
 
         let main_hwnd = self.resolved_main_hwnd();
         let ppp = ctx.pixels_per_point().max(0.01);
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let logical_pos = if let Some(r) = crate::windows_env::window_rect(main_hwnd) {
             let win_rect = PhysicalRect::new(r.left, r.top, r.right, r.bottom);
             let (lx, ly) = screen_point_to_logical_local(click.screen_pt, win_rect, ppp);
@@ -707,7 +707,7 @@ impl ImageViewer {
                     self.floating_zoom_session = Some(session);
                     ctx.request_repaint();
                 } else {
-                    let screen_px = ctx.screen_rect().size() * ppp;
+                    let screen_px = ctx.content_rect().size() * ppp;
                     let client_matches = crate::windows_zoom_stage::client_size(main_hwnd)
                         .is_some_and(|(cw, ch)| {
                             (cw - target_rect.width()).abs() <= 1
@@ -820,7 +820,7 @@ impl ImageViewer {
                 && r.right == target_rect.right
                 && r.bottom == target_rect.bottom
         });
-        let screen_px = ctx.screen_rect().size() * ppp;
+        let screen_px = ctx.content_rect().size() * ppp;
         let client_already_matches = rect_already_matches
             && crate::windows_zoom_stage::client_size(main_hwnd).is_some_and(|(cw, ch)| {
                 (cw - target_rect.width()).abs() <= 1

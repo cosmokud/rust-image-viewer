@@ -8,7 +8,7 @@ use crate::prelude::*;
 impl ImageViewer {
     /// Draw the control bar
     pub(crate) fn draw_controls(&mut self, ctx: &egui::Context) {
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let title_bar_menu_was_active = self.title_bar_menu_active;
 
         // Default to false each frame; updated below when the bar is visible.
@@ -80,7 +80,7 @@ impl ImageViewer {
             egui::Vec2::new(screen_rect.width(), bar_height),
         );
 
-        egui::Area::new(egui::Id::new("control_bar"))
+        egui::Area::new(egui::Id::unique("control_bar"))
             .fixed_pos(bar_rect.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -91,7 +91,7 @@ impl ImageViewer {
                     egui::Color32::from_rgba_unmultiplied(40, 40, 40, 220),
                 );
 
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
                     ui.set_min_height(bar_height);
 
                     // Reserve a fixed right-side region for window buttons so they never get pushed out.
@@ -140,7 +140,7 @@ impl ImageViewer {
                     );
 
                     // Left side: filename + details (or "...")
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
 
@@ -323,7 +323,7 @@ impl ImageViewer {
                                     egui::pos2(strip_rect.min.x + title_width, strip_rect.max.y),
                                 );
                                 let resp = ui
-                                    .allocate_new_ui(
+                                    .scope_builder(
                                         egui::UiBuilder::new().max_rect(title_rect),
                                         |ui| {
                                             ui.add(
@@ -372,7 +372,7 @@ impl ImageViewer {
                     });
 
                     // Right side: window buttons
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(buttons_rect), |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             #[derive(Clone, Copy)]
                             enum WindowButton {
@@ -439,13 +439,28 @@ impl ImageViewer {
                                             );
                                         }
                                         WindowButton::Maximize => {
-                                            ui.painter().rect_stroke(icon_rect, 0.0, stroke);
+                                            ui.painter().rect_stroke(
+                                                icon_rect,
+                                                0.0,
+                                                stroke,
+                                                egui::StrokeKind::Middle,
+                                            );
                                         }
                                         WindowButton::Restore => {
                                             let back = icon_rect.translate(egui::vec2(2.0, -2.0));
                                             let front = icon_rect.translate(egui::vec2(-2.0, 2.0));
-                                            ui.painter().rect_stroke(back, 0.0, stroke);
-                                            ui.painter().rect_stroke(front, 0.0, stroke);
+                                            ui.painter().rect_stroke(
+                                                back,
+                                                0.0,
+                                                stroke,
+                                                egui::StrokeKind::Middle,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                front,
+                                                0.0,
+                                                stroke,
+                                                egui::StrokeKind::Middle,
+                                            );
                                         }
                                         WindowButton::Close => {
                                             ui.painter().line_segment(
@@ -518,17 +533,14 @@ impl ImageViewer {
                             let mut title_bar_menu_active = menu_button_response.hovered();
 
                             if menu_button_response.clicked() {
-                                ui.memory_mut(|mem| mem.toggle_popup(app_menu_popup_id));
+                                egui::Popup::toggle_id(ui.ctx(), app_menu_popup_id);
                             }
 
-                            let close_on_click_outside =
-                                egui::popup::PopupCloseBehavior::CloseOnClickOutside;
-                            egui::popup::popup_below_widget(
-                                ui,
-                                app_menu_popup_id,
-                                &menu_button_response,
-                                close_on_click_outside,
-                                |ui| {
+                            let _ = egui::Popup::from_response(&menu_button_response)
+                                .id(app_menu_popup_id)
+                                .open_memory(None)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
                                     title_bar_menu_active = true;
                                     ui.set_min_width(236.0);
 
@@ -594,16 +606,15 @@ impl ImageViewer {
                                     }
 
                                     if close_popup {
-                                        ui.memory_mut(|mem| mem.close_popup());
+                                        ui.close();
                                     }
 
                                     if ui.rect_contains_pointer(ui.min_rect()) {
                                         title_bar_menu_active = true;
                                     }
-                                },
-                            );
+                                });
 
-                            if ui.memory(|mem| mem.is_popup_open(app_menu_popup_id)) {
+                            if egui::Popup::is_id_open(ui.ctx(), app_menu_popup_id) {
                                 title_bar_menu_active = true;
                                 self.show_controls = true;
                                 self.controls_show_time = Instant::now();
@@ -625,7 +636,7 @@ impl ImageViewer {
                 egui::Vec2::new(screen_rect.width(), breadcrumb_height),
             );
 
-            egui::Area::new(egui::Id::new("breadcrumb_bar"))
+            egui::Area::new(egui::Id::unique("breadcrumb_bar"))
                 .fixed_pos(breadcrumb_rect.min)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -635,7 +646,7 @@ impl ImageViewer {
                         egui::Color32::from_rgba_unmultiplied(32, 32, 32, 214),
                     );
 
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(breadcrumb_rect), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(breadcrumb_rect), |ui| {
                         ui.set_min_height(breadcrumb_height);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
@@ -728,64 +739,64 @@ impl ImageViewer {
                                 && !back_history_items.is_empty()
                                 && back_response.hovered()
                             {
-                                ui.memory_mut(|mem| mem.open_popup(back_history_popup_id));
+                                egui::Popup::open_id(ui.ctx(), back_history_popup_id);
                                 self.breadcrumb_back_history_popup_hover_deadline =
                                     Some(now + Self::FOLDER_NAVIGATION_BACK_POPUP_HOVER_GRACE);
                             }
 
-                            let close_on_click_outside =
-                                egui::popup::PopupCloseBehavior::CloseOnClickOutside;
-                            let back_history_popup_hovered = egui::popup::popup_below_widget(
-                                ui,
-                                back_history_popup_id,
-                                &back_response,
-                                close_on_click_outside,
-                                |ui| {
-                                    breadcrumb_popup_active = true;
-                                    ui.set_min_width(320.0);
+                            let back_history_popup_hovered =
+                                egui::Popup::from_response(&back_response)
+                                    .id(back_history_popup_id)
+                                    .open_memory(None)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        breadcrumb_popup_active = true;
+                                        ui.set_min_width(320.0);
 
-                                    let mut close_popup = false;
-                                    if back_history_items.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new("No previous folders")
-                                                .color(egui::Color32::from_gray(150)),
-                                        );
-                                    } else {
-                                        for (history_index, folder_path) in
-                                            back_history_items.iter()
-                                        {
-                                            let folder_label =
+                                        let mut close_popup = false;
+                                        if back_history_items.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("No previous folders")
+                                                    .color(egui::Color32::from_gray(150)),
+                                            );
+                                        } else {
+                                            for (history_index, folder_path) in
+                                                back_history_items.iter()
+                                            {
+                                                let folder_label =
                                                 Self::format_folder_history_entry_label(
                                                     folder_path.as_path(),
                                                     Self::FOLDER_NAVIGATION_BACK_POPUP_MAX_DEPTH,
                                                 );
-                                            let row = ui
-                                                .selectable_label(false, folder_label)
-                                                .on_hover_text(folder_path.display().to_string());
-                                            if row.contains_pointer() {
-                                                breadcrumb_ui_hovered = true;
-                                            }
-                                            if row.clicked() || row.secondary_clicked() {
-                                                breadcrumb_nav_back_target_index =
-                                                    Some(*history_index);
-                                                close_popup = true;
+                                                let row = ui
+                                                    .selectable_label(false, folder_label)
+                                                    .on_hover_text(
+                                                        folder_path.display().to_string(),
+                                                    );
+                                                if row.contains_pointer() {
+                                                    breadcrumb_ui_hovered = true;
+                                                }
+                                                if row.clicked() || row.secondary_clicked() {
+                                                    breadcrumb_nav_back_target_index =
+                                                        Some(*history_index);
+                                                    close_popup = true;
+                                                }
                                             }
                                         }
-                                    }
 
-                                    if close_popup {
-                                        ui.memory_mut(|mem| mem.close_popup());
-                                    }
+                                        if close_popup {
+                                            ui.close();
+                                        }
 
-                                    let hovered = ui.rect_contains_pointer(ui.min_rect());
-                                    if hovered {
-                                        breadcrumb_ui_hovered = true;
-                                        breadcrumb_popup_active = true;
-                                    }
-                                    hovered
-                                },
-                            )
-                            .unwrap_or(false);
+                                        let hovered = ui.rect_contains_pointer(ui.min_rect());
+                                        if hovered {
+                                            breadcrumb_ui_hovered = true;
+                                            breadcrumb_popup_active = true;
+                                        }
+                                        hovered
+                                    })
+                                    .map(|response| response.inner)
+                                    .unwrap_or(false);
 
                             if back_response.contains_pointer() || back_history_popup_hovered {
                                 self.breadcrumb_back_history_popup_hover_deadline =
@@ -793,7 +804,7 @@ impl ImageViewer {
                             }
 
                             let back_history_popup_open =
-                                ui.memory(|mem| mem.is_popup_open(back_history_popup_id));
+                                egui::Popup::is_id_open(ui.ctx(), back_history_popup_id);
                             if back_history_popup_open {
                                 breadcrumb_popup_active = true;
                                 let should_close = self
@@ -803,7 +814,7 @@ impl ImageViewer {
                                     && !back_response.contains_pointer()
                                     && !back_history_popup_hovered
                                 {
-                                    ui.memory_mut(|mem| mem.close_popup());
+                                    egui::Popup::close_id(ui.ctx(), back_history_popup_id);
                                     self.breadcrumb_back_history_popup_hover_deadline = None;
                                 }
                             } else {
@@ -993,7 +1004,7 @@ impl ImageViewer {
 
                                 if arrow_clicked {
                                     self.breadcrumb_child_popup_path = Some(segment_path.clone());
-                                    ui.memory_mut(|mem| mem.open_popup(child_popup_id));
+                                    egui::Popup::open_id(ui.ctx(), child_popup_id);
                                 }
 
                                 if segment_clicked && !arrow_clicked {
@@ -1003,14 +1014,13 @@ impl ImageViewer {
                                 let popup_for_segment =
                                     self.breadcrumb_child_popup_path.as_ref() == Some(segment_path);
                                 if popup_for_segment {
-                                    let close_on_click_outside =
-                                        egui::popup::PopupCloseBehavior::CloseOnClickOutside;
-                                    let popup_hovered = egui::popup::popup_below_widget(
-                                        ui,
-                                        child_popup_id,
-                                        &arrow_response,
-                                        close_on_click_outside,
-                                        |ui| {
+                                    let popup_hovered = egui::Popup::from_response(&arrow_response)
+                                        .id(child_popup_id)
+                                        .open_memory(None)
+                                        .close_behavior(
+                                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                                        )
+                                        .show(|ui| {
                                             breadcrumb_popup_active = true;
                                             ui.set_min_width(240.0);
 
@@ -1063,7 +1073,7 @@ impl ImageViewer {
                                             }
 
                                             if close_popup {
-                                                ui.memory_mut(|mem| mem.close_popup());
+                                                ui.close();
                                             }
 
                                             let hovered = ui.rect_contains_pointer(ui.min_rect());
@@ -1072,9 +1082,9 @@ impl ImageViewer {
                                                 breadcrumb_popup_active = true;
                                             }
                                             hovered
-                                        },
-                                    )
-                                    .unwrap_or(false);
+                                        })
+                                        .map(|response| response.inner)
+                                        .unwrap_or(false);
 
                                     if popup_hovered {
                                         breadcrumb_ui_hovered = true;
@@ -1082,7 +1092,7 @@ impl ImageViewer {
                                     }
                                 }
 
-                                if ui.memory(|mem| mem.is_popup_open(child_popup_id)) {
+                                if egui::Popup::is_id_open(ui.ctx(), child_popup_id) {
                                     breadcrumb_popup_active = true;
                                 } else if popup_for_segment {
                                     self.breadcrumb_child_popup_path = None;

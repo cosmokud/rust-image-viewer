@@ -324,6 +324,7 @@ impl ImageViewer {
                 && !crate::windows_env::is_window_cloaked(hwnd);
             if !window_visible {
                 self.transition_cover = None;
+                *self.pending_transition_screenshot.lock() = None;
                 self.transition_cover_waits = 0;
                 self.cover_next_placement = false;
                 if crate::windows_env::post_window_rect(hwnd, rect) {
@@ -343,7 +344,13 @@ impl ImageViewer {
                 self.transition_cover = None;
                 self.transition_cover_waits += 1;
                 self.pending_viewer_rect = Some(rect);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                let slot = Arc::clone(&self.pending_transition_screenshot);
+                *slot.lock() = None;
+                let repaint_ctx = ctx.clone();
+                ctx.request_screenshot(move |image| {
+                    *slot.lock() = Some(image);
+                    repaint_ctx.request_repaint();
+                });
                 ctx.request_repaint();
                 return;
             }

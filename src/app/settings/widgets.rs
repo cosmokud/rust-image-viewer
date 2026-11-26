@@ -346,12 +346,11 @@ impl ImageViewer {
                             let mut output =
                                 egui::TextEdit::singleline(&mut self.settings.texts[id])
                                     .hint_text(hint)
-                                    .vertical_align(egui::Align::Center)
+                                    .align(egui::Align2::LEFT_CENTER)
                                     .font(egui::FontId::monospace(11.5))
-                                    .margin(egui::Margin::symmetric(TEXT_FIELD_PADDING_X, 0.0))
+                                    .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                                     .min_size(egui::vec2(0.0, SETTINGS_INPUT_HEIGHT))
                                     .desired_width(controls)
-                                    .horizontal_align(egui::Align::LEFT)
                                     .layouter(&mut layouter)
                                     .show(ui);
                             tame_triple_click(ui, &mut output);

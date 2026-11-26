@@ -169,7 +169,7 @@ pub(crate) fn settings_tab_strip_width(ctx: &egui::Context) -> f32 {
         .iter()
         .enumerate()
         .map(|(index, slot)| {
-            let label = ctx.fonts(|fonts| {
+            let label = ctx.fonts_mut(|fonts| {
                 fonts
                     .layout_no_wrap(slot.label().to_owned(), font.clone(), UI_TEXT)
                     .size()

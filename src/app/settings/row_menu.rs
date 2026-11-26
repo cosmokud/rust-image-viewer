@@ -84,7 +84,7 @@ impl ImageViewer {
                 .as_deref()
                 .is_some_and(|name| !crate::settings_registry::is_builtin(name));
 
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let width = ROW_MENU_WIDTH.min(screen.width());
         let pos = egui::pos2(
             menu.pos.x.clamp(
@@ -98,7 +98,7 @@ impl ImageViewer {
         );
 
         let mut reset = false;
-        let response = egui::Area::new(egui::Id::new("settings_row_menu"))
+        let response = egui::Area::new(egui::Id::unique("settings_row_menu"))
             .order(egui::Order::Tooltip)
             .pivot(egui::Align2::LEFT_TOP)
             .fixed_pos(pos)
@@ -106,15 +106,15 @@ impl ImageViewer {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 // Same border trick as the settings cards: two fills, never a stroke.
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(UI_BORDER)
-                    .rounding(11.0)
-                    .inner_margin(egui::Margin::same(1.0))
+                    .corner_radius(11.0)
+                    .inner_margin(1)
                     .show(ui, |ui| {
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(UI_SURFACE)
-                            .rounding(10.0)
-                            .inner_margin(egui::Margin::same(ROW_MENU_MARGIN))
+                            .corner_radius(10.0)
+                            .inner_margin(ROW_MENU_MARGIN)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                                 if settings_row_menu_item(
@@ -196,9 +196,11 @@ pub(crate) fn settings_row_menu_item(
     let font = egui::FontId::proportional(12.5);
     let detail_font = egui::FontId::monospace(11.0);
     let label_galley =
-        ui.fonts(|fonts| fonts.layout_no_wrap(label.to_owned(), font.clone(), UI_TEXT_STRONG));
+        ui.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), font.clone(), UI_TEXT_STRONG));
     let detail_galley = (!detail.is_empty()).then(|| {
-        ui.fonts(|fonts| fonts.layout_no_wrap(detail.to_owned(), detail_font.clone(), UI_TEXT_DIM))
+        ui.fonts_mut(|fonts| {
+            fonts.layout_no_wrap(detail.to_owned(), detail_font.clone(), UI_TEXT_DIM)
+        })
     });
     // One line when label + gap + value fit, otherwise the value takes a full second line and
     // wraps inside it: `photo/2024/**` style values stay readable instead of being clipped.
@@ -211,7 +213,7 @@ pub(crate) fn settings_row_menu_item(
             galley
         } else {
             // Re-layout wrapping at the entry's inner width, so nothing is cut horizontally.
-            ui.fonts(|fonts| {
+            ui.fonts_mut(|fonts| {
                 fonts.layout(
                     detail.to_owned(),
                     detail_font.clone(),

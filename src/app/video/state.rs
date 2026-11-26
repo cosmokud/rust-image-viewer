@@ -218,6 +218,7 @@ impl ImageViewer {
                 1.4_f32,
                 egui::Color32::from_rgba_unmultiplied(252, 127, 38, (235.0 * fade) as u8),
             ),
+            egui::StrokeKind::Middle,
         );
 
         let text_left = panel_rect.left() + 18.0;

@@ -47,7 +47,7 @@ impl ImageViewer {
             return;
         }
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let bar_height = 56.0;
         let bottom_padding = 8.0;
 
@@ -56,7 +56,7 @@ impl ImageViewer {
             egui::Vec2::new(screen_rect.width(), bar_height),
         );
 
-        egui::Area::new(egui::Id::new("manga_video_control_bar"))
+        egui::Area::new(egui::Id::unique("manga_video_control_bar"))
             .fixed_pos(bar_rect.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -77,7 +77,7 @@ impl ImageViewer {
                     egui::pos2(bar_rect.max.x - 8.0, bar_rect.max.y - bottom_padding - 4.0),
                 );
 
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                     ui.set_min_height(inner_rect.height());
 
                     if has_video {

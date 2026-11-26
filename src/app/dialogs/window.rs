@@ -73,9 +73,11 @@ pub(crate) fn dialog_window_frame(
     let mut choice = None;
     // The viewport callback is an `FnMut`; the body may run once, so it is taken out of its slot.
     let mut body = Some(body);
-    let viewer_style = ctx.style();
-    ctx.set_style(settings_style(viewer_style.as_ref()));
-    ctx.show_viewport_immediate(viewport_id, viewport_builder, |ctx, _class| {
+    let viewer_style = ctx.global_style();
+    ctx.set_global_style(settings_style(viewer_style.as_ref()));
+    ctx.show_viewport_immediate(viewport_id, viewport_builder, |ui, _class| {
+        let ctx_owned = ui.ctx().clone();
+        let ctx = &ctx_owned;
         // A decorated window brings its own close button; closing it cancels, like Esc.
         if ctx.input(|input| input.viewport().close_requested()) {
             choice = Some(DialogChoice::Cancel);
@@ -98,10 +100,10 @@ pub(crate) fn dialog_window_frame(
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(UI_CONTENT))
-            .show(ctx, |ui| {
-                egui::Frame::none()
-                    .inner_margin(egui::Margin::same(DIALOG_WINDOW_MARGIN))
+            .frame(egui::Frame::NONE.fill(UI_CONTENT))
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(DIALOG_WINDOW_MARGIN)
                     .show(ui, |ui| {
                         if let Some(body) = body.take() {
                             ui.vertical(|ui| body(ctx, ui));
@@ -109,7 +111,7 @@ pub(crate) fn dialog_window_frame(
                     });
             });
     });
-    ctx.set_style(viewer_style);
+    ctx.set_global_style(viewer_style);
     choice
 }
 

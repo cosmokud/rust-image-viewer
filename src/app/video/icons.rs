@@ -101,7 +101,7 @@ impl ImageViewer {
                     egui::vec2(rect.width() - 2.0, rect.height() - 5.0),
                 );
                 let stroke = egui::Stroke::new(1.4_f32, color);
-                painter.rect_stroke(bubble_rect, 4.0, stroke);
+                painter.rect_stroke(bubble_rect, 4.0, stroke, egui::StrokeKind::Middle);
 
                 let tail_tip = egui::pos2(bubble_rect.left() + 5.0, bubble_rect.bottom() + 3.0);
                 painter.line_segment(
@@ -185,8 +185,13 @@ impl ImageViewer {
         };
 
         let painter = ui.painter();
-        painter.rect_filled(rect, visuals.rounding, visuals.bg_fill);
-        painter.rect_stroke(rect, visuals.rounding, visuals.bg_stroke);
+        painter.rect_filled(rect, visuals.corner_radius, visuals.bg_fill);
+        painter.rect_stroke(
+            rect,
+            visuals.corner_radius,
+            visuals.bg_stroke,
+            egui::StrokeKind::Middle,
+        );
 
         let content_width = icon_size.x + gap + label_size.x;
         let content_start_x = rect.center().x - content_width * 0.5;
@@ -234,21 +239,19 @@ impl ImageViewer {
     }
 
     pub(crate) fn draw_audio_track_popup(
-        ui: &mut egui::Ui,
+        _ui: &mut egui::Ui,
         popup_id: egui::Id,
         button_response: &egui::Response,
         tracks: &[VideoTrackInfo],
         current_track: Option<i32>,
     ) -> Option<i32> {
         let mut selected_track = None;
-        let close_on_click_outside = egui::popup::PopupCloseBehavior::CloseOnClickOutside;
 
-        let _ = egui::popup::popup_below_widget(
-            ui,
-            popup_id,
-            button_response,
-            close_on_click_outside,
-            |ui| {
+        let _ = egui::Popup::from_response(button_response)
+            .id(popup_id)
+            .open_memory(None)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 ui.set_min_width(240.0);
 
                 let off_selected = current_track.is_none();
@@ -260,7 +263,7 @@ impl ImageViewer {
                     if !off_selected {
                         selected_track = Some(-1);
                     }
-                    ui.memory_mut(|mem| mem.close_popup());
+                    ui.close();
                 }
 
                 if !tracks.is_empty() {
@@ -275,14 +278,13 @@ impl ImageViewer {
                             if !is_selected {
                                 selected_track = Some(track.index);
                             }
-                            ui.memory_mut(|mem| mem.close_popup());
+                            ui.close();
                         }
                     }
                 }
 
                 ui.rect_contains_pointer(ui.min_rect())
-            },
-        );
+            });
 
         selected_track
     }

@@ -66,9 +66,9 @@ impl ImageViewer {
             _ => self.binding_down(
                 binding,
                 input,
-                input.raw.modifiers.ctrl,
-                input.raw.modifiers.shift,
-                input.raw.modifiers.alt,
+                input.modifiers.ctrl,
+                input.modifiers.shift,
+                input.modifiers.alt,
             ),
         }
     }

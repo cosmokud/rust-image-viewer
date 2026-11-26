@@ -339,7 +339,7 @@ impl ImageViewer {
                 center,
                 egui::vec2(body.width() * 0.26, body.height() * 0.28),
             );
-            painter.rect_stroke(icon, 3.0, stroke);
+            painter.rect_stroke(icon, 3.0, stroke, egui::StrokeKind::Middle);
         }
     }
 
@@ -483,6 +483,7 @@ impl ImageViewer {
                     1.0_f32,
                     egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26),
                 ),
+                egui::StrokeKind::Middle,
             );
         }
 

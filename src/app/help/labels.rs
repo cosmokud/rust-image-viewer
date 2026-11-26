@@ -71,10 +71,10 @@ impl ImageViewer {
         ui.horizontal_top(|ui| {
             // Filled chip, no stroke, and real padding: the old 1px stroke frame both aliased and
             // left the binding text almost touching its border.
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(UI_SURFACE)
-                .rounding(8.0)
-                .inner_margin(egui::Margin::symmetric(11.0, 7.0))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(11, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(trigger_width - 22.0);
                     ui.set_max_width(trigger_width - 22.0);

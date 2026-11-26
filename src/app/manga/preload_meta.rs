@@ -328,11 +328,11 @@ impl ImageViewer {
         let loaded = self.masonry_metadata_preload_loaded.min(total);
         let progress_ratio = (loaded as f32 / total as f32).clamp(0.0, 1.0);
         let progress_text = format!("Warming layout  {} / {}", loaded, total);
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let panel_width = (screen_rect.width() - 48.0).clamp(280.0, 420.0);
         let panel_size = egui::vec2(panel_width, 144.0);
 
-        egui::Area::new(egui::Id::new("masonry_metadata_loading_overlay"))
+        egui::Area::new(egui::Id::unique("masonry_metadata_loading_overlay"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
@@ -357,6 +357,7 @@ impl ImageViewer {
                         1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(130, 188, 255, 72),
                     ),
+                    egui::StrokeKind::Middle,
                 );
 
                 ui.painter().text(

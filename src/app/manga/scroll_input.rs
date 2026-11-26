@@ -203,7 +203,7 @@ impl ImageViewer {
             return;
         }
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let button_size = egui::Vec2::new(130.0, 32.0);
         let button_spacing = 8.0;
         let stack_height = button_size.y * 3.0 + button_spacing * 2.0;
@@ -237,7 +237,7 @@ impl ImageViewer {
         let long_strip_on =
             self.mode().is_manga() && self.mode().layout() == MangaLayoutMode::LongStrip;
 
-        egui::Area::new(egui::Id::new("manga_toggle_button"))
+        egui::Area::new(egui::Id::unique("manga_toggle_button"))
             .fixed_pos(button_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {

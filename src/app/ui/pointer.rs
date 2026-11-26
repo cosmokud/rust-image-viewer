@@ -55,7 +55,7 @@ impl ImageViewer {
     ) -> egui::Rect {
         let overlay_rect = item_rect.shrink(1.5);
         let label = Self::mark_chip_label(visual);
-        let text_size = ctx.fonts(|fonts| {
+        let text_size = ctx.fonts_mut(|fonts| {
             fonts
                 .layout_no_wrap(
                     label.to_string(),
@@ -115,7 +115,7 @@ impl ImageViewer {
         ctx: &egui::Context,
         pos: egui::Pos2,
     ) -> bool {
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
 
         if self.pointer_over_shortcut_blocking_ui(Some(pos), screen_rect) {
             return true;
@@ -168,7 +168,7 @@ impl ImageViewer {
 
         if show_scrollbar && !self.image_list.is_empty() {
             let indicator_text = format!("{} / {}", self.current_index + 1, self.image_list.len());
-            let indicator_size = ctx.fonts(|fonts| {
+            let indicator_size = ctx.fonts_mut(|fonts| {
                 fonts
                     .layout_no_wrap(
                         indicator_text,
@@ -198,7 +198,7 @@ impl ImageViewer {
             if page_label_hover_zone.contains(pos) {
                 let indicator_text =
                     format!("{} / {}", self.current_index + 1, self.image_list.len());
-                let indicator_size = ctx.fonts(|fonts| {
+                let indicator_size = ctx.fonts_mut(|fonts| {
                     fonts
                         .layout_no_wrap(
                             indicator_text,

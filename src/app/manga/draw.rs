@@ -7,7 +7,9 @@ use crate::prelude::*;
 
 impl ImageViewer {
     /// Draw images in manga (vertical strip) mode
-    pub(crate) fn draw_manga_mode(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn draw_manga_mode(&mut self, root_ui: &mut egui::Ui) -> bool {
+        let ctx_owned = root_ui.ctx().clone();
+        let ctx = &ctx_owned;
         crate::diag::note_stage("manga_layout");
         if self.mode().is_solo() || !self.mode().is_fullscreen() {
             return false;
@@ -42,7 +44,7 @@ impl ImageViewer {
             self.tick_masonry_metadata_preload();
         }
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let screen_width = screen_rect.width();
         let screen_height = screen_rect.height();
         let mut animation_active = false;
@@ -176,6 +178,7 @@ impl ImageViewer {
                     unit,
                     delta,
                     modifiers,
+                    ..
                 } = e
                 else {
                     continue;
@@ -1136,8 +1139,8 @@ impl ImageViewer {
         // Draw images in vertical strip
         let mut requested_visible_retry = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(self.background_color32()))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(self.background_color32()))
+            .show(root_ui, |ui| {
                 if self.mode().is_masonry() {
                     self.masonry_ensure_layout_cache();
                     let viewport_top = self.manga_scroll_offset.max(0.0);
@@ -1360,6 +1363,7 @@ impl ImageViewer {
                             1.5_f32,
                             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
                         ),
+                        egui::StrokeKind::Middle,
                     );
                 }
             });
