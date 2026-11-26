@@ -258,6 +258,7 @@ pub(crate) fn solo_texture_dims_must_match_loaded_frame() {
         width: 1600,
         height: 900,
         delay_ms: 0,
+        color_image: None,
     };
 
     assert!(ImageViewer::solo_texture_dims_match_frame(

@@ -231,7 +231,7 @@ impl ImageViewer {
         let budget: Vec<(usize, usize)> = self
             .manga_decoded_mailbox
             .iter()
-            .map(|decoded| (decoded.index, decoded.pixels.len()))
+            .map(|decoded| (decoded.index, decoded.rgba_byte_len()))
             .collect();
         let keep = Self::manga_decoded_mailbox_keep_count(&budget, visible_set);
 

@@ -100,7 +100,7 @@ impl MangaLoader {
             crate::diag::trace_file("decode-file", || {
                 let (width, height, rgba_bytes) = decoded
                     .as_ref()
-                    .map(|image| (image.width, image.height, image.pixels.len()))
+                    .map(|image| (image.width, image.height, image.rgba_byte_len()))
                     .unwrap_or((0, 0, 0));
                 let declared = declared
                     .map(|(w, h)| format!("{}x{}", w, h))
@@ -147,19 +147,32 @@ impl MangaLoader {
                     Some(frame) => {
                         clear_probe_cooldown(req.index);
                         let resize_started = Instant::now();
-                        let (width, height, pixels) = downscale_rgba_if_needed(
-                            frame.width,
-                            frame.height,
-                            &frame.pixels,
-                            effective_texture_side,
-                            req.downscale_filter,
-                        );
+                        let (width, height, color_image) = if frame.width <= effective_texture_side
+                            && frame.height <= effective_texture_side
+                            && frame.color_image.is_some()
+                        {
+                            (frame.width, frame.height, frame.color_image)
+                        } else {
+                            let (w, h, pixels) = downscale_rgba_if_needed(
+                                frame.width,
+                                frame.height,
+                                &frame.pixels,
+                                effective_texture_side,
+                                req.downscale_filter,
+                            );
+                            let color_img = crate::texture_upload::rgba_vec_to_color_image(
+                                w,
+                                h,
+                                pixels.into_owned(),
+                            );
+                            (w, h, Some(color_img))
+                        };
                         let resize_time = resize_started.elapsed();
 
                         Some(DecodedImage {
                             index: req.index,
                             path: req.path.clone(),
-                            pixels: pixels.into_owned(),
+                            color_image,
                             width,
                             height,
                             original_width: frame.original_width,
@@ -182,7 +195,7 @@ impl MangaLoader {
                         Some(DecodedImage {
                             index: req.index,
                             path: req.path.clone(),
-                            pixels: Vec::new(),
+                            color_image: None,
                             width: 0,
                             height: 0,
                             original_width,
@@ -244,24 +257,33 @@ impl MangaLoader {
                     MangaMediaType::StaticImage
                 };
 
-                let frame = img.current_frame_data();
+                let frame = img.frames.into_iter().next()?;
 
                 // Downscale if needed (should already be done by loader, but safety check)
                 let resize_started = Instant::now();
-                let (width, height, pixels) = downscale_rgba_if_needed(
-                    frame.width,
-                    frame.height,
-                    &frame.pixels,
-                    effective_texture_side,
-                    downscale_filter,
-                );
+                let (width, height, color_image) = if frame.width <= effective_texture_side
+                    && frame.height <= effective_texture_side
+                    && frame.color_image.is_some()
+                {
+                    (frame.width, frame.height, frame.color_image)
+                } else {
+                    let (w, h, pixels) = downscale_rgba_if_needed(
+                        frame.width,
+                        frame.height,
+                        &frame.pixels,
+                        effective_texture_side,
+                        downscale_filter,
+                    );
+                    let color_img =
+                        crate::texture_upload::rgba_vec_to_color_image(w, h, pixels.into_owned());
+                    (w, h, Some(color_img))
+                };
                 let resize_time = resize_started.elapsed();
-                let pixels = pixels.into_owned();
 
                 Some(DecodedImage {
                     index: req.index,
                     path: req.path.clone(),
-                    pixels,
+                    color_image,
                     width,
                     height,
                     original_width,

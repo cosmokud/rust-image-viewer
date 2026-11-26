@@ -1080,7 +1080,7 @@ pub(crate) enum FolderPlaceholderThumbnailMediaKind {
 pub(crate) struct FolderPlaceholderThumbnailDecoded {
     pub(crate) path: PathBuf,
     pub(crate) stamp: FileStamp,
-    pub(crate) pixels: Vec<u8>,
+    pub(crate) color_image: Arc<egui::ColorImage>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) media_kind: FolderPlaceholderThumbnailMediaKind,

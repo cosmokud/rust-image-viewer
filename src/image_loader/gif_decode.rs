@@ -44,9 +44,10 @@ impl LoadedImage {
             return Err("No frames in GIF".to_string());
         }
 
+        // Each frame stores both unmultiplied RGBA and its pre-built ColorImage.
         let estimated_total_bytes = (scan.target_width as usize)
             .saturating_mul(scan.target_height as usize)
-            .saturating_mul(4)
+            .saturating_mul(8)
             .saturating_mul(scan.total_frames);
 
         let use_window_mode = estimated_total_bytes >= GIF_WINDOW_MODE_THRESHOLD_BYTES

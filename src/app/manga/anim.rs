@@ -42,24 +42,23 @@ impl ImageViewer {
 
             // Force the texture back to the first frame so off-focus items stay static.
             let frame = img.current_frame_data();
-            let (w, h, pixels) = downscale_rgba_if_needed(
-                frame.width,
-                frame.height,
-                &frame.pixels,
-                target_side,
-                reset_filter,
-            );
+            let frame_color = frame.color_image.clone();
+            let frame_pixels = &frame.pixels;
+            let frame_size = (frame.width, frame.height);
             let entry_path = self.image_list.get(idx).cloned();
             let mut slot = entry_path.as_ref().and_then(|path| {
                 self.manga_texture_cache
                     .get_texture_handle_info_for_path(idx, path)
             });
-            let uploaded = crate::texture_upload::upload(
+            let (uploaded, (w, h)) = crate::texture_upload::upload_frame_with_limit(
                 ctx,
                 &format!("manga_anim_{}", idx),
                 slot.as_mut().map(|(texture, _, _, _)| texture),
-                crate::texture_upload::PixelSource::Rgba(pixels.as_ref()),
-                (w, h),
+                frame_color.as_ref(),
+                frame_pixels,
+                frame_size,
+                target_side,
+                reset_filter,
                 &policy,
             );
             if let Some(path) = entry_path.as_deref().filter(|_| slot.is_some()) {

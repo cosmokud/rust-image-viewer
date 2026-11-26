@@ -38,9 +38,27 @@ impl LoadedImage {
         max_texture_side: Option<u32>,
         downscale_filter: FilterType,
     ) -> Result<Self, String> {
-        let (mut width, mut height, mut pixels) = open_image_with_reasonable_limits(path)?;
-        let source_width = width;
-        let source_height = height;
+        if let Some(max_side) =
+            max_texture_side.filter(|&s| s > 0 && s <= MAX_EXIF_THUMBNAIL_TARGET_SIDE)
+        {
+            if let Some((source_width, source_height, width, height, pixels)) =
+                try_load_exif_thumbnail(path, max_side, downscale_filter)
+            {
+                let frame = ImageFrame::from_rgba(pixels, width, height, 0);
+                return Ok(LoadedImage {
+                    path: path.to_path_buf(),
+                    frames: vec![frame],
+                    current_frame: 0,
+                    last_frame_time: Instant::now(),
+                    original_width: source_width,
+                    original_height: source_height,
+                    animation_storage: AnimationStorage::FullyDecoded,
+                });
+            }
+        }
+
+        let (source_width, source_height, mut width, mut height, mut pixels) =
+            decode_static_primary(path, max_texture_side)?;
 
         if let Some(max_side) = max_texture_side {
             if max_side > 0 && (width > max_side || height > max_side) {
@@ -48,14 +66,10 @@ impl LoadedImage {
                 let target_width = ((width as f64) * scale).round().max(1.0) as u32;
                 let target_height = ((height as f64) * scale).round().max(1.0) as u32;
 
-                let Some(img) = image::RgbaImage::from_raw(width, height, pixels) else {
-                    return Err("Failed to build RGBA image for static resizing".to_string());
-                };
-
                 pixels = resize_rgba(
                     width,
                     height,
-                    img.as_raw(),
+                    &pixels,
                     target_width,
                     target_height,
                     downscale_filter,
@@ -66,12 +80,7 @@ impl LoadedImage {
             }
         }
 
-        let frame = ImageFrame {
-            pixels,
-            width,
-            height,
-            delay_ms: 0,
-        };
+        let frame = ImageFrame::from_rgba(pixels, width, height, 0);
 
         Ok(LoadedImage {
             path: path.to_path_buf(),
@@ -83,4 +92,25 @@ impl LoadedImage {
             animation_storage: AnimationStorage::FullyDecoded,
         })
     }
+}
+
+fn decode_static_primary(
+    path: &Path,
+    max_texture_side: Option<u32>,
+) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    if extension_is(path, "webp") {
+        if let Ok(decoded) = decode_static_webp(path, max_texture_side) {
+            return Ok(decoded);
+        }
+    }
+
+    #[cfg(feature = "turbojpeg")]
+    if extension_matches(path, ZUNE_JPEG_EXTENSIONS) {
+        if let Ok(decoded) = decode_jpeg_with_turbojpeg(path, max_texture_side) {
+            return Ok(decoded);
+        }
+    }
+
+    let (w, h, pixels) = open_image_with_reasonable_limits(path)?;
+    Ok((w, h, w, h, pixels))
 }

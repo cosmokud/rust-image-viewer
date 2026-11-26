@@ -16,6 +16,7 @@ build = "build.rs"
 [features]
 default = []
 mimalloc-allocator = ["dep:mimalloc"]
+turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 # GUI framework
@@ -34,6 +35,9 @@ zune-core = "0.5"
 # (src/codecs/webp.rs:6 upstream), so the feature is what keeps webp compiling.
 zune-image = { version = "0.5", default-features = false, features = ["jpeg", "png", "webp", "bmp", "psd", "jpeg-xl", "simd"] }
 webp-animation = "0.10"
+libwebp-sys2 = "0.2"
+kamadak-exif = "0.6"
+turbojpeg = { version = "1.5", optional = true }
 imagesize = "0.13"
 fast_image_resize = "6.0"
 memmap2 = "0.9"

@@ -90,24 +90,20 @@ impl ImageViewer {
             return;
         }
 
-        let (w, h, pixels) = downscale_rgba_if_needed(
-            frame.width,
-            frame.height,
-            &frame.pixels,
-            max_texture_side,
-            self.config.downscale_filter.to_image_filter(),
-        );
         let display_size = self.solo_expected_display_size_for_path(path, MediaType::Image, false);
         let display_min_side = display_size.x.min(display_size.y).max(1.0);
         let mut inputs = base_upload_policy_inputs(self);
         inputs.display_min_side = display_min_side;
         let policy = inputs.policy(crate::texture_upload::UploadKind::StaticImage);
-        let texture = crate::texture_upload::upload(
+        let (texture, (w, h)) = crate::texture_upload::upload_frame_with_limit(
             ctx,
             &format!("solo-image-preload:{key}"),
             None,
-            crate::texture_upload::PixelSource::Rgba(pixels.as_ref()),
-            (w, h),
+            frame.color_image.as_ref(),
+            &frame.pixels,
+            (frame.width, frame.height),
+            max_texture_side,
+            self.config.downscale_filter.to_image_filter(),
             &policy,
         );
         if texture.used_placeholder {
@@ -284,7 +280,7 @@ impl ImageViewer {
 
         let frame = image.current_frame_data();
 
-        if frame.pixels.len() > DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES {
+        if frame.memory_bytes() > DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES {
             return;
         }
 

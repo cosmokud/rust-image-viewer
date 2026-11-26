@@ -240,7 +240,7 @@ impl ImageViewer {
                             .unwrap_or_default()
                         ),
                         None,
-                        crate::texture_upload::PixelSource::Rgba(&decoded.pixels),
+                        crate::texture_upload::PixelSource::ColorImage(&decoded.color_image),
                         (decoded.width, decoded.height),
                         &self.folder_placeholder_upload_policy(decoded.media_kind),
                     )
@@ -310,7 +310,7 @@ impl ImageViewer {
             .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "gif" | "webp"))
             .unwrap_or(false);
 
-        let (pixels, width, height, policy) = match media_type {
+        let (color_image, pixels, width, height, policy) = match media_type {
             MediaType::Image => {
                 let cached = match load_solo_probe_image(
                     path,
@@ -333,6 +333,7 @@ impl ImageViewer {
                 };
                 let policy = base_upload_policy_inputs(self).policy(kind);
                 (
+                    cached.first_frame.color_image,
                     cached.first_frame.pixels,
                     cached.first_frame.width,
                     cached.first_frame.height,
@@ -350,10 +351,20 @@ impl ImageViewer {
                 let mut inputs = base_upload_policy_inputs(self);
                 inputs.display_min_side = self.solo_current_display_min_side();
                 let policy = inputs.policy(crate::texture_upload::UploadKind::VideoThumbnail);
-                (cached.pixels, cached.width, cached.height, policy)
+                (
+                    cached.color_image,
+                    cached.pixels,
+                    cached.width,
+                    cached.height,
+                    policy,
+                )
             }
         };
 
+        let source = match color_image.as_ref() {
+            Some(img) => crate::texture_upload::PixelSource::ColorImage(img),
+            None => crate::texture_upload::PixelSource::Rgba(&pixels),
+        };
         let texture = crate::texture_upload::upload(
             ctx,
             &format!(
@@ -362,7 +373,7 @@ impl ImageViewer {
                     .unwrap_or_default()
             ),
             None,
-            crate::texture_upload::PixelSource::Rgba(&pixels),
+            source,
             (width, height),
             &policy,
         )

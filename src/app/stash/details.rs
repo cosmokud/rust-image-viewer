@@ -108,6 +108,11 @@ impl ImageViewer {
         )?;
         let policy = base_upload_policy_inputs(self)
             .policy(crate::texture_upload::UploadKind::StaticThumbnail);
+        let frame = &decoded.first_frame;
+        let source = match frame.color_image.as_ref() {
+            Some(img) => crate::texture_upload::PixelSource::ColorImage(img),
+            None => crate::texture_upload::PixelSource::Rgba(&frame.pixels),
+        };
         let texture = crate::texture_upload::upload(
             ctx,
             &format!(
@@ -116,8 +121,8 @@ impl ImageViewer {
                     .unwrap_or_default()
             ),
             None,
-            crate::texture_upload::PixelSource::Rgba(&decoded.first_frame.pixels),
-            (decoded.first_frame.width, decoded.first_frame.height),
+            source,
+            (frame.width, frame.height),
             &policy,
         )
         .handle;

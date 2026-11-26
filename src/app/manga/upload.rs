@@ -308,7 +308,7 @@ impl ImageViewer {
             // Bookkeeping first: the loader already set `loaded_levels` for this decode, and a
             // level left set without a texture makes every re-request path treat the tile as
             // satisfied forever. `register_upload_failure` also keeps the retry backoff bounded.
-            if decoded.pixels.is_empty() {
+            let Some(color_image) = decoded.color_image.as_ref() else {
                 // The loader already accounted for this empty payload in `publish_one`: a
                 // genuine decode failure spent one attempt there, and a gated-probe miss spent
                 // none. Counting it again here halved the budget towards a permanent
@@ -336,14 +336,15 @@ impl ImageViewer {
                 }
                 self.manga_ttv_pending.remove(&decoded.index);
                 continue;
-            }
+            };
+            let rgba_byte_len = decoded.rgba_byte_len();
 
             // Never hand an oversized payload to the GPU: `color_image` would copy it whole and
             // texture creation would fail anyway. Treat it as an upload failure so the tile falls
             // back to the placeholder instead of pinning another full-size RGBA copy.
             if let Some(reason) = crate::texture_upload::oversized_payload_reason(
                 (decoded.width, decoded.height),
-                decoded.pixels.len(),
+                rgba_byte_len,
                 self.max_texture_side,
             ) {
                 crate::diag::trace_file("upload-skip", || {
@@ -353,7 +354,7 @@ impl ImageViewer {
                         Self::diag_file_label(&decoded.path),
                         decoded.width,
                         decoded.height,
-                        decoded.pixels.len(),
+                        rgba_byte_len,
                         reason
                     )
                 });
@@ -387,7 +388,7 @@ impl ImageViewer {
                 ctx,
                 &format!("manga_{}", decoded.index),
                 None,
-                crate::texture_upload::PixelSource::Rgba(&decoded.pixels),
+                crate::texture_upload::PixelSource::ColorImage(color_image),
                 (decoded.width, decoded.height),
                 &policy,
             )
@@ -406,7 +407,7 @@ impl ImageViewer {
                         decoded.original_height,
                         decoded.width,
                         decoded.height,
-                        decoded.pixels.len(),
+                        rgba_byte_len,
                         upload_ms.as_millis()
                     )
                 });

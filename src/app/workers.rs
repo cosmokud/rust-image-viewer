@@ -282,7 +282,7 @@ pub(crate) fn load_solo_probe_image(
     let is_animated_webp = LoadedImage::is_animated_webp(path);
     let frame = image.current_frame_data().clone();
 
-    if frame.pixels.len() > DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES {
+    if frame.memory_bytes() > DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES {
         return None;
     }
 
@@ -321,10 +321,18 @@ pub(crate) fn load_folder_placeholder_thumbnail(
                 FolderPlaceholderThumbnailMediaKind::StaticImage
             };
 
+            let color_image = frame.color_image.unwrap_or_else(|| {
+                crate::texture_upload::rgba_vec_to_color_image(
+                    frame.width,
+                    frame.height,
+                    frame.pixels,
+                )
+            });
+
             Some(FolderPlaceholderThumbnailDecoded {
                 path: path.to_path_buf(),
                 stamp,
-                pixels: frame.pixels,
+                color_image,
                 width: frame.width,
                 height: frame.height,
                 media_kind,
@@ -336,10 +344,17 @@ pub(crate) fn load_folder_placeholder_thumbnail(
             let thumbnail = crate::manga_loader::with_video_probe_gate(|| {
                 extract_video_first_frame_thumbnail(path, max_texture_side)
             })??;
+            let color_image = thumbnail.color_image.unwrap_or_else(|| {
+                crate::texture_upload::rgba_vec_to_color_image(
+                    thumbnail.width,
+                    thumbnail.height,
+                    thumbnail.pixels,
+                )
+            });
             Some(FolderPlaceholderThumbnailDecoded {
                 path: path.to_path_buf(),
                 stamp,
-                pixels: thumbnail.pixels,
+                color_image,
                 width: thumbnail.width,
                 height: thumbnail.height,
                 media_kind: FolderPlaceholderThumbnailMediaKind::Video,

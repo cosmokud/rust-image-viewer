@@ -1052,7 +1052,8 @@ impl Default for ImageViewer {
             decoded_image_cache: moka::sync::Cache::builder()
                 .max_capacity(DECODED_IMAGE_CACHE_MAX_BYTES)
                 .weigher(|_, value: &Arc<CachedDecodedImage>| {
-                    let frame_bytes = value.first_frame.pixels.len().min(u32::MAX as usize) as u32;
+                    let frame_bytes =
+                        value.first_frame.memory_bytes().min(u32::MAX as usize) as u32;
                     frame_bytes.saturating_add(256)
                 })
                 .build(),

@@ -30,6 +30,7 @@ pub(crate) mod constructors;
 pub(crate) mod decode_static;
 pub(crate) mod directory;
 pub(crate) mod display;
+pub(crate) mod exif;
 pub(crate) mod extensions;
 pub(crate) mod gif_decode;
 pub(crate) mod image_decode;
@@ -45,8 +46,11 @@ pub(crate) mod screen_frame;
 pub(crate) mod shortcuts;
 pub(crate) mod sorting;
 pub(crate) mod tests;
+#[cfg(feature = "turbojpeg")]
+pub(crate) mod turbojpeg_decode;
 pub(crate) mod types;
 pub(crate) mod webp_frames;
+pub(crate) mod webp_native;
 pub(crate) mod webp_stream;
 pub(crate) mod zune;
 
@@ -57,6 +61,7 @@ pub(crate) use constructors::*;
 pub(crate) use decode_static::*;
 pub(crate) use directory::*;
 pub(crate) use display::*;
+pub(crate) use exif::*;
 pub(crate) use extensions::*;
 pub(crate) use gif_decode::*;
 pub(crate) use image_decode::*;
@@ -72,7 +77,10 @@ pub(crate) use screen_frame::*;
 pub(crate) use shortcuts::*;
 pub(crate) use sorting::*;
 pub(crate) use tests::*;
+#[cfg(feature = "turbojpeg")]
+pub(crate) use turbojpeg_decode::*;
 pub(crate) use types::*;
 pub(crate) use webp_frames::*;
+pub(crate) use webp_native::*;
 pub(crate) use webp_stream::*;
 pub(crate) use zune::*;

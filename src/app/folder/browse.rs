@@ -140,12 +140,7 @@ impl ImageViewer {
 
         LoadedImage::from_single_frame(
             path,
-            ImageFrame {
-                pixels,
-                width: SIZE as u32,
-                height: SIZE as u32,
-                delay_ms: 0,
-            },
+            ImageFrame::from_rgba(pixels, SIZE as u32, SIZE as u32, 0),
             SIZE as u32,
             SIZE as u32,
         )

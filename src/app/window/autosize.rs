@@ -78,12 +78,18 @@ impl ImageViewer {
                 if let Some(placeholder) = self.pending_video_thumbnail_placeholder.take() {
                     let placeholder_path = placeholder.path.clone();
                     let policy = self.solo_video_thumbnail_policy();
+                    let source = match placeholder.thumbnail.color_image.as_ref() {
+                        Some(img) => crate::texture_upload::PixelSource::ColorImage(img),
+                        None => {
+                            crate::texture_upload::PixelSource::Rgba(&placeholder.thumbnail.pixels)
+                        }
+                    };
                     self.video_texture = Some(
                         crate::texture_upload::upload(
                             ctx,
                             "video-thumbnail-placeholder",
                             None,
-                            crate::texture_upload::PixelSource::Rgba(&placeholder.thumbnail.pixels),
+                            source,
                             (placeholder.thumbnail.width, placeholder.thumbnail.height),
                             &policy,
                         )
@@ -185,13 +191,6 @@ impl ImageViewer {
                     self.config.downscale_filter.to_image_filter()
                 };
 
-                let (w, h, pixels) = downscale_rgba_if_needed(
-                    frame.width,
-                    frame.height,
-                    &frame.pixels,
-                    self.max_texture_side,
-                    downscale_filter,
-                );
                 // Animated frames resolve to the animated filter without mipmaps; static
                 // images follow the display-size mipmap policy.
                 let kind = if img.is_animated() {
@@ -200,12 +199,15 @@ impl ImageViewer {
                     crate::texture_upload::UploadKind::StaticImage
                 };
                 let policy = solo_static_inputs.policy(kind);
-                let uploaded = crate::texture_upload::upload(
+                let (uploaded, (w, h)) = crate::texture_upload::upload_frame_with_limit(
                     ctx,
                     "image",
                     self.texture.as_mut(),
-                    crate::texture_upload::PixelSource::Rgba(pixels.as_ref()),
-                    (w, h),
+                    frame.color_image.as_ref(),
+                    &frame.pixels,
+                    (frame.width, frame.height),
+                    self.max_texture_side,
+                    downscale_filter,
                     &policy,
                 );
                 self.image_texture_mipmap_enabled = uploaded.mipmap_enabled;

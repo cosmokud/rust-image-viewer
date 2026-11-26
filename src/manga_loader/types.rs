@@ -48,7 +48,8 @@ pub enum MangaMediaType {
 pub struct DecodedImage {
     pub index: usize,
     pub path: PathBuf,
-    pub pixels: Vec<u8>,
+    /// Pre-converted egui `ColorImage` built on a worker thread for zero-copy upload.
+    pub color_image: Option<Arc<egui::ColorImage>>,
     pub width: u32,
     pub height: u32,
     /// Original dimensions from file header (may differ from texture dims if downscaled)
@@ -67,6 +68,20 @@ pub struct DecodedImage {
     /// Payload carries no texture because a gated probe could not run (permit timeout or cooldown),
     /// not because the file failed: it must not spend the index's retry budget.
     pub deferred: bool,
+}
+
+impl DecodedImage {
+    pub fn is_empty(&self) -> bool {
+        self.color_image
+            .as_ref()
+            .map_or(true, |img| img.pixels.is_empty())
+    }
+
+    pub fn rgba_byte_len(&self) -> usize {
+        self.color_image
+            .as_ref()
+            .map_or(0, |img| img.pixels.len().saturating_mul(4))
+    }
 }
 
 /// Request sent to the loader thread pool.
