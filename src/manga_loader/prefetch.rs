@@ -247,14 +247,13 @@ impl MangaLoader {
             (downscale_filter, gif_filter)
         };
 
-        // Detect a far jump (e.g., dragging the scrollbar, Home/End, or any other big reposition).
-        // On a far jump we cancel older work and make the target page the only "urgent" item.
+        // Detect a far jump (e.g., dragging the scrollbar, Home/End, or any other big reposition)
+        // so the destination can be made the only "urgent" item. The jump no longer cancels
+        // in-flight work: those decodes still fill the cache behind us, and dropping them is
+        // what made scrolling back re-decode.
         let prev_visible_index = self.last_visible_index;
         let index_delta = visible_index.abs_diff(prev_visible_index);
         let is_large_jump = index_delta > LARGE_JUMP_INDEX_THRESHOLD;
-        if is_large_jump {
-            self.cancel_all();
-        }
 
         // Update scroll direction based on visible index change
         if visible_index > prev_visible_index {

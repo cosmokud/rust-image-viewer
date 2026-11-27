@@ -259,9 +259,8 @@ impl ImageViewer {
             return;
         }
 
-        let jumped_far = self.current_index.abs_diff(previous_visible_index) > 32;
         if let Some(loader) = self.manga_loader.as_mut() {
-            loader.sync_visible_index(self.current_index, jumped_far);
+            loader.sync_visible_index(self.current_index);
         }
     }
 }

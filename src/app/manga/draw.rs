@@ -523,8 +523,6 @@ impl ImageViewer {
             {
                 animation_active = true;
                 if let Some(pos) = pointer_pos {
-                    let previous_visible_index = self.current_index;
-
                     // Calculate scroll position from mouse Y
                     let relative_y = (pos.y - 10.0 - scrollbar_height / 2.0)
                         / (scrollbar_track_height - scrollbar_height);
@@ -541,9 +539,8 @@ impl ImageViewer {
                     self.manga_update_current_index();
 
                     if self.mode().is_masonry() {
-                        let jumped_far = self.current_index.abs_diff(previous_visible_index) > 32;
                         if let Some(loader) = self.manga_loader.as_mut() {
-                            loader.sync_visible_index(self.current_index, jumped_far);
+                            loader.sync_visible_index(self.current_index);
                         }
                     }
 

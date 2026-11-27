@@ -42,10 +42,6 @@ pub(crate) const MASONRY_CACHE_BUDGET_BYTES_IDLE: usize = 768 * 1024 * 1024;
 
 pub(crate) const MASONRY_CACHE_BUDGET_BYTES_NAV: usize = 512 * 1024 * 1024;
 
-/// Backstop on cache bookkeeping only. Retention is bounded by the byte budget; this exists so a
-/// pathological folder cannot grow the map without limit when the budget is set very high.
-pub(crate) const MANGA_CACHE_HARD_MAX_ENTRIES: usize = 16_384;
-
 /// MiB setting value to a byte budget, saturating instead of overflowing on absurd input.
 pub(crate) fn texture_cache_budget_bytes(limit_mb: u64) -> usize {
     usize::try_from(limit_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)

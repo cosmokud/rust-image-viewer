@@ -9,9 +9,11 @@
 ### Fixed
 
 - Scrolling away from a thumbnail and back no longer re-decodes it. Eviction used to run from a keep window around the viewport (roughly a hundred tiles per side) regardless of memory, and it also erased the loader's level bookkeeping, so a returning tile looked never-loaded and went through the full decoder again. The cache now evicts nothing while it fits the budget, and only then drops least-recently-used off-screen entries.
+- Dragging the scrollbar across a folder no longer throws away the decodes it passed. A large visible-index jump used to cancel all pending work and bump the loader generation, so tiles behind the jump had to be decoded again on the way back; the destination page is still prioritized as an urgent request, and the skipped region now keeps decoding into the texture cache.
 
 ### Changed
 
+- `texture_cache_vram_limit_mb` is the only retention limit for the texture cache: the old 16,384-entry bookkeeping ceiling is gone, since at thumbnail sizes it released tiles while hundreds of megabytes of the configured budget were still free.
 - The 8-1024 slider range of `max_decode_megapixels` and the 8-256 range of `large_decode_threshold_megapixels` now bound the slider only: typing a number into the box beside it, or writing the key in `config.ini`, accepts any larger value (a typed `10000` MP really is a 10000 MP limit). Both tooltips say so, and their internal clamps now follow the setting instead of capping it.
 
 ### Removed

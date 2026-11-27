@@ -155,19 +155,15 @@ impl MangaLoader {
     /// Sync jump-tracking to an externally handled visible-index change.
     ///
     /// Masonry scrollbar dragging can jump far enough that the UI already knows it has
-    /// repositioned. Cancel stale work once, then stop `prefetch` from treating the same
-    /// jump as a fresh one.
-    pub fn sync_visible_index(&mut self, visible_index: usize, cancel_pending: bool) {
+    /// repositioned. Only the direction and position are recorded: pending decodes are kept,
+    /// because they still land in the cache and returning to this position should be a redraw.
+    pub fn sync_visible_index(&mut self, visible_index: usize) {
         let previous_index = self.last_visible_index;
 
         if visible_index > previous_index {
             self.scroll_direction = 1;
         } else if visible_index < previous_index {
             self.scroll_direction = -1;
-        }
-
-        if cancel_pending {
-            self.cancel_all();
         }
 
         self.last_visible_index = visible_index;

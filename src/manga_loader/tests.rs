@@ -670,7 +670,7 @@ mod tests {
         let list = paths(400);
         let mut loader = MangaLoader::without_workers();
 
-        // First demand absorbs the initial far-jump cancel; the second must not.
+        // First demand establishes the baseline window; the second is a one-index scroll.
         loader.last_visible_index = 200;
         loader.demand(&demand(&list, &[200], &[], 200, MangaLayoutMode::Masonry));
         let _ = preload_requests(&loader);
@@ -782,19 +782,26 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn sync_visible_index_cancels_on_far_jump_and_tracks_direction() {
+    pub(crate) fn sync_visible_index_keeps_pending_work_and_tracks_direction() {
         let list = paths(300);
         let visible = [10usize];
         let mut loader = MangaLoader::without_workers();
         loader.demand(&demand(&list, &visible, &[], 10, MangaLayoutMode::Masonry));
-        assert!(loader.backlog().loads > 0);
+        let loads_before = loader.backlog().loads;
+        assert!(loads_before > 0);
+        let generation_before = loader.current_generation;
 
-        loader.sync_visible_index(280, true);
-        assert_eq!(loader.backlog().loads, 0);
+        loader.sync_visible_index(280);
+        assert_eq!(
+            loader.backlog().loads,
+            loads_before,
+            "a far jump must keep in-flight decodes so scrolling back is a redraw"
+        );
+        assert_eq!(loader.current_generation, generation_before);
         assert_eq!(loader.scroll_direction, 1);
         assert_eq!(loader.last_visible_index, 280);
 
-        loader.sync_visible_index(3, false);
+        loader.sync_visible_index(3);
         assert_eq!(loader.scroll_direction, -1);
         assert_eq!(loader.last_visible_index, 3);
     }

@@ -493,9 +493,12 @@ do not inflate the window.
 
 ### 6.6 Large jumps
 
-A visible-index change of more than `LARGE_JUMP_INDEX_THRESHOLD = 32` bumps the generation,
-cancels pending work and enqueues the destination as a negative-priority urgent request.
-Latency at the destination beats throughput over the skipped region.
+A visible-index change of more than `LARGE_JUMP_INDEX_THRESHOLD = 32` enqueues the destination
+as a negative-priority urgent request, so latency there beats throughput over the skipped region.
+It cancels nothing: in-flight and queued decodes for the region left behind still complete into
+the texture cache, and scrolling back to them is a redraw. Only navigation that leaves the
+position entirely (Home/End, exiting manga mode, a list change) calls `cancel_all` and bumps
+the generation.
 
 ### 6.7 Self-healing visible tiles
 
@@ -558,7 +561,8 @@ tiles. Retention is a byte budget (`texture_cache_vram_limit_mb`, default 1024 M
 evict-all-the-time path is gone, so a returning tile that still fits is redrawn instead of
 decoded again. `cache_capacity_target` in `src/manga_loader/prefetch.rs` survives only as a
 prefetch/preload sizing hint (clamped to `MANGA_CACHE_MIN_ENTRIES = 64` … 1024);
-`MANGA_CACHE_HARD_MAX_ENTRIES` in `src/manga_loader/budget.rs` is a bookkeeping backstop.
+The byte budget is the only eviction trigger — there is no entry-count ceiling, so a folder
+whose tiles fit stays fully resident however many items it has.
 
 ### 6.12 Layout caches
 

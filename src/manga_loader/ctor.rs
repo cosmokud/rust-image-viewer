@@ -227,19 +227,17 @@ impl MangaTextureCache {
         Self {
             pinned_entries: HashMap::with_capacity(max_entries),
             unpinned_entries: LruCache::new(capacity),
-            max_entries: max_entries.max(1),
             max_bytes: usize::MAX,
             pinned_indices: HashSet::new(),
         }
     }
 
-    /// Cache bounded by resident texture bytes (`texture_cache_vram_limit_mb`). The entry ceiling
-    /// is only a bookkeeping backstop: nothing is evicted while the cache fits the budget.
+    /// Cache bounded by resident texture bytes (`texture_cache_vram_limit_mb`). The byte budget
+    /// is the only eviction trigger: nothing is released while the cache fits it.
     pub fn with_byte_budget(max_bytes: usize) -> Self {
         Self {
             pinned_entries: HashMap::new(),
             unpinned_entries: LruCache::unbounded(),
-            max_entries: MANGA_CACHE_HARD_MAX_ENTRIES,
             max_bytes: max_bytes.max(1),
             pinned_indices: HashSet::new(),
         }

@@ -39,9 +39,8 @@ pub struct MangaTextureCache {
     pub(crate) pinned_entries: HashMap<usize, MangaTextureEntry>,
     /// Evictable entries, ordered by recency.
     pub(crate) unpinned_entries: LruCache<usize, MangaTextureEntry>,
-    /// Backstop on bookkeeping only; retention is bounded by `max_bytes`.
-    pub(crate) max_entries: usize,
-    /// Budget for resident texture memory. Nothing is evicted below it.
+    /// Budget for resident texture memory. The only eviction trigger: nothing is released
+    /// while the cache fits, and there is no entry-count ceiling.
     pub(crate) max_bytes: usize,
     /// Indices that should not be evicted while still visible.
     pub(crate) pinned_indices: HashSet<usize>,
@@ -191,14 +190,14 @@ impl MangaTextureCache {
             .sum()
     }
 
-    /// Evict least-recently-used unpinned entries until the byte budget (and the bookkeeping
-    /// backstop) is met. At or under budget this frees nothing, so a folder that fits keeps every
-    /// thumbnail resident and scrolling back is a redraw rather than a re-decode.
+    /// Evict least-recently-used unpinned entries until the byte budget is met. At or under
+    /// budget this frees nothing, so a folder that fits keeps every thumbnail resident and
+    /// scrolling back is a redraw rather than a re-decode.
     pub(crate) fn evict_to_capacity(&mut self) -> Vec<usize> {
         let mut evicted = Vec::new();
         let mut resident = self.resident_bytes();
 
-        while self.total_entries() > self.max_entries || resident > self.max_bytes {
+        while resident > self.max_bytes {
             let Some((idx, entry)) = self.unpinned_entries.pop_lru() else {
                 // All remaining entries are pinned; cannot evict further.
                 break;
