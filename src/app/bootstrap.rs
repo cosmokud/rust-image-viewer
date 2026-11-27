@@ -22,6 +22,15 @@ pub(crate) fn main() -> eframe::Result<()> {
         std::process::exit(crate::probe_video::run(&paths));
     }
 
+    // GPU probe mode: the same load steps under a live wgpu device, so a folder that takes the
+    // device down names the step instead of closing the viewer with nothing to diagnose.
+    if let Some((mode, paths)) = crate::probe_gpu::requested(&args) {
+        std::env::set_var("RIV_DIAG", "1");
+        install_panic_report_hook();
+        crate::diag::init();
+        std::process::exit(crate::probe_gpu::run(mode, &paths));
+    }
+
     init_runtime_diagnostics();
     install_panic_report_hook();
 

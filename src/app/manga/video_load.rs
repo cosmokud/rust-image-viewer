@@ -124,7 +124,8 @@ impl ImageViewer {
             // Grid hover playback is a preview: keep the decode surface at tile size.
             self.masonry_hover_video_output_bounds(index)
         } else if self.wgpu_render_state.is_some() {
-            let max_side = self.max_texture_side.max(1);
+            // Native resolution, bounded by what the GPU path can carry; see MAX_VIDEO_GPU_SIDE.
+            let max_side = max_video_output_side(self.max_texture_side);
             Some((max_side, max_side))
         } else {
             // Long-strip focused playback stays at source quality.

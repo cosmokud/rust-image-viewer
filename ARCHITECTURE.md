@@ -88,6 +88,7 @@ than one file.
 | `src/media_index.rs` | `MediaDirectoryIndex`: LRU of scanned directories (64 by default) | Removes a directory rescan per next/previous step |
 | `src/metadata_cache/` | Persistent dimensions/type/animation cache (redb + writer thread) | Warm opens without touching the file |
 | `src/perf_metrics.rs` | `Metric`, `PerfMetrics`: `hdrhistogram` windows, p95 and counters | Feeds the FPS/metrics overlay |
+| `src/probe_gpu.rs` | `--probe-gpu` / `--probe-gpu-play` headless GPU probes | Names the step that takes the device down, and what a video costs in VRAM |
 | `src/probe_video.rs` | `--probe-video` headless decode probe | Diagnoses a decoder stack without a GUI |
 | `src/single_instance.rs` | Named mutex + namespaced socket handoff (Windows) | A second launch reuses the open window |
 | `src/texture_upload.rs` | `UploadKind`, `UploadPolicy`, `upload`, mipmap gate, size ceiling | The only place textures are created/updated |
@@ -199,6 +200,8 @@ In order:
 1. `--probe-video` short-circuit: `probe_video::requested_paths`, set `RIV_DIAG=1`,
    `install_panic_report_hook()`, `diag::init()`, `probe_video::run(paths)`, `exit(code)`.
    Deliberately *not* `mark_ui_thread()` — the probe blocks on purpose.
+   `--probe-gpu` / `--probe-gpu-play` short-circuit the same way (`probe_gpu::requested`,
+   `probe_gpu::run`), with a wgpu device held open for the duration.
 2. `init_runtime_diagnostics()` (tracing filter from `RIV_LOG` / `RUST_LOG`, `RIV_PUFFIN`).
 3. `install_panic_report_hook()` — the panic report goes to `%TEMP%\rust-image-viewer\panic.log`.
 4. Windows only: `windows_env::refresh_process_path_from_registry()`, so a launch from an
@@ -807,10 +810,41 @@ for the cooldown. The decoders a path was found silent on are also remembered fo
 (`SILENT_DECODERS`), so re-opening that file skips straight to the decoder that works instead of
 paying each first-frame timeout again.
 
+A retry only counts as progress when it retires a decoder this load has not already tried. Two
+software decoders are the case that does not: demoting `openh264dec` forces `avdec_h264` ahead of
+it, and demoting `avdec_h264` forces `openh264dec` back, so the pair re-ranks each other forever
+while every round rebuilds the pipeline. `MAX_DECODER_ATTEMPTS` caps the loop as well; without
+both, a file that no installed decoder can play never finishes its load.
+
+### 10.5 Native-resolution video is bounded per side
+
+The zero-copy path asks the decoder for a surface at the source size and lets the shader scale
+it. `d3d12upload`/`d3d12convert` accept a 4096×6216 H.264 stream and then deliver no sample at
+all, which turns into a silent preview and a full retry chain; the same file decodes at
+2698×4096 through the CPU convert/scale path (measured with `--probe-gpu-play`). Solo, long-strip
+and stash previews therefore cap their native-resolution bound at `MAX_VIDEO_GPU_SIDE` (4096):
+anything that fits keeps zero-copy at native resolution, anything larger is scaled down for the
+GPU. The same bound is what keeps a 25 MP frame from becoming a 101 MiB texture per buffer.
+
+A cached D3D shared handle pins the decoder-pool buffer it was opened from, so the handle cache
+also evicts by bytes (`MAX_CACHED_HANDLE_BYTES`, 192 MiB per surface) on top of its count ceiling.
+
 A lost wgpu device is now reported rather than silently fatal (`src/app/device_loss.rs`): the
 device-lost callback and the out-of-memory uncaptured error write `device-loss.log` beside
 `panic.log`, and the frame loop leaves before the next frame uploads through the dead device
-(which otherwise panics inside egui-wgpu's staging-buffer path under `panic = "abort"`).
+(which otherwise panics inside egui-wgpu's staging-buffer path under `panic = "abort"`). The
+line now carries DXGI's own verdict (`ID3D12Device::GetDeviceRemovedReason`: a TDR, a driver
+fault, or a refused allocation) and the local/non-local VRAM budget at that instant, which is
+what separates memory pressure from a hung command.
+
+### 10.6 GPU probes (`--probe-gpu`, `--probe-gpu-play`)
+
+Both hold a DX12 wgpu device open with no window and no input. `--probe-gpu <path|folder>` runs
+the tile path per file — shell video dimensions, GStreamer dimension probe, first-frame
+thumbnail, mipmapped texture — and reports the step after which the device was lost
+(`RIV_GPU_PROBE_THREADS=n` runs them concurrently, like the decode workers). `--probe-gpu-play`
+runs the real zero-copy playback path and reports frames delivered, frames imported, and VRAM;
+`RIV_GPU_PROBE_OUTPUT_SIDE=native` removes the bound above to reproduce the no-frames case.
 
 ---
 

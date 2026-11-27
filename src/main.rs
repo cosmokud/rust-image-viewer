@@ -40,6 +40,7 @@ mod metadata_cache;
 
 mod perf_metrics;
 
+mod probe_gpu;
 mod probe_video;
 
 mod settings_registry;

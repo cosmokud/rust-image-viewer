@@ -101,6 +101,15 @@ fn demote_silent_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
 /// short enough that a driver or plugin update is retried without restarting the app.
 const SILENT_DECODER_MEMO_TTL: Duration = Duration::from_secs(600);
 
+/// Ceiling on decoder attempts for one load.
+///
+/// A demotion can only be trusted to end the loop when it retires a decoder this load has not
+/// already tried. Two software decoders are the case that does not: demoting one forces the
+/// other back ahead of it, so `openh264dec -> avdec_h264 -> openh264dec` never runs out of
+/// demotions and the load would spin forever, rebuilding a 25 MP pipeline each round. The
+/// per-decoder check below ends that cycle; this cap is what ends any other one.
+const MAX_DECODER_ATTEMPTS: usize = 8;
+
 static SILENT_DECODERS: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<&'static str>)>>> =
     OnceLock::new();
 
@@ -230,12 +239,14 @@ where
         demote_decoder(decoder);
     }
     let mut silent_decoders: Vec<&'static str> = Vec::new();
+    let mut attempts: usize = 0;
     // A file this process already failed on goes straight to the opaque path.
     let mut alpha_memoized = alpha_opaque_fallback_enabled() && alpha_opaque_memoized(path);
     let mut alpha_retried = false;
     let mut alpha_freshly_memoized = false;
     let mut zero_copy_gpu = prefer_zero_copy_gpu;
     loop {
+        attempts += 1;
         let mut alpha_error: Option<String> = None;
         let attempt = {
             // Ranks are restored once this attempt has autoplugged its decoder.
@@ -258,10 +269,15 @@ where
         match attempt {
             Ok(mut player) => {
                 if delivers_no_frames(&mut player) {
-                    let demoted = demote_silent_decoders(player.pipeline());
+                    // Only a decoder this load has not already retired is progress. Without that
+                    // filter the software pair below re-ranks each other forever.
+                    let fresh: Vec<&'static str> = demote_silent_decoders(player.pipeline())
+                        .into_iter()
+                        .filter(|name| !silent_decoders.contains(name))
+                        .collect();
                     drop(player);
-                    if !demoted.is_empty() {
-                        silent_decoders.extend(demoted);
+                    if !fresh.is_empty() && attempts < MAX_DECODER_ATTEMPTS {
+                        silent_decoders.extend(fresh);
                         note_silent_decoders(path, &silent_decoders);
                         crate::diag::trace(
                             "video-decode",
@@ -269,6 +285,13 @@ where
                         );
                         continue;
                     }
+                    crate::diag::trace(
+                        "video-decode",
+                        &format!(
+                            "Giving up after {} attempts; decoders tried: {:?}",
+                            attempts, silent_decoders
+                        ),
+                    );
                     return Err("The decoder produced no frames for this video.".to_string());
                 }
 

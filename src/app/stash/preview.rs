@@ -71,7 +71,7 @@ impl ImageViewer {
             self.effective_video_decoder_preferences();
         let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
         let output_bounds = if self.wgpu_render_state.is_some() {
-            let max_side = self.max_texture_side.max(1);
+            let max_side = max_video_output_side(self.max_texture_side);
             Some((max_side, max_side))
         } else {
             Some((STASH_PREVIEW_TEXTURE_SIDE, STASH_PREVIEW_TEXTURE_SIDE))

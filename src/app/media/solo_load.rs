@@ -94,10 +94,12 @@ impl ImageViewer {
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
         let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
-        // With wgpu active, cap only at GPU max texture side so normal videos decode at native
-        // resolution via NV12 without CPU videoscale/videoconvert; GPU scales in the shader.
+        // With wgpu active, cap at the largest surface the GPU path can carry so normal videos
+        // decode at native resolution via NV12 without CPU videoscale/videoconvert; the shader
+        // scales to the window. Anything past that bound takes the scaled path instead, because
+        // the zero-copy converter delivers no frames at all for a 4096x6216 stream.
         let output_bounds = if self.wgpu_render_state.is_some() {
-            let max_side = self.max_texture_side.max(1);
+            let max_side = max_video_output_side(self.max_texture_side);
             Some((max_side, max_side))
         } else {
             self.async_video_output_bounds_for_solo()

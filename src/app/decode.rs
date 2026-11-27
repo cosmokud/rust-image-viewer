@@ -75,6 +75,24 @@ pub(crate) fn even_video_dimension(value: f64, source_limit: u32) -> u32 {
     dimension.max(1)
 }
 
+/// Largest video surface the native-resolution GPU path may be asked for, per side.
+///
+/// `d3d12upload`/`d3d12convert` accept a 4096x6216 H.264 stream and then deliver no sample at
+/// all: the zero-copy pipeline plays nothing and the decoder-demotion retry spends its whole
+/// budget on it (measured with `--probe-gpu-play`, see `probe_gpu.rs`). The same file decodes
+/// at 2698x4096 through the CPU `videoscale`/`videoconvert` path. Capping the requested side
+/// here keeps every video that fits (4096x2160 included) on zero-copy at native resolution and
+/// scales only what the GPU path cannot carry.
+///
+/// The bound is also what keeps a 25 MP frame from becoming a 101 MiB GPU texture per buffer.
+pub(crate) const MAX_VIDEO_GPU_SIDE: u32 = 4096;
+
+/// The adapter limit, capped at [`MAX_VIDEO_GPU_SIDE`], for callers that request native video
+/// resolution and let the shader scale it to the window.
+pub(crate) fn max_video_output_side(adapter_max_side: u32) -> u32 {
+    adapter_max_side.max(1).min(MAX_VIDEO_GPU_SIDE)
+}
+
 pub(crate) fn video_output_dimensions_for_bounds(
     source_dimensions: Option<(u32, u32)>,
     output_bounds: Option<(u32, u32)>,

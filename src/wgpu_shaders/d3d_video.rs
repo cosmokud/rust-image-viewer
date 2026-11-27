@@ -20,7 +20,27 @@ pub const D3D_VIDEO_WGSL: &str = include_str!("d3d_video.wgsl");
 const UNIFORM_SIZE_BYTES: usize = 64;
 const INITIAL_UNIFORM_BUFFER_SLOTS: usize = 32;
 const MAX_CACHED_HANDLES_PER_SURFACE: usize = 16;
+/// VRAM one surface may keep pinned in cached frame textures.
+///
+/// A cached handle is a reference to a buffer the decoder pool handed out, so it keeps that
+/// buffer resident until it is evicted. Sixteen of them is nothing for a 1080p stream (8 MiB
+/// each) and 580 MiB for a 4K one (33 MiB each), which is what a paused 4K clip actually held
+/// (measured with `--probe-gpu-play`). The byte ceiling keeps a large frame from buying the
+/// same count, and the handle ceiling still bounds the small ones.
+const MAX_CACHED_HANDLE_BYTES: usize = 192 * 1024 * 1024;
 const INFLIGHT_SAMPLE_RING_LEN: usize = 3;
+/// One frame texture's footprint in bytes (BGRA).
+fn handle_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
+}
+
+/// Whether caching one more handle of `new_bytes` breaks either ceiling.
+fn cache_over_budget(cached_count: usize, cached_bytes: usize, new_bytes: usize) -> bool {
+    cached_count >= MAX_CACHED_HANDLES_PER_SURFACE
+        || cached_bytes.saturating_add(new_bytes) > MAX_CACHED_HANDLE_BYTES
+}
 
 /// Key identifying a persistent D3D zero-copy video surface inside [`D3dVideoResources`].
 pub type D3dSurfaceKey = VideoSurfaceKey;
@@ -147,6 +167,14 @@ impl D3dGpuSurface {
         self.active_handle = None;
         self.cached_handles.clear();
         self.inflight_frames.clear();
+    }
+
+    /// VRAM the cached handles keep pinned, in bytes.
+    fn cached_handle_bytes(&self) -> usize {
+        self.cached_handles
+            .values()
+            .map(|entry| handle_bytes(entry.backing_width, entry.backing_height))
+            .sum()
     }
 }
 
@@ -598,16 +626,24 @@ pub fn upload_d3d_video_frame(
                 ],
             });
 
-        if surface.cached_handles.len() >= MAX_CACHED_HANDLES_PER_SURFACE {
-            if let Some(evict_key) = surface
+        // Evict down to both ceilings, oldest use first. The active handle and the one being
+        // inserted are never candidates, so a single-frame cache always survives.
+        let new_bytes = handle_bytes(backing_width, backing_height);
+        while cache_over_budget(
+            surface.cached_handles.len(),
+            surface.cached_handle_bytes(),
+            new_bytes,
+        ) {
+            let Some(evict_key) = surface
                 .cached_handles
                 .iter()
                 .filter(|&(k, _)| Some(*k) != surface.active_handle && *k != handle_key)
                 .min_by_key(|(_, v)| v.last_used_seq)
                 .map(|(k, _)| *k)
-            {
-                surface.cached_handles.remove(&evict_key);
-            }
+            else {
+                break;
+            };
+            surface.cached_handles.remove(&evict_key);
         }
 
         surface.cached_handles.insert(
@@ -894,6 +930,21 @@ mod tests {
         assert!(entry_names.contains(&"fs_main_linear"));
         assert!(!info.get_entry_point(1).sampling_set.is_empty());
         assert!(!info.get_entry_point(2).sampling_set.is_empty());
+    }
+
+    #[test]
+    fn handle_cache_evicts_by_bytes_before_count() {
+        let uhd = handle_bytes(3840, 2160);
+        let fhd = handle_bytes(1920, 1080);
+
+        // One 4K frame fits; six plus a seventh (231 MiB) do not.
+        assert!(!cache_over_budget(0, 0, uhd));
+        assert!(!cache_over_budget(5, uhd * 5, uhd));
+        assert!(cache_over_budget(6, uhd * 6, uhd));
+
+        // The count ceiling is what bounds a small stream.
+        assert!(!cache_over_budget(15, fhd * 15, fhd));
+        assert!(cache_over_budget(16, fhd * 16, fhd));
     }
 
     #[test]
