@@ -43,32 +43,77 @@ pub(crate) fn demotion_expired(demoted_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(demoted_at) >= DEMOTION_COOLDOWN
 }
 
+/// Put a demoted decoder and its forced fallback back to the ranks they had before.
+fn restore_demotion(demotion: &RankDemotion) {
+    if let Some(factory) = gst::ElementFactory::find(demotion.factory) {
+        factory.set_rank(demotion.previous_rank);
+    }
+    if let Some(factory) = gst::ElementFactory::find(demotion.fallback) {
+        factory.set_rank(demotion.fallback_previous_rank);
+    }
+    crate::diag::trace(
+        "video-decode",
+        &format!(
+            "Reinstate {} rank={:?} fallback {} rank={:?}",
+            demotion.factory,
+            demotion.previous_rank,
+            demotion.fallback,
+            demotion.fallback_previous_rank
+        ),
+    );
+}
+
+/// Restore demotions newest-first.
+///
+/// The order matters: a later demotion may have forced the same fallback an earlier one already
+/// changed, so undoing it first is what puts every rank back to its original value.
+fn restore_newest_first(selected: Vec<RankDemotion>) {
+    for demotion in selected.into_iter().rev() {
+        restore_demotion(&demotion);
+    }
+}
+
 /// Restore hardware ranks demoted longer than `DEMOTION_COOLDOWN` ago.
 pub(crate) fn reinstate_stale_demotions() {
-    let mut demotions = DEMOTIONS.lock();
     let now = Instant::now();
-    demotions.retain(|demotion| {
-        if !demotion_expired(demotion.demoted_at, now) {
-            return true;
+    let expired = {
+        let mut demotions = DEMOTIONS.lock();
+        let mut kept = Vec::with_capacity(demotions.len());
+        let mut expired = Vec::new();
+        for demotion in demotions.drain(..) {
+            if demotion_expired(demotion.demoted_at, now) {
+                expired.push(demotion);
+            } else {
+                kept.push(demotion);
+            }
         }
-        if let Some(factory) = gst::ElementFactory::find(demotion.factory) {
-            factory.set_rank(demotion.previous_rank);
+        *demotions = kept;
+        expired
+    };
+    restore_newest_first(expired);
+}
+
+/// Restore the demotions made at or after `since`, leaving older ones in place.
+///
+/// Called once a player has been built: its pipeline already autoplugged a decoder, so putting
+/// the ranks back only affects later loads. Without this, one file whose decoders stay silent
+/// would push every other file of the same codec onto software decoding for the whole cooldown.
+pub(crate) fn reinstate_demotions_since(since: Instant) {
+    let target = {
+        let mut demotions = DEMOTIONS.lock();
+        let mut kept = Vec::with_capacity(demotions.len());
+        let mut target = Vec::new();
+        for demotion in demotions.drain(..) {
+            if demotion.demoted_at < since {
+                kept.push(demotion);
+            } else {
+                target.push(demotion);
+            }
         }
-        if let Some(factory) = gst::ElementFactory::find(demotion.fallback) {
-            factory.set_rank(demotion.fallback_previous_rank);
-        }
-        crate::diag::trace(
-            "video-decode",
-            &format!(
-                "Reinstate {} rank={:?} fallback {} rank={:?}",
-                demotion.factory,
-                demotion.previous_rank,
-                demotion.fallback,
-                demotion.fallback_previous_rank
-            ),
-        );
-        false
-    });
+        *demotions = kept;
+        target
+    };
+    restore_newest_first(target);
 }
 
 /// Runtime-demote a decoder factory so `decodebin`/`playbin` stop autoplugging it.

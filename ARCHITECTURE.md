@@ -800,6 +800,13 @@ D3D12 → D3D11 → software, and openh264dec → avdec_h264 when even the first
 rejects the frame: a level-6 4096×6216 H.264 clip, which the D3D12 decoder reports no frames for
 and openh264dec cannot decode, plays through avdec_h264 instead of being refused.
 
+The rank changes a load makes are undone as soon as its pipeline exists, newest first, because
+the ranks only steer decoder selection while a pipeline prerolls (`reinstate_demotions_since`).
+That keeps one silent file from moving every other file of the same codec onto software decoding
+for the cooldown. The decoders a path was found silent on are also remembered for ten minutes
+(`SILENT_DECODERS`), so re-opening that file skips straight to the decoder that works instead of
+paying each first-frame timeout again.
+
 A lost wgpu device is now reported rather than silently fatal (`src/app/device_loss.rs`): the
 device-lost callback and the out-of-memory uncaptured error write `device-loss.log` beside
 `panic.log`, and the frame loop leaves before the next frame uploads through the dead device

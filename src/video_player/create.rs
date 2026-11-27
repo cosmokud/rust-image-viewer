@@ -15,7 +15,7 @@ use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -69,22 +69,79 @@ fn autoplugged_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
     found
 }
 
-/// Demote every decoder this pipeline used that produced nothing.
+/// Demote one decoder that stayed silent.
+fn demote_decoder(name: &'static str) -> bool {
+    if is_software_decoder(name) {
+        demote_silent_software_decoder(name)
+    } else {
+        demote_decoder_factory(name)
+    }
+}
+
+/// Demote every decoder this pipeline used that produced nothing, returning the ones that were
+/// demoted.
 ///
 /// A hardware demotion forces the codec's software fallback ahead of the remaining hardware
 /// tier (D3D12 → D3D11 → software); a silent software decoder is demoted in favour of the next
 /// installed software decoder for its codec (openh264dec cannot decode a level-6 H.264 stream,
-/// avdec_h264 can). `false` when nothing could be demoted, i.e. the codec has no other decoder.
-fn demote_silent_decoders(pipeline: &gst::Pipeline) -> bool {
-    let mut demoted = false;
+/// avdec_h264 can). Empty when nothing could be demoted, i.e. the codec has no other decoder.
+fn demote_silent_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
+    let mut demoted = Vec::new();
     for name in autoplugged_decoders(pipeline) {
-        demoted |= if is_software_decoder(name) {
-            demote_silent_software_decoder(name)
-        } else {
-            demote_decoder_factory(name)
-        };
+        if demote_decoder(name) {
+            demoted.push(name);
+        }
     }
     demoted
+}
+
+/// How long a path remembers the decoders that stayed silent for it.
+///
+/// Long enough that re-hovering the same file does not pay every first-frame timeout again;
+/// short enough that a driver or plugin update is retried without restarting the app.
+const SILENT_DECODER_MEMO_TTL: Duration = Duration::from_secs(600);
+
+static SILENT_DECODERS: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<&'static str>)>>> =
+    OnceLock::new();
+
+fn silent_decoder_memo() -> &'static Mutex<HashMap<PathBuf, (Instant, Vec<&'static str>)>> {
+    SILENT_DECODERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Decoders a previous load of this path already found silent.
+fn memoized_silent_decoders(path: &Path) -> Vec<&'static str> {
+    let mut memo = silent_decoder_memo().lock();
+    let now = Instant::now();
+    memo.retain(|_, (learned_at, _)| {
+        now.saturating_duration_since(*learned_at) < SILENT_DECODER_MEMO_TTL
+    });
+    memo.get(path)
+        .map(|(_, decoders)| decoders.clone())
+        .unwrap_or_default()
+}
+
+fn note_silent_decoders(path: &Path, decoders: &[&'static str]) {
+    if decoders.is_empty() {
+        return;
+    }
+    silent_decoder_memo()
+        .lock()
+        .insert(path.to_path_buf(), (Instant::now(), decoders.to_vec()));
+}
+
+/// Restores the decoder ranks this call changed once the player exists (or the call gives up).
+///
+/// The pipeline has already autoplugged its decoders by then, so the ranks only affect other
+/// loads: a file whose decoders stay silent must not push every file of the same codec onto
+/// software decoding for the whole demotion cooldown.
+struct RestoreDecoderRanks {
+    since: Instant,
+}
+
+impl Drop for RestoreDecoderRanks {
+    fn drop(&mut self) {
+        reinstate_demotions_since(self.since);
+    }
 }
 
 /// True when a playing pipeline still has not produced a single frame once its grace period ran
@@ -161,6 +218,18 @@ where
 {
     // Every new player gets a fresh chance at hardware decoding once the cooldown elapsed.
     reinstate_stale_demotions();
+    // Whatever this load demotes is undone once its pipeline exists: the ranks only steer
+    // decoder selection while a pipeline prerolls, and leaving them changed would put other
+    // files of the same codec on software decoding.
+    let _restore_decoder_ranks = RestoreDecoderRanks {
+        since: Instant::now(),
+    };
+    // Decoders a previous load of this same file found silent: skip them up front instead of
+    // paying their first-frame timeouts again.
+    for decoder in memoized_silent_decoders(path) {
+        demote_decoder(decoder);
+    }
+    let mut silent_decoders: Vec<&'static str> = Vec::new();
     // A file this process already failed on goes straight to the opaque path.
     let mut alpha_memoized = alpha_opaque_fallback_enabled() && alpha_opaque_memoized(path);
     let mut alpha_retried = false;
@@ -191,7 +260,9 @@ where
                 if delivers_no_frames(&mut player) {
                     let demoted = demote_silent_decoders(player.pipeline());
                     drop(player);
-                    if demoted {
+                    if !demoted.is_empty() {
+                        silent_decoders.extend(demoted);
+                        note_silent_decoders(path, &silent_decoders);
                         crate::diag::trace(
                             "video-decode",
                             &format!("Demoted a silent decoder and retrying {}", path.display()),
