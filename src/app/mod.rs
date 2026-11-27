@@ -882,7 +882,7 @@ pub(crate) struct ImageViewer {
     /// Only one video plays at a time; all others are paused.
     pub(crate) manga_focused_video_index: Option<usize>,
     /// Hovered media index in masonry mode, updated from pointer position.
-    /// Used for animated-image autoplay and masonry hover zoom/LOD; videos do not autoplay.
+    /// Drives hover autoplay (videos and animated images) and masonry hover zoom/LOD.
     pub(crate) manga_hovered_media_index: Option<usize>,
     /// Earliest time when masonry hover autoplay is allowed to resume.
     /// Extended while user is actively scrolling/panning/zooming/autoscrolling.

@@ -50,43 +50,6 @@ impl ImageViewer {
         }
     }
 
-    /// Stop and drop every masonry video player.
-    ///
-    /// Masonry used to autoplay whatever tile the cursor crossed. Each hover built a full
-    /// decode pipeline and imported its D3D12 shared textures into the wgpu device, so
-    /// sweeping a video-heavy folder exhausted GPU memory and lost the device. Strip and
-    /// solo playback are unchanged; masonry keeps its static posters.
-    fn release_masonry_hover_video_players(&mut self) {
-        if self.manga_video_players.is_empty()
-            && self.manga_video_textures.is_empty()
-            && self.manga_focused_video_index.is_none()
-            && self.pending_manga_video_load.is_none()
-        {
-            return;
-        }
-
-        // Keep the positions so a later strip/solo open still resumes where hover left off.
-        let indices: Vec<usize> = self.manga_video_players.keys().copied().collect();
-        for idx in indices {
-            let record_position = self.manga_video_player_matches(idx);
-            if let Some(mut player) = self.remove_manga_video_player(idx) {
-                if record_position {
-                    if let Some(position) = Self::latest_video_position_from_player(&mut player) {
-                        self.manga_record_video_preview_resume_secs(idx, position);
-                    }
-                }
-                if player.is_playing() {
-                    player.pause_async();
-                }
-            }
-        }
-
-        self.clear_manga_video_players();
-        self.clear_manga_video_textures();
-        self.manga_focused_video_index = None;
-        self.clear_pending_manga_video_load();
-    }
-
     pub(crate) fn manga_strip_focused_video_playing(&self) -> bool {
         if self.mode().is_solo() || self.mode().is_masonry() {
             return false;
@@ -125,17 +88,33 @@ impl ImageViewer {
             return;
         }
 
-        // Masonry tiles never autoplay: their video tile keeps the static first-frame poster.
         if self.mode().is_masonry() {
             self.prune_manga_video_failed(None);
-            self.release_masonry_hover_video_players();
-            return;
         }
 
         let visible_indices_for_preview = self.manga_prune_hidden_video_preview_state();
         self.prune_manga_video_failed(visible_indices_for_preview.as_ref());
 
-        let focused_idx = self.manga_get_focused_media_index();
+        // Masonry hover autoplay follows the cursor; strip follows the focused tile.
+        let focused_idx = if self.mode().is_masonry() {
+            if let Some(hovered_idx) = self.manga_hovered_media_index {
+                hovered_idx
+            } else {
+                // Nothing hovered: pause whatever was playing and wait for the next hover.
+                if self.manga_focused_video_index.is_some() {
+                    for player in self.manga_video_players.values_mut() {
+                        if player.is_playing() {
+                            player.pause_async();
+                        }
+                    }
+                    self.manga_focused_video_index = None;
+                }
+                self.clear_pending_manga_video_load();
+                return;
+            }
+        } else {
+            self.manga_get_focused_media_index()
+        };
 
         // Check if the focused item is a video
         let focused_is_video = self
@@ -166,6 +145,23 @@ impl ImageViewer {
 
         if focused_is_video {
             if self.manga_video_failed.contains_key(&focused_idx) {
+                self.manga_focused_video_index = None;
+                self.clear_pending_manga_video_load();
+                return;
+            }
+
+            // Hover autoplay is gated: a tile the safety gate blocks starts no pipeline and
+            // shows the X card instead. Tiles that already own a player are never gated, so a
+            // running preview is not torn down mid-hover.
+            if self.mode().is_masonry()
+                && !self.manga_video_players.contains_key(&focused_idx)
+                && self.masonry_video_playback_block(focused_idx).is_some()
+            {
+                for player in self.manga_video_players.values_mut() {
+                    if player.is_playing() {
+                        player.pause_async();
+                    }
+                }
                 self.manga_focused_video_index = None;
                 self.clear_pending_manga_video_load();
                 return;
@@ -286,8 +282,10 @@ impl ImageViewer {
                 self.manga_focused_video_index = None;
             }
 
-            self.clear_manga_video_players();
-            self.clear_manga_video_textures();
+            if !self.mode().is_masonry() {
+                self.clear_manga_video_players();
+                self.clear_manga_video_textures();
+            }
 
             self.clear_pending_manga_video_load();
         }

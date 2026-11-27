@@ -120,11 +120,12 @@ impl ImageViewer {
             .next_manga_video_load_request_id
             .saturating_add(1)
             .max(1);
-        let output_bounds = if self.wgpu_render_state.is_some() {
+        let output_bounds = if self.mode().is_masonry() {
+            // Grid hover playback is a preview: keep the decode surface at tile size.
+            self.masonry_hover_video_output_bounds(index)
+        } else if self.wgpu_render_state.is_some() {
             let max_side = self.max_texture_side.max(1);
             Some((max_side, max_side))
-        } else if self.mode().is_masonry() {
-            self.manga_video_output_bounds_for_index(index)
         } else {
             // Long-strip focused playback stays at source quality.
             None

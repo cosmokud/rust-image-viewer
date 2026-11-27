@@ -85,6 +85,37 @@ pub(crate) fn refused_video_play_does_not_latch_focus() {
 }
 
 #[test]
+pub(crate) fn masonry_hover_playback_gate_blocks_failed_and_over_budget_tiles() {
+    let mut viewer = ImageViewer::default();
+    assert!(
+        viewer.masonry_video_playback_block(0).is_none(),
+        "a healthy tile may autoplay on hover"
+    );
+
+    viewer
+        .manga_video_failed
+        .insert(0, std::time::Instant::now());
+    assert_eq!(
+        viewer.masonry_video_playback_block(0),
+        Some(MasonryVideoBlock::PlaybackFailed)
+    );
+
+    viewer.manga_video_failed.clear();
+    viewer.manga_texture_cache.max_bytes = 1024;
+    viewer.manga_texture_cache.resident_total_bytes = 2048;
+    assert_eq!(
+        viewer.masonry_video_playback_block(0),
+        Some(MasonryVideoBlock::GpuMemoryExhausted)
+    );
+
+    viewer.manga_texture_cache.resident_total_bytes = 512;
+    assert!(
+        viewer.masonry_video_playback_block(0).is_none(),
+        "the gate clears once the cache is back under budget"
+    );
+}
+
+#[test]
 pub(crate) fn mailbox_byte_budget_prunes_speculative_entries_only() {
     let mib = 1024 * 1024;
     // Band-sorted: visible first, then speculative, farthest last.

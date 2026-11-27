@@ -244,21 +244,6 @@ impl ImageViewer {
         target_side
     }
 
-    pub(crate) fn manga_video_output_bounds_for_index(
-        &mut self,
-        index: usize,
-    ) -> Option<(u32, u32)> {
-        if index >= self.image_list.len() {
-            return None;
-        }
-
-        let max_side = self.max_texture_side.max(1);
-        let target_side = self
-            .manga_target_texture_side_for_dynamic_media(index, MangaMediaType::Video)
-            .clamp(1, max_side);
-        Some((target_side, target_side))
-    }
-
     pub(crate) fn manga_index_uses_vertical_tiling(&self, index: usize) -> bool {
         if self.mode().is_solo() || self.mode().is_masonry() {
             return false;

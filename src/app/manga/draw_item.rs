@@ -100,6 +100,14 @@ impl ImageViewer {
             && is_video
             && self.manga_video_load_pending_for_index(idx);
 
+        // Grid tiles autoplay on hover only when the safety gate clears them. A blocked tile
+        // keeps its poster and says why on the X card instead of offering a play glyph.
+        let playback_block = if is_video && self.mode().is_masonry() {
+            self.masonry_video_playback_block(idx)
+        } else {
+            None
+        };
+
         if is_video {
             // Video item: prioritize live video texture, fall back to first-frame thumbnail
             if !self.manga_video_texture_matches(idx) {
@@ -145,7 +153,15 @@ impl ImageViewer {
                     .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
-                    Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                    if let Some(block) = playback_block {
+                        Self::paint_tile_playback_blocked_glyph(
+                            ui.painter(),
+                            image_rect,
+                            block.label(),
+                        );
+                    } else {
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                    }
                 }
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-video fullscreen.
@@ -219,8 +235,16 @@ impl ImageViewer {
                     .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
-                    // Transparent monochrome play glyph: the tile is a video, not a button.
-                    Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                    if let Some(block) = playback_block {
+                        Self::paint_tile_playback_blocked_glyph(
+                            ui.painter(),
+                            image_rect,
+                            block.label(),
+                        );
+                    } else {
+                        // Transparent monochrome play glyph: the tile is a video, not a button.
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                    }
                 }
 
                 let thumbnail_upgrade_pending = video_thumbnail_retry_allowed
@@ -250,6 +274,13 @@ impl ImageViewer {
                 // clapperboard icon, so a loading tile never shows two glyphs at once.
                 ui.painter()
                     .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
+                if let Some(block) = playback_block {
+                    Self::paint_tile_playback_blocked_glyph(
+                        ui.painter(),
+                        image_rect,
+                        block.label(),
+                    );
+                }
                 self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
                 if video_thumbnail_retry_allowed {
