@@ -777,15 +777,24 @@ scales toward the viewport instead of decoding full-size frames.
 Videos show thumbnails until focus is warranted; only one tile plays at a time. Masonry autoplays
 the hovered video tile, but only after a cheap safety gate clears it
 (`masonry_video_playback_block`, `src/app/manga/video_safety.rs`): a lost device, a tile whose
-player already failed in this window, or a texture cache over its VRAM budget blocks playback,
-and the tile paints an X card (`paint_tile_playback_blocked_glyph`) with the reason instead of a
-play glyph. Hover previews also decode at the tile's on-screen size
+player already failed in this window, a source frame above what a hardware decoder accepts (4096
+px a side, while hardware acceleration is on), or a texture cache over its VRAM budget blocks
+playback, and the tile paints an X card (`paint_tile_playback_blocked_glyph`) instead of a play
+glyph. A tile that failed to play shows the X alone; the two device/VRAM states also caption it.
+Hover previews also decode at the tile's on-screen size
 (`masonry_hover_video_output_bounds`) rather than the adapter maximum: a full-size output surface
 costs hundreds of megabytes per hovered video, which is what made sweeping a video-heavy folder
 exhaust GPU memory. Long Strip plays the focused video; visible previews keep a RAM-only resume map
 pruned by spatial visibility (`src/app/video/resume.rs`); a focused load resumes from the last
 preview position and keeps mute/volume when output bounds change. Long Strip keeps focused
 playback at source quality and does not restart on zoom.
+
+A hardware decoder that accepts a stream but never fills the appsink is treated as a decoder
+failure during player construction (`src/video_player/create.rs`): when a playing pipeline took a
+D3D11/D3D12 decoder and delivers no frame within the first-frame grace period, the tier is demoted
+and the load retried, so software decoding takes over instead of handing a dead pipeline to the
+UI. This is the failure mode behind 4096×6216 H.264 clips, where the D3D12 decoder reports no
+frames at all.
 
 A lost wgpu device is now reported rather than silently fatal (`src/app/device_loss.rs`): the
 device-lost callback and the out-of-memory uncaptured error write `device-loss.log` beside

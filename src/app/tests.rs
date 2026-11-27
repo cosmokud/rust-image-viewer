@@ -92,6 +92,13 @@ pub(crate) fn masonry_hover_playback_gate_blocks_failed_and_over_budget_tiles() 
         "a healthy tile may autoplay on hover"
     );
 
+    assert_eq!(
+        MasonryVideoBlock::PlaybackFailed.label(),
+        None,
+        "a failed tile shows the X alone, without a caption"
+    );
+    assert_eq!(MasonryVideoBlock::DeviceLost.label(), Some("GPU lost"));
+
     viewer
         .manga_video_failed
         .insert(0, std::time::Instant::now());

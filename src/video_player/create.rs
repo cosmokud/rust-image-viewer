@@ -23,6 +23,79 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// How long a decoder gets to deliver its first frame after PLAYING. A decoder that accepts the
+/// stream and then never fills the appsink (the D3D12 H.264 decoder on frames above 4096 px a
+/// side is one) produces no error, no tile frame, and a pipeline that keeps pulling frames
+/// through a broken GPU surface.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Largest frame side the hardware decoders on this stack accept. Software decoders are also
+/// unreliable past it, so an oversized source that never delivers a frame is a failed load
+/// rather than a preview that silently stays black.
+pub(crate) const HARDWARE_DECODE_MAX_SIDE: u32 = 4096;
+
+/// Whether the live pipeline autoplugged a D3D11/D3D12 decoder.
+fn pipeline_uses_hardware_decoder(pipeline: &gst::Pipeline) -> bool {
+    pipeline
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .any(|element| {
+            element.factory().is_some_and(|factory| {
+                let name = factory.name();
+                D3D12_DECODER_FACTORIES.contains(&name.as_str())
+                    || D3D11_DECODER_FACTORIES.contains(&name.as_str())
+            })
+        })
+}
+
+/// True when a playing pipeline that took a hardware decoder still has not produced a single
+/// frame once the grace period ran out. Callers demote that tier and retry instead of handing
+/// the dead pipeline to the UI.
+fn hardware_decode_delivers_no_frames(player: &mut VideoPlayer) -> bool {
+    if !player.is_playing() || player.samples_delivered() > 0 {
+        return false;
+    }
+    if !pipeline_uses_hardware_decoder(player.pipeline()) {
+        return false;
+    }
+
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        if player.samples_delivered() > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when a playing pipeline with no hardware decoder never delivered a frame for a source
+/// above the decoder size limit. Normal videos are not judged here: only a frame the decoders
+/// were never expected to handle is worth failing.
+fn oversized_source_delivers_no_frames(
+    player: &mut VideoPlayer,
+    source_dimensions: Option<(u32, u32)>,
+) -> bool {
+    if !player.is_playing() || player.samples_delivered() > 0 {
+        return false;
+    }
+    if !source_dimensions
+        .is_some_and(|(width, height)| width.max(height) > HARDWARE_DECODE_MAX_SIDE)
+    {
+        return false;
+    }
+
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        if player.samples_delivered() > 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn should_retry_without_zero_copy(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     if lower.contains("resource not found")
@@ -101,7 +174,31 @@ where
         };
 
         match attempt {
-            Ok(player) => {
+            Ok(mut player) => {
+                if hardware_decode_delivers_no_frames(&mut player) {
+                    drop(player);
+                    if demote_next_hardware_tier() {
+                        crate::diag::trace(
+                            "video-decode",
+                            &format!(
+                                "Demoted a hardware decoder that delivered no frames for {}",
+                                path.display()
+                            ),
+                        );
+                        continue;
+                    }
+                    return Err(
+                        "The hardware decoder produced no frames for this video.".to_string()
+                    );
+                }
+
+                if oversized_source_delivers_no_frames(&mut player, source_dimensions) {
+                    drop(player);
+                    return Err(
+                        "The decoder produced no frames for this oversized video.".to_string()
+                    );
+                }
+
                 if alpha_freshly_memoized {
                     crate::diag::write_line(&format!(
                         "[video-alpha] path={} fallback=opaque result=ok",

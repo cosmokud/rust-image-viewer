@@ -19,15 +19,21 @@ pub(crate) enum MasonryVideoBlock {
     /// The texture cache is over its configured VRAM budget: adding a decode surface (and the
     /// frames it copies) would starve the tiles already resident.
     GpuMemoryExhausted,
+    /// The source frame is larger than a hardware decoder will accept (4096 px a side), so a
+    /// preview would either silence the decoder or spend hundreds of megabytes per frame.
+    SourceTooLarge,
 }
 
 impl MasonryVideoBlock {
     /// Short label painted under the X on the tile.
-    pub(crate) fn label(self) -> &'static str {
+    ///
+    /// A tile that failed to play is marked with the X alone: the reason is already on the tile
+    /// as the failed poster, and the text only crowded it.
+    pub(crate) fn label(self) -> Option<&'static str> {
         match self {
-            Self::DeviceLost => "GPU lost",
-            Self::PlaybackFailed => "Can't play",
-            Self::GpuMemoryExhausted => "VRAM full",
+            Self::DeviceLost => Some("GPU lost"),
+            Self::PlaybackFailed | Self::SourceTooLarge => None,
+            Self::GpuMemoryExhausted => Some("VRAM full"),
         }
     }
 }
@@ -46,6 +52,10 @@ impl ImageViewer {
             return Some(MasonryVideoBlock::PlaybackFailed);
         }
 
+        if self.masonry_video_source_too_large(index) {
+            return Some(MasonryVideoBlock::SourceTooLarge);
+        }
+
         // The cache evicts itself back under budget, so this only stays true while pinned
         // (visible) tiles alone exceed it, or right after the budget was lowered.
         if self.manga_texture_cache.resident_total_bytes > self.manga_texture_cache.max_bytes {
@@ -53,6 +63,25 @@ impl ImageViewer {
         }
 
         None
+    }
+
+    /// A source frame larger than the decoders accept is not previewed on hover.
+    ///
+    /// The D3D12/D3D11 H.264 decoders on this stack reject frames above
+    /// `HARDWARE_DECODE_MAX_SIDE` px a side (a 4096×6216 clip reaches the appsink with zero
+    /// frames), and a preview that keeps pushing frames through such a pipeline can take the GPU
+    /// device down with it. The gate only applies while hardware acceleration is on: software
+    /// decoding is available as the fallback for whoever prefers it.
+    fn masonry_video_source_too_large(&self, index: usize) -> bool {
+        if !self.use_hardware_acceleration_enabled() {
+            return false;
+        }
+        self.manga_loader
+            .as_ref()
+            .and_then(|loader| loader.get_dimensions(index))
+            .is_some_and(|(width, height)| {
+                width.max(height) > crate::video_player::HARDWARE_DECODE_MAX_SIDE
+            })
     }
 
     /// Output bounds for a masonry hover preview: the tile's on-screen size with a little

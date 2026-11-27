@@ -154,11 +154,11 @@ impl ImageViewer {
     }
 
     /// The play glyph's counterpart for a tile that must not play: an X in the same spot,
-    /// with a short reason under it when the tile is large enough.
+    /// with a short reason under it when one is given and the tile is large enough.
     pub(crate) fn paint_tile_playback_blocked_glyph(
         painter: &egui::Painter,
         rect: egui::Rect,
-        label: &str,
+        label: Option<&str>,
     ) {
         let side = (rect.width().min(rect.height()) * 0.22).clamp(18.0, 48.0);
         paint_unloadable_cross(
@@ -166,7 +166,7 @@ impl ImageViewer {
             egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side * 1.6)),
             egui::Color32::from_rgb(214, 90, 82),
         );
-        if rect.height() >= 64.0 && rect.width() >= 96.0 {
+        if let Some(label) = label.filter(|_| rect.height() >= 64.0 && rect.width() >= 96.0) {
             painter.text(
                 rect.center() + egui::vec2(0.0, side * 0.95),
                 egui::Align2::CENTER_CENTER,
