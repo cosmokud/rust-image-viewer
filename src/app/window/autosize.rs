@@ -85,11 +85,11 @@ impl ImageViewer {
                             crate::texture_upload::PixelSource::Rgba(&placeholder.thumbnail.pixels)
                         }
                     };
-                    self.solo_video_nv12_dims = None;
+                    self.solo_video_gpu_surface = None;
                     if let Some(ref rs) = self.wgpu_render_state {
-                        crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                        crate::wgpu_shaders::remove_gpu_video_surface(
                             rs,
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
                         );
                     }
                     self.video_texture = Some(
@@ -276,30 +276,31 @@ impl ImageViewer {
                 solo_displayed_video_position = frame.pts;
 
                 let max_side = self.max_texture_side.max(1);
-                let uploaded_nv12 = matches!(frame.pixel_format, VideoPixelFormat::Nv12 { .. })
-                    && frame.width <= max_side
-                    && frame.height <= max_side
-                    && self.wgpu_render_state.as_ref().is_some_and(|rs| {
-                        crate::wgpu_shaders::nv12_video::upload_nv12_frame(
-                            rs,
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
-                            &frame,
-                        )
-                    });
+                let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
+                    .then(|| {
+                        self.wgpu_render_state.as_ref().and_then(|rs| {
+                            crate::wgpu_shaders::upload_gpu_video_frame(
+                                rs,
+                                crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                                &frame,
+                            )
+                        })
+                    })
+                    .flatten();
 
-                if uploaded_nv12 {
+                if let Some(surface_kind) = uploaded_gpu {
                     self.video_texture = None;
-                    self.solo_video_nv12_dims = Some((frame.width, frame.height));
+                    self.solo_video_gpu_surface = Some((surface_kind, frame.width, frame.height));
                     if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
                         self.video_texture_source_path = current_video_path.clone();
                     }
                     self.video_texture_dims = Some((frame.width, frame.height));
                 } else {
-                    self.solo_video_nv12_dims = None;
+                    self.solo_video_gpu_surface = None;
                     if let Some(ref rs) = self.wgpu_render_state {
-                        crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                        crate::wgpu_shaders::remove_gpu_video_surface(
                             rs,
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
                         );
                     }
 

@@ -112,6 +112,7 @@ fn probe(path: &Path) -> bool {
         capabilities.hardware_decode_available,
         false,
         capabilities.d3d12_available,
+        false,
         None,
         None,
         |player| attempt_states(player),

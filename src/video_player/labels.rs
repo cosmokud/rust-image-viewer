@@ -390,18 +390,103 @@ pub fn yuv_to_rgb_f32(
     [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
 }
 
-/// CPU fallback converter returning packed RGBA8 pixels for any [`VideoFrame`].
-///
-/// Used when `wgpu` rendering is unavailable (headless tests) or by CPU pixel consumers such
-/// as the Windows layered floating-zoom stage.
-pub fn nv12_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
+/// Swizzles a strided BGRA8 plane into tightly packed RGBA8 bytes inside `dst`.
+pub(crate) fn repack_bgra_to_rgba_slice(
+    src: &[u8],
+    src_stride: usize,
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    let h = height as usize;
+    if src_stride < row_bytes {
+        return false;
+    }
+    let Some(min_len) = (h - 1)
+        .checked_mul(src_stride)
+        .and_then(|n| n.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    let Some(packed_len) = row_bytes.checked_mul(h) else {
+        return false;
+    };
+    if src.len() < min_len || dst.len() < packed_len {
+        return false;
+    }
+
+    for row in 0..h {
+        let src_row = &src[row * src_stride..row * src_stride + row_bytes];
+        let dst_row = &mut dst[row * row_bytes..row * row_bytes + row_bytes];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+    true
+}
+
+/// Downloads a shared GPU BGRA sample via GStreamer readable mapping into packed CPU RGBA8.
+fn shared_gpu_frame_to_rgba(shared: &SharedGpuVideoFrame) -> Vec<u8> {
+    let Some(buffer) = shared.sample.buffer() else {
+        return Vec::new();
+    };
+    let Some(caps) = shared.sample.caps() else {
+        return Vec::new();
+    };
+    let Ok(video_info) = gst_video::VideoInfo::from_caps(caps) else {
+        return Vec::new();
+    };
+    if video_info.format() != gst_video::VideoFormat::Bgra {
+        return Vec::new();
+    }
+    let Ok(vframe) = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &video_info) else {
+        return Vec::new();
+    };
+    let strides = vframe.plane_stride();
+    if strides.is_empty() || strides[0] <= 0 {
+        return Vec::new();
+    }
+    let Ok(bgra_plane) = vframe.plane_data(0) else {
+        return Vec::new();
+    };
+    let Some(packed_len) = (shared.width as usize)
+        .checked_mul(shared.height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; packed_len];
+    if !repack_bgra_to_rgba_slice(
+        bgra_plane,
+        strides[0] as usize,
+        shared.width,
+        shared.height,
+        &mut out,
+    ) {
+        return Vec::new();
+    }
+    out
+}
+
+/// CPU fallback converter returning packed RGBA8 pixels for any [`VideoFrame`]
+/// (including `Rgba`, `Nv12`, and on-demand CPU readback of `SharedGpu` frames).
+pub fn video_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
     if !frame.has_valid_pixels() {
         return Vec::new();
     }
 
     let w = frame.width as usize;
     let h = frame.height as usize;
-    match frame.pixel_format {
+    match &frame.pixel_format {
         VideoPixelFormat::Rgba => frame.pixels[..w * h * 4].to_vec(),
         VideoPixelFormat::Nv12 {
             y_stride,
@@ -411,13 +496,13 @@ pub fn nv12_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
             range,
         } => {
             let mut out = vec![0u8; w * h * 4];
-            let y_stride = y_stride as usize;
-            let uv_stride = uv_stride as usize;
+            let y_stride = *y_stride as usize;
+            let uv_stride = *uv_stride as usize;
             let src = frame.pixels.as_ref();
 
             for row in 0..h {
                 let y_row = &src[row * y_stride..row * y_stride + w];
-                let uv_row_start = uv_offset + (row / 2) * uv_stride;
+                let uv_row_start = *uv_offset + (row / 2) * uv_stride;
                 let uv_row = &src[uv_row_start..];
                 let dst_row = &mut out[row * w * 4..(row + 1) * w * 4];
 
@@ -426,7 +511,7 @@ pub fn nv12_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
                     let uv_idx = (col / 2) * 2;
                     let u_raw = uv_row[uv_idx] as f32 / 255.0;
                     let v_raw = uv_row[uv_idx + 1] as f32 / 255.0;
-                    let rgb = yuv_to_rgb_f32(y_raw, u_raw, v_raw, matrix, range);
+                    let rgb = yuv_to_rgb_f32(y_raw, u_raw, v_raw, *matrix, *range);
 
                     let base = col * 4;
                     dst_row[base] = (rgb[0] * 255.0).round() as u8;
@@ -438,10 +523,21 @@ pub fn nv12_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
 
             out
         }
+        VideoPixelFormat::SharedGpu(shared) => shared_gpu_frame_to_rgba(shared),
     }
 }
 
+/// CPU fallback converter returning packed RGBA8 pixels for any [`VideoFrame`].
+///
+/// Used when `wgpu` rendering is unavailable (headless tests) or by CPU pixel consumers such
+/// as the Windows layered floating-zoom stage.
+#[cfg(test)]
+pub fn nv12_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
+    video_frame_to_rgba(frame)
+}
+
 pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
+    let sample = Arc::new(sample);
     let Some(buffer) = sample.buffer() else {
         return;
     };
@@ -458,10 +554,33 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
         return;
     }
 
+    let pts = buffer.pts().map(|pts| Duration::from_nanos(pts.nseconds()));
+
+    #[cfg(target_os = "windows")]
+    if video_info.format() == gst_video::VideoFormat::Bgra {
+        let shared = extract_d3d12_shared_frame_from_sample(&sample).or_else(|| {
+            extract_d3d11_shared_frame_from_sample(&sample, Some(&state.d3d11_sync_fence))
+        });
+        if let Some(shared) = shared {
+            state.samples.fetch_add(1, Ordering::Relaxed);
+            state.video_width.store(width, Ordering::Release);
+            state.video_height.store(height, Ordering::Release);
+            state.update_queue_capacity(width, height);
+
+            state.push_frame(VideoFrame {
+                pixels: Bytes::new(),
+                width,
+                height,
+                pts,
+                pixel_format: VideoPixelFormat::SharedGpu(Arc::new(shared)),
+            });
+            return;
+        }
+    }
+
     let Ok(vframe) = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &video_info) else {
         return;
     };
-    let pts = buffer.pts().map(|pts| Duration::from_nanos(pts.nseconds()));
 
     let (data, pixel_format) = match video_info.format() {
         gst_video::VideoFormat::Nv12 => {
@@ -553,6 +672,34 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
                 expand_limited_range_rgba_in_place(data.as_mut());
             }
 
+            (data, VideoPixelFormat::Rgba)
+        }
+        gst_video::VideoFormat::Bgra => {
+            let strides = vframe.plane_stride();
+            if strides.is_empty() || strides[0] <= 0 {
+                return;
+            }
+            let Ok(bgra_plane) = vframe.plane_data(0) else {
+                return;
+            };
+            let packed_len = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
+            let mut data = state.take_buffer(packed_len);
+            data.resize(packed_len, 0);
+            if !repack_bgra_to_rgba_slice(
+                bgra_plane,
+                strides[0] as usize,
+                width,
+                height,
+                data.as_mut(),
+            ) {
+                state.recycle_buffer(data.freeze());
+                return;
+            }
+            if video_info.colorimetry().range() == gst_video::VideoColorRange::Range16_235 {
+                expand_limited_range_rgba_in_place(data.as_mut());
+            }
             (data, VideoPixelFormat::Rgba)
         }
         _ => return,

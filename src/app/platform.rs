@@ -156,7 +156,7 @@ pub(crate) fn open_path_with_shell_dialog(
     };
 
     // Modal: this returns once the user picked an app or cancelled.
-    let result = unsafe { SHOpenWithDialog(WindowsHwnd(parent as *mut _), &info) };
+    let result = unsafe { SHOpenWithDialog(Some(WindowsHwnd(parent as *mut _)), &info) };
 
     if should_uninitialize {
         unsafe {

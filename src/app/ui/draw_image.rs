@@ -933,11 +933,12 @@ impl ImageViewer {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.background_color32()))
             .show(root_ui, |ui| {
-                // Determine which texture / NV12 GPU surface to use and get dimensions
-                let solo_nv12_dims = self.solo_video_nv12_dims;
-                let video_nv12_active = self.video_texture.is_none() && solo_nv12_dims.is_some();
+                // Determine which texture / GPU video shader surface to use and get dimensions
+                let solo_gpu_surface = self.solo_video_gpu_surface;
+                let solo_gpu_dims = solo_gpu_surface.map(|(_, w, h)| (w, h));
+                let video_gpu_active = self.video_texture.is_none() && solo_gpu_dims.is_some();
                 let (active_texture, display_dims, is_video_texture) =
-                    if video_nv12_active || self.video_texture.is_some() {
+                    if video_gpu_active || self.video_texture.is_some() {
                         // Video mode (or video placeholder while the next video is loading)
                         // Once the real player is active, size/center against the source dimensions
                         // so high-resolution videos that are decoded to a smaller working texture
@@ -945,7 +946,7 @@ impl ImageViewer {
                         // While we are still showing a retained placeholder, stick to the placeholder
                         // texture dimensions so the temporary frame does not jump/stretch.
                         let dims = if self.retained_media_placeholder_visible {
-                            self.video_texture_dims.or(solo_nv12_dims).or_else(|| {
+                            self.video_texture_dims.or(solo_gpu_dims).or_else(|| {
                                 self.video_player.as_ref().and_then(|p| {
                                     let dims = p.dimensions();
                                     (dims.0 > 0 && dims.1 > 0).then_some(dims)
@@ -959,7 +960,7 @@ impl ImageViewer {
                                     (dims.0 > 0 && dims.1 > 0).then_some(dims)
                                 })
                                 .or(self.video_texture_dims)
-                                .or(solo_nv12_dims)
+                                .or(solo_gpu_dims)
                         };
                         (
                             self.video_texture.as_ref().map(|t| (t.id(), t.size())),
@@ -986,7 +987,7 @@ impl ImageViewer {
                     };
 
                 if let Some((img_w, img_h)) =
-                    display_dims.filter(|_| solo_nv12_dims.is_some() || active_texture.is_some())
+                    display_dims.filter(|_| solo_gpu_dims.is_some() || active_texture.is_some())
                 {
                     let available = ui.available_rect_before_wrap();
                     let precise_rotation_degrees = self.current_precise_rotation_angle_degrees();
@@ -1051,13 +1052,14 @@ impl ImageViewer {
                     let mut painted_with_shader = false;
                     let mut fallback_texture_id = active_texture.map(|(id, _)| id);
 
-                    if solo_nv12_dims.is_some() {
+                    if let Some((surface_kind, _, _)) = solo_gpu_surface {
                         if let Some(rotation_steps) = rotation_steps_opt {
-                            painted_with_shader = crate::wgpu_shaders::nv12_video::paint_nv12_video(
+                            painted_with_shader = crate::wgpu_shaders::paint_gpu_video_surface(
                                 ctx,
                                 ui.painter(),
                                 self.wgpu_render_state.as_ref(),
-                                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                                surface_kind,
+                                crate::wgpu_shaders::VideoSurfaceKey::Solo,
                                 final_rect,
                                 rotation_steps,
                                 flip_horizontal,
@@ -1072,7 +1074,7 @@ impl ImageViewer {
                         }
                         if !painted_with_shader && fallback_texture_id.is_none() {
                             if let Some(ref vf) = self.last_video_frame {
-                                let rgba = nv12_frame_to_rgba(vf);
+                                let rgba = video_frame_to_rgba(vf);
                                 let policy = base_upload_policy_inputs(self)
                                     .policy(crate::texture_upload::UploadKind::VideoFrame);
                                 let uploaded = crate::texture_upload::upload(

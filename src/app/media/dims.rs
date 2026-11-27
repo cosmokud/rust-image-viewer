@@ -92,7 +92,8 @@ impl ImageViewer {
             if dims.0 > 0 && dims.1 > 0 {
                 Some(dims)
             } else {
-                self.video_texture_dims.or(self.solo_video_nv12_dims)
+                self.video_texture_dims
+                    .or_else(|| self.solo_video_gpu_surface.map(|(_, w, h)| (w, h)))
             }
         } else if matches!(self.current_media_type, Some(MediaType::Image)) {
             Self::pending_image_display_dimensions(
@@ -101,7 +102,8 @@ impl ImageViewer {
                 self.current_image_cached_dimensions(),
             )
         } else if matches!(self.current_media_type, Some(MediaType::Video)) {
-            self.video_texture_dims.or(self.solo_video_nv12_dims)
+            self.video_texture_dims
+                .or_else(|| self.solo_video_gpu_surface.map(|(_, w, h)| (w, h)))
         } else {
             None
         }

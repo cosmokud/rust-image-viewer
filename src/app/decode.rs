@@ -138,6 +138,12 @@ impl ImageViewer {
         )
     }
 
+    pub(crate) fn prefer_zero_copy_gpu(&self) -> bool {
+        self.wgpu_render_state
+            .as_ref()
+            .is_some_and(crate::wgpu_shaders::d3d_video::is_wgpu_dx12_backend)
+    }
+
     pub(crate) fn mipmap_static_enabled(&self) -> bool {
         self.config.manga_mipmap_static && self.config.use_hardware_acceleration
     }
@@ -195,11 +201,11 @@ impl ImageViewer {
         // Mark the start of the hidden startup period.
         viewer.startup_hide_started_at = Instant::now();
 
-        // Capture egui-wgpu render state and register custom WGSL scaling + NV12 video pipelines.
+        // Capture egui-wgpu render state and register custom WGSL scaling, NV12, and D3D zero-copy pipelines.
         viewer.wgpu_render_state = cc.wgpu_render_state.clone();
         if let Some(ref render_state) = viewer.wgpu_render_state {
             crate::wgpu_shaders::scaling::register_scaling_resources(render_state);
-            crate::wgpu_shaders::nv12_video::register_nv12_video_resources(render_state);
+            crate::wgpu_shaders::register_video_shader_resources(render_state);
         }
 
         // Determine the maximum texture size supported by the active wgpu device;

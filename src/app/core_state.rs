@@ -27,18 +27,18 @@ impl ImageViewer {
     }
 
     pub(crate) fn has_solo_video_surface(&self) -> bool {
-        self.video_texture.is_some() || self.solo_video_nv12_dims.is_some()
+        self.video_texture.is_some() || self.solo_video_gpu_surface.is_some()
     }
 
     pub(crate) fn clear_solo_video_surface(&mut self) {
         self.video_texture = None;
-        self.solo_video_nv12_dims = None;
+        self.solo_video_gpu_surface = None;
         self.video_texture_source_path = None;
         self.video_texture_dims = None;
         if let Some(ref rs) = self.wgpu_render_state {
-            crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+            crate::wgpu_shaders::remove_gpu_video_surface(
                 rs,
-                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                crate::wgpu_shaders::VideoSurfaceKey::Solo,
             );
         }
     }

@@ -1147,10 +1147,10 @@ impl ImageViewer {
 
         if self.video_player.is_some() {
             if let Some(vf) = self.last_video_frame.as_ref() {
-                let rgba_cow: std::borrow::Cow<'_, [u8]> = match vf.pixel_format {
+                let rgba_cow: std::borrow::Cow<'_, [u8]> = match &vf.pixel_format {
                     VideoPixelFormat::Rgba => std::borrow::Cow::Borrowed(&vf.pixels),
-                    VideoPixelFormat::Nv12 { .. } => {
-                        std::borrow::Cow::Owned(nv12_frame_to_rgba(vf))
+                    VideoPixelFormat::Nv12 { .. } | VideoPixelFormat::SharedGpu(_) => {
+                        std::borrow::Cow::Owned(video_frame_to_rgba(vf))
                     }
                 };
                 return stage.commit(

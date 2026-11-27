@@ -598,9 +598,10 @@ impl ImageViewer {
                 .player_path
                 .as_ref()
                 .is_some_and(|playing| playing == path);
-        let live_nv12_size = (is_hovered_playing && self.stash.preview.nv12_active)
-            .then_some(self.stash.preview.texture_size)
-            .filter(|size| size.x > 0.0 && size.y > 0.0);
+        let live_gpu_surface = is_hovered_playing
+            .then_some(self.stash.preview.gpu_surface)
+            .flatten()
+            .zip(Some(self.stash.preview.texture_size).filter(|size| size.x > 0.0 && size.y > 0.0));
         let live_preview = is_hovered_playing
             .then(|| {
                 self.stash
@@ -611,13 +612,14 @@ impl ImageViewer {
             })
             .flatten();
 
-        if let Some(size) = live_nv12_size.filter(|size| {
+        if let Some((surface_kind, size)) = live_gpu_surface.filter(|(surface_kind, size)| {
             Self::fitted_stash_preview_rect(inner, *size).is_some_and(|fitted| {
-                crate::wgpu_shaders::nv12_video::paint_nv12_video(
+                crate::wgpu_shaders::paint_gpu_video_surface(
                     ui.ctx(),
                     ui.painter(),
                     self.wgpu_render_state.as_ref(),
-                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Stash,
+                    *surface_kind,
+                    crate::wgpu_shaders::VideoSurfaceKey::Stash,
                     fitted,
                     0,
                     false,
@@ -627,7 +629,7 @@ impl ImageViewer {
                 )
             })
         }) {
-            let _ = size;
+            let _ = (surface_kind, size);
         } else if let Some((texture_id, size)) = live_preview {
             Self::paint_stash_preview(ui, inner, texture_id, size);
         } else {

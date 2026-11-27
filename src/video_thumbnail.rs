@@ -182,8 +182,9 @@ fn probe_video_dimensions_from_shell_item(
     use std::os::windows::ffi::OsStrExt;
 
     use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::UI::Shell::IShellItem2;
-    use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 
     fn property_key(canonical_name: &str) -> Option<PROPERTYKEY> {
         let mut key = PROPERTYKEY::default();
@@ -229,7 +230,7 @@ fn extract_video_thumbnail_windows(
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
@@ -248,22 +249,23 @@ fn extract_video_thumbnail_windows(
                 .ok()?
         };
 
+        let hobj: HGDIOBJ = hbitmap.into();
         let converted = unsafe {
             let mut bitmap = BITMAP::default();
             if GetObjectW(
-                hbitmap,
+                hobj,
                 size_of::<BITMAP>() as i32,
                 Some((&mut bitmap as *mut BITMAP).cast()),
             ) == 0
             {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
             let width = bitmap.bmWidth;
             let height = bitmap.bmHeight;
             if width <= 0 || height <= 0 {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
@@ -285,13 +287,13 @@ fn extract_video_thumbnail_windows(
                     .saturating_mul(4)
             ];
             if pixels.is_empty() {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
             let hdc = CreateCompatibleDC(None);
             if hdc.0.is_null() {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
@@ -306,7 +308,7 @@ fn extract_video_thumbnail_windows(
             );
 
             let _ = DeleteDC(hdc);
-            let _ = DeleteObject(hbitmap);
+            let _ = DeleteObject(hobj);
 
             if copied == 0 {
                 return None;

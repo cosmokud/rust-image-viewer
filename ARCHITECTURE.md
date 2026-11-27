@@ -57,6 +57,7 @@ src/
   metadata_cache/         persistent redb dimension cache + its writer thread
   settings_registry/      declarative setting table + generic get/set + preset files
   video_player/           GStreamer pipeline, decoder ranks, alpha handling, zero-copy frames
+  wgpu_shaders/           WGSL GPU scaling, NV12 YUV->RGB shader, D3D12/D3D11 zero-copy renderer
   app_dirs.rs  async_runtime.rs  cache_key.rs  diag.rs  first_frame.rs
   folder_travel_cache.rs  image_resize.rs  manga_spatial.rs  media_index.rs  perf_metrics.rs
   probe_video.rs  single_instance.rs  texture_upload.rs  video_thumbnail.rs
@@ -697,10 +698,15 @@ and animated WebP, which is what lets one seekbar serve both (§11.6).
 
 ### 10.1 Pipeline (`src/video_player/player_init.rs`, `create.rs`)
 
-`playbin3` with `playbin` fallback, `glib::filename_to_uri` for the URI, a custom sink bin
-(`videoconvert → videoscale → appsink`), RGBA + sRGB caps, optional D3D11 zero-copy caps
-(`d3d11.rs`) and native texture extraction, plus an audio bin with volume and `autoaudiosink`.
-D3D12 extraction lives in `d3d12.rs`.
+`playbin3` with `playbin` fallback, `glib::filename_to_uri` for the URI, plus an audio bin with
+volume and `autoaudiosink`. On Windows with the `wgpu` DX12 backend, full-resolution playback prefers
+`d3d12upload → d3d12convert → appsink` (`video/x-raw(memory:D3D12Memory),format=BGRA`) or
+`d3d11upload → d3d11convert → appsink` (`video/x-raw(memory:D3D11Memory),format=BGRA`) with
+automatic fallback to `NV12` / `RGBA` caps (`videoconvert → appsink`) when zero-copy links fail or
+hardware decoding is disabled. Borrowed NT handles are extracted and synchronized in `d3d12.rs` /
+`d3d11.rs`, imported into `wgpu` via `OpenSharedHandle` (`src/wgpu_shaders/d3d_video.rs`), while
+`NV12` frames render via the WGSL compute/fragment conversion path (`src/wgpu_shaders/nv12_video.rs`)
+and CPU consumers/fixed-dimension thumbnails use `RGBA`.
 
 ### 10.2 Decoder discovery and rank policy (`env.rs`, `decoders.rs`, `demotions.rs`,
 `candidates.rs`)
@@ -1041,6 +1047,13 @@ active Criterion harness; `benches/` is present but empty.
 | Lazy CJK font load | `src/app/window/startup.rs` | Large fonts only when needed |
 | Reactive idle rendering | `src/app/app_loop.rs` | No idle repaint |
 | Centralized texture reuse | `src/texture_upload.rs` | One filter/mipmap/handle policy |
+| WGSL GPU texture scaling | `src/wgpu_shaders/scaling.rs` | Sub-UV crop, rotation, flip, and Lanczos/Mitchell/Bilinear/Nearest filter on GPU |
+| NV12 WGSL video shader | `src/wgpu_shaders/nv12_video.rs` | Uploads planar Y + UV planes directly and converts BT.601/709/2020 on GPU |
+| D3D12/D3D11 zero-copy shared GPU textures | `src/wgpu_shaders/d3d_video.rs`, `src/video_player/{d3d12.rs, d3d11.rs}` | Imports GStreamer shared NT handles directly into `wgpu` DX12 with handle caching and sample retention |
+| Vertical manga tiling | `src/manga_loader/tiling.rs` | Splits tall strip images across max-GPU-side tile textures |
+| Off-UI `Color32` pixel conversion | `src/image_loader/`, `src/manga_loader/tiling.rs` | Builds `egui::ColorImage` buffers on worker threads instead of the UI thread |
+| Native C `libwebp` decode scaling | `src/image_loader/webp_native.rs` | Decodes & downscales static WebP directly inside `libwebp` |
+| Embedded EXIF thumbnail fast-path | `src/image_loader/exif.rs` | Extracts IFD1 JPEG thumbnails directly for low-side LOD loads |
 
 ---
 

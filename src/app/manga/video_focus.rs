@@ -82,27 +82,28 @@ impl ImageViewer {
         downscale_filter: FilterType,
     ) {
         let max_side = self.max_texture_side.max(1);
-        let uploaded_nv12 = matches!(frame.pixel_format, VideoPixelFormat::Nv12 { .. })
-            && frame.width <= max_side
-            && frame.height <= max_side
-            && self.wgpu_render_state.as_ref().is_some_and(|rs| {
-                crate::wgpu_shaders::nv12_video::upload_nv12_frame(
-                    rs,
-                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(index),
-                    &frame,
-                )
-            });
+        let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
+            .then(|| {
+                self.wgpu_render_state.as_ref().and_then(|rs| {
+                    crate::wgpu_shaders::upload_gpu_video_frame(
+                        rs,
+                        crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+                        &frame,
+                    )
+                })
+            })
+            .flatten();
 
-        if uploaded_nv12 {
+        if let Some(surface_kind) = uploaded_gpu {
             self.manga_video_textures.remove(&index);
-            self.manga_video_nv12_dims
-                .insert(index, (frame.width, frame.height));
+            self.manga_video_gpu_surfaces
+                .insert(index, (surface_kind, frame.width, frame.height));
         } else {
-            self.manga_video_nv12_dims.remove(&index);
+            self.manga_video_gpu_surfaces.remove(&index);
             if let Some(ref rs) = self.wgpu_render_state {
-                crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                crate::wgpu_shaders::remove_gpu_video_surface(
                     rs,
-                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(index),
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
                 );
             }
 

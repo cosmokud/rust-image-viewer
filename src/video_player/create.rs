@@ -23,8 +23,32 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+fn should_retry_without_zero_copy(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("resource not found")
+        || lower.contains("no such file")
+        || lower.contains("could not open file")
+        || lower.contains("failed to build file uri")
+    {
+        return false;
+    }
+    lower.contains("d3d12")
+        || lower.contains("d3d11")
+        || lower.contains("not-negotiated")
+        || lower.contains("negotiation")
+        || lower.contains("caps")
+        || lower.contains("link")
+        || lower.contains("pad")
+        || lower.contains("device")
+        || lower.contains("convert")
+        || lower.contains("upload")
+        || lower.contains("internal data stream error")
+        || lower.contains("failed to preroll")
+}
+
 /// Create and start a video player, retrying with progressively demoted hardware
-/// decoders when a load times out.
+/// decoders when a load times out, and falling back to non-zero-copy GPU caps if a
+/// zero-copy converter fails to link or preroll on an exotic driver.
 ///
 /// Hardware decoders (notably `d3d12av1dec`/`d3d11av1dec` on some NVIDIA driver
 /// combinations) can hang the GStreamer streaming thread. Without a fallback, one
@@ -33,6 +57,7 @@ use std::time::{Duration, Instant};
 /// when an attempt fails with a timeout, the corresponding hardware tier is demoted and
 /// playback is retried (d3d12 → d3d11 → software). Demotions are reinstated after
 /// `DEMOTION_COOLDOWN`, so a wedged file cannot pin software decoding for the session.
+#[allow(clippy::too_many_arguments)]
 pub fn create_video_player_with_fallback<F>(
     path: &Path,
     muted: bool,
@@ -40,6 +65,7 @@ pub fn create_video_player_with_fallback<F>(
     prefer_hardware_decode: bool,
     disable_hardware_decode: bool,
     enable_d3d12_decode: bool,
+    prefer_zero_copy_gpu: bool,
     source_dimensions: Option<(u32, u32)>,
     output_dimensions: Option<(u32, u32)>,
     start: F,
@@ -53,6 +79,7 @@ where
     let mut alpha_memoized = alpha_opaque_fallback_enabled() && alpha_opaque_memoized(path);
     let mut alpha_retried = false;
     let mut alpha_freshly_memoized = false;
+    let mut zero_copy_gpu = prefer_zero_copy_gpu;
     loop {
         let mut alpha_error: Option<String> = None;
         let attempt = {
@@ -65,6 +92,7 @@ where
                 prefer_hardware_decode,
                 disable_hardware_decode,
                 enable_d3d12_decode,
+                zero_copy_gpu,
                 source_dimensions,
                 output_dimensions,
                 start,
@@ -97,12 +125,24 @@ where
                     alpha_freshly_memoized = note_alpha_opaque_fallback(path, &reason);
                     continue;
                 }
+                if zero_copy_gpu && should_retry_without_zero_copy(&err) {
+                    crate::diag::trace(
+                        "video-zero-copy",
+                        &format!("Fallback to non-zero-copy pipeline after error: {err}"),
+                    );
+                    zero_copy_gpu = false;
+                    continue;
+                }
                 // Ordinary failures (corrupt file, missing codec, ...) will not be fixed
                 // by switching decoders; report them immediately.
                 if !timeout_like || disable_hardware_decode {
                     return Err(err);
                 }
                 if !demote_next_hardware_tier() {
+                    if zero_copy_gpu {
+                        zero_copy_gpu = false;
+                        continue;
+                    }
                     // Every hardware tier is already demoted (only software remains) and
                     // it still timed out — nothing left to try.
                     return Err(err);

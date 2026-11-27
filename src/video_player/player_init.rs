@@ -23,29 +23,125 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Builds the appsink caps string for video playback.
+/// Selects the preferred Windows zero-copy GPU converter backend when DX12 zero-copy is enabled,
+/// full-resolution GPU rendering (`output_dimensions.is_none()`) is active, and hardware decoding
+/// is not disabled.
+pub(crate) fn select_zero_copy_backend(
+    prefer_zero_copy_gpu: bool,
+    output_dimensions: Option<(u32, u32)>,
+    disable_hardware_decode: bool,
+    enable_d3d12_decode: bool,
+) -> Option<SharedGpuBackend> {
+    #[cfg(target_os = "windows")]
+    {
+        if !prefer_zero_copy_gpu || output_dimensions.is_some() || disable_hardware_decode {
+            return None;
+        }
+        if enable_d3d12_decode
+            && gst::ElementFactory::find("d3d12upload").is_some()
+            && gst::ElementFactory::find("d3d12convert").is_some()
+            && d3d12_memory_api().is_some()
+        {
+            return Some(SharedGpuBackend::D3D12);
+        }
+        if gst::ElementFactory::find("d3d11upload").is_some()
+            && gst::ElementFactory::find("d3d11convert").is_some()
+            && d3d11_memory_api().is_some()
+        {
+            return Some(SharedGpuBackend::D3D11);
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (
+            prefer_zero_copy_gpu,
+            output_dimensions,
+            disable_hardware_decode,
+            enable_d3d12_decode,
+        );
+        None
+    }
+}
+
+/// Builds the appsink caps string for video playback, optionally preferring a D3D12 or D3D11
+/// zero-copy `BGRA` GPU surface with `{ NV12, RGBA }` system-memory fallback.
+pub(crate) fn build_video_appsink_caps_string_with_zero_copy(
+    output_dimensions: Option<(u32, u32)>,
+    zero_copy_backend: Option<SharedGpuBackend>,
+) -> String {
+    match output_dimensions {
+        Some((width, height)) if width > 0 && height > 0 => format!(
+            "video/x-raw,format=RGBA,colorimetry=sRGB,width={},height={},pixel-aspect-ratio=1/1",
+            width, height
+        ),
+        _ => match zero_copy_backend {
+            Some(SharedGpuBackend::D3D12) => {
+                "video/x-raw(memory:D3D12Memory),format=(string)BGRA;video/x-raw,format=(string){ NV12, RGBA }"
+                    .to_string()
+            }
+            Some(SharedGpuBackend::D3D11) => {
+                "video/x-raw(memory:D3D11Memory),format=(string)BGRA;video/x-raw,format=(string){ NV12, RGBA }"
+                    .to_string()
+            }
+            None => "video/x-raw,format=(string){ NV12, RGBA }".to_string(),
+        },
+    }
+}
+
+/// Builds the appsink caps string for video playback without zero-copy GPU memory features.
 ///
 /// When `output_dimensions` is `None` (GPU-scaled playback), prefers `NV12` so YUV
 /// streams bypass CPU `videoconvert` and `limited_range` expansion while preserving `RGBA`
 /// fallback for alpha-channel streams (single-structure `{ NV12, RGBA }` caps let
 /// GStreamer `videoconvert` keep alpha in `RGBA` instead of dropping it). When fixed
 /// `output_dimensions` are requested (CPU downscaling / headless fallback), requests `RGBA`.
+#[cfg(test)]
 pub(crate) fn build_video_appsink_caps_string(output_dimensions: Option<(u32, u32)>) -> String {
-    match output_dimensions {
-        Some((width, height)) if width > 0 && height > 0 => format!(
-            "video/x-raw,format=RGBA,colorimetry=sRGB,width={},height={},pixel-aspect-ratio=1/1",
-            width, height
-        ),
-        _ => "video/x-raw,format=(string){ NV12, RGBA }".to_string(),
-    }
+    build_video_appsink_caps_string_with_zero_copy(output_dimensions, None)
+}
+
+/// Builds parsed GStreamer [`gst::Caps`] for the playback appsink with optional zero-copy GPU preference.
+pub(crate) fn build_video_appsink_caps_with_zero_copy(
+    output_dimensions: Option<(u32, u32)>,
+    zero_copy_backend: Option<SharedGpuBackend>,
+) -> Result<gst::Caps, String> {
+    let caps_string =
+        build_video_appsink_caps_string_with_zero_copy(output_dimensions, zero_copy_backend);
+    gst::Caps::from_str(&caps_string).map_err(|e| format!("Failed to create video caps: {}", e))
 }
 
 /// Builds parsed GStreamer [`gst::Caps`] for the playback appsink.
 pub(crate) fn build_video_appsink_caps(
     output_dimensions: Option<(u32, u32)>,
 ) -> Result<gst::Caps, String> {
-    let caps_string = build_video_appsink_caps_string(output_dimensions);
-    gst::Caps::from_str(&caps_string).map_err(|e| format!("Failed to create video caps: {}", e))
+    build_video_appsink_caps_with_zero_copy(output_dimensions, None)
+}
+
+fn try_build_zero_copy_video_bin(
+    backend: SharedGpuBackend,
+    appsink: &gst_app::AppSink,
+) -> Option<(gst::Bin, gst::Element)> {
+    let (upload_name, convert_name) = match backend {
+        SharedGpuBackend::D3D12 => ("d3d12upload", "d3d12convert"),
+        SharedGpuBackend::D3D11 => ("d3d11upload", "d3d11convert"),
+    };
+    let caps = build_video_appsink_caps_with_zero_copy(None, Some(backend)).ok()?;
+    let upload = gst::ElementFactory::make(upload_name).build().ok()?;
+    let convert = gst::ElementFactory::make(convert_name).build().ok()?;
+    let bin = gst::Bin::new();
+    appsink.set_caps(Some(&caps));
+    if bin
+        .add_many([&upload, &convert, appsink.upcast_ref()])
+        .is_err()
+    {
+        return None;
+    }
+    if gst::Element::link_many([&upload, &convert, appsink.upcast_ref()]).is_err() {
+        let _ = bin.remove_many([&upload, &convert, appsink.upcast_ref()]);
+        return None;
+    }
+    Some((bin, upload))
 }
 
 impl VideoPlayer {
@@ -86,6 +182,7 @@ impl VideoPlayer {
     }
 
     /// Create a new video player for the given file
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: &Path,
         muted: bool,
@@ -93,6 +190,7 @@ impl VideoPlayer {
         prefer_hardware_decode: bool,
         disable_hardware_decode: bool,
         enable_d3d12_decode: bool,
+        prefer_zero_copy_gpu: bool,
         source_dimensions: Option<(u32, u32)>,
         output_dimensions: Option<(u32, u32)>,
     ) -> Result<Self, String> {
@@ -144,12 +242,18 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             .map_err(|_| "Failed to cast to Pipeline")?;
 
         // Create appsink for video frames.
-        // GPU-scaled playback (`output_dimensions == None`) prefers NV12 with RGBA fallback for
-        // alpha streams; fixed-size CPU fallback explicitly requests sRGB RGBA.
-        let video_caps = build_video_appsink_caps(output_dimensions)?;
+        // On Windows DX12 `wgpu` when `output_dimensions == None`, prefer D3D12 (or D3D11)
+        // zero-copy GPU BGRA frames; otherwise fall back cleanly to `videoconvert` (`NV12; RGBA`).
+        let zero_copy_backend = select_zero_copy_backend(
+            prefer_zero_copy_gpu,
+            output_dimensions,
+            disable_hardware_decode,
+            enable_d3d12_decode,
+        );
+        let fallback_caps = build_video_appsink_caps(output_dimensions)?;
         let appsink = gst_app::AppSink::builder()
             .name("videosink")
-            .caps(&video_caps)
+            .caps(&fallback_caps)
             .max_buffers(APPSINK_MAX_BUFFERS)
             .drop(true)
             .wait_on_eos(false)
@@ -159,35 +263,53 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             .build();
         appsink.set_drop_out_of_segment(true);
 
-        // Create a bin to hold the appsink with video conversion.
-        let video_bin = gst::Bin::new();
+        // Try building a zero-copy GPU sink bin first; if element creation or linking fails on
+        // an exotic driver/installation, revert to the non-zero-copy `videoconvert` sink bin.
+        let zero_copy_bin = zero_copy_backend.and_then(|backend| {
+            try_build_zero_copy_video_bin(backend, &appsink).or_else(|| {
+                if backend == SharedGpuBackend::D3D12
+                    && gst::ElementFactory::find("d3d11upload").is_some()
+                    && gst::ElementFactory::find("d3d11convert").is_some()
+                    && d3d11_memory_api().is_some()
+                {
+                    try_build_zero_copy_video_bin(SharedGpuBackend::D3D11, &appsink)
+                } else {
+                    None
+                }
+            })
+        });
 
-        let videoconvert = gst::ElementFactory::make("videoconvert")
-            .build()
-            .map_err(|e| format!("Failed to create videoconvert: {}", e))?;
-
-        let first_video_element = if output_dimensions.is_some() {
-            let videoscale = gst::ElementFactory::make("videoscale")
-                .build()
-                .map_err(|e| format!("Failed to create videoscale: {}", e))?;
-
-            video_bin
-                .add_many([&videoscale, &videoconvert, appsink.upcast_ref()])
-                .map_err(|e| format!("Failed to add elements to bin: {}", e))?;
-
-            gst::Element::link_many([&videoscale, &videoconvert, appsink.upcast_ref()])
-                .map_err(|e| format!("Failed to link video elements: {}", e))?;
-
-            videoscale
+        let (video_bin, first_video_element) = if let Some(pair) = zero_copy_bin {
+            pair
         } else {
-            video_bin
-                .add_many([&videoconvert, appsink.upcast_ref()])
-                .map_err(|e| format!("Failed to add elements to bin: {}", e))?;
+            appsink.set_caps(Some(&fallback_caps));
+            let bin = gst::Bin::new();
+            let videoconvert = gst::ElementFactory::make("videoconvert")
+                .build()
+                .map_err(|e| format!("Failed to create videoconvert: {}", e))?;
 
-            gst::Element::link_many([&videoconvert, appsink.upcast_ref()])
-                .map_err(|e| format!("Failed to link video elements: {}", e))?;
+            let first = if output_dimensions.is_some() {
+                let videoscale = gst::ElementFactory::make("videoscale")
+                    .build()
+                    .map_err(|e| format!("Failed to create videoscale: {}", e))?;
 
-            videoconvert.clone()
+                bin.add_many([&videoscale, &videoconvert, appsink.upcast_ref()])
+                    .map_err(|e| format!("Failed to add elements to bin: {}", e))?;
+
+                gst::Element::link_many([&videoscale, &videoconvert, appsink.upcast_ref()])
+                    .map_err(|e| format!("Failed to link video elements: {}", e))?;
+
+                videoscale
+            } else {
+                bin.add_many([&videoconvert, appsink.upcast_ref()])
+                    .map_err(|e| format!("Failed to add elements to bin: {}", e))?;
+
+                gst::Element::link_many([&videoconvert, appsink.upcast_ref()])
+                    .map_err(|e| format!("Failed to link video elements: {}", e))?;
+
+                videoconvert
+            };
+            (bin, first)
         };
 
         // Create ghost pad for the bin.
@@ -253,6 +375,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             seek_in_progress: AtomicBool::new(false),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
         });
 
         // Set up appsink callbacks.

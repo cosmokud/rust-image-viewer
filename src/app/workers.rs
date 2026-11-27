@@ -69,6 +69,7 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             prefer_hardware_decode,
             disable_hardware_decode,
             enable_d3d12_decode,
+            prefer_zero_copy_gpu,
             output_bounds,
             resume_position_secs,
         } => {
@@ -82,6 +83,7 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
                 prefer_hardware_decode,
                 disable_hardware_decode,
                 enable_d3d12_decode,
+                prefer_zero_copy_gpu,
                 source_dimensions,
                 output_dimensions,
                 |player| {
@@ -372,6 +374,7 @@ pub(crate) struct MangaFocusedVideoLoadRequest {
     pub(crate) prefer_hardware_decode: bool,
     pub(crate) disable_hardware_decode: bool,
     pub(crate) enable_d3d12_decode: bool,
+    pub(crate) prefer_zero_copy_gpu: bool,
     pub(crate) output_bounds: Option<(u32, u32)>,
     pub(crate) autoplay: bool,
     pub(crate) seamless_lod_refresh: bool,
@@ -469,6 +472,7 @@ pub(crate) fn process_manga_focused_video_load_request(
         request.prefer_hardware_decode,
         request.disable_hardware_decode,
         request.enable_d3d12_decode,
+        request.prefer_zero_copy_gpu,
         source_dimensions,
         output_dimensions,
         |player| {
@@ -505,6 +509,7 @@ pub(crate) struct StashPreviewLoadRequest {
     pub(crate) prefer_hardware_decode: bool,
     pub(crate) disable_hardware_decode: bool,
     pub(crate) enable_d3d12_decode: bool,
+    pub(crate) prefer_zero_copy_gpu: bool,
     pub(crate) output_bounds: Option<(u32, u32)>,
 }
 
@@ -593,6 +598,7 @@ pub(crate) fn process_stash_preview_load_request(
         request.prefer_hardware_decode,
         request.disable_hardware_decode,
         request.enable_d3d12_decode,
+        request.prefer_zero_copy_gpu,
         source_dimensions,
         output_dimensions,
         |player| {

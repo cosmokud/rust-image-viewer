@@ -67,8 +67,75 @@ pub enum VideoColorRange {
     Full,
 }
 
-/// Pixel memory layout carried inside [`VideoFrame::pixels`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Direct3D backend backing a zero-copy shared GPU video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SharedGpuBackend {
+    D3D12,
+    D3D11,
+}
+
+/// Safe wrapper for an NT shared GPU texture handle backed by a live `gst::Sample`.
+///
+/// Keeping `sample` alive prevents GStreamer's buffer pool from recycling or overwriting the
+/// GPU texture while `wgpu` renders it. Both `gst_d3d12_memory_get_nt_handle` and
+/// `gst_d3d11_memory_get_nt_handle` return handles owned by `GstMemory` (caller must not
+/// `CloseHandle`), so `owns_handle` is `false` for those APIs and `Drop` closes the handle
+/// only when `owns_handle` is `true`.
+pub struct SharedGpuVideoFrame {
+    pub backend: SharedGpuBackend,
+    pub nt_handle: usize,
+    pub owns_handle: bool,
+    pub subresource_index: u32,
+    pub sample: Arc<gst::Sample>,
+    pub width: u32,
+    pub height: u32,
+    pub format: gst_video::VideoFormat,
+}
+
+impl Drop for SharedGpuVideoFrame {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.owns_handle && self.nt_handle != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.nt_handle as *mut _),
+                );
+            }
+        }
+    }
+}
+
+impl PartialEq for SharedGpuVideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.backend == other.backend
+            && self.nt_handle == other.nt_handle
+            && self.owns_handle == other.owns_handle
+            && self.subresource_index == other.subresource_index
+            && Arc::ptr_eq(&self.sample, &other.sample)
+            && self.width == other.width
+            && self.height == other.height
+            && self.format == other.format
+    }
+}
+
+impl Eq for SharedGpuVideoFrame {}
+
+impl std::fmt::Debug for SharedGpuVideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedGpuVideoFrame")
+            .field("backend", &self.backend)
+            .field("nt_handle", &format_args!("0x{:x}", self.nt_handle))
+            .field("owns_handle", &self.owns_handle)
+            .field("subresource_index", &self.subresource_index)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("format", &self.format)
+            .finish()
+    }
+}
+
+/// Pixel memory layout carried inside [`VideoFrame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoPixelFormat {
     Rgba,
     Nv12 {
@@ -78,6 +145,7 @@ pub enum VideoPixelFormat {
         matrix: VideoColorMatrix,
         range: VideoColorRange,
     },
+    SharedGpu(Arc<SharedGpuVideoFrame>),
 }
 
 /// Video frame data extracted from GStreamer
@@ -91,13 +159,13 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
-    /// Returns `true` when `pixels` contains enough bytes for the declared `width`, `height`,
-    /// and `pixel_format` (including strided NV12 planes).
+    /// Returns `true` when the frame holds a valid pixel payload or shared GPU texture handle
+    /// matching its declared `width`, `height`, and `pixel_format`.
     pub fn has_valid_pixels(&self) -> bool {
         if self.width == 0 || self.height == 0 {
             return false;
         }
-        match self.pixel_format {
+        match &self.pixel_format {
             VideoPixelFormat::Rgba => {
                 let Some(needed) = (self.width as usize)
                     .checked_mul(self.height as usize)
@@ -115,19 +183,19 @@ impl VideoFrame {
             } => {
                 let y_row_bytes = self.width as usize;
                 let uv_row_bytes = (self.width.div_ceil(2) as usize).saturating_mul(2);
-                if (y_stride as usize) < y_row_bytes || (uv_stride as usize) < uv_row_bytes {
+                if (*y_stride as usize) < y_row_bytes || (*uv_stride as usize) < uv_row_bytes {
                     return false;
                 }
                 let y_h = self.height as usize;
                 let uv_h = self.height.div_ceil(2) as usize;
                 let Some(y_needed) = (y_h - 1)
-                    .checked_mul(y_stride as usize)
+                    .checked_mul(*y_stride as usize)
                     .and_then(|base| base.checked_add(y_row_bytes))
                 else {
                     return false;
                 };
                 let Some(uv_needed) = (uv_h - 1)
-                    .checked_mul(uv_stride as usize)
+                    .checked_mul(*uv_stride as usize)
                     .and_then(|base| base.checked_add(uv_row_bytes))
                 else {
                     return false;
@@ -137,21 +205,12 @@ impl VideoFrame {
                 };
                 self.pixels.len() >= y_needed && uv_end <= self.pixels.len()
             }
+            VideoPixelFormat::SharedGpu(shared) => {
+                shared.nt_handle != 0
+                    && shared.width == self.width
+                    && shared.height == self.height
+                    && shared.format == gst_video::VideoFormat::Bgra
+            }
         }
     }
-}
-
-/// Borrowed Direct3D 11 texture metadata for a GStreamer D3D11-backed sample.
-///
-/// The texture pointer is owned by the underlying GStreamer buffer. Keep the
-/// `gst::Sample` alive until the GUI renderer has finished using this frame.
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy)]
-pub struct VideoD3D11Frame {
-    pub texture: *mut std::ffi::c_void,
-    pub subresource_index: u32,
-    pub width: u32,
-    pub height: u32,
-    pub format: gst_video::VideoFormat,
 }

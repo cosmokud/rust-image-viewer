@@ -139,21 +139,21 @@ impl ImageViewer {
                 .get(*index)
                 .is_some_and(|path| path_is_targeted(path))
         });
-        let mut dropped_nv12 = Vec::new();
-        self.manga_video_nv12_dims.retain(|index, _| {
+        let mut dropped_gpu = Vec::new();
+        self.manga_video_gpu_surfaces.retain(|index, _| {
             let remove = image_list
                 .get(*index)
                 .is_some_and(|path| path_is_targeted(path));
             if remove {
-                dropped_nv12.push(*index);
+                dropped_gpu.push(*index);
             }
             !remove
         });
         if let Some(ref rs) = self.wgpu_render_state {
-            for idx in dropped_nv12 {
-                crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+            for idx in dropped_gpu {
+                crate::wgpu_shaders::remove_gpu_video_surface(
                     rs,
-                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(idx),
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(idx),
                 );
             }
         }

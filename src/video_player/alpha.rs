@@ -202,6 +202,7 @@ pub(crate) fn demote_alpha_decodebins() -> AlphaRankGuard {
 
 /// Build the player for one attempt, also surfacing the alpha-path error this attempt hit (the
 /// player is dropped on failure, so the reason has to come out with the error).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn alpha_attempt<F>(
     path: &Path,
     muted: bool,
@@ -209,6 +210,7 @@ pub(crate) fn alpha_attempt<F>(
     prefer_hardware_decode: bool,
     disable_hardware_decode: bool,
     enable_d3d12_decode: bool,
+    prefer_zero_copy_gpu: bool,
     source_dimensions: Option<(u32, u32)>,
     output_dimensions: Option<(u32, u32)>,
     start: F,
@@ -224,6 +226,7 @@ where
         prefer_hardware_decode,
         disable_hardware_decode,
         enable_d3d12_decode,
+        prefer_zero_copy_gpu,
         source_dimensions,
         output_dimensions,
     )?;

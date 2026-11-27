@@ -489,6 +489,7 @@ mod tests {
                 seek_in_progress: AtomicBool::new(false),
                 needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
                 samples: AtomicU64::new(0),
+                d3d11_sync_fence: Mutex::new(None),
             };
             process_video_sample(sample, &state);
             assert_eq!(state.samples.load(Ordering::Acquire), 1);
@@ -512,6 +513,204 @@ mod tests {
             assert_eq!(popped.pixels.len(), 24);
             assert!(popped.pixels[..16].iter().all(|&b| b == 200));
             assert!(popped.pixels[16..24].iter().all(|&b| b == 128));
+        }
+    }
+
+    #[test]
+    pub(crate) fn zero_copy_appsink_caps_builder_supports_d3d12_d3d11_and_fallbacks() {
+        let d3d12_caps =
+            build_video_appsink_caps_string_with_zero_copy(None, Some(SharedGpuBackend::D3D12));
+        assert!(
+            d3d12_caps.starts_with("video/x-raw(memory:D3D12Memory),format=(string)BGRA;"),
+            "d3d12_caps={d3d12_caps}"
+        );
+        assert!(d3d12_caps.contains("NV12") && d3d12_caps.contains("RGBA"));
+
+        let d3d11_caps =
+            build_video_appsink_caps_string_with_zero_copy(None, Some(SharedGpuBackend::D3D11));
+        assert!(
+            d3d11_caps.starts_with("video/x-raw(memory:D3D11Memory),format=(string)BGRA;"),
+            "d3d11_caps={d3d11_caps}"
+        );
+        assert!(d3d11_caps.contains("NV12") && d3d11_caps.contains("RGBA"));
+
+        let sw_caps = build_video_appsink_caps_string_with_zero_copy(None, None);
+        assert_eq!(sw_caps, "video/x-raw,format=(string){ NV12, RGBA }");
+
+        let fixed_caps = build_video_appsink_caps_string_with_zero_copy(
+            Some((320, 180)),
+            Some(SharedGpuBackend::D3D12),
+        );
+        assert_eq!(
+            fixed_caps,
+            "video/x-raw,format=RGBA,colorimetry=sRGB,width=320,height=180,pixel-aspect-ratio=1/1"
+        );
+
+        assert_eq!(select_zero_copy_backend(false, None, false, true), None);
+        assert_eq!(
+            select_zero_copy_backend(true, Some((320, 180)), false, true),
+            None
+        );
+        assert_eq!(select_zero_copy_backend(true, None, true, true), None);
+
+        if VideoPlayer::ensure_init().is_ok() {
+            let parsed_d3d12 =
+                build_video_appsink_caps_with_zero_copy(None, Some(SharedGpuBackend::D3D12))
+                    .expect("D3D12 caps must parse");
+            assert_eq!(parsed_d3d12.size(), 2);
+            assert!(parsed_d3d12
+                .features(0)
+                .is_some_and(|f| f.contains("memory:D3D12Memory")));
+
+            let parsed_d3d11 =
+                build_video_appsink_caps_with_zero_copy(None, Some(SharedGpuBackend::D3D11))
+                    .expect("D3D11 caps must parse");
+            assert_eq!(parsed_d3d11.size(), 2);
+            assert!(parsed_d3d11
+                .features(0)
+                .is_some_and(|f| f.contains("memory:D3D11Memory")));
+
+            let parsed_none = build_video_appsink_caps_with_zero_copy(None, None)
+                .expect("fallback caps must parse");
+            assert_eq!(parsed_none.size(), 1);
+        }
+    }
+
+    #[test]
+    pub(crate) fn shared_gpu_video_frame_validation_and_bgra_fallback() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Bgra, 2, 1)
+            .build()
+            .expect("build BGRA VideoInfo");
+        let caps = info.to_caps().expect("BGRA caps");
+        let raw_bgra = vec![0x10u8, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let buffer = gst::Buffer::from_mut_slice(raw_bgra);
+        let sample = Arc::new(gst::Sample::builder().buffer(&buffer).caps(&caps).build());
+
+        // Borrowed dummy handle (`owns_handle = false`) must validate and drop safely without
+        // attempting CloseHandle, while `video_frame_to_rgba` reads back & swizzles BGRA -> RGBA.
+        let valid_shared = Arc::new(SharedGpuVideoFrame {
+            backend: SharedGpuBackend::D3D12,
+            nt_handle: 0x1234,
+            owns_handle: false,
+            subresource_index: 0,
+            sample: Arc::clone(&sample),
+            width: 2,
+            height: 1,
+            format: gst_video::VideoFormat::Bgra,
+        });
+        let valid_frame = VideoFrame {
+            pixels: Bytes::new(),
+            width: 2,
+            height: 1,
+            pts: None,
+            pixel_format: VideoPixelFormat::SharedGpu(Arc::clone(&valid_shared)),
+        };
+        assert!(valid_frame.has_valid_pixels());
+        assert_eq!(
+            video_frame_to_rgba(&valid_frame),
+            vec![0x30, 0x20, 0x10, 0x40, 0x70, 0x60, 0x50, 0x80]
+        );
+
+        let zero_dim_frame = VideoFrame {
+            width: 0,
+            ..valid_frame.clone()
+        };
+        assert!(!zero_dim_frame.has_valid_pixels());
+
+        let mismatch_dim_frame = VideoFrame {
+            width: 4,
+            ..valid_frame.clone()
+        };
+        assert!(!mismatch_dim_frame.has_valid_pixels());
+
+        let null_handle_frame = VideoFrame {
+            pixel_format: VideoPixelFormat::SharedGpu(Arc::new(SharedGpuVideoFrame {
+                backend: SharedGpuBackend::D3D11,
+                nt_handle: 0,
+                owns_handle: false,
+                subresource_index: 0,
+                sample: Arc::clone(&sample),
+                width: 2,
+                height: 1,
+                format: gst_video::VideoFormat::Bgra,
+            })),
+            ..valid_frame.clone()
+        };
+        assert!(!null_handle_frame.has_valid_pixels());
+
+        let wrong_format_frame = VideoFrame {
+            pixel_format: VideoPixelFormat::SharedGpu(Arc::new(SharedGpuVideoFrame {
+                backend: SharedGpuBackend::D3D12,
+                nt_handle: 0x1234,
+                owns_handle: false,
+                subresource_index: 0,
+                sample: Arc::clone(&sample),
+                width: 2,
+                height: 1,
+                format: gst_video::VideoFormat::Rgba,
+            })),
+            ..valid_frame
+        };
+        assert!(!wrong_format_frame.has_valid_pixels());
+
+        // System-memory BGRA sample cannot produce a shared handle, so process_video_sample
+        // must fall back cleanly to packed RGBA instead of dropping the frame.
+        let state = VideoState {
+            frame_queue: Mutex::new(VecDeque::new()),
+            frame_queue_capacity: AtomicUsize::new(4),
+            buffer_pool: ArrayQueue::new(4),
+            video_width: AtomicU32::new(0),
+            video_height: AtomicU32::new(0),
+            seek_in_progress: AtomicBool::new(false),
+            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+            samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
+        };
+        let owned_sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+        process_video_sample(owned_sample, &state);
+        let popped = state
+            .pop_latest_frame()
+            .expect("system BGRA fallback must enqueue RGBA frame");
+        assert_eq!(popped.pixel_format, VideoPixelFormat::Rgba);
+        assert_eq!(
+            popped.pixels.as_ref(),
+            &[0x30, 0x20, 0x10, 0x40, 0x70, 0x60, 0x50, 0x80]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    pub(crate) fn windows_d3d12_and_d3d11_memory_api_symbols_resolve() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+
+        let sys_buffer = gst::Buffer::from_mut_slice(vec![0u8; 64]);
+        let sys_mem = sys_buffer.peek_memory(0);
+        let sys_mem_ptr = sys_mem.as_mut_ptr();
+
+        if gst::ElementFactory::find("d3d12convert").is_some() {
+            let api = d3d12_memory_api()
+                .expect("d3d12_memory_api symbols must load when gstd3d12 plugin exists");
+            assert_ne!(api.is_d3d12_memory as usize, 0);
+            assert_ne!(api.memory_sync as usize, 0);
+            assert_ne!(api.get_subresource_index as usize, 0);
+            assert_ne!(api.get_nt_handle as usize, 0);
+            assert_eq!(unsafe { (api.is_d3d12_memory)(sys_mem_ptr) }, 0);
+        }
+
+        if gst::ElementFactory::find("d3d11convert").is_some() {
+            let api = d3d11_memory_api()
+                .expect("d3d11_memory_api symbols must load when gstd3d11 plugin exists");
+            assert_ne!(api.is_d3d11_memory as usize, 0);
+            assert_ne!(api.get_native_type as usize, 0);
+            assert_ne!(api.get_subresource_index as usize, 0);
+            assert_ne!(api.get_nt_handle as usize, 0);
+            assert_eq!(unsafe { (api.is_d3d11_memory)(sys_mem_ptr) }, 0);
         }
     }
 }

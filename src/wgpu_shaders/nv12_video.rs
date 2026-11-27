@@ -10,6 +10,7 @@ use hashbrown::HashMap;
 use crate::config::TextureFilter;
 use crate::video_player::{VideoColorMatrix, VideoColorRange, VideoFrame, VideoPixelFormat};
 use crate::wgpu_shaders::scaling::{compute_clipped_sub_uv, ClippedSubUv};
+use crate::wgpu_shaders::VideoSurfaceKey;
 
 /// Embedded WGSL source for GPU NV12 YUV->RGB conversion and rendering.
 pub const NV12_VIDEO_WGSL: &str = include_str!("nv12_video.wgsl");
@@ -18,12 +19,7 @@ const UNIFORM_SIZE_BYTES: usize = 64;
 const INITIAL_UNIFORM_BUFFER_SLOTS: usize = 32;
 
 /// Key identifying a persistent GPU NV12 surface inside [`Nv12VideoResources`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Nv12SurfaceKey {
-    Solo,
-    Manga(usize),
-    Stash,
-}
+pub type Nv12SurfaceKey = VideoSurfaceKey;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,10 +462,12 @@ pub fn upload_nv12_frame(
         uv_stride,
         matrix,
         range,
-    } = frame.pixel_format
+    } = &frame.pixel_format
     else {
         return false;
     };
+    let (y_stride, uv_offset, uv_stride, matrix, range) =
+        (*y_stride, *uv_offset, *uv_stride, *matrix, *range);
 
     if !frame.has_valid_pixels() {
         return false;

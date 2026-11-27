@@ -93,6 +93,7 @@ impl ImageViewer {
         };
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
+        let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
         // With wgpu active, cap only at GPU max texture side so normal videos decode at native
         // resolution via NV12 without CPU videoscale/videoconvert; GPU scales in the shader.
         let output_bounds = if self.wgpu_render_state.is_some() {
@@ -126,6 +127,7 @@ impl ImageViewer {
             prefer_hardware_decode,
             disable_hardware_decode,
             enable_d3d12_decode,
+            prefer_zero_copy_gpu,
             output_bounds,
             resume_position_secs: saved_position,
         });

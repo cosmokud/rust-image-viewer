@@ -1,59 +1,129 @@
-//! Zero-copy D3D11 frame extraction.
+//! Zero-copy D3D11 shared NT-handle frame extraction.
 
 #![allow(unused_imports)]
 
 use super::*;
 
-use crate::app_dirs;
-use bytes::{Bytes, BytesMut};
-use crossbeam_queue::ArrayQueue;
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
-use image_simd::u16x8;
 use parking_lot::Mutex;
-use rayon::prelude::*;
-use std::cell::Cell;
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
 
-/// Appsink caps for a strict Windows D3D11 zero-copy video path.
-///
-/// These caps reject system-memory frames. If negotiation succeeds, downstream
-/// code must not call `Buffer::map_readable()`, because that downloads the
-/// texture into a staging resource.
+/// Cached `GstD3D11Fence` paired with its originating `GstD3D11Device` pointer for synchronizing
+/// D3D11 conversion work before D3D12 samples the shared NT handle.
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
-pub fn d3d11_zero_copy_video_caps(
-    output_dimensions: Option<(u32, u32)>,
-) -> Result<gst::Caps, String> {
-    let caps = match output_dimensions {
-        Some((width, height)) if width > 0 && height > 0 => format!(
-            "video/x-raw(memory:D3D11Memory),format=BGRA,width={},height={},pixel-aspect-ratio=1/1",
-            width, height
-        ),
-        _ => "video/x-raw(memory:D3D11Memory),format=BGRA".to_string(),
-    };
-
-    gst::Caps::from_str(&caps).map_err(|e| format!("Failed to create D3D11 caps: {}", e))
+pub(crate) struct D3D11SyncFence {
+    device: *mut std::ffi::c_void,
+    fence: *mut std::ffi::c_void,
 }
 
-/// Extract the native ID3D11Texture2D/ID3D11Resource pointer from a D3D11 appsink sample.
-///
-/// Returns `None` for system-memory buffers or when the GStreamer D3D11 helper
-/// DLL is unavailable. This function intentionally avoids mapping the buffer.
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
-pub fn extract_d3d11_frame_from_sample(sample: &gst::Sample) -> Option<VideoD3D11Frame> {
+unsafe impl Send for D3D11SyncFence {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for D3D11SyncFence {}
+
+#[cfg(target_os = "windows")]
+impl Drop for D3D11SyncFence {
+    fn drop(&mut self) {
+        if !self.fence.is_null() {
+            unsafe {
+                gst::ffi::gst_mini_object_unref(self.fence.cast());
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) struct D3D11SyncFence;
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct GstD3D11MemoryLayout {
+    mem: gst::ffi::GstMemory,
+    device: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+fn sync_d3d11_device_work(
+    api: &D3D11MemoryApi,
+    memory_ptr: *mut gst::ffi::GstMemory,
+    fence_slot: Option<&Mutex<Option<D3D11SyncFence>>>,
+) {
+    let (Some(lock), Some(unlock), Some(create_fence), Some(fence_signal), Some(fence_wait)) = (
+        api.device_lock,
+        api.device_unlock,
+        api.create_fence,
+        api.fence_signal,
+        api.fence_wait,
+    ) else {
+        return;
+    };
+
+    let device_ptr = unsafe { (*(memory_ptr as *const GstD3D11MemoryLayout)).device };
+    if device_ptr.is_null() {
+        return;
+    }
+
+    if let Some(slot) = fence_slot {
+        let mut guard = slot.lock();
+        let needs_new = guard
+            .as_ref()
+            .is_none_or(|cached| cached.device != device_ptr || cached.fence.is_null());
+        if needs_new {
+            *guard = None;
+            let fence = unsafe { create_fence(device_ptr) };
+            if !fence.is_null() {
+                *guard = Some(D3D11SyncFence {
+                    device: device_ptr,
+                    fence,
+                });
+            }
+        }
+        if let Some(cached) = guard.as_ref() {
+            unsafe {
+                lock(device_ptr);
+                if fence_signal(cached.fence) != 0 {
+                    let _ = fence_wait(cached.fence);
+                }
+                unlock(device_ptr);
+            }
+        }
+    } else {
+        let fence = unsafe { create_fence(device_ptr) };
+        if !fence.is_null() {
+            unsafe {
+                lock(device_ptr);
+                if fence_signal(fence) != 0 {
+                    let _ = fence_wait(fence);
+                }
+                unlock(device_ptr);
+                gst::ffi::gst_mini_object_unref(fence.cast());
+            }
+        }
+    }
+}
+
+/// Extracts a D3D11 zero-copy shared NT-handle frame from a `GstD3D11Memory`-backed `gst::Sample`.
+///
+/// Calls `gst_d3d11_memory_get_nt_handle` (whose returned handle is owned by `GstD3D11Memory`,
+/// so `owns_handle = false`) and flushes/waits on the D3D11 device fence when available so GPU
+/// work completes before D3D12 samples the shared texture.
+#[cfg(target_os = "windows")]
+pub(crate) fn extract_d3d11_shared_frame_from_sample(
+    sample: &Arc<gst::Sample>,
+    fence_slot: Option<&Mutex<Option<D3D11SyncFence>>>,
+) -> Option<SharedGpuVideoFrame> {
     let buffer = sample.buffer()?;
     let caps = sample.caps()?;
     let video_info = gst_video::VideoInfo::from_caps(caps).ok()?;
+    if video_info.format() != gst_video::VideoFormat::Bgra
+        || video_info.width() == 0
+        || video_info.height() == 0
+    {
+        return None;
+    }
+
     let api = d3d11_memory_api()?;
 
     for idx in 0..buffer.n_memory() {
@@ -70,15 +140,21 @@ pub fn extract_d3d11_frame_from_sample(sample: &gst::Sample) -> Option<VideoD3D1
             continue;
         }
 
-        let texture = unsafe { (api.get_resource_handle)(memory_ptr) };
-        if texture.is_null() {
-            continue;
+        let mut nt_handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        let handle_ok = unsafe { (api.get_nt_handle)(memory_ptr, &mut nt_handle) } != 0;
+        if !handle_ok || !is_valid_win32_handle(nt_handle) {
+            return None;
         }
 
+        sync_d3d11_device_work(&api, memory_ptr, fence_slot);
         let subresource_index = unsafe { (api.get_subresource_index)(memory_ptr) };
-        return Some(VideoD3D11Frame {
-            texture,
+
+        return Some(SharedGpuVideoFrame {
+            backend: SharedGpuBackend::D3D11,
+            nt_handle: nt_handle as usize,
+            owns_handle: false,
             subresource_index,
+            sample: Arc::clone(sample),
             width: video_info.width(),
             height: video_info.height(),
             format: video_info.format(),
@@ -89,33 +165,43 @@ pub fn extract_d3d11_frame_from_sample(sample: &gst::Sample) -> Option<VideoD3D1
 }
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct D3D11MemoryApi {
     pub(crate) is_d3d11_memory:
         unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> gst::glib::ffi::gboolean,
     pub(crate) get_native_type: unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> u32,
-    pub(crate) get_resource_handle:
-        unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> *mut std::ffi::c_void,
     pub(crate) get_subresource_index: unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> u32,
+    pub(crate) get_nt_handle: unsafe extern "C" fn(
+        *mut gst::ffi::GstMemory,
+        *mut *mut std::ffi::c_void,
+    ) -> gst::glib::ffi::gboolean,
+    pub(crate) device_lock: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    pub(crate) device_unlock: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    pub(crate) create_fence:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void>,
+    pub(crate) fence_signal:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> gst::glib::ffi::gboolean>,
+    pub(crate) fence_wait:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> gst::glib::ffi::gboolean>,
 }
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 pub(crate) const GST_D3D11_MEMORY_NATIVE_TYPE_TEXTURE_2D: u32 = 2;
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 pub(crate) fn d3d11_memory_api() -> Option<D3D11MemoryApi> {
-    pub(crate) static API: OnceLock<Option<D3D11MemoryApi>> = OnceLock::new();
+    static API: OnceLock<Option<D3D11MemoryApi>> = OnceLock::new();
     *API.get_or_init(load_d3d11_memory_api)
 }
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 pub(crate) fn load_d3d11_memory_api() -> Option<D3D11MemoryApi> {
     use std::ffi::CString;
     use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryA};
+
+    if !gstreamer_runtime_available() {
+        return None;
+    }
 
     unsafe fn symbol<T>(module: winapi::shared::minwindef::HMODULE, name: &str) -> Option<T> {
         let c_name = CString::new(name).ok()?;
@@ -135,7 +221,12 @@ pub(crate) fn load_d3d11_memory_api() -> Option<D3D11MemoryApi> {
     Some(D3D11MemoryApi {
         is_d3d11_memory: unsafe { symbol(module, "gst_is_d3d11_memory")? },
         get_native_type: unsafe { symbol(module, "gst_d3d11_memory_get_native_type")? },
-        get_resource_handle: unsafe { symbol(module, "gst_d3d11_memory_get_resource_handle")? },
         get_subresource_index: unsafe { symbol(module, "gst_d3d11_memory_get_subresource_index")? },
+        get_nt_handle: unsafe { symbol(module, "gst_d3d11_memory_get_nt_handle")? },
+        device_lock: unsafe { symbol(module, "gst_d3d11_device_lock") },
+        device_unlock: unsafe { symbol(module, "gst_d3d11_device_unlock") },
+        create_fence: unsafe { symbol(module, "gst_d3d11_device_create_fence") },
+        fence_signal: unsafe { symbol(module, "gst_d3d11_fence_signal") },
+        fence_wait: unsafe { symbol(module, "gst_d3d11_fence_wait") },
     })
 }

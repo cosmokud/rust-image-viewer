@@ -311,10 +311,10 @@ impl ImageViewer {
         self.image = None;
         self.texture = None;
         self.clear_solo_video_surface();
-        self.manga_video_nv12_dims.clear();
+        self.manga_video_gpu_surfaces.clear();
         self.stash.preview.clear();
         if let Some(ref rs) = self.wgpu_render_state {
-            crate::wgpu_shaders::nv12_video::clear_all_nv12_surfaces(rs);
+            crate::wgpu_shaders::clear_all_gpu_video_surfaces(rs);
         }
         self.last_video_frame = None;
         self.pending_video_thumbnail_placeholder = None;

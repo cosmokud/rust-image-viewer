@@ -89,22 +89,22 @@ impl ImageViewer {
         // MEMORY OPTIMIZATION: Explicitly drop textures to release GPU memory immediately.
         // Setting to None allows Rust to drop the TextureHandle, which signals egui to
         // free the underlying GPU texture on the next frame.
-        let preserve_solo_nv12 = matches!(
+        let preserve_solo_gpu = matches!(
             transition_placeholder.as_ref().map(|p| &p.payload),
-            Some(ModeSwitchPlaceholderPayload::Nv12Surface(_))
+            Some(ModeSwitchPlaceholderPayload::GpuVideoSurface { .. })
         );
         self.stop_fullscreen_video_playback();
         if let Some(texture) = self.video_texture.take() {
             drop(texture);
         }
-        self.solo_video_nv12_dims = None;
+        self.solo_video_gpu_surface = None;
         self.video_texture_source_path = None;
         self.video_texture_dims = None;
-        if !preserve_solo_nv12 {
+        if !preserve_solo_gpu {
             if let Some(ref rs) = self.wgpu_render_state {
-                crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                crate::wgpu_shaders::remove_gpu_video_surface(
                     rs,
-                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                    crate::wgpu_shaders::VideoSurfaceKey::Solo,
                 );
             }
         }
@@ -131,17 +131,22 @@ impl ImageViewer {
                         self.video_texture_dims = Some(placeholder.dims);
                     }
                 },
-                ModeSwitchPlaceholderPayload::Nv12Surface(src_key) => {
-                    if src_key != crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo {
+                ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                    kind: surface_kind,
+                    key: src_key,
+                } => {
+                    if src_key != crate::wgpu_shaders::VideoSurfaceKey::Solo {
                         if let Some(ref rs) = self.wgpu_render_state {
-                            crate::wgpu_shaders::nv12_video::move_nv12_surface(
+                            crate::wgpu_shaders::move_gpu_video_surface(
                                 rs,
+                                surface_kind,
                                 src_key,
-                                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                                crate::wgpu_shaders::VideoSurfaceKey::Solo,
                             );
                         }
                     }
-                    self.solo_video_nv12_dims = Some(placeholder.dims);
+                    self.solo_video_gpu_surface =
+                        Some((surface_kind, placeholder.dims.0, placeholder.dims.1));
                     self.video_texture_source_path = self
                         .current_video_path
                         .clone()

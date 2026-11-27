@@ -5,7 +5,7 @@
 use crate::app::*;
 use crate::prelude::*;
 
-/// Uploads an RGBA (or CPU-converted NV12 fallback) video frame into an `egui::TextureHandle`,
+/// Uploads an RGBA (or CPU-converted NV12 / SharedGpu fallback) video frame into an `egui::TextureHandle`,
 /// downscaling to `target_side` only when needed.
 pub(crate) fn upload_video_frame_rgba_fallback(
     ctx: &egui::Context,
@@ -16,9 +16,11 @@ pub(crate) fn upload_video_frame_rgba_fallback(
     downscale_filter: FilterType,
     policy: &crate::texture_upload::UploadPolicy,
 ) -> (egui::TextureHandle, u32, u32) {
-    let rgba_cow: std::borrow::Cow<'_, [u8]> = match frame.pixel_format {
+    let rgba_cow: std::borrow::Cow<'_, [u8]> = match &frame.pixel_format {
         VideoPixelFormat::Rgba => std::borrow::Cow::Borrowed(&frame.pixels),
-        VideoPixelFormat::Nv12 { .. } => std::borrow::Cow::Owned(nv12_frame_to_rgba(frame)),
+        VideoPixelFormat::Nv12 { .. } | VideoPixelFormat::SharedGpu(_) => {
+            std::borrow::Cow::Owned(video_frame_to_rgba(frame))
+        }
     };
     let no_downscale = frame.width <= target_side && frame.height <= target_side;
     let downscaled = (!no_downscale).then(|| {
@@ -36,11 +38,11 @@ pub(crate) fn upload_video_frame_rgba_fallback(
         .unwrap_or((frame.width, frame.height));
     let pixels = match downscaled.as_ref() {
         Some((_, _, pixels)) => crate::texture_upload::PixelSource::Rgba(pixels.as_ref()),
-        None => match frame.pixel_format {
+        None => match &frame.pixel_format {
             VideoPixelFormat::Rgba => {
                 crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels)
             }
-            VideoPixelFormat::Nv12 { .. } => {
+            VideoPixelFormat::Nv12 { .. } | VideoPixelFormat::SharedGpu(_) => {
                 crate::texture_upload::PixelSource::Rgba(rgba_cow.as_ref())
             }
         },

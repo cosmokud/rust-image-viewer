@@ -56,7 +56,7 @@ impl ImageViewer {
                         })
                     })?;
                     (ModeSwitchPlaceholderPayload::Texture(tex.clone()), d)
-                } else if let Some(nv12_dims) = self.solo_video_nv12_dims {
+                } else if let Some((surface_kind, w, h)) = self.solo_video_gpu_surface {
                     let d = self
                         .video_texture_dims
                         .or_else(|| {
@@ -65,25 +65,27 @@ impl ImageViewer {
                                 (dims.0 > 0 && dims.1 > 0).then_some(dims)
                             })
                         })
-                        .unwrap_or(nv12_dims);
+                        .unwrap_or((w, h));
                     (
-                        ModeSwitchPlaceholderPayload::Nv12Surface(
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
-                        ),
+                        ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                            kind: surface_kind,
+                            key: crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                        },
                         d,
                     )
                 } else if self.mode().is_manga() {
                     if let Some((tex, w, h)) = self.manga_video_textures.get(&self.current_index) {
                         (ModeSwitchPlaceholderPayload::Texture(tex.clone()), (*w, *h))
-                    } else if let Some(&(w, h)) =
-                        self.manga_video_nv12_dims.get(&self.current_index)
+                    } else if let Some(&(surface_kind, w, h)) =
+                        self.manga_video_gpu_surfaces.get(&self.current_index)
                     {
                         (
-                            ModeSwitchPlaceholderPayload::Nv12Surface(
-                                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(
+                            ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                                kind: surface_kind,
+                                key: crate::wgpu_shaders::VideoSurfaceKey::Manga(
                                     self.current_index,
                                 ),
-                            ),
+                            },
                             (w, h),
                         )
                     } else {

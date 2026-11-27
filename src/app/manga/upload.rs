@@ -27,7 +27,7 @@ impl ImageViewer {
         }
 
         if self.manga_video_texture_matches(index) {
-            if let Some(&(w, h)) = self.manga_video_nv12_dims.get(&index) {
+            if let Some(&(_, w, h)) = self.manga_video_gpu_surfaces.get(&index) {
                 if w > 0 && h > 0 {
                     return Some((w as f32, h as f32));
                 }

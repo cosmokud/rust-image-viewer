@@ -12,9 +12,9 @@ impl ImageViewer {
     pub(crate) fn clear_stash_video_preview(&mut self) {
         self.stash.preview.clear();
         if let Some(ref rs) = self.wgpu_render_state {
-            crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+            crate::wgpu_shaders::remove_gpu_video_surface(
                 rs,
-                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Stash,
+                crate::wgpu_shaders::VideoSurfaceKey::Stash,
             );
         }
     }
@@ -43,11 +43,11 @@ impl ImageViewer {
             self.stash.preview.player_path = None;
             self.stash.preview.texture = None;
             self.stash.preview.texture_size = egui::Vec2::ZERO;
-            self.stash.preview.nv12_active = false;
+            self.stash.preview.gpu_surface = None;
             if let Some(ref rs) = self.wgpu_render_state {
-                crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                crate::wgpu_shaders::remove_gpu_video_surface(
                     rs,
-                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Stash,
+                    crate::wgpu_shaders::VideoSurfaceKey::Stash,
                 );
             }
             if let Some(path) = target {
@@ -69,6 +69,7 @@ impl ImageViewer {
         let request_id = self.stash.preview.request_id;
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
+        let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
         let output_bounds = if self.wgpu_render_state.is_some() {
             let max_side = self.max_texture_side.max(1);
             Some((max_side, max_side))
@@ -88,6 +89,7 @@ impl ImageViewer {
                 prefer_hardware_decode,
                 disable_hardware_decode,
                 enable_d3d12_decode,
+                prefer_zero_copy_gpu,
                 output_bounds,
             });
     }
@@ -154,27 +156,28 @@ impl ImageViewer {
             }
 
             if let Some(frame) = player.get_frame() {
-                let uploaded_nv12 = matches!(frame.pixel_format, VideoPixelFormat::Nv12 { .. })
-                    && frame.width <= max_side
-                    && frame.height <= max_side
-                    && render_state.is_some_and(|rs| {
-                        crate::wgpu_shaders::nv12_video::upload_nv12_frame(
-                            rs,
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Stash,
-                            &frame,
-                        )
-                    });
+                let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
+                    .then(|| {
+                        render_state.and_then(|rs| {
+                            crate::wgpu_shaders::upload_gpu_video_frame(
+                                rs,
+                                crate::wgpu_shaders::VideoSurfaceKey::Stash,
+                                &frame,
+                            )
+                        })
+                    })
+                    .flatten();
 
-                if uploaded_nv12 {
+                if let Some(surface_kind) = uploaded_gpu {
                     preview.texture = None;
-                    preview.nv12_active = true;
+                    preview.gpu_surface = Some(surface_kind);
                     preview.texture_size = egui::vec2(frame.width as f32, frame.height as f32);
                 } else {
-                    preview.nv12_active = false;
+                    preview.gpu_surface = None;
                     if let Some(rs) = render_state {
-                        crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                        crate::wgpu_shaders::remove_gpu_video_surface(
                             rs,
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Stash,
+                            crate::wgpu_shaders::VideoSurfaceKey::Stash,
                         );
                     }
                     let (handle, width, height) = upload_video_frame_rgba_fallback(

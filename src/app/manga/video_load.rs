@@ -141,6 +141,7 @@ impl ImageViewer {
 
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
+        let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
         self.manga_video_load_coordinator
             .submit(MangaFocusedVideoLoadRequest {
                 request_id,
@@ -151,6 +152,7 @@ impl ImageViewer {
                 prefer_hardware_decode,
                 disable_hardware_decode,
                 enable_d3d12_decode,
+                prefer_zero_copy_gpu,
                 output_bounds,
                 autoplay,
                 seamless_lod_refresh,

@@ -57,13 +57,14 @@ impl ImageViewer {
         };
 
         if target_media_type == MediaType::Video && self.manga_video_texture_matches(index) {
-            if let Some(&(w, h)) = self.manga_video_nv12_dims.get(&index) {
+            if let Some(&(surface_kind, w, h)) = self.manga_video_gpu_surfaces.get(&index) {
                 if w > 0 && h > 0 {
                     let dims = self.manga_item_source_dimensions(index).unwrap_or((w, h));
                     self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
-                        payload: ModeSwitchPlaceholderPayload::Nv12Surface(
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(index),
-                        ),
+                        payload: ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                            kind: surface_kind,
+                            key: crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+                        },
                         dims,
                         media_type: MediaType::Video,
                     });

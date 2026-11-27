@@ -78,7 +78,7 @@ impl ImageViewer {
             return Some((source_path, Some(texture.clone()), width, height));
         }
 
-        let (width, height) = self.solo_video_nv12_dims?;
+        let (_, width, height) = self.solo_video_gpu_surface?;
         if width == 0 || height == 0 {
             return None;
         }
@@ -102,11 +102,11 @@ impl ImageViewer {
             .position(|candidate| candidate == &path)
         else {
             if texture.is_none() {
-                self.solo_video_nv12_dims = None;
+                self.solo_video_gpu_surface = None;
                 if let Some(ref rs) = self.wgpu_render_state {
-                    crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                    crate::wgpu_shaders::remove_gpu_video_surface(
                         rs,
-                        crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                        crate::wgpu_shaders::VideoSurfaceKey::Solo,
                     );
                 }
             }
@@ -118,15 +118,18 @@ impl ImageViewer {
                 .insert(index, (texture, width, height));
             self.manga_video_texture_paths.insert(index, path);
         } else if let Some(ref rs) = self.wgpu_render_state {
-            if crate::wgpu_shaders::nv12_video::move_nv12_surface(
-                rs,
-                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
-                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(index),
-            ) {
-                self.manga_video_nv12_dims.insert(index, (width, height));
-                self.manga_video_texture_paths.insert(index, path);
+            if let Some((surface_kind, _, _)) = self.solo_video_gpu_surface.take() {
+                if crate::wgpu_shaders::move_gpu_video_surface(
+                    rs,
+                    surface_kind,
+                    crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+                ) {
+                    self.manga_video_gpu_surfaces
+                        .insert(index, (surface_kind, width, height));
+                    self.manga_video_texture_paths.insert(index, path);
+                }
             }
-            self.solo_video_nv12_dims = None;
         }
     }
 

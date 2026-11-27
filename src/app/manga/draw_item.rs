@@ -106,35 +106,36 @@ impl ImageViewer {
                 self.remove_manga_video_texture(idx);
             }
 
-            let live_video_drawn =
-                if let Some(&(tex_w, tex_h)) = self.manga_video_nv12_dims.get(&idx) {
-                    let draw_rect = gallery_fit_rect(image_rect, tex_w, tex_h);
-                    let _ = crate::wgpu_shaders::nv12_video::paint_nv12_video(
-                        ui.ctx(),
-                        ui.painter(),
-                        self.wgpu_render_state.as_ref(),
-                        crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(idx),
-                        draw_rect,
-                        0,
-                        false,
-                        false,
-                        self.config.texture_filter_video,
-                        egui::Color32::WHITE,
-                    );
-                    true
-                } else if let Some((texture, tex_w, tex_h)) = self.manga_video_textures.get(&idx) {
-                    // Live video frame available - use it
-                    let draw_rect = gallery_fit_rect(image_rect, *tex_w, *tex_h);
-                    ui.painter().image(
-                        texture.id(),
-                        draw_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                    true
-                } else {
-                    false
-                };
+            let live_video_drawn = if let Some(&(surface_kind, tex_w, tex_h)) =
+                self.manga_video_gpu_surfaces.get(&idx)
+            {
+                let draw_rect = gallery_fit_rect(image_rect, tex_w, tex_h);
+                crate::wgpu_shaders::paint_gpu_video_surface(
+                    ui.ctx(),
+                    ui.painter(),
+                    self.wgpu_render_state.as_ref(),
+                    surface_kind,
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(idx),
+                    draw_rect,
+                    0,
+                    false,
+                    false,
+                    self.config.texture_filter_video,
+                    egui::Color32::WHITE,
+                )
+            } else if let Some((texture, tex_w, tex_h)) = self.manga_video_textures.get(&idx) {
+                // Live video frame available - use it
+                let draw_rect = gallery_fit_rect(image_rect, *tex_w, *tex_h);
+                ui.painter().image(
+                    texture.id(),
+                    draw_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                true
+            } else {
+                false
+            };
 
             if live_video_drawn {
                 // Draw play indicator only when not actively playing.
@@ -163,16 +164,17 @@ impl ImageViewer {
                 // Immediate fallback when entering strip mode from solo-video fullscreen.
                 // Keeps only the strip-entry frame visible until manga cache catches up.
                 if self.strip_entry_video_texture_matches_placeholder_path() {
-                    if let Some((w, h)) = self
-                        .solo_video_nv12_dims
+                    if let Some((surface_kind, w, h)) = self
+                        .solo_video_gpu_surface
                         .filter(|_| self.video_texture.is_none())
                     {
                         let draw_rect = gallery_fit_rect(image_rect, w, h);
-                        let _ = crate::wgpu_shaders::nv12_video::paint_nv12_video(
+                        let _ = crate::wgpu_shaders::paint_gpu_video_surface(
                             ui.ctx(),
                             ui.painter(),
                             self.wgpu_render_state.as_ref(),
-                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                            surface_kind,
+                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
                             draw_rect,
                             0,
                             false,
