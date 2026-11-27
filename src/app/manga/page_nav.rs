@@ -284,10 +284,6 @@ impl ImageViewer {
             return;
         }
         self.stop_manga_wheel_scroll();
-        // Cancel all pending loads - we're jumping to a new position
-        if let Some(ref mut loader) = self.manga_loader {
-            loader.cancel_all();
-        }
         // Use INSTANT scroll for large jumps to avoid cache churn
         self.manga_scroll_offset = 0.0;
         self.manga_scroll_target = 0.0;
@@ -309,10 +305,6 @@ impl ImageViewer {
         }
         self.stop_manga_wheel_scroll();
         let last_index = self.image_list.len() - 1;
-        // Cancel all pending loads - we're jumping to a new position
-        if let Some(ref mut loader) = self.manga_loader {
-            loader.cancel_all();
-        }
         self.set_current_index_clamped(last_index);
         // Invalidate height cache since we're at a new position
         self.invalidate_manga_layout_cache();

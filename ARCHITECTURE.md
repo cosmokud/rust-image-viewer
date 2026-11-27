@@ -495,10 +495,10 @@ do not inflate the window.
 
 A visible-index change of more than `LARGE_JUMP_INDEX_THRESHOLD = 32` enqueues the destination
 as a negative-priority urgent request, so latency there beats throughput over the skipped region.
-It cancels nothing: in-flight and queued decodes for the region left behind still complete into
-the texture cache, and scrolling back to them is a redraw. Only navigation that leaves the
-position entirely (Home/End, exiting manga mode, a list change) calls `cancel_all` and bumps
-the generation.
+Home/End jumps take the same path: the destination is marked urgent and nothing is cancelled.
+In-flight and queued decodes for the region left behind still complete into the texture cache,
+and scrolling back to them is a redraw. Only navigation that leaves manga mode entirely
+(exit, returning from a strip, a list change) calls `cancel_all` and bumps the generation.
 
 ### 6.7 Self-healing visible tiles
 

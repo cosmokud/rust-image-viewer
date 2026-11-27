@@ -9,6 +9,7 @@
 ### Fixed
 
 - Scrolling away from a thumbnail and back no longer re-decodes it. Eviction used to run from a keep window around the viewport (roughly a hundred tiles per side) regardless of memory, and it also erased the loader's level bookkeeping, so a returning tile looked never-loaded and went through the full decoder again. The cache now evicts nothing while it fits the budget, and only then drops least-recently-used off-screen entries.
+- Home/End jumps no longer cancel pending decodes either. They used to call `cancel_all` and bump the generation like a scrollbar drag; now only leaving manga mode entirely (exit, returning from a strip, a list change) cancels work, and the destination is still prioritized as urgent.
 - Dragging the scrollbar across a folder no longer throws away the decodes it passed. A large visible-index jump used to cancel all pending work and bump the loader generation, so tiles behind the jump had to be decoded again on the way back; the destination page is still prioritized as an urgent request, and the skipped region now keeps decoding into the texture cache.
 
 ### Changed

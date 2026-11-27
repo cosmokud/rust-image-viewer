@@ -113,7 +113,9 @@ impl MangaLoader {
         self.stats.images_pending = self.loading_indices.read().len();
     }
 
-    /// Cancel all pending work (large jumps like Home/End, fast scrollbar drags, exit).
+    /// Cancel all pending work when leaving the current position entirely (exit, strip
+    /// return, list change). Scrolling and Home/End jumps must not call this: their decodes
+    /// stay useful because the texture cache keeps everything under the byte budget.
     /// Stale in-flight results are dropped by generation checks in the coordinator.
     pub fn cancel_all(&mut self) {
         // Increment generation to invalidate in-flight requests
