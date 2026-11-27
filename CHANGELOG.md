@@ -14,6 +14,7 @@
 
 ### Changed
 
+- The texture cache keeps its resident-byte total incrementally instead of summing every cached entry on each upload, so a large budget no longer adds per-upload CPU work that grows with the number of resident tiles.
 - `texture_cache_vram_limit_mb` is the only retention limit for the texture cache: the old 16,384-entry bookkeeping ceiling is gone, since at thumbnail sizes it released tiles while hundreds of megabytes of the configured budget were still free.
 - The 8-1024 slider range of `max_decode_megapixels` and the 8-256 range of `large_decode_threshold_megapixels` now bound the slider only: typing a number into the box beside it, or writing the key in `config.ini`, accepts any larger value (a typed `10000` MP really is a 10000 MP limit). Both tooltips say so, and their internal clamps now follow the setting instead of capping it.
 

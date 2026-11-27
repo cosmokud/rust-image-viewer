@@ -229,6 +229,7 @@ impl MangaTextureCache {
             unpinned_entries: LruCache::new(capacity),
             max_bytes: usize::MAX,
             pinned_indices: HashSet::new(),
+            resident_total_bytes: 0,
         }
     }
 
@@ -240,6 +241,7 @@ impl MangaTextureCache {
             unpinned_entries: LruCache::unbounded(),
             max_bytes: max_bytes.max(1),
             pinned_indices: HashSet::new(),
+            resident_total_bytes: 0,
         }
     }
 }

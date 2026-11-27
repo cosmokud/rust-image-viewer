@@ -557,67 +557,70 @@ impl ImageViewer {
         let mut uploads_left = self.manga_tile_uploads_left;
         let mut any_pending = false;
 
-        if let Some((_, _, tiled)) = self
+        if self
             .manga_texture_cache
-            .get_tiled_entry_mut_for_path(idx, path)
+            .peek_tiled_for_path(idx, path)
+            .is_some()
         {
-            for (slot_idx, slot) in tiled.slots.iter_mut().enumerate() {
-                let keep = keep_range
-                    .as_ref()
-                    .is_some_and(|range| range.contains(&slot_idx));
-                if !keep {
-                    slot.gpu = None;
-                }
-            }
+            self.manga_texture_cache
+                .evict_tiled_gpu_handles_except(idx, keep_range.clone());
 
-            let mut upload_slot = |tile_idx: usize, slot: &mut MangaTileSlot| {
-                if slot.gpu.is_some() {
-                    return;
-                }
-                let slot_w = slot.source.size[0] as u32;
-                let slot_h = slot.source.size[1] as u32;
-                if slot_w == 0 || slot_h == 0 {
-                    return;
-                }
-                if uploads_left == 0 {
-                    any_pending = true;
-                    return;
-                }
-                let uploaded = crate::texture_upload::upload(
-                    &ctx,
-                    &format!("manga_{idx}_tile_{tile_idx}"),
-                    None,
-                    crate::texture_upload::PixelSource::ColorImage(&slot.source),
-                    (slot_w, slot_h),
-                    &policy,
-                );
-                slot.gpu = Some(uploaded.handle);
-                uploads_left -= 1;
-            };
+            {
+                let cache = &mut self.manga_texture_cache;
+                let mut upload_slot = |tile_idx: usize| {
+                    let Some(slot) = cache
+                        .peek_tiled_for_path(idx, path)
+                        .and_then(|tiled| tiled.slots.get(tile_idx))
+                    else {
+                        return;
+                    };
+                    if slot.gpu.is_some() {
+                        return;
+                    }
+                    let slot_w = slot.source.size[0] as u32;
+                    let slot_h = slot.source.size[1] as u32;
+                    if slot_w == 0 || slot_h == 0 {
+                        return;
+                    }
+                    if uploads_left == 0 {
+                        any_pending = true;
+                        return;
+                    }
+                    let uploaded = crate::texture_upload::upload(
+                        &ctx,
+                        &format!("manga_{idx}_tile_{tile_idx}"),
+                        None,
+                        crate::texture_upload::PixelSource::ColorImage(&slot.source),
+                        (slot_w, slot_h),
+                        &policy,
+                    );
+                    cache.set_tiled_slot_gpu(idx, path, tile_idx, uploaded.handle);
+                    uploads_left -= 1;
+                };
 
-            // Prioritize visible tiles before +1 prefetch margin tiles.
-            if let Some(ref visible_range) = strict_visible {
-                for tile_idx in visible_range.clone() {
-                    if let Some(slot) = tiled.slots.get_mut(tile_idx) {
-                        upload_slot(tile_idx, slot);
+                // Prioritize visible tiles before +1 prefetch margin tiles.
+                if let Some(ref visible_range) = strict_visible {
+                    for tile_idx in visible_range.clone() {
+                        upload_slot(tile_idx);
+                    }
+                }
+                if let Some(ref prefetch_range) = upload_range {
+                    for tile_idx in prefetch_range.clone() {
+                        if strict_visible
+                            .as_ref()
+                            .is_some_and(|visible_range| visible_range.contains(&tile_idx))
+                        {
+                            continue;
+                        }
+                        upload_slot(tile_idx);
                     }
                 }
             }
-            if let Some(ref prefetch_range) = upload_range {
-                for tile_idx in prefetch_range.clone() {
-                    if strict_visible
-                        .as_ref()
-                        .is_some_and(|visible_range| visible_range.contains(&tile_idx))
-                    {
-                        continue;
-                    }
-                    if let Some(slot) = tiled.slots.get_mut(tile_idx) {
-                        upload_slot(tile_idx, slot);
-                    }
-                }
-            }
 
-            if let Some(ref visible_range) = strict_visible {
+            if let (Some(visible_range), Some(tiled)) = (
+                strict_visible.as_ref(),
+                self.manga_texture_cache.peek_tiled_for_path(idx, path),
+            ) {
                 let total_h_f = tex_h.max(1) as f64;
                 let rect_top_f = draw_rect.top() as f64;
                 let rect_h_f = draw_rect.height() as f64;

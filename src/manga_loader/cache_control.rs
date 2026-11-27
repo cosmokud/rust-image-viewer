@@ -203,5 +203,6 @@ impl MangaTextureCache {
         self.pinned_entries.clear();
         self.unpinned_entries.clear();
         self.pinned_indices.clear();
+        self.resident_total_bytes = 0;
     }
 }

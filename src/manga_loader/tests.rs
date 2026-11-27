@@ -549,7 +549,44 @@ mod tests {
         }
 
         assert_eq!(cache.total_entries(), 3);
-        assert!(cache.resident_bytes() <= 4 * 1024 * 1024);
+        assert_eq!(cache.resident_bytes(), 3 * TILE_256_BYTES);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
+    }
+
+    #[test]
+    pub(crate) fn tiled_slot_gpu_handles_keep_the_resident_total_in_sync() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(64 * 1024 * 1024);
+        let path = PathBuf::from("tall_page.png");
+        let source =
+            crate::texture_upload::rgba_slice_to_color_image(64, 64, &vec![10; 64 * 64 * 4]);
+        let tiled = TiledMangaTexture {
+            tile_height: 64,
+            slots: vec![MangaTileSlot {
+                y_start: 0,
+                height: 64,
+                source,
+                gpu: None,
+            }],
+        };
+        cache.insert_tiled(0, path.clone(), tiled, 64, 64, MangaMediaType::StaticImage);
+        let cpu_bytes = 64 * 64 * 4;
+        let gpu_bytes = 64 * 64 * 4 * 4 / 3;
+        assert_eq!(cache.resident_bytes(), cpu_bytes);
+
+        let texture = test_texture(&ctx, "slot", 64);
+        assert!(cache.set_tiled_slot_gpu(0, &path, 0, texture));
+        assert_eq!(cache.resident_bytes(), cpu_bytes + gpu_bytes);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
+
+        // Keep only slot 1: the single slot here is released back to its CPU-only size.
+        assert_eq!(cache.evict_tiled_gpu_handles_except(0, Some(1..=1)), 1);
+        assert_eq!(cache.resident_bytes(), cpu_bytes);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
+
+        cache.remove(0);
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
     }
 
     #[test]

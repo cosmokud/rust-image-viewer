@@ -564,6 +564,12 @@ prefetch/preload sizing hint (clamped to `MANGA_CACHE_MIN_ENTRIES = 64` … 1024
 The byte budget is the only eviction trigger — there is no entry-count ceiling, so a folder
 whose tiles fit stays fully resident however many items it has.
 
+Resident bytes are a running total updated by every insert, remove, texture replacement and
+tiled-slot GPU upload/release, so each budget check is O(1) instead of summing every cached
+entry per upload. Tiled slots are only mutated through `set_tiled_slot_gpu` and
+`evict_tiled_*` for the same reason; the cache tests compare the total against a full
+recomputation.
+
 ### 6.12 Layout caches
 
 - Long Strip: cumulative Y-offset vector (index → start/end) plus cached total height.
