@@ -10,6 +10,7 @@ Enable with `show_fps = true` in `config.ini`. The overlay appears in the top-ri
 | `L`           | Pending load requests (plus peak).                    |
 | `D`           | Pending decoded images (plus peak).                   |
 | `V`           | Visible item count (plus peak).                       |
+| `SQ q/d/r`    | Decodes queued right now, dropped as too far, and re-keyed by the screen policy. |
 | `IDX H/M`     | Directory-index cache hits / misses.                  |
 | `DC H/M`      | Decoded-image cache hits / misses.                    |
 | `MC ...`      | Metadata-cache hits, misses, expirations, evictions.  |

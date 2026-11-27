@@ -583,11 +583,12 @@ impl ImageViewer {
 
     /// Frame-path screen sync for the decode queue.
     ///
-    /// The preload pass above is throttled (50 ms) because it does real window maths; the queue's
-    /// order cannot wait that long. This re-keys the pending decodes from the visible set the draw
-    /// pass just collected — a tile that scrolled into view jumps every speculative request, and
-    /// work the viewport left behind is demoted or dropped — so "what is on screen wins" holds on
-    /// the very frame the viewport moves, not on the next preload tick.
+    /// The preload pass above is throttled (16 ms while the viewport moves, 50 ms when it is
+    /// still) because it does real window maths; the queue's order cannot wait for it. This
+    /// re-keys the pending decodes from the visible set the draw pass just collected — a tile that
+    /// scrolled into view jumps every speculative request, and work the viewport left behind is
+    /// demoted or dropped — so "what is on screen wins" holds on the very frame the viewport
+    /// moves, not on the next preload tick.
     pub(crate) fn manga_retarget_pending_loads(&mut self, visible: &[usize]) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
