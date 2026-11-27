@@ -156,7 +156,18 @@ fn expand_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-/// Optional output-side bound for playback mode; `None` plays at native resolution.
+/// Which backend the probe creates its device on.
+fn probe_backends() -> eframe::wgpu::Backends {
+    match crate::diag::setting("RIV_GPU_PROBE_BACKEND") {
+        Some(value) if value.trim().eq_ignore_ascii_case("vulkan") => {
+            eframe::wgpu::Backends::VULKAN
+        }
+        Some(value) if value.trim().eq_ignore_ascii_case("dx12") => eframe::wgpu::Backends::DX12,
+        _ => eframe::wgpu::Backends::DX12,
+    }
+}
+
+/// The decode surface to request in playback mode; `native` overrides the viewer's bound.
 fn output_dimensions_for(
     source_dimensions: Option<(u32, u32)>,
     adapter_max_side: u32,
@@ -196,10 +207,11 @@ impl GpuProbe {
     fn new() -> Option<Self> {
         use eframe::wgpu;
 
-        // DX12 first: that is the backend the viewer draws through, and the one whose
-        // removal reason and VRAM budget this probe exists to read.
+        // DX12 by default: that is the backend the viewer draws through, and the one whose
+        // removal reason and VRAM budget this probe exists to read. `RIV_GPU_PROBE_BACKEND=vulkan`
+        // runs the same steps on the fallback backend, whose device loss carries no reason.
         let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        instance_descriptor.backends = wgpu::Backends::DX12;
+        instance_descriptor.backends = probe_backends();
         let instance = wgpu::Instance::new(instance_descriptor);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

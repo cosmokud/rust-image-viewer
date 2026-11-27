@@ -810,6 +810,15 @@ for the cooldown. The decoders a path was found silent on are also remembered fo
 (`SILENT_DECODERS`), so re-opening that file skips straight to the decoder that works instead of
 paying each first-frame timeout again.
 
+A stream larger than `HARDWARE_DECODE_MAX_SIDE` (4096) never reaches a hardware decoder at all
+(`demote_hardware_decoders_for_load`). `d3d12h264dec` accepts a 4096×6216 level-6 H.264 stream
+and then delivers nothing; the attempt itself faults the NVIDIA driver
+(`DXGI_ERROR_DRIVER_INTERNAL_ERROR`, 200 MiB of an 11 GiB budget in use, and `VK_ERROR_DEVICE_LOST`
+when wgpu draws through Vulkan). That removal is adapter-wide, so it takes the viewer's own device
+down — the "crash" was the driver, not the player, and a demotion after the fact cannot undo it.
+The gate runs before the first pipeline is built, is scoped to the load by `RestoreDecoderRanks`,
+and leaves every source at or below 4096 (4096×2160 included) on its hardware decoder.
+
 A retry only counts as progress when it retires a decoder this load has not already tried. Two
 software decoders are the case that does not: demoting `openh264dec` forces `avdec_h264` ahead of
 it, and demoting `avdec_h264` forces `openh264dec` back, so the pair re-ranks each other forever
@@ -838,6 +847,13 @@ fault, or a refused allocation) and the local/non-local VRAM budget at that inst
 what separates memory pressure from a hung command.
 
 ### 10.6 GPU probes (`--probe-gpu`, `--probe-gpu-play`)
+
+The viewer draws through DX12 on Windows: `native_adapter_selector` in `bootstrap.rs` picks a
+DX12 adapter that can present to the window instead of letting `request_adapter` walk the
+backends in bit order (which puts Vulkan first). Every video path here is DX12 code — the
+zero-copy D3D12 interop, the DXGI memory/removal diagnostics — while GStreamer decodes through
+D3D12 regardless, so Vulkan is only the fallback. The chosen adapter, backend and DX12-ness are
+logged once as `[gpu]` at startup.
 
 Both hold a DX12 wgpu device open with no window and no input. `--probe-gpu <path|folder>` runs
 the tile path per file — shell video dimensions, GStreamer dimension probe, first-frame

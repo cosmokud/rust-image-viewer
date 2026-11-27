@@ -101,6 +101,20 @@ fn demote_silent_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
 /// short enough that a driver or plugin update is retried without restarting the app.
 const SILENT_DECODER_MEMO_TTL: Duration = Duration::from_secs(600);
 
+/// Largest frame the hardware decoders may be handed.
+///
+/// A 4096x6216 level-6 H.264 stream is accepted by `d3d12h264dec` and then delivers no frame;
+/// the attempt itself faults the NVIDIA driver (`DXGI_ERROR_DRIVER_INTERNAL_ERROR` with 200 MiB
+/// of an 11 GiB budget in use), and that removal is adapter-wide, so it takes the viewer's own
+/// wgpu device with it. The driver is never given such a stream: the load skips the hardware
+/// tiers up front and decodes in software, which plays it.
+pub(crate) const HARDWARE_DECODE_MAX_SIDE: u32 = 4096;
+
+/// True when the source is past what a hardware decoder can be given.
+pub(crate) fn exceeds_hardware_decode_limit(source_dimensions: Option<(u32, u32)>) -> bool {
+    source_dimensions.is_some_and(|(width, height)| width.max(height) > HARDWARE_DECODE_MAX_SIDE)
+}
+
 /// Ceiling on decoder attempts for one load.
 ///
 /// A demotion can only be trusted to end the loop when it retires a decoder this load has not
@@ -233,6 +247,23 @@ where
     let _restore_decoder_ranks = RestoreDecoderRanks {
         since: Instant::now(),
     };
+    // A stream past the hardware decoders' limit never reaches one: the attempt is what faults
+    // the driver, and a demotion after the fact cannot undo that. Software decoding plays these.
+    if exceeds_hardware_decode_limit(source_dimensions) {
+        // The demotion below reads the live factory registry, which panics before `gst::init`.
+        // A probe or a worker can be the first caller here, so initialize first.
+        let _ = VideoPlayer::ensure_init();
+        demote_hardware_decoders_for_load();
+        crate::diag::trace(
+            "video-decode",
+            &format!(
+                "Source {:?} is past the {} px hardware limit; decoding in software {}",
+                source_dimensions,
+                HARDWARE_DECODE_MAX_SIDE,
+                path.display()
+            ),
+        );
+    }
     // Decoders a previous load of this same file found silent: skip them up front instead of
     // paying their first-frame timeouts again.
     for decoder in memoized_silent_decoders(path) {

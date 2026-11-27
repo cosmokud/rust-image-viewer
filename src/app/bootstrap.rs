@@ -187,6 +187,38 @@ pub(crate) fn main() -> eframe::Result<()> {
     {
         wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env()
             .unwrap_or(eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN);
+        // Both backends are enabled, and `request_adapter` walks them in bit order, which puts
+        // Vulkan first: the viewer then draws through Vulkan while every video path here is
+        // written for DX12 (zero-copy D3D12 interop, the DXGI memory/removal diagnostics) and
+        // GStreamer decodes through D3D12 anyway. Prefer a DX12 adapter that can present to the
+        // window; Vulkan stays the fallback for a machine where DX12 cannot.
+        wgpu_setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            use eframe::wgpu;
+
+            let usable: Vec<&wgpu::Adapter> = adapters
+                .iter()
+                .filter(|adapter| match surface {
+                    Some(surface) => adapter.is_surface_supported(surface),
+                    None => true,
+                })
+                .collect();
+            let picked = usable
+                .iter()
+                .copied()
+                .find(|adapter| adapter.get_info().backend == wgpu::Backend::Dx12)
+                .or_else(|| {
+                    usable.iter().copied().find(|adapter| {
+                        adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
+                    })
+                })
+                .or_else(|| usable.first().copied());
+            picked.cloned().ok_or_else(|| {
+                format!(
+                    "no wgpu adapter can present to this window ({} enumerated)",
+                    adapters.len()
+                )
+            })
+        }));
     }
     #[cfg(not(target_os = "windows"))]
     {

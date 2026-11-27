@@ -222,6 +222,20 @@ impl ImageViewer {
         // Capture egui-wgpu render state and register custom WGSL scaling, NV12, and D3D zero-copy pipelines.
         viewer.wgpu_render_state = cc.wgpu_render_state.clone();
         if let Some(ref render_state) = viewer.wgpu_render_state {
+            // The backend decides whether the zero-copy D3D12 interop and the DXGI diagnostics
+            // are available at all, and the two backends fail differently; name it in the log
+            // before the first frame.
+            let info = render_state.adapter.get_info();
+            let dx12 =
+                unsafe { render_state.device.as_hal::<eframe::wgpu::hal::api::Dx12>() }.is_some();
+            crate::diag::write_line(&format!(
+                "[gpu] adapter={} backend={:?} type={:?} dx12={} max_texture={}",
+                info.name,
+                info.backend,
+                info.device_type,
+                dx12,
+                render_state.device.limits().max_texture_dimension_2d
+            ));
             crate::wgpu_shaders::scaling::register_scaling_resources(render_state);
             crate::wgpu_shaders::register_video_shader_resources(render_state);
             crate::app::device_loss::install(render_state);

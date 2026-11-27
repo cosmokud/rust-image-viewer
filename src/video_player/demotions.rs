@@ -116,6 +116,48 @@ pub(crate) fn reinstate_demotions_since(since: Instant) {
     restore_newest_first(target);
 }
 
+/// Take every hardware video decoder out of the autoplug race for one load.
+///
+/// A stream larger than the hardware decoders accept must never be offered to one: on a
+/// 4096x6216 level-6 H.264 clip `d3d12h264dec` accepts the caps and then faults the NVIDIA
+/// driver (`DXGI_ERROR_DRIVER_INTERNAL_ERROR` at 200 MiB of an 11 GiB budget, reported as
+/// `VK_ERROR_DEVICE_LOST` when wgpu draws through Vulkan). That removal is adapter-wide, so it
+/// kills the viewer's own device too — the "crash" is the driver going down, not the player.
+///
+/// [`demote_decoder_factory`] needs a software fallback per codec and only knows the D3D12/D3D11
+/// tiers; the NV-codec decoders are hardware too, so they are demoted here directly. Every rank
+/// is recorded and put back by the caller's `RestoreDecoderRanks` guard.
+pub(crate) fn demote_hardware_decoders_for_load() {
+    for family in DECODER_FAMILIES {
+        for decoder in family.hardware {
+            demote_decoder_factory(decoder);
+        }
+    }
+    for decoder in ["nvh264dec", "nvh265dec", "nvav1dec", "nvjpegdec"] {
+        let Some(factory) = gst::ElementFactory::find(decoder) else {
+            continue;
+        };
+        let previous_rank = factory.rank();
+        if previous_rank == gst::Rank::NONE {
+            continue;
+        }
+        factory.set_rank(gst::Rank::NONE);
+        crate::diag::trace(
+            "video-decode",
+            &format!("Demote {decoder} rank={previous_rank:?} -> NONE for this oversized load"),
+        );
+        DEMOTIONS.lock().push(RankDemotion {
+            factory: decoder,
+            previous_rank,
+            demoted_at: Instant::now(),
+            // No software fallback to prefer: the family demotions above already raised one for
+            // the codecs that have it, and an empty name is skipped by `restore_demotion`.
+            fallback: "",
+            fallback_previous_rank: gst::Rank::NONE,
+        });
+    }
+}
+
 /// Runtime-demote a decoder factory so `decodebin`/`playbin` stop autoplugging it.
 ///
 /// Unlike the `GST_PLUGIN_FEATURE_RANK` environment variable (which is only consulted
