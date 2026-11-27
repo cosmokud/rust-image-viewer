@@ -134,6 +134,66 @@ pub(crate) fn demote_decoder_factory(factory_name: &'static str) -> bool {
     true
 }
 
+/// Demote a *software* decoder that produced no frames for a file, in favour of the codec's next
+/// installed software decoder.
+///
+/// [`demote_decoder_factory`] refuses software decoders because they are what hardware demotions
+/// fall back to. This is the separate case where the software decoder itself is the broken one:
+/// `openh264dec` rejects a level-6 H.264 stream that `avdec_h264` decodes. The replacement is
+/// forced ahead of the silent decoder, so the next attempt cannot pick it again for the cooldown.
+///
+/// `false` when this is not a known software decoder, it is already unranked, or its codec ships
+/// no other installed software decoder.
+pub(crate) fn demote_silent_software_decoder(factory_name: &'static str) -> bool {
+    if !is_software_decoder(factory_name) {
+        return false;
+    }
+    let Some(family) = family_of(factory_name) else {
+        return false;
+    };
+    let Some(factory) = gst::ElementFactory::find(factory_name) else {
+        return false;
+    };
+    let previous_rank = factory.rank();
+    if previous_rank == gst::Rank::NONE {
+        return false;
+    }
+    let Some(replacement) = family
+        .software
+        .iter()
+        .copied()
+        .find(|name| *name != factory_name && decoder_installed(name))
+    else {
+        return false;
+    };
+
+    factory.set_rank(gst::Rank::NONE);
+    let fallback_previous_rank =
+        gst::ElementFactory::find(replacement).map_or(gst::Rank::NONE, |f| {
+            let previous = f.rank();
+            f.set_rank(forced_software_rank());
+            previous
+        });
+    crate::diag::trace(
+        "video-decode",
+        &format!(
+            "Demote silent {factory_name} rank={:?} -> NONE, prefer {replacement} rank={:?} -> {:?} for {}s",
+            previous_rank,
+            fallback_previous_rank,
+            forced_software_rank(),
+            DEMOTION_COOLDOWN.as_secs()
+        ),
+    );
+    DEMOTIONS.lock().push(RankDemotion {
+        factory: factory_name,
+        previous_rank,
+        demoted_at: Instant::now(),
+        fallback: replacement,
+        fallback_previous_rank,
+    });
+    true
+}
+
 /// Runtime counterpart of the `AV1_D3D12_STABILITY_RANK` env entry: demotes
 /// `d3d12av1dec` below `d3d11av1dec` on the live feature objects.
 ///

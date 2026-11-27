@@ -23,16 +23,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// How long a decoder gets to deliver its first frame after PLAYING. A decoder that accepts the
-/// stream and then never fills the appsink (the D3D12 H.264 decoder on frames above 4096 px a
-/// side is one) produces no error, no tile frame, and a pipeline that keeps pulling frames
-/// through a broken GPU surface.
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// Largest frame side the hardware decoders on this stack accept. Software decoders are also
-/// unreliable past it, so an oversized source that never delivers a frame is a failed load
-/// rather than a preview that silently stays black.
-pub(crate) const HARDWARE_DECODE_MAX_SIDE: u32 = 4096;
+/// How long a playing decoder gets to deliver its first frame before it counts as broken for
+/// this file. A hardware decoder is expected to be fast, so the first window is short; a
+/// software decoder on a large frame needs more room to produce its first sample.
+const HARDWARE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(600);
+const SOFTWARE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Whether the live pipeline autoplugged a D3D11/D3D12 decoder.
 fn pipeline_uses_hardware_decoder(pipeline: &gst::Pipeline) -> bool {
@@ -49,44 +44,62 @@ fn pipeline_uses_hardware_decoder(pipeline: &gst::Pipeline) -> bool {
         })
 }
 
-/// True when a playing pipeline that took a hardware decoder still has not produced a single
-/// frame once the grace period ran out. Callers demote that tier and retry instead of handing
-/// the dead pipeline to the UI.
-fn hardware_decode_delivers_no_frames(player: &mut VideoPlayer) -> bool {
-    if !player.is_playing() || player.samples_delivered() > 0 {
-        return false;
-    }
-    if !pipeline_uses_hardware_decoder(player.pipeline()) {
-        return false;
-    }
-
-    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        if player.samples_delivered() > 0 {
-            return false;
+/// The decoders this pipeline autoplugged, named the way the rank table knows them.
+///
+/// Audio decoders and anything outside [`DECODER_FAMILIES`] are left out: only a video decoder
+/// can be swapped for another tier or another software implementation.
+fn autoplugged_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for element in pipeline.iterate_recurse().into_iter().flatten() {
+        let Some(factory) = element.factory() else {
+            continue;
+        };
+        let name = factory.name();
+        let known = DECODER_FAMILIES
+            .iter()
+            .flat_map(|family| family.hardware.iter().chain(family.software.iter()))
+            .copied()
+            .find(|known| *known == name.as_str());
+        if let Some(known) = known {
+            if !found.contains(&known) {
+                found.push(known);
+            }
         }
     }
-    true
+    found
 }
 
-/// True when a playing pipeline with no hardware decoder never delivered a frame for a source
-/// above the decoder size limit. Normal videos are not judged here: only a frame the decoders
-/// were never expected to handle is worth failing.
-fn oversized_source_delivers_no_frames(
-    player: &mut VideoPlayer,
-    source_dimensions: Option<(u32, u32)>,
-) -> bool {
+/// Demote every decoder this pipeline used that produced nothing.
+///
+/// A hardware demotion forces the codec's software fallback ahead of the remaining hardware
+/// tier (D3D12 → D3D11 → software); a silent software decoder is demoted in favour of the next
+/// installed software decoder for its codec (openh264dec cannot decode a level-6 H.264 stream,
+/// avdec_h264 can). `false` when nothing could be demoted, i.e. the codec has no other decoder.
+fn demote_silent_decoders(pipeline: &gst::Pipeline) -> bool {
+    let mut demoted = false;
+    for name in autoplugged_decoders(pipeline) {
+        demoted |= if is_software_decoder(name) {
+            demote_silent_software_decoder(name)
+        } else {
+            demote_decoder_factory(name)
+        };
+    }
+    demoted
+}
+
+/// True when a playing pipeline still has not produced a single frame once its grace period ran
+/// out. Callers demote the decoder that stayed silent and retry instead of handing a pipeline
+/// that never fills the appsink to the UI.
+fn delivers_no_frames(player: &mut VideoPlayer) -> bool {
     if !player.is_playing() || player.samples_delivered() > 0 {
         return false;
     }
-    if !source_dimensions
-        .is_some_and(|(width, height)| width.max(height) > HARDWARE_DECODE_MAX_SIDE)
-    {
-        return false;
-    }
-
-    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    let timeout = if pipeline_uses_hardware_decoder(player.pipeline()) {
+        HARDWARE_FIRST_FRAME_TIMEOUT
+    } else {
+        SOFTWARE_FIRST_FRAME_TIMEOUT
+    };
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
         if player.samples_delivered() > 0 {
@@ -175,28 +188,17 @@ where
 
         match attempt {
             Ok(mut player) => {
-                if hardware_decode_delivers_no_frames(&mut player) {
+                if delivers_no_frames(&mut player) {
+                    let demoted = demote_silent_decoders(player.pipeline());
                     drop(player);
-                    if demote_next_hardware_tier() {
+                    if demoted {
                         crate::diag::trace(
                             "video-decode",
-                            &format!(
-                                "Demoted a hardware decoder that delivered no frames for {}",
-                                path.display()
-                            ),
+                            &format!("Demoted a silent decoder and retrying {}", path.display()),
                         );
                         continue;
                     }
-                    return Err(
-                        "The hardware decoder produced no frames for this video.".to_string()
-                    );
-                }
-
-                if oversized_source_delivers_no_frames(&mut player, source_dimensions) {
-                    drop(player);
-                    return Err(
-                        "The decoder produced no frames for this oversized video.".to_string()
-                    );
+                    return Err("The decoder produced no frames for this video.".to_string());
                 }
 
                 if alpha_freshly_memoized {
