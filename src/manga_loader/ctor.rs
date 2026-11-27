@@ -220,19 +220,28 @@ impl Drop for MangaLoader {
 }
 
 impl MangaTextureCache {
+    /// Count-bounded cache used by the cache tests.
+    #[cfg(test)]
     pub fn new(max_entries: usize) -> Self {
         let capacity = NonZeroUsize::new(max_entries.max(1)).expect("cache capacity is non-zero");
         Self {
             pinned_entries: HashMap::with_capacity(max_entries),
             unpinned_entries: LruCache::new(capacity),
             max_entries: max_entries.max(1),
+            max_bytes: usize::MAX,
             pinned_indices: HashSet::new(),
         }
     }
-}
 
-impl Default for MangaTextureCache {
-    fn default() -> Self {
-        Self::new(DEFAULT_CACHED_TEXTURES)
+    /// Cache bounded by resident texture bytes (`texture_cache_vram_limit_mb`). The entry ceiling
+    /// is only a bookkeeping backstop: nothing is evicted while the cache fits the budget.
+    pub fn with_byte_budget(max_bytes: usize) -> Self {
+        Self {
+            pinned_entries: HashMap::new(),
+            unpinned_entries: LruCache::unbounded(),
+            max_entries: MANGA_CACHE_HARD_MAX_ENTRIES,
+            max_bytes: max_bytes.max(1),
+            pinned_indices: HashSet::new(),
+        }
     }
 }

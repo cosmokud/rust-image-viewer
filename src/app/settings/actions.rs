@@ -91,6 +91,20 @@ impl ImageViewer {
                 crate::settings_registry::AppConsequence::DecodeMemoryGuard => {
                     crate::image_loader::set_memory_guard_enabled(self.config.decode_memory_guard)
                 }
+                crate::settings_registry::AppConsequence::TextureCacheBudget => {
+                    // A lowered limit must release immediately, and released indices have to lose
+                    // their loaded-level bookkeeping or their tiles would never be re-requested.
+                    let evicted = self.manga_texture_cache.set_max_bytes(
+                        crate::manga_loader::texture_cache_budget_bytes(
+                            self.config.texture_cache_vram_limit_mb,
+                        ),
+                    );
+                    if !evicted.is_empty() {
+                        if let Some(loader) = self.manga_loader.as_mut() {
+                            loader.forget_indices(evicted);
+                        }
+                    }
+                }
             }
         }
     }

@@ -91,6 +91,7 @@ impl Config {
             enable_d3d12: true,
             metadata_cache_max_size_mb: 1024,
             masonry_metadata_ram_cache_limit_mb: 2048,
+            texture_cache_vram_limit_mb: 1024,
             max_decode_megapixels: 256,
             large_decode_threshold_megapixels: 64,
             parallel_large_decodes: 1,

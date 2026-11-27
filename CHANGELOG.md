@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `texture_cache_vram_limit_mb` (**Texture cache** card in Settings → Performance, 64–8192, default **1024**): the memory budget for textures the gallery and long-strip cache keeps resident. It applies live; lowering it releases off-screen tiles immediately, raising it releases nothing.
+
+### Fixed
+
+- Scrolling away from a thumbnail and back no longer re-decodes it. Eviction used to run from a keep window around the viewport (roughly a hundred tiles per side) regardless of memory, and it also erased the loader's level bookkeeping, so a returning tile looked never-loaded and went through the full decoder again. The cache now evicts nothing while it fits the budget, and only then drops least-recently-used off-screen entries.
+
 ### Changed
 
 - The 8-1024 slider range of `max_decode_megapixels` and the 8-256 range of `large_decode_threshold_megapixels` now bound the slider only: typing a number into the box beside it, or writing the key in `config.ini`, accepts any larger value (a typed `10000` MP really is a 10000 MP limit). Both tooltips say so, and their internal clamps now follow the setting instead of capping it.

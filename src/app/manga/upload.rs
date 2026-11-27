@@ -294,9 +294,9 @@ impl ImageViewer {
         };
 
         crate::diag::note_stage("cache_evict");
-        let mut evicted_to_mark_unloaded = self
-            .manga_texture_cache
-            .set_max_entries(self.manga_cache_target_capacity);
+        // Inserts evict on their own and return what they dropped; nothing is released while the
+        // cache fits its byte budget.
+        let mut evicted_to_mark_unloaded = Vec::new();
         let mut uploaded_textures = 0u64;
         self.manga_upload_items_last_pass = decoded_images.len();
 

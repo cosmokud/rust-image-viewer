@@ -453,8 +453,8 @@ display-sized requests → pinned visible cache → bounded background decode �
 ### 6.2 Unified `Demand` / `DemandPlan`
 
 Hand-sequencing preload ranges from the UI is gone. `MangaLoader::demand(&Demand)` takes the
-current UI state (visible indices, anchor, layout, LOD target side, filters, scroll direction,
-cached indices) and returns a `DemandPlan` (cache capacity, pinned set, evictions). `take` then
+current UI state (visible indices, anchor, layout, LOD target side, filters, scroll direction)
+and returns a `DemandPlan` (prefetch capacity hint, pinned set). `take` then
 hands decoded textures and dimension updates back on the UI thread. One call per frame decides
 everything — see `queries.rs::demand_outstanding` for "is the pump needed" and `take.rs` for the
 result drain.
@@ -552,11 +552,13 @@ Code: `src/app/manga/mailbox.rs` (batch limit), `src/app/manga/process_loads.rs`
 ### 6.11 `MangaTextureCache`
 
 Pinned set (`HashMap`, visible indices) plus unpinned LRU. A plain LRU would evict on-screen
-tiles. Default 128 entries. The target capacity comes from the loader's `cache_capacity_target`
-(`src/manga_loader/prefetch.rs`) against the byte budgets in `src/manga_loader/budget.rs`
-(`MASONRY_CACHE_BUDGET_BYTES_IDLE = 768 MiB`, `..._NAV = 512 MiB`), is clamped to
-`MANGA_CACHE_MIN_ENTRIES = 64` … 1024, and is applied per frame with `set_max_entries` in
-`src/app/manga/upload.rs` and `src/app/manga/demand.rs`.
+tiles. Retention is a byte budget (`texture_cache_vram_limit_mb`, default 1024 MiB, applied with
+`set_max_bytes`): entries are released least-recently-used and only when the resident bytes
+(uploaded textures plus the CPU sources kept for tiled pages) exceed it. The per-frame
+evict-all-the-time path is gone, so a returning tile that still fits is redrawn instead of
+decoded again. `cache_capacity_target` in `src/manga_loader/prefetch.rs` survives only as a
+prefetch/preload sizing hint (clamped to `MANGA_CACHE_MIN_ENTRIES = 64` … 1024);
+`MANGA_CACHE_HARD_MAX_ENTRIES` in `src/manga_loader/budget.rs` is a bookkeeping backstop.
 
 ### 6.12 Layout caches
 

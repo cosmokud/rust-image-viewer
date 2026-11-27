@@ -190,6 +190,9 @@ pub struct Config {
     /// Maximum RAM budget for per-folder masonry metadata preload snapshots in MiB.
     /// Default is 2048 (2 GiB).
     pub masonry_metadata_ram_cache_limit_mb: u64,
+    /// Budget in MiB for textures the gallery/strip cache keeps resident. Nothing is evicted
+    /// below it, so scrolling back to a thumbnail that still fits is a redraw, not a re-decode.
+    pub texture_cache_vram_limit_mb: u64,
 
     // ============ PERFORMANCE SETTINGS ============
     /// Ceiling, in megapixels, for one decoded still image. Files whose header declares more

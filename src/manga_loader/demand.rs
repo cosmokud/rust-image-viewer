@@ -72,28 +72,11 @@ impl MangaLoader {
             demand.force_triangle_filters,
         );
 
-        let (keep_behind, keep_ahead) =
-            Self::keep_window(cache_capacity, demand, self.effective_preload_counts());
-        let keep_start = demand.anchor_index.saturating_sub(keep_behind);
-        let keep_end = (demand
-            .anchor_index
-            .saturating_add(keep_ahead)
-            .saturating_add(1))
-        .min(image_list.len());
-        let visible: HashSet<usize> = demand.visible_indices.iter().copied().collect();
-        let mut evicted_indices = Vec::new();
-        for &idx in demand.cached_indices {
-            if !(keep_start..keep_end).contains(&idx) && !visible.contains(&idx) {
-                self.forget_indices(std::iter::once(idx));
-                evicted_indices.push(idx);
-            }
-        }
-
         // Wanted texture-cache state; main.rs owns the cache (egui handles) and applies it.
+        // Retention is not planned here: the cache evicts only when its byte budget is exceeded.
         DemandPlan {
             cache_capacity,
             pinned_indices: demand.visible_indices.to_vec(),
-            evicted_indices,
         }
     }
 }

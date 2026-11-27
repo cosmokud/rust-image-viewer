@@ -175,60 +175,6 @@ impl MangaLoader {
         target
     }
 
-    /// Symmetric keep window around the anchor, scaled by the preload bias and the cache budget.
-    pub(crate) fn keep_window(
-        target_cache_capacity: usize,
-        demand: &Demand<'_>,
-        counts: (usize, usize),
-    ) -> (usize, usize) {
-        let (keep_ahead, keep_behind) = counts;
-
-        let (mut final_keep_behind, mut final_keep_ahead) = if demand.layout.is_grid() {
-            let rows = demand.masonry_rows.clamp(2, 10);
-            let symmetric = keep_ahead
-                .max(keep_behind)
-                .saturating_mul((rows + 1) / 2)
-                .max(12usize.saturating_mul(rows));
-            (symmetric, symmetric)
-        } else if demand.scrolling_up {
-            (keep_ahead, keep_behind)
-        } else {
-            (keep_behind, keep_ahead)
-        };
-
-        let visible_budget = demand
-            .visible_indices
-            .len()
-            .max(1)
-            .min(target_cache_capacity.max(1));
-        let keep_budget_total = target_cache_capacity.saturating_sub(visible_budget);
-        if keep_budget_total == 0 {
-            final_keep_behind = 0;
-            final_keep_ahead = 0;
-        } else {
-            let requested_total = final_keep_behind.saturating_add(final_keep_ahead);
-            if requested_total > keep_budget_total {
-                let mut scaled_behind =
-                    final_keep_behind.saturating_mul(keep_budget_total) / requested_total.max(1);
-                let mut scaled_ahead = keep_budget_total.saturating_sub(scaled_behind);
-
-                if final_keep_behind > 0 && scaled_behind == 0 {
-                    scaled_behind = 1.min(keep_budget_total);
-                    scaled_ahead = keep_budget_total.saturating_sub(scaled_behind);
-                }
-                if final_keep_ahead > 0 && scaled_ahead == 0 && keep_budget_total > 1 {
-                    scaled_ahead = 1;
-                    scaled_behind = keep_budget_total.saturating_sub(scaled_ahead);
-                }
-
-                final_keep_behind = scaled_behind;
-                final_keep_ahead = scaled_ahead;
-            }
-        }
-
-        (final_keep_behind, final_keep_ahead)
-    }
-
     /// Strip-window (behind, ahead) for a fractional viewport coverage signal.
     pub fn strip_window_for_visible_equivalent(visible_item_equivalent: f32) -> (usize, usize) {
         Self::strip_window_counts(visible_item_equivalent)

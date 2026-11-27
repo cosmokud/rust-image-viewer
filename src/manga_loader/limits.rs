@@ -36,10 +36,6 @@ use std::time::{Duration, Instant};
 /// This bounds memory usage even if the main thread is slow to consume results.
 pub(crate) const MAX_PENDING_UPLOADS: usize = 128;
 
-/// Maximum number of images to keep in the texture cache.
-/// Beyond this, the oldest entries are evicted to control VRAM usage.
-pub(crate) const DEFAULT_CACHED_TEXTURES: usize = 128;
-
 /// Small dedicated queue for visible-item retries that should not wait behind preload churn.
 pub(crate) const URGENT_REQUEST_QUEUE_CAPACITY: usize = 128;
 

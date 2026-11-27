@@ -74,8 +74,10 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `large_decode_threshold_megapixels` | `64` | Images above this size count as large: they take the limited slots below and are the ones checked against free RAM. Slider 8-256; typed or hand-edited values are honoured as they stand. |
 | `parallel_large_decodes`      | `1`     | How many images above the threshold may decode at once. 1 bounds the peak memory of a gallery sweep; raise it on a big-RAM machine. |
 | `decode_memory_guard`         | `true`  | Refuse a decode that needs more than half of the memory Windows reports as available, instead of thrashing the pagefile. |
+| `texture_cache_vram_limit_mb` | `1024`  | Budget in MB for textures the gallery/long-strip cache keeps resident. Nothing is evicted below it; least-recently-used off-screen tiles are released only when it is exceeded. Visible tiles are never evicted, and decoded tiled-page pixels count too. |
 
-The last four form the **Decode Limits** card in Settings -> Performance. For the two megapixel
+The four decode rows form the **Decode Limits** card in Settings -> Performance; the cache
+budget is the **Texture cache** card. For the two megapixel
 rows the slider range is a convenience: typing a number into the box next to it, or writing the
 key in `config.ini`, is not limited to that range, and the value is used exactly as written.
 

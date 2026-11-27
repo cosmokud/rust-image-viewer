@@ -1054,6 +1054,8 @@ impl Default for ImageViewer {
         let masonry_metadata_ram_cache_max_bytes = config
             .masonry_metadata_ram_cache_limit_mb
             .saturating_mul(1024 * 1024);
+        let texture_cache_budget_bytes =
+            crate::manga_loader::texture_cache_budget_bytes(config.texture_cache_vram_limit_mb);
 
         let mut viewer = Self {
             image: None,
@@ -1311,7 +1313,7 @@ impl Default for ImageViewer {
             ),
             masonry_authoritative_dimension_signature: 0,
             masonry_authoritative_dimension_folder: None,
-            manga_texture_cache: MangaTextureCache::default(),
+            manga_texture_cache: MangaTextureCache::with_byte_budget(texture_cache_budget_bytes),
             manga_decoded_mailbox: Vec::new(),
             manga_scrollbar_dragging: false,
             masonry_scrollbar_last_motion_at: None,

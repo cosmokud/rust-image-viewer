@@ -39,10 +39,33 @@ pub struct MangaTextureCache {
     pub(crate) pinned_entries: HashMap<usize, MangaTextureEntry>,
     /// Evictable entries, ordered by recency.
     pub(crate) unpinned_entries: LruCache<usize, MangaTextureEntry>,
-    /// Maximum number of entries to cache
+    /// Backstop on bookkeeping only; retention is bounded by `max_bytes`.
     pub(crate) max_entries: usize,
+    /// Budget for resident texture memory. Nothing is evicted below it.
+    pub(crate) max_bytes: usize,
     /// Indices that should not be evicted while still visible.
     pub(crate) pinned_indices: HashSet<usize>,
+}
+
+/// Approximate bytes one uploaded texture occupies: RGBA plus the mip-chain allowance, since
+/// mipmaps are on by default for thumbnails and add about a third.
+fn upload_bytes(width: u32, height: u32) -> usize {
+    let base = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    base.saturating_mul(4) / 3
+}
+
+impl MangaTileSlot {
+    /// CPU source (kept for instant re-upload) plus its GPU texture when one exists.
+    fn resident_bytes(&self) -> usize {
+        let [width, height] = self.source.size;
+        let cpu = width.saturating_mul(height).saturating_mul(4);
+        match self.gpu {
+            Some(_) => cpu.saturating_add(upload_bytes(width as u32, height as u32)),
+            None => cpu,
+        }
+    }
 }
 
 /// One horizontal strip slot inside a vertically-tiled manga texture entry.
@@ -107,6 +130,17 @@ impl MangaTextureEntry {
     pub(crate) fn height(&self) -> u32 {
         self.height
     }
+
+    /// Bytes this entry keeps alive: one texture for a single tile, or every tiled slot's CPU
+    /// source plus whichever slots currently hold a GPU texture.
+    pub(crate) fn resident_bytes(&self) -> usize {
+        match &self.kind {
+            MangaTextureKind::Single(_) => upload_bytes(self.width, self.height),
+            MangaTextureKind::Tiled(tiled) => {
+                tiled.slots.iter().map(MangaTileSlot::resident_bytes).sum()
+            }
+        }
+    }
 }
 
 impl MangaTextureCache {
@@ -148,15 +182,29 @@ impl MangaTextureCache {
         self.pinned_entries.len() + self.unpinned_entries.len()
     }
 
+    /// Resident texture bytes held by the cache, pinned and unpinned.
+    pub fn resident_bytes(&self) -> usize {
+        self.pinned_entries
+            .values()
+            .chain(self.unpinned_entries.iter().map(|(_, entry)| entry))
+            .map(MangaTextureEntry::resident_bytes)
+            .sum()
+    }
+
+    /// Evict least-recently-used unpinned entries until the byte budget (and the bookkeeping
+    /// backstop) is met. At or under budget this frees nothing, so a folder that fits keeps every
+    /// thumbnail resident and scrolling back is a redraw rather than a re-decode.
     pub(crate) fn evict_to_capacity(&mut self) -> Vec<usize> {
         let mut evicted = Vec::new();
+        let mut resident = self.resident_bytes();
 
-        while self.total_entries() > self.max_entries {
-            let Some((idx, _)) = self.unpinned_entries.pop_lru() else {
+        while self.total_entries() > self.max_entries || resident > self.max_bytes {
+            let Some((idx, entry)) = self.unpinned_entries.pop_lru() else {
                 // All remaining entries are pinned; cannot evict further.
                 break;
             };
 
+            resident = resident.saturating_sub(entry.resident_bytes());
             self.pinned_indices.remove(&idx);
             evicted.push(idx);
         }
@@ -164,10 +212,9 @@ impl MangaTextureCache {
         evicted
     }
 
-    pub fn set_max_entries(&mut self, max_entries: usize) -> Vec<usize> {
-        self.max_entries = max_entries.max(1);
-        let capacity = NonZeroUsize::new(self.max_entries).expect("cache capacity is non-zero");
-        self.unpinned_entries.resize(capacity);
+    /// Change the resident-memory budget. Lowering it evicts immediately; raising it never does.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) -> Vec<usize> {
+        self.max_bytes = max_bytes.max(1);
         self.evict_to_capacity()
     }
 
@@ -427,6 +474,7 @@ impl MangaTextureCache {
     }
 
     /// Get indices of all cached textures.
+    #[cfg(test)]
     pub fn cached_indices(&self) -> Vec<usize> {
         let mut indices = Vec::with_capacity(self.total_entries());
         indices.extend(self.pinned_entries.keys().copied());

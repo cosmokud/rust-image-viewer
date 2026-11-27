@@ -508,7 +508,6 @@ impl ImageViewer {
             .max(Self::MANGA_CACHE_MIN_ENTRIES);
         let (downscale_filter, gif_filter) = self.manga_decode_filters_for_strip_mode();
         let force_triangle_filters = self.manga_should_force_triangle_filters();
-        let cached_indices = self.manga_texture_cache.cached_indices();
         let layout = self.mode().layout();
         let navigation_active = self.masonry_navigation_active_for_heavy_work();
         let masonry_rows = self.masonry_items_per_row.clamp(2, 10);
@@ -532,23 +531,16 @@ impl ImageViewer {
                 force_triangle_filters,
                 masonry_rows,
                 zoom: self.zoom,
-                scrolling_up,
                 moving_up,
                 navigation_active,
                 preserve_recent_cache,
                 previous_cache_capacity,
-                cached_indices: &cached_indices,
             })
         };
 
         self.manga_cache_target_capacity = plan.cache_capacity;
         self.manga_texture_cache
             .set_pinned_indices(plan.pinned_indices);
-        self.manga_texture_cache
-            .set_max_entries(self.manga_cache_target_capacity);
-        for idx in plan.evicted_indices {
-            self.manga_texture_cache.remove(idx);
-        }
 
         // Now that layout is stabilized, update the last scroll position.
         self.manga_last_scroll_position = self.manga_scroll_offset;

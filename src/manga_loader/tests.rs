@@ -45,10 +45,12 @@ mod tests {
             .collect()
     }
 
+    /// `_cached` is kept in the signature so callers can describe what the cache holds; the
+    /// demand plan no longer evicts by window, so it is unused.
     pub(crate) fn demand<'a>(
         list: &'a [PathBuf],
         visible: &'a [usize],
-        cached: &'a [usize],
+        _cached: &'a [usize],
         anchor: usize,
         layout: MangaLayoutMode,
     ) -> Demand<'a> {
@@ -66,12 +68,10 @@ mod tests {
             force_triangle_filters: false,
             masonry_rows: 3,
             zoom: 1.0,
-            scrolling_up: false,
             moving_up: false,
             navigation_active: false,
             preserve_recent_cache: false,
             previous_cache_capacity: MANGA_CACHE_MIN_ENTRIES,
-            cached_indices: cached,
         }
     }
 
@@ -490,11 +490,15 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn demand_evicts_outside_keep_window_but_never_visible_items() {
+    pub(crate) fn demand_keeps_loaded_entries_outside_the_prefetch_window() {
         let list = paths(300);
         let visible = [40usize, 41];
         let cached = [0usize, 41, 90, 200];
         let mut loader = MangaLoader::without_workers();
+        for idx in cached {
+            loader.loaded_levels.write().insert(idx, TARGET_SIDE);
+        }
+
         let plan = loader.demand(&demand(
             &list,
             &visible,
@@ -503,35 +507,113 @@ mod tests {
             MangaLayoutMode::Masonry,
         ));
 
-        assert_eq!(plan.evicted_indices.len(), 3);
-        assert!(plan.evicted_indices.contains(&0));
-        assert!(plan.evicted_indices.contains(&90));
-        assert!(plan.evicted_indices.contains(&200));
-        assert!(!plan.evicted_indices.contains(&41));
-        // Evicted indices lose their loaded bookkeeping so they can be re-requested.
-        assert!(loader.loaded_levels.read().is_empty());
+        assert_eq!(plan.pinned_indices, visible.to_vec());
+        // Scrolling away must not discard the level of a tile that is still cached: the texture
+        // cache alone decides what to release, and only when its byte budget is exceeded.
+        for idx in cached {
+            assert!(
+                loader.loaded_levels.read().contains_key(&idx),
+                "index {idx} was forgotten by demand"
+            );
+        }
+    }
+
+    /// One 256x256 RGBA texture plus its mip allowance, as the cache accounts it.
+    pub(crate) const TILE_256_BYTES: usize = 256 * 256 * 4 * 4 / 3;
+
+    pub(crate) fn test_texture(ctx: &egui::Context, name: &str, side: u32) -> egui::TextureHandle {
+        let pixels = vec![egui::Color32::WHITE; (side * side) as usize];
+        ctx.load_texture(
+            name,
+            egui::ColorImage::new([side as usize, side as usize], pixels),
+            egui::TextureOptions::NEAREST,
+        )
     }
 
     #[test]
-    pub(crate) fn demand_eviction_keeps_pinned_visible_set_intact() {
-        let list = paths(400);
-        let visible: Vec<usize> = (100..170).collect();
-        let cached = [0usize, 299, 300];
-        let mut loader = MangaLoader::without_workers();
-        let plan = loader.demand(&demand(
-            &list,
-            &visible,
-            &cached,
-            100,
-            MangaLayoutMode::Masonry,
-        ));
+    pub(crate) fn texture_cache_keeps_entries_that_fit_the_byte_budget() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(4 * 1024 * 1024);
 
-        assert!(visible
-            .iter()
-            .all(|idx| !plan.evicted_indices.contains(idx)));
-        assert!(plan.evicted_indices.contains(&299));
-        assert!(plan.evicted_indices.contains(&300));
-        assert!(!plan.evicted_indices.contains(&0));
+        for idx in 0..3 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            let evicted = cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+            assert!(evicted.is_empty(), "index {idx} evicted under budget");
+        }
+
+        assert_eq!(cache.total_entries(), 3);
+        assert!(cache.resident_bytes() <= 4 * 1024 * 1024);
+    }
+
+    #[test]
+    pub(crate) fn texture_cache_evicts_lru_only_when_over_the_byte_budget() {
+        let ctx = egui::Context::default();
+        // Room for exactly one 256x256 tile.
+        let mut cache = MangaTextureCache::with_byte_budget(TILE_256_BYTES + 1024);
+
+        for idx in 0..3 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+        }
+
+        assert_eq!(cache.cached_indices(), vec![2]);
+    }
+
+    #[test]
+    pub(crate) fn texture_cache_never_evicts_pinned_visible_tiles() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(TILE_256_BYTES + 1024);
+        cache.set_pinned_indices([0]);
+
+        for idx in 0..2 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+        }
+
+        assert_eq!(cache.cached_indices(), vec![0]);
+        assert!(cache.contains_for_path(0, Path::new("img0.png")));
+    }
+
+    #[test]
+    pub(crate) fn lowering_the_byte_budget_releases_off_screen_entries() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(4 * 1024 * 1024);
+        for idx in 0..3 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+        }
+
+        let evicted = cache.set_max_bytes(TILE_256_BYTES + 1024);
+        assert_eq!(evicted, vec![0, 1]);
+        assert_eq!(cache.cached_indices(), vec![2]);
     }
 
     #[test]

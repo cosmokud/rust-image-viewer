@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 pub struct Demand<'a> {
     pub image_list: &'a [PathBuf],
     pub layout: MangaLayoutMode,
-    /// Index at the viewport top; anchors probe, preload and keep windows.
+    /// Index at the viewport top; anchors the probe and preload windows.
     pub anchor_index: usize,
     pub visible_indices: &'a [usize],
     /// Whole-page count for the viewport when it differs from `visible_indices` (strip fallback).
@@ -52,24 +52,19 @@ pub struct Demand<'a> {
     pub force_triangle_filters: bool,
     pub masonry_rows: usize,
     pub zoom: f32,
-    /// Scroll offset moved up this frame (keep window bias).
-    pub scrolling_up: bool,
     /// Scrolling up or backward velocity (probe window bias).
     pub moving_up: bool,
     pub navigation_active: bool,
     pub preserve_recent_cache: bool,
     /// Capacity from the previous demand; used by the retain floor.
     pub previous_cache_capacity: usize,
-    /// Indices the texture cache currently holds; the keep window evicts from this set.
-    pub cached_indices: &'a [usize],
 }
 
 /// Loader-side answers for `Demand`. main.rs applies them to its texture cache.
 pub struct DemandPlan {
+    /// Prefetch sizing hint only: it no longer bounds how many textures are retained.
     pub cache_capacity: usize,
     pub pinned_indices: Vec<usize>,
-    /// Cache entries outside the keep window; already forgotten by the loader.
-    pub evicted_indices: Vec<usize>,
 }
 
 /// Work products waiting to be consumed by the UI thread.

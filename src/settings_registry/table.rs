@@ -1796,4 +1796,21 @@ pub const SETTINGS: &[Setting] = &[
         unused: false,
         action: None,
     },
+    Setting {
+        id: 144,
+        key: "texture_cache_vram_limit_mb",
+        tab: SettingsTab::Performance,
+        label: "Texture cache VRAM limit (MB)",
+        group: "Texture cache",
+        help: "How much memory the gallery and long-strip texture cache may keep resident before the least-recently-used off-screen tiles are released. Below this limit nothing is evicted, so scrolling back to a thumbnail is a redraw instead of a reload. Decoded page pixels kept for tiled long-strip pages count too, since they only exist so the tile can be re-uploaded without decoding again. Visible tiles are never evicted; the defaults (1024 MB) hold a few thousand grid thumbnails.",
+        kind: SettingKind::Int {
+            min: 64,
+            max: 8192,
+            slider_only: false,
+            hard_min: 64,
+        },
+        applies: Applies::Live,
+        unused: false,
+        action: None,
+    },
 ];

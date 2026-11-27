@@ -87,6 +87,7 @@ pub enum AppConsequence {
     ParallelLargeDecodes,
     LargeDecodeThreshold,
     DecodeMemoryGuard,
+    TextureCacheBudget,
 }
 
 /// `Text` carries the raw INI string for `Rgb`/`Key`/`Modifier`/`Binding`/`BindingList`

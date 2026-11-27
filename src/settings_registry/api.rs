@@ -115,6 +115,7 @@ pub fn app_consequence(id: usize) -> Option<AppConsequence> {
         66 => Some(AppConsequence::LargeDecodeThreshold),
         67 => Some(AppConsequence::ParallelLargeDecodes),
         68 => Some(AppConsequence::DecodeMemoryGuard),
+        144 => Some(AppConsequence::TextureCacheBudget),
         _ => None,
     }
 }
