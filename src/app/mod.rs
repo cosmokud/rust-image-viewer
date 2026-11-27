@@ -272,9 +272,12 @@ pub(crate) struct ImageViewer {
     /// pinned to the file shape that failed. Kept apart from any retry backoff: an entry here
     /// means "do not decode this again until the file changes".
     pub(crate) unloadable_files: HashMap<PathBuf, Option<FileStamp>>,
-    /// Request channel for queued folder-placeholder thumbnail decode work.
-    pub(crate) folder_placeholder_thumbnail_request_tx:
-        crossbeam_channel::Sender<FolderPlaceholderThumbnailLoadRequest>,
+    /// Screen-prioritized folder-placeholder thumbnail queue, shared with its workers.
+    ///
+    /// The draw path re-keys every card it paints to the top band, so a card that is on screen
+    /// never waits behind thumbnails the viewport scrolled past.
+    pub(crate) folder_placeholder_thumbnail_scheduler:
+        Arc<crate::work_queue::WorkQueue<PathBuf, FolderPlaceholderThumbnailLoadRequest>>,
     /// Worker-thread completion channel for folder-placeholder thumbnails.
     pub(crate) folder_placeholder_thumbnail_result_rx:
         crossbeam_channel::Receiver<FolderPlaceholderThumbnailLoadResult>,
@@ -283,8 +286,6 @@ pub(crate) struct ImageViewer {
         HashMap<PathBuf, FolderPlaceholderThumbnailSelection>,
     /// Monotonic priority seed for folder-preview scan request ordering.
     pub(crate) folder_placeholder_preview_request_priority_seed: i64,
-    /// Monotonic priority seed for folder-thumbnail decode request ordering.
-    pub(crate) folder_placeholder_thumbnail_request_priority_seed: i64,
     /// Short-lived stamp cache to avoid per-frame metadata syscalls while drawing folder previews.
     pub(crate) folder_placeholder_stamp_cache: HashMap<PathBuf, CachedPathStamp>,
     /// Rate limit for rescanning the current folder after external file moves/deletes.
@@ -822,6 +823,9 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_stale_scan_at: Instant,
     /// Adaptive decoded-upload batch size used by manga texture uploads.
     pub(crate) manga_upload_batch_limit: usize,
+    /// Visible-set signature the decode queue was last re-keyed from, so the frame-path screen
+    /// sync only runs when the viewport actually changed.
+    pub(crate) manga_screen_priority_signature: (usize, usize, usize, bool, bool),
     /// Last sampled number of visible media tiles in manga mode.
     pub(crate) manga_visible_indices_last: usize,
     /// Last sampled long-strip viewport coverage expressed as visible-page equivalents.
@@ -1024,8 +1028,8 @@ impl Default for ImageViewer {
         ) = crossbeam_channel::bounded::<FolderPlaceholderPreviewScanRequest>(256);
         let (folder_placeholder_preview_scan_result_tx, folder_placeholder_preview_scan_result_rx) =
             crossbeam_channel::bounded::<FolderPlaceholderPreviewScanResult>(128);
-        let (folder_placeholder_thumbnail_request_tx, folder_placeholder_thumbnail_request_rx) =
-            crossbeam_channel::bounded::<FolderPlaceholderThumbnailLoadRequest>(256);
+        let (folder_placeholder_thumbnail_scheduler, folder_placeholder_thumbnail_wake_rx) =
+            crate::work_queue::WorkQueue::new();
         let folder_placeholder_thumbnail_worker_count = std::thread::available_parallelism()
             .map_or(1usize, |count| if count.get() >= 8 { 2 } else { 1 });
         let (folder_placeholder_thumbnail_result_tx, folder_placeholder_thumbnail_result_rx) =
@@ -1042,12 +1046,13 @@ impl Default for ImageViewer {
         );
 
         for worker_idx in 0..folder_placeholder_thumbnail_worker_count {
-            let request_rx = folder_placeholder_thumbnail_request_rx.clone();
+            let scheduler = Arc::downgrade(&folder_placeholder_thumbnail_scheduler);
+            let wake_rx = folder_placeholder_thumbnail_wake_rx.clone();
             let result_tx = folder_placeholder_thumbnail_result_tx.clone();
             crate::async_runtime::spawn_blocking_or_thread(
                 &format!("folder-placeholder-thumbnail-worker-{}", worker_idx),
                 move || {
-                    run_folder_placeholder_thumbnail_load_worker(request_rx, result_tx);
+                    run_folder_placeholder_thumbnail_load_worker(scheduler, wake_rx, result_tx);
                 },
             );
         }
@@ -1127,11 +1132,10 @@ impl Default for ImageViewer {
             folder_placeholder_thumbnail_pending: HashSet::new(),
             folder_placeholder_thumbnail_failures: HashMap::new(),
             unloadable_files: HashMap::new(),
-            folder_placeholder_thumbnail_request_tx,
+            folder_placeholder_thumbnail_scheduler,
             folder_placeholder_thumbnail_result_rx,
             folder_placeholder_thumbnail_cache: HashMap::new(),
             folder_placeholder_preview_request_priority_seed: 0,
-            folder_placeholder_thumbnail_request_priority_seed: 0,
             folder_placeholder_stamp_cache: HashMap::new(),
             last_missing_media_refresh_check: Instant::now(),
             zoom: 1.0,
@@ -1380,6 +1384,7 @@ impl Default for ImageViewer {
             manga_pending_probe_since: HashMap::new(),
             manga_stale_scan_at: Instant::now(),
             manga_upload_batch_limit: 4,
+            manga_screen_priority_signature: (usize::MAX, usize::MAX, 0, false, false),
             manga_visible_indices_last: 0,
             manga_visible_strip_equivalent_last: 0.0,
             manga_visible_indices_peak: 0,
@@ -1559,6 +1564,11 @@ impl ImageViewer {
 
     pub(crate) const MANGA_STRIP_PLAYBACK_PRELOAD_INTERVAL_MS: u64 = 120;
 
+    /// Preload-pass pacing while the viewport is moving. The pass is what discovers tiles the
+    /// previous window did not contain, so during a fling it runs per frame; the screen-priority
+    /// queue keeps the order, the pass only has to keep the window populated.
+    pub(crate) const MANGA_NAV_PRELOAD_INTERVAL: Duration = Duration::from_millis(16);
+
     /// Pump pacing when nothing is in flight but visible items are still unsatisfied.
     pub(crate) const MANGA_DEMAND_PUMP_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1630,6 +1640,16 @@ impl ImageViewer {
     pub(crate) const FOLDER_PLACEHOLDER_PREVIEW_SCAN_PENDING_SOFT_LIMIT_NAV: usize = 16;
 
     pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_SOFT_LIMIT_NAV: usize = 24;
+
+    /// A painted card re-touches its thumbnail every frame; this much idle means it scrolled off.
+    pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_VISIBLE_TTL: Duration =
+        Duration::from_millis(200);
+
+    /// Off screen for this long is far enough away to drop the pending decode. The card is
+    /// re-requested the moment it is painted again, so the cost is one decode later, not a
+    /// thumbnail that never appears.
+    pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_DROP_AFTER: Duration =
+        Duration::from_millis(1500);
 
     pub(crate) const FOLDER_NAVIGATION_HISTORY_MAX_ENTRIES: usize = 256;
 

@@ -130,29 +130,18 @@ impl MangaLoader {
             target_texture_side,
             downscale_filter: request_downscale_filter,
             gif_filter: request_gif_filter,
-            priority: -200_000,
             queued_at: Instant::now(),
             allow_vertical_tiling: !self.last_layout.is_grid(),
         };
 
-        let send_result = match self.urgent_request_tx.try_send(req.clone()) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(req)) | Err(TrySendError::Disconnected(req)) => {
-                self.request_tx.try_send(req)
-            }
-        };
-
-        match send_result {
-            Ok(()) => {
-                self.loading_indices
-                    .write()
-                    .insert(index, self.current_generation);
-                self.retry_state.write().remove(&index);
-                self.stats.images_pending = self.loading_indices.read().len();
-                true
-            }
-            Err(TrySendError::Full(_req)) => false,
-            Err(TrySendError::Disconnected(_req)) => false,
-        }
+        // The repair band sits above the viewport band: the loader thinks this tile is done,
+        // so it must be re-decoded before any fresh visible work.
+        self.enqueue_load(PRIORITY_URGENT_RETRY, req);
+        self.loading_indices
+            .write()
+            .insert(index, self.current_generation);
+        self.retry_state.write().remove(&index);
+        self.stats.images_pending = self.loading_indices.read().len();
+        true
     }
 }

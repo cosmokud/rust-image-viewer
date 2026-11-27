@@ -113,7 +113,6 @@ pub struct LoadRequest {
     pub target_texture_side: u32,
     pub downscale_filter: FilterType,
     pub gif_filter: FilterType,
-    pub priority: i32, // Lower = higher priority
     pub queued_at: Instant,
     /// True in strip/tall mode where tall static images slice into vertical tiles instead of
     /// downscaling height to `max_texture_side`.

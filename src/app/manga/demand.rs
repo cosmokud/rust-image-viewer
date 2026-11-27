@@ -369,10 +369,12 @@ impl ImageViewer {
     /// Force-clear loader work that has been in flight far too long: a hung decode or a
     /// generation-dropped dimension probe otherwise blocks its index for the session.
     pub(crate) fn manga_evict_stale_work(&mut self, now: Instant) {
+        // Only work a worker has started can be stuck. Queued work is waiting for the screen to
+        // be served first, which is the scheduler doing its job, not a hung decode.
         let Some((inflight, pending_probes)) = self
             .manga_loader
             .as_ref()
-            .map(|loader| loader.inflight_index_snapshot())
+            .map(|loader| loader.decoding_index_snapshot())
         else {
             return;
         };
@@ -446,10 +448,14 @@ impl ImageViewer {
             return;
         }
 
-        // Throttle updates to prevent cache churn during rapid scrolling.
-        // While a long-strip video is actively playing, reduce placeholder churn.
+        // Throttle updates to prevent cache churn while the viewport is still.
+        // While a long-strip video is actively playing, reduce placeholder churn; while the
+        // viewport moves, run per frame so a tile entering the window is queued on the frame it
+        // appears (the screen-priority queue is what keeps the order correct).
         let min_update_interval = if self.manga_strip_focused_video_playing() {
             Duration::from_millis(Self::MANGA_STRIP_PLAYBACK_PRELOAD_INTERVAL_MS)
+        } else if self.manga_navigation_active_for_heavy_work() {
+            Self::MANGA_NAV_PRELOAD_INTERVAL
         } else {
             Duration::from_millis(50)
         };
@@ -493,6 +499,20 @@ impl ImageViewer {
 
         let scrolling_up = self.manga_scroll_offset < prev_scroll_pos - 0.5;
         let moving_up = scrolling_up || self.manga_scroll_velocity < -0.5;
+        let navigation_active_for_screen = self.manga_navigation_active_for_heavy_work();
+        // Serve the on-screen band in viewport order: the tile the viewport is about to need
+        // first. The loader turns that order into priorities, so a visible tile always outranks
+        // every speculative request still queued.
+        let serve_order = self.manga_visible_serve_order(
+            &visible_indices,
+            moving_up,
+            navigation_active_for_screen,
+        );
+        self.manga_screen_priority_signature = Self::manga_screen_priority_signature(
+            &visible_indices,
+            moving_up,
+            navigation_active_for_screen,
+        );
         let preserve_recent_cache = if is_masonry {
             self.masonry_navigation_active_for_heavy_work()
                 || self.masonry_navigation_was_active
@@ -521,7 +541,7 @@ impl ImageViewer {
                 image_list: &self.image_list,
                 layout,
                 anchor_index: current_visible_index,
-                visible_indices: &visible_indices,
+                visible_indices: &serve_order,
                 visible_page_count,
                 strip_visible_item_equivalent,
                 max_texture_side: self.max_texture_side,
@@ -544,5 +564,67 @@ impl ImageViewer {
 
         // Now that layout is stabilized, update the last scroll position.
         self.manga_last_scroll_position = self.manga_scroll_offset;
+    }
+
+    /// Visible-set signature the decode queue was last re-keyed from.
+    fn manga_screen_priority_signature(
+        visible: &[usize],
+        moving_up: bool,
+        navigation_active: bool,
+    ) -> (usize, usize, usize, bool, bool) {
+        (
+            visible.first().copied().unwrap_or(usize::MAX),
+            visible.last().copied().unwrap_or(usize::MAX),
+            visible.len(),
+            moving_up,
+            navigation_active,
+        )
+    }
+
+    /// Frame-path screen sync for the decode queue.
+    ///
+    /// The preload pass above is throttled (50 ms) because it does real window maths; the queue's
+    /// order cannot wait that long. This re-keys the pending decodes from the visible set the draw
+    /// pass just collected — a tile that scrolled into view jumps every speculative request, and
+    /// work the viewport left behind is demoted or dropped — so "what is on screen wins" holds on
+    /// the very frame the viewport moves, not on the next preload tick.
+    pub(crate) fn manga_retarget_pending_loads(&mut self, visible: &[usize]) {
+        if self.mode().is_solo() || self.image_list.is_empty() {
+            return;
+        }
+        if !self
+            .manga_loader
+            .as_ref()
+            .is_some_and(|loader| loader.pending_loads() > 0)
+        {
+            return;
+        }
+
+        let moving_up = self.manga_scroll_velocity < -0.5
+            || self.manga_scroll_offset < self.manga_last_scroll_position - 0.5;
+        let navigation_active = self.manga_navigation_active_for_heavy_work();
+        let signature =
+            Self::manga_screen_priority_signature(visible, moving_up, navigation_active);
+        if signature == self.manga_screen_priority_signature {
+            return;
+        }
+        self.manga_screen_priority_signature = signature;
+
+        let serve_order = self.manga_visible_serve_order(visible, moving_up, navigation_active);
+        let screen_items = if self.mode().is_masonry() {
+            visible.len().max(1)
+        } else {
+            self.manga_visible_strip_equivalent_last.ceil().max(1.0) as usize
+        };
+        let screen = crate::manga_loader::ScreenView {
+            visible: &serve_order,
+            anchor: self.manga_index_at_y(self.manga_scroll_offset.max(0.0)),
+            moving_up,
+            screen_items,
+            retarget: true,
+        };
+        if let Some(loader) = self.manga_loader.as_mut() {
+            loader.retarget_pending(&screen);
+        }
     }
 }

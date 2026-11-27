@@ -427,7 +427,6 @@ mod tests {
             target_texture_side: 1024,
             downscale_filter: image::imageops::FilterType::Triangle,
             gif_filter: image::imageops::FilterType::Triangle,
-            priority: 0,
             queued_at: std::time::Instant::now(),
             allow_vertical_tiling: true,
         };

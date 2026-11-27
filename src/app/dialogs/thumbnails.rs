@@ -48,17 +48,29 @@ impl ImageViewer {
         None
     }
 
-    pub(crate) fn request_folder_placeholder_thumbnail_load(&mut self, path: &PathBuf) -> bool {
+    /// Priority for a folder thumbnail: the painted cards own the top band, ordered by the
+    /// on-screen top of the card, so the next row the viewport needs is decoded first.
+    pub(crate) fn folder_placeholder_thumbnail_priority(screen_y: Option<f32>) -> i32 {
+        let y = screen_y.unwrap_or(0.0).clamp(0.0, 60_000.0) as i32;
+        PRIORITY_ON_SCREEN_BASE.saturating_add(y)
+    }
+
+    /// Ask for one folder thumbnail. `screen_y` is the on-screen top of the card that wants it
+    /// (`None` when the caller has no geometry, e.g. a dialog preview).
+    pub(crate) fn request_folder_placeholder_thumbnail_load(
+        &mut self,
+        path: &PathBuf,
+        screen_y: Option<f32>,
+    ) -> bool {
         if self.try_get_cached_modal_thumbnail_texture(path).is_some() {
             return false;
         }
 
-        if self.folder_placeholder_thumbnail_pending.contains(path) {
-            return true;
-        }
-
-        if self.folder_placeholder_thumbnail_pending.len()
-            >= self.folder_placeholder_thumbnail_pending_soft_limit()
+        // A worker is decoding it already: nothing to re-queue, and an in-flight decode is never
+        // retargeted (it is not in the queue any more). A card that is still queued falls
+        // through so the paint re-keys it to the top band and refreshes its touch time.
+        if self.folder_placeholder_thumbnail_pending.contains(path)
+            && !self.folder_placeholder_thumbnail_scheduler.contains(path)
         {
             return true;
         }
@@ -86,38 +98,102 @@ impl ImageViewer {
         let target_side = self.modal_thumbnail_target_side();
         let downscale_filter = self.config.downscale_filter.to_image_filter();
         let gif_filter = self.config.gif_resize_filter.to_image_filter();
-        let path_clone = path.clone();
-        self.folder_placeholder_thumbnail_request_priority_seed = self
-            .folder_placeholder_thumbnail_request_priority_seed
-            .saturating_add(1);
-        let priority = -self.folder_placeholder_thumbnail_request_priority_seed;
-
-        self.folder_placeholder_thumbnail_pending
-            .insert(path_clone.clone());
-        self.folder_placeholder_thumbnail_failures
-            .remove(&path_clone);
-
+        let priority = Self::folder_placeholder_thumbnail_priority(screen_y);
         let request = FolderPlaceholderThumbnailLoadRequest {
-            path: path_clone.clone(),
+            path: path.clone(),
             max_texture_side: target_side,
             downscale_filter,
             gif_filter,
-            priority,
         };
 
-        if self
-            .folder_placeholder_thumbnail_request_tx
-            .try_send(request)
-            .is_err()
-        {
+        let is_new = self.folder_placeholder_thumbnail_scheduler.submit(
+            path.clone(),
+            priority,
+            request,
+            |existing, new| {
+                existing.max_texture_side = new.max_texture_side;
+                existing.downscale_filter = new.downscale_filter;
+                existing.gif_filter = new.gif_filter;
+            },
+        );
+
+        if is_new {
             self.folder_placeholder_thumbnail_pending
-                .remove(&path_clone);
-            self.folder_placeholder_thumbnail_failures
-                .insert(path_clone, Instant::now());
-            return false;
+                .insert(path.clone());
+            self.folder_placeholder_thumbnail_failures.remove(path);
+            // A visible card never waits for a stale queue: when the budget is full the furthest
+            // pending thumbnails are dropped to make room for this one.
+            self.trim_folder_placeholder_thumbnail_queue();
         }
 
         true
+    }
+
+    /// Re-key a thumbnail that is already queued because its card is painted again.
+    ///
+    /// Separate from `request_...` so a caller with a per-frame load budget (the stash gallery)
+    /// can keep an in-flight card at the top of the queue without spending a decode on it.
+    pub(crate) fn touch_folder_placeholder_thumbnail(
+        &mut self,
+        path: &PathBuf,
+        screen_y: Option<f32>,
+    ) {
+        let priority = Self::folder_placeholder_thumbnail_priority(screen_y);
+        self.folder_placeholder_thumbnail_scheduler
+            .touch(path, priority);
+    }
+
+    /// Bound the queued thumbnails to the pending budget, dropping the ones furthest from the
+    /// viewport first. They are re-requested when their card is painted again.
+    fn trim_folder_placeholder_thumbnail_queue(&mut self) {
+        let limit = self.folder_placeholder_thumbnail_pending_soft_limit();
+        if self.folder_placeholder_thumbnail_scheduler.len() <= limit {
+            return;
+        }
+        for path in self.folder_placeholder_thumbnail_scheduler.trim_to(limit) {
+            self.folder_placeholder_thumbnail_pending.remove(&path);
+        }
+    }
+
+    /// Demote folder thumbnails that stopped being painted, and drop the ones that have been off
+    /// screen long enough to be more than the drop radius away.
+    ///
+    /// The draw path only requests a card while it paints it, so "not touched recently" is
+    /// exactly "not on screen". A demoted card keeps its place at the bottom (it is re-promoted
+    /// the moment it is painted again); a dropped one hands its budget to the visible cards.
+    pub(crate) fn folder_placeholder_thumbnail_refresh_priority(&mut self) {
+        if self.folder_placeholder_thumbnail_scheduler.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        let outcome =
+            self.folder_placeholder_thumbnail_scheduler
+                .rekey(|_path, priority, touched_at| {
+                    let idle = now.saturating_duration_since(touched_at);
+                    if idle >= Self::FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_DROP_AFTER {
+                        return None;
+                    }
+                    if idle >= Self::FOLDER_PLACEHOLDER_THUMBNAIL_VISIBLE_TTL {
+                        return Some(
+                            PRIORITY_OFF_SCREEN_BASE
+                                .saturating_add(idle.as_millis().min(i32::MAX as u128) as i32),
+                        );
+                    }
+                    Some(priority)
+                });
+
+        for path in outcome.dropped {
+            self.folder_placeholder_thumbnail_pending.remove(&path);
+        }
+    }
+
+    /// A worker finished `path`: drop the pending mark unless the card was re-requested while the
+    /// decode was in flight, in which case the queue owns a fresh entry.
+    fn release_folder_placeholder_thumbnail_pending(&mut self, path: &PathBuf) {
+        if !self.folder_placeholder_thumbnail_scheduler.contains(path) {
+            self.folder_placeholder_thumbnail_pending.remove(path);
+        }
     }
 
     pub(crate) fn poll_pending_folder_placeholder_preview_scans(&mut self, ctx: &egui::Context) {
@@ -199,6 +275,10 @@ impl ImageViewer {
     }
 
     pub(crate) fn poll_pending_folder_placeholder_thumbnail_loads(&mut self, ctx: &egui::Context) {
+        // Screen priority heartbeat: cards that stopped being painted are demoted (or dropped)
+        // before their decodes can compete with the ones the viewport shows now.
+        self.folder_placeholder_thumbnail_refresh_priority();
+
         let max_thumbnail_results_per_frame = self.folder_placeholder_thumbnail_upload_limit();
         let mut uploaded_any = false;
         let mut processed = 0usize;
@@ -213,8 +293,7 @@ impl ImageViewer {
 
             match result {
                 FolderPlaceholderThumbnailLoadResult::Ready(decoded) => {
-                    self.folder_placeholder_thumbnail_pending
-                        .remove(&decoded.path);
+                    self.release_folder_placeholder_thumbnail_pending(&decoded.path);
 
                     let Some(current_stamp) = file_stamp_for_path(decoded.path.as_path()) else {
                         self.modal_thumbnail_cache.remove(&decoded.path);
@@ -267,7 +346,7 @@ impl ImageViewer {
                     uploaded_any = true;
                 }
                 FolderPlaceholderThumbnailLoadResult::Failed { path } => {
-                    self.folder_placeholder_thumbnail_pending.remove(&path);
+                    self.release_folder_placeholder_thumbnail_pending(&path);
                     // The worker reports failure only when the decode produced no thumbnail,
                     // so this file is undrawable: paint the X and stop queueing decodes for
                     // it until its stamp changes.

@@ -439,6 +439,7 @@ display-sized requests → pinned visible cache → bounded background decode �
 | Diag tracing | `trace.rs` |
 | Data types for the UI (`DecodedImage`, requests, results) | `types.rs`, `demand_types.rs` |
 | The struct, its channels and probes | `loader.rs` |
+| Screen-priority decode queue (shared with the UI) | `src/work_queue.rs` |
 | Construction / teardown | `ctor.rs` |
 | Dimension queueing, chunks, parking, warm-up | `dim_base.rs` |
 | Read-only queries, demand accounting | `queries.rs` |
@@ -464,10 +465,14 @@ result drain.
 
 ### 6.3 Bounded worker topology
 
-- decode request queue: 256
-- urgent visible-retry queue: 128 (`URGENT_REQUEST_QUEUE_CAPACITY`)
+- decode queue: `src/work_queue.rs`, bounded by the screen's keep window and capped at
+  `MAX_PENDING_REQUESTS = 512`
 - decoded result mailbox: 128 (`MAX_PENDING_UPLOADS`)
 - dimension request/result channels: 64 each
+
+The decode queue is not a FIFO channel. It is a shared `WorkQueue` the UI thread re-keys while
+work waits, so a bounded channel can no longer wedge a visible tile behind a scroll burst — the
+reason the old 256/128 channels were replaced.
 
 Plus the UI-side decoded mailbox (`MANGA_DECODED_MAILBOX_MAX_ITEMS = 64`,
 `..._MAX_BYTES = 512 MiB`), which keeps speculative results off the draw path.
@@ -494,14 +499,39 @@ Look-ahead `2×`, look-behind `1×` visible equivalents; floors 12/6, caps 256/1
 (`limits.rs`). Strip uses *fractional* visible equivalents so three partially visible tall pages
 do not inflate the window.
 
-### 6.6 Large jumps
+### 6.6 Screen priority
 
-A visible-index change of more than `LARGE_JUMP_INDEX_THRESHOLD = 32` enqueues the destination
-as a negative-priority urgent request, so latency there beats throughput over the skipped region.
-Home/End jumps take the same path: the destination is marked urgent and nothing is cancelled.
-In-flight and queued decodes for the region left behind still complete into the texture cache,
-and scrolling back to them is a redraw. Only navigation that leaves manga mode entirely
-(exit, returning from a strip, a list change) calls `cancel_all` and bumps the generation.
+What the viewport shows always wins, and it wins on the frame the viewport moves, not on the next
+throttled preload pass:
+
+- **Bands** (`limits.rs`): visible-repair `-200_000`, jump destination `-150_000`, on-screen
+  `-100_000 + rank`, speculative `>= 0`. `rank` is the visible tile's position in serve order.
+- **Serve order** (`app/manga/spatial.rs::manga_visible_serve_order`): visible tiles ordered by
+  their on-screen top, reversed while scrolling down, so the row the viewport is about to reveal
+  is decoded first.
+- **Heartbeat** (`app/manga/demand.rs::manga_retarget_pending_loads`): every frame whose visible
+  set changed re-keys the whole pending queue from the current screen
+  (`manga_loader/prefetch.rs::retarget_pending`). Queued work is never decoded at a stale priority.
+- **Drop radius**: pending work outside the keep window — the prefetch window plus
+  `SCREEN_DROP_RADIUS_SCREENS = 2` viewports on each side — is removed instead of decoded, and its
+  `loading_indices` mark is cleared so the tile re-requests itself when it comes back. A fling
+  therefore stops paying for the region it left behind, and nothing is lost permanently.
+- **Worker side** (`manga_loader/coordinator.rs`): the coordinator pops one wave (`num_threads`)
+  at a time, lowest priority first. An on-screen head is decoded on the coordinator thread itself
+  so it starts even while every pool thread is still busy with the previous wave. A deeper batch
+  would only make queued work staler before a worker could start it.
+
+The same policy runs the folder-placeholder thumbnail workers (`app/workers.rs`): the draw path
+re-keys every card it paints to the top band ordered by screen position, and
+`folder_placeholder_thumbnail_refresh_priority` demotes cards that stopped being painted and drops
+the ones that have been off screen longer than
+`FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_DROP_AFTER`.
+
+Home/End jumps and scrollbar drags take the `prime` path: the destination is a
+`PRIORITY_JUMP_TARGET` request and nothing is cancelled. In-flight and queued decodes for the
+region left behind still complete into the texture cache, and scrolling back to them is a redraw.
+Only navigation that leaves manga mode entirely (exit, returning from a strip, a list change)
+calls `cancel_all` and bumps the generation.
 
 ### 6.7 Self-healing visible tiles
 
@@ -1117,7 +1147,8 @@ active Criterion harness; `benches/` is present but empty.
 | Persistent dimension cache | `src/metadata_cache/` | No repeated header probes |
 | Solo decoded-image cache | `src/app/cache_state.rs` | Warm back/forward navigation |
 | Directional prefetch | `src/manga_loader/prefetch.rs` | Work follows the scroll direction |
-| Large-jump cancellation | `src/manga_loader/coordinator.rs` | Destination latency over throughput |
+| Screen-priority decode queue | `src/work_queue.rs` | On-screen tiles always start first |
+| Off-screen work dropped | `src/manga_loader/prefetch.rs` | A fling stops paying for what it left |
 | Urgent visible retries | `src/manga_loader/retry_visible.rs` | On-screen tiles jump the queue |
 | R-tree viewport queries | `src/manga_spatial.rs` | Visibility work stays sublinear |
 | LOD side buckets | `src/manga_loader/constants.rs` | No reload churn on tiny zoom deltas |

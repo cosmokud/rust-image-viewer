@@ -1126,7 +1126,6 @@ pub(crate) struct FolderPlaceholderThumbnailLoadRequest {
     pub(crate) max_texture_side: u32,
     pub(crate) downscale_filter: FilterType,
     pub(crate) gif_filter: FilterType,
-    pub(crate) priority: i64,
 }
 
 pub(crate) enum SoloProbeRequest {

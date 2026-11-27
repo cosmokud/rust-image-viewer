@@ -4,6 +4,7 @@
 
 use crate::app::*;
 use crate::prelude::*;
+use crate::work_queue::WorkQueue;
 
 pub(crate) fn run_media_load_coordinator(
     latest_request: Arc<Mutex<Option<MediaLoadRequest>>>,
@@ -217,47 +218,48 @@ pub(crate) fn run_folder_placeholder_preview_scan_worker(
     }
 }
 
+/// Folder-placeholder thumbnail worker: one decode at a time, always the most visible card.
+///
+/// The queue is shared with the UI thread, which re-keys every card it paints to the top band
+/// and demotes (or drops) the ones it stopped painting. Popping one item per iteration is what
+/// lets the other worker join in on the very next card: a batch popped here could no longer be
+/// reordered.
 pub(crate) fn run_folder_placeholder_thumbnail_load_worker(
-    request_rx: crossbeam_channel::Receiver<FolderPlaceholderThumbnailLoadRequest>,
+    scheduler: std::sync::Weak<WorkQueue<PathBuf, FolderPlaceholderThumbnailLoadRequest>>,
+    wake_rx: crossbeam_channel::Receiver<()>,
     result_tx: crossbeam_channel::Sender<FolderPlaceholderThumbnailLoadResult>,
 ) {
-    pub(crate) const MAX_BATCH: usize = 24;
-
-    let mut batch: Vec<FolderPlaceholderThumbnailLoadRequest> = Vec::with_capacity(MAX_BATCH);
-
     loop {
-        let first = match request_rx.recv() {
-            Ok(req) => req,
-            Err(_) => return,
+        // The viewer owns the queue; when it is gone the worker is done. Holding only a weak
+        // reference is also what lets the parked `recv_timeout` below see the channel close.
+        let Some(scheduler) = scheduler.upgrade() else {
+            return;
         };
 
-        batch.clear();
-        batch.push(first);
-
-        while batch.len() < MAX_BATCH {
-            match request_rx.try_recv() {
-                Ok(req) => batch.push(req),
-                Err(crossbeam_channel::TryRecvError::Empty)
-                | Err(crossbeam_channel::TryRecvError::Disconnected) => break,
-            }
-        }
-
-        batch.sort_by_key(|req| req.priority);
-
-        for req in batch.drain(..) {
-            let path = req.path;
-            let result = load_folder_placeholder_thumbnail(
-                path.as_path(),
-                req.max_texture_side,
-                req.downscale_filter,
-                req.gif_filter,
-            )
-            .map(FolderPlaceholderThumbnailLoadResult::Ready)
-            .unwrap_or(FolderPlaceholderThumbnailLoadResult::Failed { path });
-
-            if result_tx.send(result).is_err() {
+        let request = scheduler.pop_batch(1).into_iter().next();
+        let Some(request) = request.map(|scheduled| scheduled.item) else {
+            if !crate::work_queue::park_for_work(&wake_rx) {
                 return;
             }
+            continue;
+        };
+
+        // More cards are queued: hand the other worker a token so it joins in instead of
+        // sleeping next to a non-empty queue.
+        scheduler.wake_if_pending();
+
+        let path = request.path;
+        let result = load_folder_placeholder_thumbnail(
+            path.as_path(),
+            request.max_texture_side,
+            request.downscale_filter,
+            request.gif_filter,
+        )
+        .map(FolderPlaceholderThumbnailLoadResult::Ready)
+        .unwrap_or(FolderPlaceholderThumbnailLoadResult::Failed { path });
+
+        if result_tx.send(result).is_err() {
+            return;
         }
     }
 }

@@ -1323,3 +1323,36 @@ pub(crate) fn returning_to_a_narrower_window_relays_the_grid_without_re_probing(
     assert!((viewer.masonry_layout_screen_x - 960.0).abs() <= 1.0);
     assert!(viewer.masonry_authoritative_dimension_lock_active());
 }
+
+#[test]
+pub(crate) fn folder_thumbnail_priority_orders_cards_by_screen_position() {
+    let top = ImageViewer::folder_placeholder_thumbnail_priority(Some(10.0));
+    let bottom = ImageViewer::folder_placeholder_thumbnail_priority(Some(800.0));
+
+    assert!(
+        top < bottom,
+        "the card nearer the top of the screen goes first"
+    );
+    assert!(
+        bottom < PRIORITY_OFF_SCREEN_BASE,
+        "every painted card outranks every demoted one"
+    );
+    // A caller with no geometry (a dialog preview) still counts as on screen.
+    assert_eq!(
+        ImageViewer::folder_placeholder_thumbnail_priority(None),
+        PRIORITY_ON_SCREEN_BASE
+    );
+}
+
+#[test]
+pub(crate) fn folder_thumbnail_requests_are_tracked_as_pending() {
+    let mut viewer = ImageViewer::default();
+    let path = std::env::temp_dir().join("riv_folder_thumb_missing.png");
+    let _ = std::fs::remove_file(&path);
+
+    assert!(viewer.request_folder_placeholder_thumbnail_load(&path, Some(40.0)));
+    assert!(
+        viewer.folder_placeholder_thumbnail_pending.contains(&path),
+        "a queued thumbnail must hold its pending budget until its result lands"
+    );
+}

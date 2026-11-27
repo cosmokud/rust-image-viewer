@@ -15,6 +15,7 @@
 //! | Diag tracing | [`trace`] |
 //! | Data types handed to/from the UI | [`types`], [`demand_types`] |
 //! | The loader struct and its channels | [`loader`] |
+//! | Screen-priority decode queue (shared with the UI) | [`crate::work_queue`] |
 //! | Construction / teardown | [`ctor`] |
 //! | Dimension queueing and warm-up | [`dim_base`] |
 //! | Read-only queries and demand accounting | [`queries`] |
@@ -58,6 +59,10 @@ pub(crate) mod texture_cache;
 pub(crate) mod tiling;
 pub(crate) mod trace;
 pub(crate) mod types;
+
+/// The shared screen-priority queue the loader's decode work lives in. Re-exported so every
+/// loader module sees it through `use super::*`, exactly like the channel types.
+pub(crate) use crate::work_queue::{Scheduled, WorkQueue};
 
 pub(crate) use backoff::*;
 pub(crate) use budget::*;

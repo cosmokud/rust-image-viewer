@@ -633,7 +633,7 @@ impl ImageViewer {
         } else if let Some((texture_id, size)) = live_preview {
             Self::paint_stash_preview(ui, inner, texture_id, size);
         } else {
-            let thumbnail = self.stash_thumbnail_texture(path, new_loads);
+            let thumbnail = self.stash_thumbnail_texture(path, new_loads, Some(rect.top()));
 
             if let Some((texture_id, size)) = thumbnail {
                 Self::paint_stash_preview(ui, inner, texture_id, size);
@@ -757,7 +757,7 @@ impl ImageViewer {
                 };
                 let info = self.stash_item_info(&path);
                 let mut details_loads = 1usize;
-                let preview = self.stash_thumbnail_texture(&path, &mut details_loads);
+                let preview = self.stash_thumbnail_texture(&path, &mut details_loads, None);
 
                 // The image takes every pixel the column can give it and its height is capped
                 // at whatever is left of the window once the caption and the metadata are

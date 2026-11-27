@@ -177,10 +177,10 @@ impl MangaLoader {
     #[cfg(test)]
     pub(crate) fn without_workers() -> Self {
         let channels = LoaderChannels::bounded();
+        let (scheduler, _wake_rx) = WorkQueue::new();
 
         Self {
-            request_tx: channels.request_tx,
-            urgent_request_tx: channels.urgent_request_tx,
+            scheduler: Arc::clone(&scheduler),
             result_rx: channels.result_rx,
             loading_indices: Arc::new(RwLock::new(HashMap::new())),
             loaded_levels: Arc::new(RwLock::new(HashMap::new())),
@@ -205,8 +205,7 @@ impl MangaLoader {
             last_visible_indices_count: 1,
             last_masonry_rows: 2,
             probe: Some(LoaderProbe {
-                requests: channels.request_rx,
-                urgent: channels.urgent_request_rx,
+                scheduler,
                 dim_requests: channels.dim_request_rx,
                 dim_background_requests: channels.dim_background_request_rx,
                 dim_results: channels.dim_result_tx,

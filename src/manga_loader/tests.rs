@@ -88,24 +88,51 @@ mod tests {
         (start, end)
     }
 
+    /// Drain the decode queue in service order (lowest priority first). Draining is the test
+    /// equivalent of the coordinator popping a wave.
     pub(crate) fn preload_requests(loader: &MangaLoader) -> Vec<LoadRequest> {
         loader
             .probe
             .as_ref()
             .expect("probe channels")
-            .requests
-            .try_iter()
+            .scheduler
+            .drain()
+            .into_iter()
+            .map(|scheduled| scheduled.item)
             .collect()
     }
 
-    pub(crate) fn urgent_requests(loader: &MangaLoader) -> Vec<LoadRequest> {
+    /// The decode queue in service order, without draining it.
+    pub(crate) fn peek_requests(loader: &MangaLoader) -> Vec<Scheduled<LoadRequest>> {
         loader
             .probe
             .as_ref()
             .expect("probe channels")
-            .urgent
-            .try_iter()
-            .collect()
+            .scheduler
+            .peek()
+    }
+
+    /// Queued entries that are visible-repair requests (`retry_visible`).
+    pub(crate) fn urgent_requests(loader: &MangaLoader) -> Vec<Scheduled<LoadRequest>> {
+        let mut urgent = Vec::new();
+        let mut rest = Vec::new();
+        for scheduled in loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .scheduler
+            .drain()
+        {
+            if scheduled.priority <= PRIORITY_URGENT_RETRY {
+                urgent.push(scheduled);
+            } else {
+                rest.push(scheduled);
+            }
+        }
+        for scheduled in rest {
+            loader.enqueue_load(scheduled.priority, scheduled.item);
+        }
+        urgent
     }
 
     pub(crate) fn inject_dimensions(
@@ -355,6 +382,200 @@ mod tests {
         assert!(indices.iter().all(|idx| (47..=52).contains(idx)));
         assert!(indices.contains(&47));
         assert!(indices.contains(&52));
+    }
+
+    #[test]
+    pub(crate) fn on_screen_tiles_are_served_before_the_speculative_runway() {
+        let list = paths(200);
+        let mut loader = MangaLoader::without_workers();
+        // The caller hands the visible band in serve order (leading edge first).
+        loader.demand(&demand(
+            &list,
+            &[60usize, 61, 62],
+            &[],
+            60,
+            MangaLayoutMode::Masonry,
+        ));
+
+        let requests = peek_requests(&loader);
+        assert!(!requests.is_empty());
+        assert_eq!(
+            requests
+                .iter()
+                .take(3)
+                .map(|req| req.item.index)
+                .collect::<Vec<_>>(),
+            vec![60, 61, 62],
+            "the visible band must be the first wave"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.priority < PRIORITY_OFF_SCREEN_BASE)
+                .count(),
+            3,
+            "only on-screen tiles may own the negative priority band"
+        );
+
+        // The runway ahead of the viewport is nearer than the region behind it.
+        let first_ahead = requests
+            .iter()
+            .find(|req| req.item.index > 62)
+            .unwrap()
+            .item
+            .index;
+        let first_behind = requests
+            .iter()
+            .find(|req| req.item.index < 60)
+            .unwrap()
+            .item
+            .index;
+        assert!(first_ahead.abs_diff(62) <= first_behind.abs_diff(60));
+    }
+
+    #[test]
+    pub(crate) fn a_settled_screen_never_drops_what_it_just_queued() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        let demand = demand(&list, &[100usize], &[], 100, MangaLayoutMode::Masonry);
+        loader.demand(&demand);
+        let queued = peek_requests(&loader).len();
+        let dropped = loader.screen_priority_stats().dropped;
+
+        // The same viewport again: nothing to re-key, and above all nothing to drop. The keep
+        // window has to be a superset of the prefetch window on both sides, or a pass would drop
+        // the runway it just queued and the next pass would queue it again.
+        loader.demand(&demand);
+        assert_eq!(
+            loader.screen_priority_stats().dropped,
+            dropped,
+            "a settled screen must not churn its own runway"
+        );
+        assert_eq!(peek_requests(&loader).len(), queued);
+    }
+
+    #[test]
+    pub(crate) fn a_jump_destination_outranks_the_screen_it_is_replacing() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        loader.demand(&demand(
+            &list,
+            &[10usize],
+            &[],
+            10,
+            MangaLayoutMode::Masonry,
+        ));
+
+        // Home/End and scrollbar jumps prime the destination without retargeting the queue.
+        loader.prime(
+            &list,
+            300,
+            MAX_SIDE,
+            TARGET_SIDE,
+            FilterType::Triangle,
+            FilterType::Triangle,
+            false,
+        );
+
+        let requests = peek_requests(&loader);
+        assert_eq!(requests.first().map(|req| req.item.index), Some(300));
+        assert_eq!(requests[0].priority, PRIORITY_JUMP_TARGET);
+        let still_on_screen = requests
+            .iter()
+            .find(|req| req.item.index == 10)
+            .expect("the old screen must not be dropped by a prime");
+        assert!(still_on_screen.priority > PRIORITY_JUMP_TARGET);
+        assert!(still_on_screen.priority < PRIORITY_OFF_SCREEN_BASE);
+    }
+
+    #[test]
+    pub(crate) fn retarget_promotes_a_queued_tile_that_scrolled_into_view() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        loader.demand(&demand(
+            &list,
+            &[100usize],
+            &[],
+            100,
+            MangaLayoutMode::Masonry,
+        ));
+
+        let speculative = peek_requests(&loader)
+            .into_iter()
+            .find(|req| req.item.index == 110)
+            .expect("110 is inside the keep window")
+            .priority;
+        assert!(speculative >= PRIORITY_OFF_SCREEN_BASE);
+
+        // The frame-path sync sees the viewport land on 110: the queued entry must jump bands
+        // without being decoded twice.
+        let screen = ScreenView {
+            visible: &[110],
+            anchor: 110,
+            moving_up: false,
+            screen_items: 1,
+            retarget: true,
+        };
+        assert!(loader.retarget_pending(&screen) > 0);
+
+        let promoted = peek_requests(&loader)
+            .into_iter()
+            .find(|req| req.item.index == 110)
+            .expect("still queued")
+            .priority;
+        assert!(promoted < PRIORITY_OFF_SCREEN_BASE);
+        assert!(promoted < speculative);
+    }
+
+    #[test]
+    pub(crate) fn leaving_the_keep_window_drops_pending_work_and_rearms_it() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        loader.demand(&demand(
+            &list,
+            &[10usize],
+            &[],
+            10,
+            MangaLayoutMode::LongStrip,
+        ));
+        assert!(peek_requests(&loader)
+            .iter()
+            .any(|req| req.item.index == 10));
+        assert!(loader.is_index_in_flight(10));
+
+        // Jump far away: index 10 is more than two screens behind the new viewport.
+        loader.demand(&demand(
+            &list,
+            &[200usize],
+            &[],
+            200,
+            MangaLayoutMode::LongStrip,
+        ));
+        assert!(
+            !peek_requests(&loader)
+                .iter()
+                .any(|req| req.item.index == 10),
+            "work the viewport left behind must not stay queued"
+        );
+        assert!(
+            !loader.is_index_in_flight(10),
+            "a dropped request must stop reading as in-flight, or it can never be re-requested"
+        );
+        assert!(peek_requests(&loader)
+            .iter()
+            .any(|req| req.item.index == 200));
+
+        // Coming back re-requests it: the drop was never a permanent decision.
+        loader.demand(&demand(
+            &list,
+            &[10usize],
+            &[],
+            10,
+            MangaLayoutMode::LongStrip,
+        ));
+        assert!(peek_requests(&loader)
+            .iter()
+            .any(|req| req.item.index == 10));
     }
 
     #[test]
@@ -758,8 +979,8 @@ mod tests {
 
         let urgent = urgent_requests(&loader);
         assert_eq!(urgent.len(), 1);
-        assert_eq!(urgent[0].index, 7);
-        assert_eq!(urgent[0].priority, -200_000);
+        assert_eq!(urgent[0].item.index, 7);
+        assert_eq!(urgent[0].priority, PRIORITY_URGENT_RETRY);
 
         // Already in flight: a second retry must not stack another request.
         assert!(!loader.retry_visible(&retry));
@@ -1156,20 +1377,26 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn inflight_snapshot_covers_loads_and_pending_probes() {
+    pub(crate) fn decoding_snapshot_excludes_queued_work_and_covers_pending_probes() {
         let list = paths(20);
         let visible = [3usize];
         let mut loader = MangaLoader::without_workers();
         loader.demand(&demand(&list, &visible, &[], 3, MangaLayoutMode::Masonry));
 
-        let (loading, probing) = loader.inflight_index_snapshot();
-        assert!(loading.contains(&3));
+        // Queued, not decoding: the scheduler owns it until a worker pops it.
+        let (decoding, probing) = loader.decoding_index_snapshot();
+        assert!(!decoding.contains(&3));
         assert!(!probing.is_empty());
+
+        // Popping the entry is what makes it a live decode.
+        let _ = preload_requests(&loader);
+        let (decoding, _) = loader.decoding_index_snapshot();
+        assert!(decoding.contains(&3));
 
         loader.reset_index_state_for(3);
         loader.drop_dim_pending(3);
-        let (loading, probing) = loader.inflight_index_snapshot();
-        assert!(!loading.contains(&3));
+        let (decoding, probing) = loader.decoding_index_snapshot();
+        assert!(!decoding.contains(&3));
         assert!(!probing.contains(&3));
     }
 

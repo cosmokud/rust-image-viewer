@@ -143,13 +143,20 @@ impl MangaLoader {
         self.loading_indices.read().get(&index).copied() == Some(self.current_generation)
     }
 
-    /// Snapshot of in-flight work for the caller's stall tracking:
-    /// `(indices decoding, indices awaiting a dimension probe)`.
-    pub fn inflight_index_snapshot(&self) -> (Vec<usize>, Vec<usize>) {
-        (
-            self.loading_indices.read().keys().copied().collect(),
-            self.dim_pending.iter().copied().collect(),
-        )
+    /// Snapshot of work for the caller's stall tracking:
+    /// `(indices a worker has started decoding, indices awaiting a dimension probe)`.
+    ///
+    /// A request waiting in the priority queue is deliberately excluded: it is behind the
+    /// screen's work by design, and the stale-work sweep must not reclaim it as if a decode had
+    /// hung.
+    pub fn decoding_index_snapshot(&self) -> (Vec<usize>, Vec<usize>) {
+        let loading = self.loading_indices.read();
+        let decoding = loading
+            .keys()
+            .copied()
+            .filter(|index| !self.scheduler.contains(index))
+            .collect();
+        (decoding, self.dim_pending.iter().copied().collect())
     }
 
     /// Sync jump-tracking to an externally handled visible-index change.

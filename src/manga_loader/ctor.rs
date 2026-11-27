@@ -53,10 +53,6 @@ impl MangaLoader {
     /// Create a new manga loader with background thread pool.
     pub fn new() -> Self {
         let LoaderChannels {
-            request_tx,
-            request_rx,
-            urgent_request_tx,
-            urgent_request_rx,
             result_tx,
             result_rx,
             dim_request_tx,
@@ -66,6 +62,8 @@ impl MangaLoader {
             dim_result_tx,
             dim_result_rx,
         } = LoaderChannels::bounded();
+
+        let (scheduler, wake_rx) = WorkQueue::new();
 
         let loading_indices = Arc::new(RwLock::new(HashMap::new()));
         let loaded_levels = Arc::new(RwLock::new(HashMap::new()));
@@ -80,10 +78,11 @@ impl MangaLoader {
         let shutdown_clone = Arc::clone(&shutdown);
         let generation_clone = Arc::clone(&generation);
 
+        let scheduler_clone = Arc::clone(&scheduler);
         crate::async_runtime::spawn_blocking_or_thread("manga-loader-coordinator", move || {
             Self::coordinator_loop(
-                request_rx,
-                urgent_request_rx,
+                scheduler_clone,
+                wake_rx,
                 result_tx,
                 loading_clone,
                 loaded_clone,
@@ -175,8 +174,7 @@ impl MangaLoader {
         });
 
         Self {
-            request_tx,
-            urgent_request_tx,
+            scheduler,
             result_rx,
             loading_indices,
             loaded_levels,
@@ -214,8 +212,10 @@ impl Default for MangaLoader {
 
 impl Drop for MangaLoader {
     fn drop(&mut self) {
-        // Signal shutdown to coordinator thread
+        // Signal shutdown to coordinator thread, and wake it so the exit does not wait out the
+        // park interval.
         self.shutdown.store(true, Ordering::Release);
+        self.scheduler.wake();
     }
 }
 

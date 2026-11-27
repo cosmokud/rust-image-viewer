@@ -226,4 +226,51 @@ impl ImageViewer {
 
         self.manga_strip_target_texture_side_from_display_side(visible_max_side.max(1.0))
     }
+
+    /// On-screen indices in the order the decode scheduler should serve them.
+    ///
+    /// The visible set is collected per layout (rtree order, or index order for the strip), which
+    /// says nothing about where a tile is on screen. Ordering by the on-screen top puts the row
+    /// the viewport is moving towards first: while scrolling, that is the tile about to be
+    /// revealed, so it is ready before it can be seen empty. A still viewport serves top to
+    /// bottom, which keeps a settled screen filling in a predictable order.
+    pub(crate) fn manga_visible_serve_order(
+        &mut self,
+        visible: &[usize],
+        moving_up: bool,
+        navigation_active: bool,
+    ) -> Vec<usize> {
+        let mut order = visible.to_vec();
+        if order.len() < 2 {
+            return order;
+        }
+
+        if self.mode().is_masonry() {
+            self.masonry_ensure_layout_cache();
+            let items = &self.masonry_layout_items;
+            order.sort_by(|a, b| match (items.get(*a), items.get(*b)) {
+                (Some(left), Some(right)) => left
+                    .y
+                    .total_cmp(&right.y)
+                    .then_with(|| left.x.total_cmp(&right.x)),
+                _ => a.cmp(b),
+            });
+        } else {
+            self.manga_ensure_layout_cache();
+            let offsets = &self.manga_layout_offsets;
+            order.sort_by(|a, b| {
+                offsets
+                    .get(*a)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .total_cmp(&offsets.get(*b).copied().unwrap_or(0.0))
+            });
+        }
+
+        // Scrolling down: the leading edge is the bottom of the viewport.
+        if navigation_active && !moving_up {
+            order.reverse();
+        }
+        order
+    }
 }

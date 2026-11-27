@@ -62,9 +62,19 @@ impl MangaLoader {
         self.queue_dimension_range(image_list, cache_start, cache_end);
         self.rearm_failed_in_window(image_list, cache_start, cache_end);
 
+        // The screen is the priority authority: every visible tile outranks every speculative
+        // one, and pending work beyond the keep window is dropped instead of decoded.
+        let screen = ScreenView {
+            visible: demand.visible_indices,
+            anchor: demand.anchor_index,
+            moving_up: demand.moving_up,
+            screen_items: demand.screen_items(),
+            retarget: true,
+        };
+
         self.prefetch(
             image_list,
-            demand.anchor_index,
+            &screen,
             demand.max_texture_side,
             target_texture_side,
             demand.downscale_filter,

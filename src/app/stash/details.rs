@@ -33,6 +33,7 @@ impl ImageViewer {
         &mut self,
         path: &PathBuf,
         new_loads: &mut usize,
+        screen_y: Option<f32>,
     ) -> Option<(egui::TextureId, egui::Vec2)> {
         if let Some(texture) = self.try_get_cached_modal_thumbnail_texture(path) {
             return Some(texture);
@@ -40,12 +41,13 @@ impl ImageViewer {
         if self.modal_thumbnail_is_unloadable(path.as_path()) {
             return None;
         }
-        if 0 < *new_loads
-            && !self.folder_placeholder_thumbnail_pending.contains(path)
-            && self.folder_placeholder_thumbnail_pending.len()
-                < self.folder_placeholder_thumbnail_pending_soft_limit()
-            && self.request_folder_placeholder_thumbnail_load(path)
-        {
+        if self.folder_placeholder_thumbnail_pending.contains(path) {
+            // Already queued or decoding: keep its place at the top of the queue while the tile
+            // is painted, without spending one of this frame's decodes on it.
+            self.touch_folder_placeholder_thumbnail(path, screen_y);
+            return None;
+        }
+        if 0 < *new_loads && self.request_folder_placeholder_thumbnail_load(path, screen_y) {
             *new_loads -= 1;
         }
         None

@@ -60,6 +60,110 @@ pub struct Demand<'a> {
     pub previous_cache_capacity: usize,
 }
 
+impl Demand<'_> {
+    /// Media items that fill one viewport: the unit the drop radius is measured in.
+    pub(crate) fn screen_items(&self) -> usize {
+        match self.strip_visible_item_equivalent {
+            // Strip: fractional coverage, so three half-visible tall pages count as ~1.5 screens.
+            Some(equivalent) if equivalent.is_finite() => equivalent.ceil().max(1.0) as usize,
+            _ => self.visible_indices.len().max(1),
+        }
+    }
+}
+
+/// What the viewport shows, expressed for the decode scheduler.
+///
+/// This is the whole input of the screen-priority policy: which indices are on screen (in the
+/// order they should be decoded), which way the viewport is moving, and how far away is "too
+/// far". The loader turns it into priorities and into the keep window that pending work is
+/// dropped outside of.
+pub(crate) struct ScreenView<'a> {
+    /// On-screen indices in serve order: the tile the viewport needs next comes first.
+    /// Empty for a jump prime, where only `anchor` matters.
+    pub(crate) visible: &'a [usize],
+    /// Index at the viewport top; the only on-screen tile of a prime pass.
+    pub(crate) anchor: usize,
+    /// The viewport is moving towards lower indices.
+    pub(crate) moving_up: bool,
+    /// Items that fill one viewport; the drop radius is a multiple of this.
+    pub(crate) screen_items: usize,
+    /// `false` for a jump prime: it adds destination work without retargeting the screen's queue.
+    pub(crate) retarget: bool,
+}
+
+impl ScreenView<'_> {
+    /// Index span the viewport covers, using the anchor when nothing is visible.
+    pub(crate) fn visible_span(&self) -> (usize, usize) {
+        match (self.visible.first(), self.visible.last()) {
+            (Some(first), Some(last)) => (*first.min(last), *first.max(last)),
+            _ => (self.anchor, self.anchor),
+        }
+    }
+
+    /// Visible index -> serve order. Built once per pass and then reused for every candidate.
+    pub(crate) fn visible_rank(&self) -> HashMap<usize, i32> {
+        if self.visible.is_empty() {
+            // A prime has exactly one on-screen tile: its destination.
+            return std::iter::once((self.anchor, 0)).collect();
+        }
+        self.visible
+            .iter()
+            .enumerate()
+            .map(|(rank, index)| (*index, rank as i32))
+            .collect()
+    }
+
+    /// Decode priority for `index`.
+    ///
+    /// On-screen tiles own the negative band, ordered by `rank`, so the tile the viewport is
+    /// about to need starts first. Everything else sits in the speculative band by distance from
+    /// the viewport edge, with the scroll direction breaking ties: the runway ahead beats the
+    /// region already passed.
+    pub(crate) fn priority_for(&self, index: usize, rank: &HashMap<usize, i32>) -> i32 {
+        // A prime describes a destination the viewport is travelling to: it must beat even the
+        // tiles still on screen, because those are about to be replaced.
+        if !self.retarget && index == self.anchor {
+            return PRIORITY_JUMP_TARGET;
+        }
+        if let Some(&position) = rank.get(&index) {
+            return PRIORITY_ON_SCREEN_BASE.saturating_add(position);
+        }
+
+        let (first, last) = self.visible_span();
+        let distance = if index < first {
+            first - index
+        } else {
+            index.saturating_sub(last)
+        };
+        let distance = distance.min(i32::MAX as usize / 2) as i32;
+        let against_scroll = if self.moving_up {
+            index > last
+        } else {
+            index < first
+        };
+
+        PRIORITY_OFF_SCREEN_BASE
+            .saturating_add(distance.saturating_mul(2))
+            .saturating_add(i32::from(against_scroll))
+    }
+
+    /// Indices outside this half-open range are too far from the viewport to keep queued.
+    pub(crate) fn keep_window(&self, behind: usize, ahead: usize) -> (usize, usize) {
+        let (first, last) = self.visible_span();
+        let screens = self
+            .screen_items
+            .max(1)
+            .saturating_mul(SCREEN_DROP_RADIUS_SCREENS);
+        let keep_behind = behind.saturating_add(screens);
+        let keep_ahead = ahead.saturating_add(screens);
+
+        (
+            first.saturating_sub(keep_behind),
+            last.saturating_add(keep_ahead).saturating_add(1),
+        )
+    }
+}
+
 /// Loader-side answers for `Demand`. main.rs applies them to its texture cache.
 pub struct DemandPlan {
     /// Prefetch sizing hint only: it no longer bounds how many textures are retained.

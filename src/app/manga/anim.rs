@@ -101,6 +101,9 @@ impl ImageViewer {
                 }
             };
             crate::diag::note_stage("preload_pump");
+            // Re-key the decode queue from the visible set this frame drew: the visible band
+            // stays first even between throttled preload passes.
+            self.manga_retarget_pending_loads(indices);
             self.manga_refresh_unloadable_media();
             let bookkeeping = self.manga_loader.as_ref().is_some_and(|loader| {
                 loader.demand_outstanding(

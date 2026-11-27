@@ -39,7 +39,8 @@ impl MangaLoader {
         self.generation
             .store(self.current_generation, Ordering::Release);
 
-        // Clear indices
+        // Clear indices. Queued work is dropped too: it belongs to the list that just went away.
+        self.scheduler.clear();
         self.loading_indices.write().clear();
         self.loaded_levels.write().clear();
         self.retry_state.write().clear();
@@ -61,8 +62,6 @@ impl MangaLoader {
         // Drain result channel
         while self.result_rx.try_recv().is_ok() {}
 
-        // Note: we can't directly drain the request channel from here because we only own
-        // the Sender; cancellation is handled via generation checks in the coordinator.
         self.stats = LoaderStats::default();
     }
 
@@ -124,7 +123,10 @@ impl MangaLoader {
         self.generation
             .store(self.current_generation, Ordering::Release);
 
-        // Clear loading indices (they'll be re-requested around the new position)
+        // Clear loading indices (they'll be re-requested around the new position). The queue is
+        // dropped as well: its entries are the old position's screen, and the generation bump
+        // would only make the coordinator skip them one by one.
+        self.scheduler.clear();
         self.loading_indices.write().clear();
 
         // Drain result channel to clear stale decoded images.

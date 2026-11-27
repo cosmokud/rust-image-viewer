@@ -58,6 +58,8 @@ mod viewer_mode;
 
 mod wgpu_shaders;
 
+mod work_queue;
+
 mod window_geometry;
 
 #[cfg(target_os = "windows")]

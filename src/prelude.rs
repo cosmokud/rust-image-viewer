@@ -29,6 +29,7 @@ pub(crate) use crate::manga_loader::{
     slice_rgba_into_vertical_tiles, visible_tile_range, DecodedImage, DecodedTile, MangaLoader,
     MangaMediaType, MangaTextureCache, MangaTileSlot, RetryRepair, TiledMangaTexture, VisibleRetry,
     LOD_SIDE_BUCKETS, MANGA_TALL_ASPECT_RATIO, MANGA_TALL_TILE_MIN_HEIGHT, MANGA_TILE_HEIGHT,
+    PRIORITY_JUMP_TARGET, PRIORITY_OFF_SCREEN_BASE, PRIORITY_ON_SCREEN_BASE, PRIORITY_URGENT_RETRY,
 };
 
 pub(crate) use crate::manga_spatial::{MangaSpatialIndex, SpatialRect, STRIP_QUERY_HALF_WIDTH};

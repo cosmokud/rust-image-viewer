@@ -104,6 +104,19 @@ impl ImageViewer {
             } else {
                 text.push_str(&format!(" | U{}", self.manga_upload_batch_limit));
             }
+
+            // Screen-priority queue: decodes waiting for a worker, and the drops/re-keys the
+            // policy has done. A high drop count during a fling is the feature working.
+            if let Some(stats) = self
+                .manga_loader
+                .as_ref()
+                .map(|loader| loader.screen_priority_stats())
+            {
+                text.push_str(&format!(
+                    " | SQ {}/{}/{}",
+                    stats.queued, stats.dropped, stats.rekeyed
+                ));
+            }
         }
 
         let index_stats = self.media_directory_index.stats();
