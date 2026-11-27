@@ -9,6 +9,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod cache_state;
 pub(crate) mod core_state;
 pub(crate) mod decode;
+pub(crate) mod device_loss;
 pub(crate) mod diagnostics;
 pub(crate) mod dialogs;
 pub(crate) mod exit;
@@ -41,6 +42,7 @@ pub(crate) mod workers;
 pub(crate) use cache_state::*;
 pub(crate) use core_state::*;
 pub(crate) use decode::*;
+pub(crate) use device_loss::*;
 pub(crate) use diagnostics::*;
 pub(crate) use dialogs::*;
 pub(crate) use exit::*;
@@ -880,9 +882,9 @@ pub(crate) struct ImageViewer {
     /// Only one video plays at a time; all others are paused.
     pub(crate) manga_focused_video_index: Option<usize>,
     /// Hovered media index in masonry mode, updated from pointer position.
-    /// Used for hover-driven video autoplay selection.
+    /// Used for animated-image autoplay and masonry hover zoom/LOD; videos do not autoplay.
     pub(crate) manga_hovered_media_index: Option<usize>,
-    /// Earliest time when masonry hover-autoplay is allowed to resume.
+    /// Earliest time when masonry hover autoplay is allowed to resume.
     /// Extended while user is actively scrolling/panning/zooming/autoscrolling.
     pub(crate) manga_hover_autoplay_resume_at: Instant,
     /// Maximum number of video players to keep alive in manga mode.

@@ -206,6 +206,7 @@ impl ImageViewer {
         if let Some(ref render_state) = viewer.wgpu_render_state {
             crate::wgpu_shaders::scaling::register_scaling_resources(render_state);
             crate::wgpu_shaders::register_video_shader_resources(render_state);
+            crate::app::device_loss::install(render_state);
         }
 
         // Determine the maximum texture size supported by the active wgpu device;

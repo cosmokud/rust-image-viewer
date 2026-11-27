@@ -29,6 +29,13 @@ impl eframe::App for ImageViewer {
         crate::diag::note_frame_start();
         crate::diag::note_stage("update");
 
+        // A lost device cannot be drawn through: the next upload panics inside egui-wgpu's
+        // staging-buffer path (and `panic = "abort"` kills the process with no report).
+        if crate::app::device_loss::device_lost() {
+            self.handle_gpu_device_loss(ctx);
+            return;
+        }
+
         // Reset per-frame repaint tracking
         self.needs_repaint = false;
 

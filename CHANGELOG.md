@@ -8,12 +8,15 @@
 
 ### Fixed
 
+- Masonry no longer crashes after scrolling a video-heavy folder. Every hovered video tile started a full hardware decode pipeline and imported its D3D12 shared textures into the wgpu device, so the trail of decoders and shared handles exhausted GPU memory, lost the device, and egui-wgpu panicked on a staging-buffer allocation (`panic = "abort"` then killed the process without a report). Hovered tiles keep their static poster; long strip and solo playback are unchanged, and a hovered player's position is still remembered for a later open.
 - Scrolling away from a thumbnail and back no longer re-decodes it. Eviction used to run from a keep window around the viewport (roughly a hundred tiles per side) regardless of memory, and it also erased the loader's level bookkeeping, so a returning tile looked never-loaded and went through the full decoder again. The cache now evicts nothing while it fits the budget, and only then drops least-recently-used off-screen entries.
 - Home/End jumps no longer cancel pending decodes either. They used to call `cancel_all` and bump the generation like a scrollbar drag; now only leaving manga mode entirely (exit, returning from a strip, a list change) cancels work, and the destination is still prioritized as urgent.
 - Dragging the scrollbar across a folder no longer throws away the decodes it passed. A large visible-index jump used to cancel all pending work and bump the loader generation, so tiles behind the jump had to be decoded again on the way back; the destination page is still prioritized as an urgent request, and the skipped region now keeps decoding into the texture cache.
 
 ### Changed
 
+- Video dimension probes and first-frame thumbnails now force software decoders (`uridecodebin::force-sw-decoders`). Playback keeps the ranked hardware decoders; the per-tile pipelines are short-lived and no longer leave a hardware decoder device and its shared textures behind per file.
+- A lost wgpu device is reported instead of silently killing the process: the device-lost callback and out-of-memory uncaptured errors write `device-loss.log` next to `panic.log`, and the frame loop closes the viewer before the next frame uploads through the dead device.
 - The texture cache keeps its resident-byte total incrementally instead of summing every cached entry on each upload, so a large budget no longer adds per-upload CPU work that grows with the number of resident tiles.
 - `texture_cache_vram_limit_mb` is the only retention limit for the texture cache: the old 16,384-entry bookkeeping ceiling is gone, since at thumbnail sizes it released tiles while hundreds of megabytes of the configured budget were still free.
 - The 8-1024 slider range of `max_decode_megapixels` and the 8-256 range of `large_decode_threshold_megapixels` now bound the slider only: typing a number into the box beside it, or writing the key in `config.ini`, accepts any larger value (a typed `10000` MP really is a 10000 MP limit). Both tooltips say so, and their internal clamps now follow the setting instead of capping it.

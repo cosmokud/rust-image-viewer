@@ -93,6 +93,7 @@ pub(crate) fn extract_first_frame_attempt(
     );
     let pipeline = gst::parse::launch(&pipeline_str).ok()?;
     let pipeline = pipeline.downcast::<gst::Pipeline>().ok()?;
+    crate::video_thumbnail::force_software_decoding(&pipeline);
     let appsink = pipeline
         .by_name("sink")?
         .dynamic_cast::<gst_app::AppSink>()

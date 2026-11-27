@@ -753,7 +753,10 @@ the autoplugged path and the recorded reason. Config key `video_alpha_opaque_fal
 Two paths: a lightweight dimension probe (GStreamer preroll capped at ~1.5 s, or Windows shell
 metadata without GStreamer) and a first-frame pipeline (300 ms preroll, accurate seek to 0, up to
 3 s for a frame). Since 0.4.3 *every* video tile's first frame goes through the alpha-aware
-extractor, which is why a WebM with an alpha track also produces a thumbnail.
+extractor, which is why a WebM with an alpha track also produces a thumbnail. Both pipelines set
+`uridecodebin::force-sw-decoders`, so the per-tile work stays on software decoders: a hardware
+decoder per probed file leaves decoder devices and shared-texture handles behind, which is how a
+folder sweep exhausted GPU memory. Playback still uses the ranked hardware decoders.
 
 ### 10.5 Frame queue and reuse (`state.rs`, `player_frames.rs`)
 
@@ -771,11 +774,19 @@ scales toward the viewport instead of decoding full-size frames.
 
 ### 10.7 Focus policy in strip/masonry
 
-Videos show thumbnails until focus is warranted; only one tile plays at a time. Masonry focuses
-by hover with a configurable autoplay-resume delay; visible previews keep a RAM-only resume map
-pruned by spatial visibility (`src/app/video/resume.rs`); a focused load resumes from the last
-preview position and keeps mute/volume when output bounds change. Long Strip keeps focused
-playback at source quality and does not restart on zoom.
+Videos show thumbnails until focus is warranted; only one tile plays at a time. Masonry does not
+autoplay: a hovered video tile keeps its static first-frame poster, because each hover built a
+full decode pipeline whose D3D12 shared textures were imported into the wgpu device, and sweeping
+a video-heavy folder could exhaust GPU memory and lose that device. Long Strip plays the focused
+video; visible previews keep a RAM-only resume map pruned by spatial visibility
+(`src/app/video/resume.rs`); a focused load resumes from the last preview position and keeps
+mute/volume when output bounds change. Long Strip keeps focused playback at source quality and
+does not restart on zoom.
+
+A lost wgpu device is now reported rather than silently fatal (`src/app/device_loss.rs`): the
+device-lost callback and the out-of-memory uncaptured error write `device-loss.log` beside
+`panic.log`, and the frame loop leaves before the next frame uploads through the dead device
+(which otherwise panics inside egui-wgpu's staging-buffer path under `panic = "abort"`).
 
 ---
 

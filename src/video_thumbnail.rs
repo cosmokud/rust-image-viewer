@@ -19,6 +19,24 @@ pub fn extract_video_first_frame_without_gstreamer(
     }
 }
 
+/// Keep a thumbnail/probe pipeline on software decoders.
+///
+/// `uridecodebin` otherwise picks the D3D12 hardware decoder for these short-lived
+/// pipelines, once per tile. A folder sweep then leaves a trail of decoder devices and
+/// shared-texture handles behind it, which can exhaust GPU memory and lose the wgpu
+/// device that egui draws through. Playback keeps the hardware decoder.
+pub(crate) fn force_software_decoding(pipeline: &gstreamer::Pipeline) {
+    use gstreamer::prelude::*;
+
+    let Some(decodebin) = pipeline.by_name("dec") else {
+        return;
+    };
+    // Builds without the property keep their default decoder choice.
+    if decodebin.find_property("force-sw-decoders").is_some() {
+        let _ = decodebin.set_property("force-sw-decoders", true);
+    }
+}
+
 /// Probe exact video dimensions without relying on GStreamer runtime DLLs.
 pub fn probe_video_dimensions_without_gstreamer(path: &Path) -> Option<(u32, u32)> {
     #[cfg(target_os = "windows")]
@@ -68,6 +86,7 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
 
     let pipeline = gst::parse::launch(&pipeline_str).ok()?;
     let pipeline = pipeline.downcast::<gst::Pipeline>().ok()?;
+    force_software_decoding(&pipeline);
     let appsink = pipeline
         .by_name("sink")?
         .dynamic_cast::<gst_app::AppSink>()
