@@ -120,7 +120,10 @@ impl ImageViewer {
             .next_manga_video_load_request_id
             .saturating_add(1)
             .max(1);
-        let output_bounds = if self.mode().is_masonry() {
+        let output_bounds = if self.wgpu_render_state.is_some() {
+            let max_side = self.max_texture_side.max(1);
+            Some((max_side, max_side))
+        } else if self.mode().is_masonry() {
             self.manga_video_output_bounds_for_index(index)
         } else {
             // Long-strip focused playback stays at source quality.
@@ -300,55 +303,8 @@ impl ImageViewer {
                                 index,
                                 MangaMediaType::Video,
                             );
-                            let no_downscale =
-                                frame.width <= target_side && frame.height <= target_side;
-                            let policy = base_upload_policy_inputs(self)
-                                .policy(crate::texture_upload::UploadKind::VideoFrame);
-                            let frame = frame;
-                            let downscaled = (!no_downscale).then(|| {
-                                downscale_rgba_if_needed(
-                                    frame.width,
-                                    frame.height,
-                                    &frame.pixels,
-                                    target_side,
-                                    self.config.downscale_filter.to_image_filter(),
-                                )
-                            });
-                            let (w, h) = downscaled
-                                .as_ref()
-                                .map(|(w, h, _)| (*w, *h))
-                                .unwrap_or((frame.width, frame.height));
-                            let pixels = match downscaled.as_ref() {
-                                Some((_, _, pixels)) => {
-                                    crate::texture_upload::PixelSource::Rgba(pixels.as_ref())
-                                }
-                                None => {
-                                    crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels)
-                                }
-                            };
-
-                            let uploaded = crate::texture_upload::upload(
-                                ctx,
-                                &format!("manga_video_{}", index),
-                                self.manga_video_textures
-                                    .get_mut(&index)
-                                    .map(|(texture, _, _)| texture),
-                                pixels,
-                                (w, h),
-                                &policy,
-                            );
-                            if let Some((_, stored_w, stored_h)) =
-                                self.manga_video_textures.get_mut(&index)
-                            {
-                                *stored_w = w;
-                                *stored_h = h;
-                            } else {
-                                self.manga_video_textures
-                                    .insert(index, (uploaded.handle, w, h));
-                            }
-                            if let Some(path) = self.image_list.get(index).cloned() {
-                                self.manga_video_texture_paths.insert(index, path);
-                            }
+                            let filter = self.config.downscale_filter.to_image_filter();
+                            self.upload_manga_video_frame(ctx, index, frame, target_side, filter);
                             if let Some(position) = displayed_position {
                                 self.manga_record_video_preview_resume_secs(index, position);
                             }

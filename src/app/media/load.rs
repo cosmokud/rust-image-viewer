@@ -89,12 +89,25 @@ impl ImageViewer {
         // MEMORY OPTIMIZATION: Explicitly drop textures to release GPU memory immediately.
         // Setting to None allows Rust to drop the TextureHandle, which signals egui to
         // free the underlying GPU texture on the next frame.
+        let preserve_solo_nv12 = matches!(
+            transition_placeholder.as_ref().map(|p| &p.payload),
+            Some(ModeSwitchPlaceholderPayload::Nv12Surface(_))
+        );
         self.stop_fullscreen_video_playback();
         if let Some(texture) = self.video_texture.take() {
             drop(texture);
         }
+        self.solo_video_nv12_dims = None;
         self.video_texture_source_path = None;
         self.video_texture_dims = None;
+        if !preserve_solo_nv12 {
+            if let Some(ref rs) = self.wgpu_render_state {
+                crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                    rs,
+                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                );
+            }
+        }
         if let Some(texture) = self.texture.take() {
             drop(texture);
         }
@@ -103,13 +116,32 @@ impl ImageViewer {
         self.retained_media_placeholder_visible = transition_placeholder.is_some();
 
         if let Some(placeholder) = transition_placeholder {
-            match placeholder.media_type {
-                MediaType::Image => {
-                    self.texture = Some(placeholder.texture);
-                    self.image_texture_dims = Some(placeholder.dims);
-                }
-                MediaType::Video => {
-                    self.video_texture = Some(placeholder.texture);
+            match placeholder.payload {
+                ModeSwitchPlaceholderPayload::Texture(texture) => match placeholder.media_type {
+                    MediaType::Image => {
+                        self.texture = Some(texture);
+                        self.image_texture_dims = Some(placeholder.dims);
+                    }
+                    MediaType::Video => {
+                        self.video_texture = Some(texture);
+                        self.video_texture_source_path = self
+                            .current_video_path
+                            .clone()
+                            .or_else(|| self.current_media_path());
+                        self.video_texture_dims = Some(placeholder.dims);
+                    }
+                },
+                ModeSwitchPlaceholderPayload::Nv12Surface(src_key) => {
+                    if src_key != crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo {
+                        if let Some(ref rs) = self.wgpu_render_state {
+                            crate::wgpu_shaders::nv12_video::move_nv12_surface(
+                                rs,
+                                src_key,
+                                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                            );
+                        }
+                    }
+                    self.solo_video_nv12_dims = Some(placeholder.dims);
                     self.video_texture_source_path = self
                         .current_video_path
                         .clone()

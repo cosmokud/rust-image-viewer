@@ -663,6 +663,7 @@ pub(crate) struct StashVideoPreview {
     pub(crate) player_path: Option<PathBuf>,
     pub(crate) texture: Option<egui::TextureHandle>,
     pub(crate) texture_size: egui::Vec2,
+    pub(crate) nv12_active: bool,
     /// Video that failed once, so hovering it again does not start another decode.
     pub(crate) failed_path: Option<PathBuf>,
 }
@@ -677,6 +678,7 @@ impl Default for StashVideoPreview {
             player_path: None,
             texture: None,
             texture_size: egui::Vec2::ZERO,
+            nv12_active: false,
             failed_path: None,
         }
     }
@@ -690,6 +692,7 @@ impl StashVideoPreview {
         self.player_path = None;
         self.texture = None;
         self.texture_size = egui::Vec2::ZERO;
+        self.nv12_active = false;
         self.failed_path = None;
     }
 }
@@ -1026,8 +1029,14 @@ pub(crate) struct FloatingFullscreenViewState {
 }
 
 #[derive(Clone)]
+pub(crate) enum ModeSwitchPlaceholderPayload {
+    Texture(egui::TextureHandle),
+    Nv12Surface(crate::wgpu_shaders::nv12_video::Nv12SurfaceKey),
+}
+
+#[derive(Clone)]
 pub(crate) struct ModeSwitchPlaceholder {
-    pub(crate) texture: egui::TextureHandle,
+    pub(crate) payload: ModeSwitchPlaceholderPayload,
     pub(crate) dims: (u32, u32),
     pub(crate) media_type: MediaType,
 }

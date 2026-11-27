@@ -23,6 +23,31 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// Builds the appsink caps string for video playback.
+///
+/// When `output_dimensions` is `None` (GPU-scaled playback), prefers `NV12` so YUV
+/// streams bypass CPU `videoconvert` and `limited_range` expansion while preserving `RGBA`
+/// fallback for alpha-channel streams (single-structure `{ NV12, RGBA }` caps let
+/// GStreamer `videoconvert` keep alpha in `RGBA` instead of dropping it). When fixed
+/// `output_dimensions` are requested (CPU downscaling / headless fallback), requests `RGBA`.
+pub(crate) fn build_video_appsink_caps_string(output_dimensions: Option<(u32, u32)>) -> String {
+    match output_dimensions {
+        Some((width, height)) if width > 0 && height > 0 => format!(
+            "video/x-raw,format=RGBA,colorimetry=sRGB,width={},height={},pixel-aspect-ratio=1/1",
+            width, height
+        ),
+        _ => "video/x-raw,format=(string){ NV12, RGBA }".to_string(),
+    }
+}
+
+/// Builds parsed GStreamer [`gst::Caps`] for the playback appsink.
+pub(crate) fn build_video_appsink_caps(
+    output_dimensions: Option<(u32, u32)>,
+) -> Result<gst::Caps, String> {
+    let caps_string = build_video_appsink_caps_string(output_dimensions);
+    gst::Caps::from_str(&caps_string).map_err(|e| format!("Failed to create video caps: {}", e))
+}
+
 impl VideoPlayer {
     pub(crate) fn ensure_init() -> Result<(), String> {
         if !gstreamer_runtime_available() {
@@ -119,17 +144,9 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             .map_err(|_| "Failed to cast to Pipeline")?;
 
         // Create appsink for video frames.
-        // Explicitly request sRGB RGBA output. This nudges GStreamer into producing full-range RGB
-        // and avoids washed-out output when input colorimetry/range metadata is incomplete.
-        let video_caps_string = match output_dimensions {
-            Some((width, height)) if width > 0 && height > 0 => format!(
-                "video/x-raw,format=RGBA,colorimetry=sRGB,width={},height={},pixel-aspect-ratio=1/1",
-                width, height
-            ),
-            _ => "video/x-raw,format=RGBA,colorimetry=sRGB".to_string(),
-        };
-        let video_caps = gst::Caps::from_str(&video_caps_string)
-            .map_err(|e| format!("Failed to create video caps: {}", e))?;
+        // GPU-scaled playback (`output_dimensions == None`) prefers NV12 with RGBA fallback for
+        // alpha streams; fixed-size CPU fallback explicitly requests sRGB RGBA.
+        let video_caps = build_video_appsink_caps(output_dimensions)?;
         let appsink = gst_app::AppSink::builder()
             .name("videosink")
             .caps(&video_caps)

@@ -469,9 +469,11 @@ pub(crate) struct ImageViewer {
     /// Video loads don't have a `LoadedImage`, so this is the authoritative
     /// solo-video identity during fullscreen/floating -> strip returns.
     pub(crate) current_video_path: Option<PathBuf>,
-    /// Video texture for rendering video frames
+    /// Video texture for rendering RGBA / placeholder video frames
     pub(crate) video_texture: Option<egui::TextureHandle>,
-    /// Path that produced `video_texture`; prevents stale cross-video reuse.
+    /// Dimensions of the currently uploaded solo NV12 GPU surface (`Nv12SurfaceKey::Solo`).
+    pub(crate) solo_video_nv12_dims: Option<(u32, u32)>,
+    /// Path that produced `video_texture` / `solo_video_nv12_dims`; prevents stale cross-video reuse.
     pub(crate) video_texture_source_path: Option<PathBuf>,
     /// Dimensions corresponding to the current `video_texture`.
     /// Used to keep showing the last frame while a new video is loading.
@@ -862,8 +864,10 @@ pub(crate) struct ImageViewer {
     /// switching between strip/masonry previews and solo video playback.
     pub(crate) manga_video_preview_resume_by_path: HashMap<PathBuf, f64>,
     /// Video textures for manga mode, keyed by image list index.
-    /// Stores the latest frame texture for each video.
+    /// Stores the latest frame texture for RGBA / fallback videos.
     pub(crate) manga_video_textures: HashMap<usize, (egui::TextureHandle, u32, u32)>,
+    /// Dimensions of persistent GPU NV12 surfaces (`Nv12SurfaceKey::Manga(idx)`) keyed by list index.
+    pub(crate) manga_video_nv12_dims: HashMap<usize, (u32, u32)>,
     /// Path paired with each live manga video texture. Index-only ownership is
     /// unsafe during strip/fullscreen/strip churn because list slots can be reused.
     pub(crate) manga_video_texture_paths: HashMap<usize, PathBuf>,
@@ -1202,6 +1206,7 @@ impl Default for ImageViewer {
             video_player: None,
             current_video_path: None,
             video_texture: None,
+            solo_video_nv12_dims: None,
             video_texture_source_path: None,
             video_texture_dims: None,
             current_media_type: None,
@@ -1392,6 +1397,7 @@ impl Default for ImageViewer {
             manga_video_preview_resume_secs: HashMap::new(),
             manga_video_preview_resume_by_path: HashMap::new(),
             manga_video_textures: HashMap::new(),
+            manga_video_nv12_dims: HashMap::new(),
             manga_video_texture_paths: HashMap::new(),
             manga_video_failed: HashMap::new(),
             last_video_play_refused_log: None,

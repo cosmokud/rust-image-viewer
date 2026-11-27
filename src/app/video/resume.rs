@@ -53,7 +53,7 @@ impl ImageViewer {
 
     pub(crate) fn capture_solo_video_texture_for_manga_return(
         &self,
-    ) -> Option<(PathBuf, egui::TextureHandle, u32, u32)> {
+    ) -> Option<(PathBuf, Option<egui::TextureHandle>, u32, u32)> {
         if !matches!(self.current_media_type, Some(MediaType::Video)) {
             return None;
         }
@@ -70,19 +70,25 @@ impl ImageViewer {
             return None;
         }
 
-        let texture = self.video_texture.as_ref()?.clone();
-        let (width, height) = self.video_texture_dims?;
+        if let Some(texture) = self.video_texture.as_ref() {
+            let (width, height) = self.video_texture_dims?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            return Some((source_path, Some(texture.clone()), width, height));
+        }
+
+        let (width, height) = self.solo_video_nv12_dims?;
         if width == 0 || height == 0 {
             return None;
         }
-
-        Some((source_path, texture, width, height))
+        Some((source_path, None, width, height))
     }
 
     pub(crate) fn install_manga_video_texture_for_path(
         &mut self,
         path: PathBuf,
-        texture: egui::TextureHandle,
+        texture: Option<egui::TextureHandle>,
         width: u32,
         height: u32,
     ) {
@@ -95,12 +101,33 @@ impl ImageViewer {
             .iter()
             .position(|candidate| candidate == &path)
         else {
+            if texture.is_none() {
+                self.solo_video_nv12_dims = None;
+                if let Some(ref rs) = self.wgpu_render_state {
+                    crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                        rs,
+                        crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                    );
+                }
+            }
             return;
         };
 
-        self.manga_video_textures
-            .insert(index, (texture, width, height));
-        self.manga_video_texture_paths.insert(index, path);
+        if let Some(texture) = texture {
+            self.manga_video_textures
+                .insert(index, (texture, width, height));
+            self.manga_video_texture_paths.insert(index, path);
+        } else if let Some(ref rs) = self.wgpu_render_state {
+            if crate::wgpu_shaders::nv12_video::move_nv12_surface(
+                rs,
+                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(index),
+            ) {
+                self.manga_video_nv12_dims.insert(index, (width, height));
+                self.manga_video_texture_paths.insert(index, path);
+            }
+            self.solo_video_nv12_dims = None;
+        }
     }
 
     pub(crate) fn enter_manga_mode_from_preserved_strip_cache(&mut self) {

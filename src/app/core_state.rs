@@ -26,6 +26,23 @@ impl ImageViewer {
         self.masonry_authoritative_dimension_folder = None;
     }
 
+    pub(crate) fn has_solo_video_surface(&self) -> bool {
+        self.video_texture.is_some() || self.solo_video_nv12_dims.is_some()
+    }
+
+    pub(crate) fn clear_solo_video_surface(&mut self) {
+        self.video_texture = None;
+        self.solo_video_nv12_dims = None;
+        self.video_texture_source_path = None;
+        self.video_texture_dims = None;
+        if let Some(ref rs) = self.wgpu_render_state {
+            crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                rs,
+                crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+            );
+        }
+    }
+
     pub(crate) fn defer_directory_work_for_fast_startup(&self) -> bool {
         if self.config.startup_window_mode != StartupWindowMode::Floating
             || self.mode().is_manga()
@@ -37,7 +54,7 @@ impl ImageViewer {
         match self.current_media_type {
             Some(MediaType::Image) => self.image.is_none() && self.error_message.is_none(),
             Some(MediaType::Video) => {
-                self.video_texture.is_none() && !self.is_video_playback_unavailable_active()
+                !self.has_solo_video_surface() && !self.is_video_playback_unavailable_active()
             }
             None => false,
         }

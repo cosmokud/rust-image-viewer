@@ -93,7 +93,14 @@ impl ImageViewer {
         };
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
-        let output_bounds = self.async_video_output_bounds_for_solo();
+        // With wgpu active, cap only at GPU max texture side so normal videos decode at native
+        // resolution via NV12 without CPU videoscale/videoconvert; GPU scales in the shader.
+        let output_bounds = if self.wgpu_render_state.is_some() {
+            let max_side = self.max_texture_side.max(1);
+            Some((max_side, max_side))
+        } else {
+            self.async_video_output_bounds_for_solo()
+        };
 
         self.pending_media_load = Some(PendingMediaLoad {
             request_id,

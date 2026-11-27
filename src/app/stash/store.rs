@@ -206,7 +206,7 @@ impl ImageViewer {
             self.modal_thumbnail_cache.remove(path);
             self.stash.selection.remove(path);
             if self.stash.preview.requested_path.as_deref() == Some(path.as_path()) {
-                self.stash.preview.clear();
+                self.clear_stash_video_preview();
             }
         }
         if !removed_any {
@@ -256,7 +256,7 @@ impl ImageViewer {
                 self.modal_thumbnail_cache.remove(path);
                 self.stash.selection.remove(path);
                 if self.stash.preview.requested_path.as_deref() == Some(path.as_path()) {
-                    self.stash.preview.clear();
+                    self.clear_stash_video_preview();
                 }
             }
         }

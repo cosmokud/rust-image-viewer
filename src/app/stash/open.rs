@@ -37,7 +37,7 @@ impl ImageViewer {
         self.stash.place_frames = STASH_WINDOW_PLACE_FRAMES;
         self.stash.search.clear();
         self.stash.hovered = None;
-        self.stash.preview.clear();
+        self.clear_stash_video_preview();
         self.file_action_menu = None;
         self.show_controls = true;
         self.controls_show_time = Instant::now();
@@ -187,7 +187,7 @@ impl ImageViewer {
         self.stash.native_hwnd = 0;
         self.stash.requested_rect = None;
         self.stash.hovered = None;
-        self.stash.preview.clear();
+        self.clear_stash_video_preview();
     }
 
     /// Stashed files in one stable, sorted order, narrowed by the stash filter box.

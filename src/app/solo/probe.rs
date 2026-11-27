@@ -363,7 +363,7 @@ impl ImageViewer {
                             .image_list
                             .get(self.current_index)
                             .is_some_and(|current| current == &path)
-                        && self.video_texture.is_none()
+                        && !self.has_solo_video_surface()
                         && !is_retaining // Don't draw 1st frame over our seamless handoff!
                         && !is_resuming; // Don't draw 1st frame if we are jumping to a saved time!
                     if current_matches {

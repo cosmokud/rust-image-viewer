@@ -1102,9 +1102,7 @@ impl ImageViewer {
         }
         if self.video_player.is_some() {
             if let Some(vf) = self.last_video_frame.as_ref() {
-                return vf.width > 0
-                    && vf.height > 0
-                    && vf.pixels.len() >= vf.width as usize * vf.height as usize * 4;
+                return vf.has_valid_pixels();
             }
         }
         false
@@ -1149,6 +1147,12 @@ impl ImageViewer {
 
         if self.video_player.is_some() {
             if let Some(vf) = self.last_video_frame.as_ref() {
+                let rgba_cow: std::borrow::Cow<'_, [u8]> = match vf.pixel_format {
+                    VideoPixelFormat::Rgba => std::borrow::Cow::Borrowed(&vf.pixels),
+                    VideoPixelFormat::Nv12 { .. } => {
+                        std::borrow::Cow::Owned(nv12_frame_to_rgba(vf))
+                    }
+                };
                 return stage.commit(
                     frame.window_rect.left,
                     frame.window_rect.top,
@@ -1156,7 +1160,7 @@ impl ImageViewer {
                     win_h,
                     |dst, dst_stride_pixels| {
                         resample_rgba_to_bgra(
-                            &vf.pixels,
+                            rgba_cow.as_ref(),
                             vf.width,
                             vf.height,
                             dst,

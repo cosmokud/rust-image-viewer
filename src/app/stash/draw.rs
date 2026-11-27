@@ -591,23 +591,44 @@ impl ImageViewer {
         ui_paint_surface(ui.painter(), rect, 10.0, UI_SURFACE, Some(border));
 
         let inner = rect.shrink(8.0);
-        let live_preview = (response.hovered()
+        let is_hovered_playing = response.hovered()
             && self
                 .stash
                 .preview
                 .player_path
                 .as_ref()
-                .is_some_and(|playing| playing == path))
-        .then(|| {
-            self.stash
-                .preview
-                .texture
-                .as_ref()
-                .map(|texture| (texture.id(), self.stash.preview.texture_size))
-        })
-        .flatten();
+                .is_some_and(|playing| playing == path);
+        let live_nv12_size = (is_hovered_playing && self.stash.preview.nv12_active)
+            .then_some(self.stash.preview.texture_size)
+            .filter(|size| size.x > 0.0 && size.y > 0.0);
+        let live_preview = is_hovered_playing
+            .then(|| {
+                self.stash
+                    .preview
+                    .texture
+                    .as_ref()
+                    .map(|texture| (texture.id(), self.stash.preview.texture_size))
+            })
+            .flatten();
 
-        if let Some((texture_id, size)) = live_preview {
+        if let Some(size) = live_nv12_size.filter(|size| {
+            Self::fitted_stash_preview_rect(inner, *size).is_some_and(|fitted| {
+                crate::wgpu_shaders::nv12_video::paint_nv12_video(
+                    ui.ctx(),
+                    ui.painter(),
+                    self.wgpu_render_state.as_ref(),
+                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Stash,
+                    fitted,
+                    0,
+                    false,
+                    false,
+                    self.config.texture_filter_video,
+                    egui::Color32::WHITE,
+                )
+            })
+        }) {
+            let _ = size;
+        } else if let Some((texture_id, size)) = live_preview {
             Self::paint_stash_preview(ui, inner, texture_id, size);
         } else {
             let thumbnail = self.stash_thumbnail_texture(path, new_loads);
@@ -690,6 +711,14 @@ impl ImageViewer {
         });
     }
 
+    fn fitted_stash_preview_rect(rect: egui::Rect, size: egui::Vec2) -> Option<egui::Rect> {
+        if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        Some(egui::Rect::from_center_size(rect.center(), size * scale))
+    }
+
     /// Aspect-preserving fit: the preview is centred inside `rect`, never stretched.
     fn paint_stash_preview(
         ui: &egui::Ui,
@@ -697,11 +726,9 @@ impl ImageViewer {
         texture_id: egui::TextureId,
         size: egui::Vec2,
     ) {
-        if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        let Some(fitted) = Self::fitted_stash_preview_rect(rect, size) else {
             return;
-        }
-        let scale = (rect.width() / size.x).min(rect.height() / size.y);
-        let fitted = egui::Rect::from_center_size(rect.center(), size * scale);
+        };
         ui.painter().image(
             texture_id,
             fitted,

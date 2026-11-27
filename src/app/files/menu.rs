@@ -139,6 +139,24 @@ impl ImageViewer {
                 .get(*index)
                 .is_some_and(|path| path_is_targeted(path))
         });
+        let mut dropped_nv12 = Vec::new();
+        self.manga_video_nv12_dims.retain(|index, _| {
+            let remove = image_list
+                .get(*index)
+                .is_some_and(|path| path_is_targeted(path));
+            if remove {
+                dropped_nv12.push(*index);
+            }
+            !remove
+        });
+        if let Some(ref rs) = self.wgpu_render_state {
+            for idx in dropped_nv12 {
+                crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                    rs,
+                    crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(idx),
+                );
+            }
+        }
         self.manga_video_texture_paths
             .retain(|index, path| image_list.get(*index) == Some(path) && !path_is_targeted(path));
         if removed_focused_manga_video {

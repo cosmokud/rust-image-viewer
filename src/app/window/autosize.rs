@@ -68,7 +68,7 @@ impl ImageViewer {
         }
 
         if matches!(self.current_media_type, Some(MediaType::Video))
-            && (self.video_texture.is_none() || self.retained_media_placeholder_visible)
+            && (!self.has_solo_video_surface() || self.retained_media_placeholder_visible)
         {
             let current_path = self.image_list.get(self.current_index).cloned();
             let should_upload_placeholder = self
@@ -85,6 +85,13 @@ impl ImageViewer {
                             crate::texture_upload::PixelSource::Rgba(&placeholder.thumbnail.pixels)
                         }
                     };
+                    self.solo_video_nv12_dims = None;
+                    if let Some(ref rs) = self.wgpu_render_state {
+                        crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                            rs,
+                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                        );
+                    }
                     self.video_texture = Some(
                         crate::texture_upload::upload(
                             ctx,
@@ -268,46 +275,52 @@ impl ImageViewer {
                 activate_deferred_video_swap = self.defer_media_view_reset;
                 solo_displayed_video_position = frame.pts;
 
-                // Live video frames change continuously, so per-frame mipmap generation is wasted
-                // work. Thumbnails still use the manga_mipmap_video_thumbnails setting elsewhere.
-                let policy = solo_video_policy;
+                let max_side = self.max_texture_side.max(1);
+                let uploaded_nv12 = matches!(frame.pixel_format, VideoPixelFormat::Nv12 { .. })
+                    && frame.width <= max_side
+                    && frame.height <= max_side
+                    && self.wgpu_render_state.as_ref().is_some_and(|rs| {
+                        crate::wgpu_shaders::nv12_video::upload_nv12_frame(
+                            rs,
+                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                            &frame,
+                        )
+                    });
 
-                let no_downscale = frame.width <= current_video_target_side
-                    && frame.height <= current_video_target_side;
-                let downscaled = (!no_downscale).then(|| {
-                    downscale_rgba_if_needed(
-                        frame.width,
-                        frame.height,
-                        &frame.pixels,
+                if uploaded_nv12 {
+                    self.video_texture = None;
+                    self.solo_video_nv12_dims = Some((frame.width, frame.height));
+                    if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
+                        self.video_texture_source_path = current_video_path.clone();
+                    }
+                    self.video_texture_dims = Some((frame.width, frame.height));
+                } else {
+                    self.solo_video_nv12_dims = None;
+                    if let Some(ref rs) = self.wgpu_render_state {
+                        crate::wgpu_shaders::nv12_video::remove_nv12_surface(
+                            rs,
+                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Solo,
+                        );
+                    }
+
+                    // Live video frames change continuously, so per-frame mipmap generation is
+                    // wasted work. Reuse the same GPU texture across frames to avoid allocations.
+                    let policy = solo_video_policy;
+                    let (handle, w, h) = upload_video_frame_rgba_fallback(
+                        ctx,
+                        "video",
+                        self.video_texture.as_mut(),
+                        &frame,
                         current_video_target_side,
                         solo_video_upload_filter,
-                    )
-                });
-                let (w, h) = downscaled
-                    .as_ref()
-                    .map(|(w, h, _)| (*w, *h))
-                    .unwrap_or((frame.width, frame.height));
-                let pixels = match downscaled.as_ref() {
-                    Some((_, _, pixels)) => {
-                        crate::texture_upload::PixelSource::Rgba(pixels.as_ref())
+                        &policy,
+                    );
+                    self.video_texture = Some(handle);
+                    if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
+                        self.video_texture_source_path = current_video_path.clone();
                     }
-                    None => crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels),
-                };
-
-                // Reuse the same GPU texture across frames to avoid per-frame allocations.
-                let uploaded = crate::texture_upload::upload(
-                    ctx,
-                    "video",
-                    self.video_texture.as_mut(),
-                    pixels,
-                    (w, h),
-                    &policy,
-                );
-                self.video_texture = Some(uploaded.handle);
-                if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
-                    self.video_texture_source_path = current_video_path.clone();
+                    self.video_texture_dims = Some((w, h));
                 }
-                self.video_texture_dims = Some((w, h));
                 needs_repaint = true;
             }
 

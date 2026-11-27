@@ -57,11 +57,24 @@ impl ImageViewer {
         };
 
         if target_media_type == MediaType::Video && self.manga_video_texture_matches(index) {
+            if let Some(&(w, h)) = self.manga_video_nv12_dims.get(&index) {
+                if w > 0 && h > 0 {
+                    let dims = self.manga_item_source_dimensions(index).unwrap_or((w, h));
+                    self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
+                        payload: ModeSwitchPlaceholderPayload::Nv12Surface(
+                            crate::wgpu_shaders::nv12_video::Nv12SurfaceKey::Manga(index),
+                        ),
+                        dims,
+                        media_type: MediaType::Video,
+                    });
+                    return;
+                }
+            }
             if let Some((texture, w, h)) = self.manga_video_textures.get(&index) {
                 if *w > 0 && *h > 0 {
                     let dims = self.manga_item_source_dimensions(index).unwrap_or((*w, *h));
                     self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
-                        texture: texture.clone(),
+                        payload: ModeSwitchPlaceholderPayload::Texture(texture.clone()),
                         dims,
                         media_type: MediaType::Video,
                     });
@@ -86,7 +99,7 @@ impl ImageViewer {
             if compatible && w > 0 && h > 0 {
                 let dims = self.manga_item_source_dimensions(index).unwrap_or((w, h));
                 self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
-                    texture,
+                    payload: ModeSwitchPlaceholderPayload::Texture(texture),
                     dims,
                     media_type: target_media_type,
                 });
