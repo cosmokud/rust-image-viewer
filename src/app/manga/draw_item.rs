@@ -145,20 +145,7 @@ impl ImageViewer {
                     .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
-                    let icon_bg_rect =
-                        egui::Rect::from_center_size(image_rect.center(), egui::Vec2::splat(50.0));
-                    ui.painter().rect_filled(
-                        icon_bg_rect,
-                        25.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 128),
-                    );
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▶",
-                        egui::FontId::proportional(28.0),
-                        egui::Color32::WHITE,
-                    );
+                    Self::paint_tile_play_glyph(ui.painter(), image_rect);
                 }
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-video fullscreen.
@@ -196,24 +183,10 @@ impl ImageViewer {
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
-                        ui.painter().text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "🎬",
-                            egui::FontId::proportional(32.0),
-                            egui::Color32::from_gray(100),
-                        );
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "🎬",
-                        egui::FontId::proportional(32.0),
-                        egui::Color32::from_gray(100),
-                    );
                 }
 
                 if video_thumbnail_retry_allowed {
@@ -246,32 +219,24 @@ impl ImageViewer {
                     .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
-                    // Draw a play icon overlay to indicate it's a video
-                    let icon_bg_rect =
-                        egui::Rect::from_center_size(image_rect.center(), egui::Vec2::splat(60.0));
-                    ui.painter().rect_filled(
-                        icon_bg_rect,
-                        30.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                    );
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▶",
-                        egui::FontId::proportional(32.0),
-                        egui::Color32::WHITE,
-                    );
+                    // Transparent monochrome play glyph: the tile is a video, not a button.
+                    Self::paint_tile_play_glyph(ui.painter(), image_rect);
                 }
 
-                if video_thumbnail_retry_allowed
+                let thumbnail_upgrade_pending = video_thumbnail_retry_allowed
                     && self.manga_texture_upgrade_needed(
                         tex_w,
                         tex_h,
                         final_retry_dims.0,
                         final_retry_dims.1,
                         retry_media_type,
-                    )
-                {
+                    );
+                if thumbnail_upgrade_pending {
+                    // A low-resolution first frame is still loading: keep the spinner up until
+                    // the sharper texture lands, not just until the first frame appears.
+                    let time = ui.input(|i| i.time);
+                    paint_loading_spinner(ui.painter(), image_rect, time);
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -281,16 +246,10 @@ impl ImageViewer {
                     );
                 }
             } else {
-                // Video not yet loaded - draw placeholder with video icon
+                // Video not yet loaded: an empty placeholder plus the loading spinner. No
+                // clapperboard icon, so a loading tile never shows two glyphs at once.
                 ui.painter()
                     .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
-                ui.painter().text(
-                    image_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "🎬",
-                    egui::FontId::proportional(32.0),
-                    egui::Color32::from_gray(100),
-                );
                 self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
                 if video_thumbnail_retry_allowed {
@@ -352,16 +311,29 @@ impl ImageViewer {
                     );
                 }
 
-                // Show loading spinner only for the focused animated image.
+                // The spinner stays up while the texture is still below its target side
+                // (a blurry low-LOD fill) as well as while a focused animation streams.
+                let texture_upgrade_pending = self.manga_texture_upgrade_needed(
+                    tex_w,
+                    tex_h,
+                    final_retry_dims.0,
+                    final_retry_dims.1,
+                    retry_media_type,
+                );
                 let is_focused_anim = self.manga_focused_anim_index == Some(idx);
                 let still_streaming = self
                     .manga_anim_stream_done
                     .get(&idx)
                     .map_or(false, |&done| !done);
                 let has_active_stream = self.manga_anim_streams.contains_key(&idx);
-                if is_focused_anim && (still_streaming || has_active_stream) {
+                if texture_upgrade_pending
+                    || (is_focused_anim && (still_streaming || has_active_stream))
+                {
                     let time = ui.input(|i| i.time);
                     paint_loading_spinner(ui.painter(), image_rect, time);
+                    if texture_upgrade_pending {
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
                 }
 
                 if is_animated_image {
@@ -373,32 +345,11 @@ impl ImageViewer {
                             .is_some_and(|img| img.is_animated());
 
                     if !is_actively_animating {
-                        let icon_bg_rect = egui::Rect::from_center_size(
-                            image_rect.center(),
-                            egui::Vec2::splat(60.0),
-                        );
-                        ui.painter().rect_filled(
-                            icon_bg_rect,
-                            30.0,
-                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                        );
-                        ui.painter().text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "▶",
-                            egui::FontId::proportional(32.0),
-                            egui::Color32::WHITE,
-                        );
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
                     }
                 }
 
-                if self.manga_texture_upgrade_needed(
-                    tex_w,
-                    tex_h,
-                    final_retry_dims.0,
-                    final_retry_dims.1,
-                    retry_media_type,
-                ) {
+                if texture_upgrade_pending {
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -512,20 +463,7 @@ impl ImageViewer {
                 self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
                 if is_animated_image {
-                    let icon_bg_rect =
-                        egui::Rect::from_center_size(image_rect.center(), egui::Vec2::splat(60.0));
-                    ui.painter().rect_filled(
-                        icon_bg_rect,
-                        30.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                    );
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▶",
-                        egui::FontId::proportional(32.0),
-                        egui::Color32::WHITE,
-                    );
+                    Self::paint_tile_play_glyph(ui.painter(), image_rect);
                 }
 
                 self.manga_mark_placeholder_visible(idx);
