@@ -184,7 +184,7 @@ impl ImageViewer {
         }
     }
 
-    /// Placeholder for a tile whose file cannot be drawn: the X replaces the hourglass, and
+    /// Placeholder for a tile whose file cannot be drawn: the X replaces the loading card, and
     /// nothing above this point may request a decode or a spinner for it again.
     pub(crate) fn paint_unloadable_media_placeholder(
         &self,

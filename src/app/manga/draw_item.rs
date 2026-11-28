@@ -451,24 +451,10 @@ impl ImageViewer {
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
-                        ui.painter().text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "⏳",
-                            egui::FontId::proportional(24.0),
-                            egui::Color32::from_gray(80),
-                        );
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "⏳",
-                        egui::FontId::proportional(24.0),
-                        egui::Color32::from_gray(80),
-                    );
                 }
 
                 requested_retry |= self.manga_request_retry_for_visible_item(
@@ -479,18 +465,9 @@ impl ImageViewer {
                     navigation_active_for_visible_retry,
                 );
             } else {
-                // Image not loaded yet - draw a placeholder
+                // Image not loaded yet - an empty placeholder plus the loading spinner.
                 ui.painter()
                     .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
-
-                // Draw a subtle loading spinner or indicator
-                ui.painter().text(
-                    image_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "⏳",
-                    egui::FontId::proportional(24.0),
-                    egui::Color32::from_gray(80),
-                );
                 self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
                 if is_animated_image {
