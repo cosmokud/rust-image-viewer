@@ -152,7 +152,11 @@ impl ImageViewer {
                             let breadcrumb_toggle_enabled = self.folder_navigation_ui_enabled();
 
                             if breadcrumb_toggle_enabled {
-                                let toggle_size = egui::vec2(24.0, 24.0);
+                                // The whole bar height is the toggle's hit area, so the row at
+                                // the window's top edge — where the bar stands flush in
+                                // fullscreen — still presses it. The glyph keeps its 24 px
+                                // square, centred in that strip.
+                                let toggle_size = egui::vec2(24.0, Self::TITLE_BAR_HEIGHT);
                                 let (toggle_rect, toggle_resp_base) =
                                     ui.allocate_exact_size(toggle_size, egui::Sense::click());
                                 let toggle_resp =
@@ -163,6 +167,10 @@ impl ImageViewer {
                                     });
 
                                 if ui.is_rect_visible(toggle_rect) {
+                                    let visual_rect = egui::Rect::from_center_size(
+                                        toggle_rect.center(),
+                                        egui::vec2(24.0, 24.0),
+                                    );
                                     let bg = if toggle_resp.is_pointer_button_down_on() {
                                         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)
                                     } else if toggle_resp.hovered() {
@@ -170,9 +178,9 @@ impl ImageViewer {
                                     } else {
                                         egui::Color32::TRANSPARENT
                                     };
-                                    ui.painter().rect_filled(toggle_rect, 4.0, bg);
+                                    ui.painter().rect_filled(visual_rect, 4.0, bg);
 
-                                    let icon_rect = toggle_rect.shrink2(egui::vec2(4.0, 4.0));
+                                    let icon_rect = visual_rect.shrink2(egui::vec2(4.0, 4.0));
                                     let icon_color = if self.show_breadcrumb_bar {
                                         TITLEBAR_CONTROL_ICON_COLOR
                                     } else {
