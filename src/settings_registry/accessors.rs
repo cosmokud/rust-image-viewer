@@ -64,137 +64,138 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         43 => SettingValue::Bool(config.maximize_to_borderless_fullscreen),
         44 => SettingValue::Num(config.metadata_cache_max_size_mb as f64),
         45 => SettingValue::Num(config.masonry_metadata_ram_cache_limit_mb as f64),
-        144 => SettingValue::Num(config.texture_cache_vram_limit_mb as f64),
+        145 => SettingValue::Num(config.texture_cache_vram_limit_mb as f64),
+        49 => SettingValue::Num(config.masonry_items_per_row_max as f64),
         46 => SettingValue::Bool(config.confirm_delete_to_recycle_bin),
         47 => SettingValue::Bool(config.auto_unmark_after_paste),
         48 => SettingValue::Num(config.masonry_items_per_row as f64),
-        49 => SettingValue::Text(config.manga_virtualization_backend.as_str().to_string()),
-        50 => SettingValue::Text(if config.video_muted_remember {
+        50 => SettingValue::Text(config.manga_virtualization_backend.as_str().to_string()),
+        51 => SettingValue::Text(if config.video_muted_remember {
             "remember".to_string()
         } else if config.video_muted_by_default {
             "true".to_string()
         } else {
             "false".to_string()
         }),
-        51 => {
+        52 => {
             if config.video_volume_remember {
                 SettingValue::Text("remember".to_string())
             } else {
                 SettingValue::Num(config.video_default_volume)
             }
         }
-        52 => SettingValue::Bool(config.video_loop),
-        53 => SettingValue::Text(config.video_seek_policy.as_str().to_string()),
-        54 => SettingValue::Bool(config.video_prefer_hardware_decode),
-        55 => SettingValue::Bool(config.video_disable_hardware_decode),
-        56 => SettingValue::Bool(config.videos_only_navigation),
-        57 => SettingValue::Text(optional_binding_to_string(
+        53 => SettingValue::Bool(config.video_loop),
+        54 => SettingValue::Text(config.video_seek_policy.as_str().to_string()),
+        55 => SettingValue::Bool(config.video_prefer_hardware_decode),
+        56 => SettingValue::Bool(config.video_disable_hardware_decode),
+        57 => SettingValue::Bool(config.videos_only_navigation),
+        58 => SettingValue::Text(optional_binding_to_string(
             config.video_priority_previous_file_binding.as_ref(),
         )),
-        58 => SettingValue::Text(optional_binding_to_string(
+        59 => SettingValue::Text(optional_binding_to_string(
             config.video_priority_next_file_binding.as_ref(),
         )),
-        59 => SettingValue::Text(optional_binding_to_string(
+        60 => SettingValue::Text(optional_binding_to_string(
             config.video_priority_play_pause_binding.as_ref(),
         )),
-        60 => SettingValue::Bool(config.show_fps),
-        61 => SettingValue::Num(config.show_fps_update_interval_ms as f64),
-        62 => SettingValue::Bool(config.show_loading_spinners),
-        63 => SettingValue::Bool(config.use_hardware_acceleration),
-        64 => SettingValue::Bool(config.enable_d3d12),
-        65 => SettingValue::Num(config.max_decode_megapixels as f64),
-        66 => SettingValue::Num(config.large_decode_threshold_megapixels as f64),
-        67 => SettingValue::Num(config.parallel_large_decodes as f64),
-        68 => SettingValue::Bool(config.decode_memory_guard),
-        69 => SettingValue::Text(config.downscale_filter.as_str().to_string()),
-        70 => SettingValue::Text(config.gif_resize_filter.as_str().to_string()),
-        71 => SettingValue::Text(config.texture_filter_static.as_str().to_string()),
-        72 => SettingValue::Text(config.texture_filter_animated.as_str().to_string()),
-        73 => SettingValue::Text(config.texture_filter_video.as_str().to_string()),
-        74 => SettingValue::Bool(config.manga_mipmap_static),
-        75 => SettingValue::Bool(config.manga_mipmap_video_thumbnails),
-        76 => SettingValue::Num(config.manga_mipmap_min_side as f64),
-        77 => SettingValue::Text(config.action_bindings_csv(Action::ToggleFullscreen)),
-        78 => SettingValue::Text(config.action_bindings_csv(Action::Exit)),
-        79 => SettingValue::Text(config.action_bindings_csv(Action::Pan)),
-        80 => SettingValue::Text(config.action_bindings_csv(Action::SelectArea)),
-        81 => SettingValue::Text(config.action_bindings_csv(Action::GotoFile)),
-        82 => SettingValue::Text(config.action_bindings_csv(Action::FreehandAutoscroll)),
-        83 => SettingValue::Text(optional_mark_key_to_string(config.mark_file.as_ref())),
-        84 => SettingValue::Text(optional_shortcut_modifier_to_string(
+        61 => SettingValue::Bool(config.show_fps),
+        62 => SettingValue::Num(config.show_fps_update_interval_ms as f64),
+        63 => SettingValue::Bool(config.show_loading_spinners),
+        64 => SettingValue::Bool(config.use_hardware_acceleration),
+        65 => SettingValue::Bool(config.enable_d3d12),
+        66 => SettingValue::Num(config.max_decode_megapixels as f64),
+        67 => SettingValue::Num(config.large_decode_threshold_megapixels as f64),
+        68 => SettingValue::Num(config.parallel_large_decodes as f64),
+        69 => SettingValue::Bool(config.decode_memory_guard),
+        70 => SettingValue::Text(config.downscale_filter.as_str().to_string()),
+        71 => SettingValue::Text(config.gif_resize_filter.as_str().to_string()),
+        72 => SettingValue::Text(config.texture_filter_static.as_str().to_string()),
+        73 => SettingValue::Text(config.texture_filter_animated.as_str().to_string()),
+        74 => SettingValue::Text(config.texture_filter_video.as_str().to_string()),
+        75 => SettingValue::Bool(config.manga_mipmap_static),
+        76 => SettingValue::Bool(config.manga_mipmap_video_thumbnails),
+        77 => SettingValue::Num(config.manga_mipmap_min_side as f64),
+        78 => SettingValue::Text(config.action_bindings_csv(Action::ToggleFullscreen)),
+        79 => SettingValue::Text(config.action_bindings_csv(Action::Exit)),
+        80 => SettingValue::Text(config.action_bindings_csv(Action::Pan)),
+        81 => SettingValue::Text(config.action_bindings_csv(Action::SelectArea)),
+        82 => SettingValue::Text(config.action_bindings_csv(Action::GotoFile)),
+        83 => SettingValue::Text(config.action_bindings_csv(Action::FreehandAutoscroll)),
+        84 => SettingValue::Text(optional_mark_key_to_string(config.mark_file.as_ref())),
+        85 => SettingValue::Text(optional_shortcut_modifier_to_string(
             config.toggle_mark_file.as_ref(),
         )),
-        85 => SettingValue::Text(config.action_bindings_csv(Action::NextImage)),
-        86 => SettingValue::Text(config.action_bindings_csv(Action::PreviousImage)),
-        87 => SettingValue::Text(config.action_bindings_csv(Action::RotateClockwise)),
-        88 => SettingValue::Text(config.action_bindings_csv(Action::RotateCounterClockwise)),
-        89 => SettingValue::Text(config.action_bindings_csv(Action::PreciseRotationClockwise)),
-        90 => {
+        86 => SettingValue::Text(config.action_bindings_csv(Action::NextImage)),
+        87 => SettingValue::Text(config.action_bindings_csv(Action::PreviousImage)),
+        88 => SettingValue::Text(config.action_bindings_csv(Action::RotateClockwise)),
+        89 => SettingValue::Text(config.action_bindings_csv(Action::RotateCounterClockwise)),
+        90 => SettingValue::Text(config.action_bindings_csv(Action::PreciseRotationClockwise)),
+        91 => {
             SettingValue::Text(config.action_bindings_csv(Action::PreciseRotationCounterClockwise))
         }
-        91 => SettingValue::Text(config.action_bindings_csv(Action::FlipVertically)),
-        92 => SettingValue::Text(config.action_bindings_csv(Action::FlipHorizontally)),
-        93 => SettingValue::Text(config.action_bindings_csv(Action::ZoomIn)),
-        94 => SettingValue::Text(config.action_bindings_csv(Action::ZoomOut)),
-        95 => SettingValue::Text(config.action_bindings_csv(Action::MangaPan)),
-        96 => SettingValue::Text(config.action_bindings_csv(Action::MangaGotoFile)),
-        97 => SettingValue::Text(config.action_bindings_csv(Action::MangaFreehandAutoscroll)),
-        98 => SettingValue::Text(optional_mark_key_to_string(config.manga_mark_file.as_ref())),
-        99 => SettingValue::Text(optional_shortcut_modifier_to_string(
+        92 => SettingValue::Text(config.action_bindings_csv(Action::FlipVertically)),
+        93 => SettingValue::Text(config.action_bindings_csv(Action::FlipHorizontally)),
+        94 => SettingValue::Text(config.action_bindings_csv(Action::ZoomIn)),
+        95 => SettingValue::Text(config.action_bindings_csv(Action::ZoomOut)),
+        96 => SettingValue::Text(config.action_bindings_csv(Action::MangaPan)),
+        97 => SettingValue::Text(config.action_bindings_csv(Action::MangaGotoFile)),
+        98 => SettingValue::Text(config.action_bindings_csv(Action::MangaFreehandAutoscroll)),
+        99 => SettingValue::Text(optional_mark_key_to_string(config.manga_mark_file.as_ref())),
+        100 => SettingValue::Text(optional_shortcut_modifier_to_string(
             config.manga_toggle_mark_file.as_ref(),
         )),
-        100 => SettingValue::Text(config.action_bindings_csv(Action::MangaPanUp)),
-        101 => SettingValue::Text(config.action_bindings_csv(Action::MangaPanDown)),
-        102 => SettingValue::Text(config.action_bindings_csv(Action::MangaNextImageFit)),
-        103 => SettingValue::Text(config.action_bindings_csv(Action::MangaPreviousImageFit)),
-        104 => SettingValue::Text(config.action_bindings_csv(Action::MangaNextImage)),
-        105 => SettingValue::Text(config.action_bindings_csv(Action::MangaPreviousImage)),
-        106 => SettingValue::Text(config.action_bindings_csv(Action::MangaScrollUp)),
-        107 => SettingValue::Text(config.action_bindings_csv(Action::MangaScrollDown)),
-        108 => SettingValue::Text(config.action_bindings_csv(Action::MangaZoomIn)),
-        109 => SettingValue::Text(config.action_bindings_csv(Action::MangaZoomOut)),
-        110 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPan)),
-        111 => SettingValue::Text(config.action_bindings_csv(Action::MasonryGotoFile)),
-        112 => SettingValue::Text(config.action_bindings_csv(Action::MasonryFreehandAutoscroll)),
-        113 => SettingValue::Text(optional_mark_key_to_string(
+        101 => SettingValue::Text(config.action_bindings_csv(Action::MangaPanUp)),
+        102 => SettingValue::Text(config.action_bindings_csv(Action::MangaPanDown)),
+        103 => SettingValue::Text(config.action_bindings_csv(Action::MangaNextImageFit)),
+        104 => SettingValue::Text(config.action_bindings_csv(Action::MangaPreviousImageFit)),
+        105 => SettingValue::Text(config.action_bindings_csv(Action::MangaNextImage)),
+        106 => SettingValue::Text(config.action_bindings_csv(Action::MangaPreviousImage)),
+        107 => SettingValue::Text(config.action_bindings_csv(Action::MangaScrollUp)),
+        108 => SettingValue::Text(config.action_bindings_csv(Action::MangaScrollDown)),
+        109 => SettingValue::Text(config.action_bindings_csv(Action::MangaZoomIn)),
+        110 => SettingValue::Text(config.action_bindings_csv(Action::MangaZoomOut)),
+        111 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPan)),
+        112 => SettingValue::Text(config.action_bindings_csv(Action::MasonryGotoFile)),
+        113 => SettingValue::Text(config.action_bindings_csv(Action::MasonryFreehandAutoscroll)),
+        114 => SettingValue::Text(optional_mark_key_to_string(
             config.masonry_mark_file.as_ref(),
         )),
-        114 => SettingValue::Text(optional_shortcut_modifier_to_string(
+        115 => SettingValue::Text(optional_shortcut_modifier_to_string(
             config.masonry_toggle_mark_file.as_ref(),
         )),
-        115 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp)),
-        116 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown)),
-        117 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp2)),
-        118 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown2)),
-        119 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp3)),
-        120 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown3)),
-        121 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollUp)),
-        122 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollDown)),
-        123 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomIn)),
-        124 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomOut)),
-        125 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPan)),
-        126 => SettingValue::Text(config.action_bindings_csv(Action::MasonryGotoFile)),
-        127 => SettingValue::Text(config.action_bindings_csv(Action::MasonryFreehandAutoscroll)),
-        128 => SettingValue::Text(optional_mark_key_to_string(
+        116 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp)),
+        117 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown)),
+        118 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp2)),
+        119 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown2)),
+        120 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp3)),
+        121 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown3)),
+        122 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollUp)),
+        123 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollDown)),
+        124 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomIn)),
+        125 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomOut)),
+        126 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPan)),
+        127 => SettingValue::Text(config.action_bindings_csv(Action::MasonryGotoFile)),
+        128 => SettingValue::Text(config.action_bindings_csv(Action::MasonryFreehandAutoscroll)),
+        129 => SettingValue::Text(optional_mark_key_to_string(
             config.masonry_mark_file.as_ref(),
         )),
-        129 => SettingValue::Text(optional_shortcut_modifier_to_string(
+        130 => SettingValue::Text(optional_shortcut_modifier_to_string(
             config.masonry_toggle_mark_file.as_ref(),
         )),
-        130 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp)),
-        131 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown)),
-        132 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp2)),
-        133 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown2)),
-        134 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp3)),
-        135 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown3)),
-        136 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollUp)),
-        137 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollDown)),
-        138 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomIn)),
-        139 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomOut)),
-        140 => SettingValue::Text(config.action_bindings_csv(Action::VideoPlayPause)),
-        141 => SettingValue::Text(config.action_bindings_csv(Action::VideoMute)),
-        142 => SettingValue::Bool(config.video_alpha_opaque_fallback),
-        143 => SettingValue::Bool(config.floating_mode_remember_position),
+        131 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp)),
+        132 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown)),
+        133 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp2)),
+        134 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown2)),
+        135 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp3)),
+        136 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown3)),
+        137 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollUp)),
+        138 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollDown)),
+        139 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomIn)),
+        140 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomOut)),
+        141 => SettingValue::Text(config.action_bindings_csv(Action::VideoPlayPause)),
+        142 => SettingValue::Text(config.action_bindings_csv(Action::VideoMute)),
+        143 => SettingValue::Bool(config.video_alpha_opaque_fallback),
+        144 => SettingValue::Bool(config.floating_mode_remember_position),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -210,19 +211,19 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         43 => config.maximize_to_borderless_fullscreen = value,
         46 => config.confirm_delete_to_recycle_bin = value,
         47 => config.auto_unmark_after_paste = value,
-        52 => config.video_loop = value,
-        54 => config.video_prefer_hardware_decode = value,
-        55 => config.video_disable_hardware_decode = value,
-        56 => config.videos_only_navigation = value,
-        60 => config.show_fps = value,
-        62 => config.show_loading_spinners = value,
-        63 => config.use_hardware_acceleration = value,
-        64 => config.enable_d3d12 = value,
-        74 => config.manga_mipmap_static = value,
-        75 => config.manga_mipmap_video_thumbnails = value,
-        142 => config.video_alpha_opaque_fallback = value,
-        68 => config.decode_memory_guard = value,
-        143 => config.floating_mode_remember_position = value,
+        53 => config.video_loop = value,
+        55 => config.video_prefer_hardware_decode = value,
+        56 => config.video_disable_hardware_decode = value,
+        57 => config.videos_only_navigation = value,
+        61 => config.show_fps = value,
+        63 => config.show_loading_spinners = value,
+        64 => config.use_hardware_acceleration = value,
+        65 => config.enable_d3d12 = value,
+        75 => config.manga_mipmap_static = value,
+        76 => config.manga_mipmap_video_thumbnails = value,
+        143 => config.video_alpha_opaque_fallback = value,
+        69 => config.decode_memory_guard = value,
+        144 => config.floating_mode_remember_position = value,
         _ => {}
     }
 }
@@ -262,13 +263,14 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         33 => config.manga_autoscroll_arrow_alpha = value as u8,
         44 => config.metadata_cache_max_size_mb = value as u64,
         45 => config.masonry_metadata_ram_cache_limit_mb = value as u64,
-        144 => config.texture_cache_vram_limit_mb = value.max(32.0) as u64,
+        145 => config.texture_cache_vram_limit_mb = value.max(32.0) as u64,
+        49 => config.masonry_items_per_row_max = value as usize,
         48 => config.masonry_items_per_row = value as usize,
-        61 => config.show_fps_update_interval_ms = value as u64,
-        65 => config.max_decode_megapixels = value.max(1.0) as u64,
-        66 => config.large_decode_threshold_megapixels = value.max(1.0) as u32,
-        67 => config.parallel_large_decodes = value as u8,
-        76 => config.manga_mipmap_min_side = value as u32,
+        62 => config.show_fps_update_interval_ms = value as u64,
+        66 => config.max_decode_megapixels = value.max(1.0) as u64,
+        67 => config.large_decode_threshold_megapixels = value.max(1.0) as u32,
+        68 => config.parallel_large_decodes = value as u8,
+        77 => config.manga_mipmap_min_side = value as u32,
         _ => {}
     }
 }
@@ -297,44 +299,44 @@ pub(crate) fn set_text(config: &mut Config, setting: &Setting, text: &str) -> Re
                 parse_or_err(text, WindowTitlePathMode::from_str(text))?
         }
         38 => config.fullscreen_mode = parse_or_err(text, FullscreenMode::from_str(text))?,
-        49 => {
+        50 => {
             config.manga_virtualization_backend =
                 parse_or_err(text, MangaVirtualizationBackend::from_str(text))?
         }
-        50 => set_video_muted(config, text)?,
-        51 => set_video_volume(config, text)?,
-        53 => config.video_seek_policy = parse_or_err(text, VideoSeekPolicy::from_str(text))?,
-        57 => {
+        51 => set_video_muted(config, text)?,
+        52 => set_video_volume(config, text)?,
+        54 => config.video_seek_policy = parse_or_err(text, VideoSeekPolicy::from_str(text))?,
+        58 => {
             config.video_priority_previous_file_binding =
                 parse_or_err(text, parse_optional_binding(text))?
         }
-        58 => {
+        59 => {
             config.video_priority_next_file_binding =
                 parse_or_err(text, parse_optional_binding(text))?
         }
-        59 => {
+        60 => {
             config.video_priority_play_pause_binding =
                 parse_or_err(text, parse_optional_binding(text))?
         }
-        69 => config.downscale_filter = parse_or_err(text, ImageFilter::from_str(text))?,
-        70 => config.gif_resize_filter = parse_or_err(text, ImageFilter::from_str(text))?,
-        71 => config.texture_filter_static = parse_or_err(text, TextureFilter::from_str(text))?,
-        72 => config.texture_filter_animated = parse_or_err(text, TextureFilter::from_str(text))?,
-        73 => config.texture_filter_video = parse_or_err(text, TextureFilter::from_str(text))?,
-        83 => config.mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
-        84 => config.toggle_mark_file = parse_or_err(text, parse_optional_shortcut_modifier(text))?,
-        98 => config.manga_mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
-        99 => {
+        70 => config.downscale_filter = parse_or_err(text, ImageFilter::from_str(text))?,
+        71 => config.gif_resize_filter = parse_or_err(text, ImageFilter::from_str(text))?,
+        72 => config.texture_filter_static = parse_or_err(text, TextureFilter::from_str(text))?,
+        73 => config.texture_filter_animated = parse_or_err(text, TextureFilter::from_str(text))?,
+        74 => config.texture_filter_video = parse_or_err(text, TextureFilter::from_str(text))?,
+        84 => config.mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
+        85 => config.toggle_mark_file = parse_or_err(text, parse_optional_shortcut_modifier(text))?,
+        99 => config.manga_mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
+        100 => {
             config.manga_toggle_mark_file =
                 parse_or_err(text, parse_optional_shortcut_modifier(text))?
         }
-        113 => config.masonry_mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
-        114 => {
+        114 => config.masonry_mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
+        115 => {
             config.masonry_toggle_mark_file =
                 parse_or_err(text, parse_optional_shortcut_modifier(text))?
         }
-        128 => config.masonry_mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
-        129 => {
+        129 => config.masonry_mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
+        130 => {
             config.masonry_toggle_mark_file =
                 parse_or_err(text, parse_optional_shortcut_modifier(text))?
         }

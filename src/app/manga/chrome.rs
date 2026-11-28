@@ -180,10 +180,12 @@ impl ImageViewer {
                                 self.touch_bottom_overlays();
                             }
 
+                            let slider_rows_max = self.masonry_items_per_row_cap() as i32;
                             let mut slider_rows = self.masonry_items_per_row as i32;
-                            let rows_slider = egui::Slider::new(&mut slider_rows, 2..=10)
-                                .show_value(false)
-                                .clamping(egui::SliderClamping::Always);
+                            let rows_slider =
+                                egui::Slider::new(&mut slider_rows, 2..=slider_rows_max)
+                                    .show_value(false)
+                                    .clamping(egui::SliderClamping::Always);
                             let rows_resp = ui.add_sized([80.0, 24.0], rows_slider);
 
                             if rows_resp.changed() {

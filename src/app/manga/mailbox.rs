@@ -151,7 +151,9 @@ impl ImageViewer {
         navigation_active: bool,
     ) -> usize {
         let near_radius = if self.mode().is_masonry() {
-            self.masonry_items_per_row.clamp(2, 10).saturating_mul(3)
+            self.masonry_items_per_row
+                .clamp(2, self.masonry_items_per_row_cap())
+                .saturating_mul(3)
         } else {
             visible_set.len().max(2)
         };

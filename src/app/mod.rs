@@ -1057,7 +1057,9 @@ impl Default for ImageViewer {
             );
         }
 
-        let masonry_items_per_row = config.masonry_items_per_row.clamp(2, 10);
+        let masonry_items_per_row = config
+            .masonry_items_per_row
+            .clamp(2, config.masonry_items_per_row_max.clamp(2, 100));
         let masonry_metadata_ram_cache_max_bytes = config
             .masonry_metadata_ram_cache_limit_mb
             .saturating_mul(1024 * 1024);

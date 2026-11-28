@@ -101,7 +101,8 @@ impl ImageViewer {
             }
         } else {
             let visible_hint = self.masonry_visible_density_hint();
-            let row_scale: f32 = match self.masonry_items_per_row.clamp(2, 10) {
+            let row_cap = self.masonry_items_per_row_cap();
+            let row_scale: f32 = match self.masonry_items_per_row.clamp(2, row_cap) {
                 2 | 3 => 1.10,
                 4 => 1.06,
                 5 => 1.02,

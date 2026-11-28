@@ -4,6 +4,7 @@
 
 ### Added
 
+- `masonry_items_per_row_max` (**Masonry** card in Settings → Files, 2–100, default **10**): the upper limit for the existing **Items per row** slider. It applies live: raising it lets the slider (and the in-view **Cols** slider) reach more columns, and lowering it pulls the current column count down to the new cap.
 - `texture_cache_vram_limit_mb` (**Texture cache** card in Settings → Performance, 64–8192, default **1024**): the memory budget for textures the gallery and long-strip cache keeps resident. It applies live; lowering it releases off-screen tiles immediately, raising it releases nothing.
 - `--probe-gpu` and `--probe-gpu-play` headless GPU probes. They hold a DX12 wgpu device open without a window: the first runs the per-tile load steps (shell dimensions, GStreamer dimension probe, thumbnail, mipmapped texture) and names the step after which the device was lost; the second plays a file through the real zero-copy path and reports frames delivered, frames imported and VRAM. Both write to the diag log like `--probe-video`.
 

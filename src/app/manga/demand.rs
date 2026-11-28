@@ -530,7 +530,9 @@ impl ImageViewer {
         let force_triangle_filters = self.manga_should_force_triangle_filters();
         let layout = self.mode().layout();
         let navigation_active = self.masonry_navigation_active_for_heavy_work();
-        let masonry_rows = self.masonry_items_per_row.clamp(2, 10);
+        let masonry_rows = self
+            .masonry_items_per_row
+            .clamp(2, self.masonry_items_per_row_cap());
 
         let plan = {
             let Some(loader) = self.manga_loader.as_mut() else {

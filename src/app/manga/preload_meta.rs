@@ -55,7 +55,11 @@ impl ImageViewer {
                         .min(self.image_list.len().saturating_sub(1)),
                 )
             };
-            let preload_window = 96usize.max(self.masonry_items_per_row.clamp(2, 10) * 48);
+            let preload_window = 96usize.max(
+                self.masonry_items_per_row
+                    .clamp(2, self.masonry_items_per_row_cap())
+                    * 48,
+            );
             self.masonry_metadata_preload_cursor = self
                 .current_index
                 .min(self.masonry_metadata_preload_total.saturating_sub(1))
@@ -218,7 +222,11 @@ impl ImageViewer {
         let preload_cursor = self
             .masonry_metadata_preload_cursor
             .min(total.saturating_sub(1));
-        let preload_window = 96usize.max(self.masonry_items_per_row.clamp(2, 10) * 48);
+        let preload_window = 96usize.max(
+            self.masonry_items_per_row
+                .clamp(2, self.masonry_items_per_row_cap())
+                * 48,
+        );
         let preload_end = (preload_cursor + preload_window).min(total);
         let folder_ready = self
             .image_list

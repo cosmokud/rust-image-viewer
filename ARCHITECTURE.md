@@ -186,7 +186,7 @@ Two structural notes:
 
 - Multi-item fullscreen browsing is called "manga mode" in the code. It has two layouts:
   `LongStrip` and `Masonry` (plus `Gallery`, a grid variant that shares the masonry layout
-  maths but keeps a fixed 2–10 items per row).
+  maths but keeps the 2–100 items-per-row range every grid layout uses).
 - Windows packaging is NSIS-first; WiX-era installs are migration targets only.
 
 ---

@@ -43,7 +43,8 @@ impl MangaLoader {
         let visible_indices_count = demand.visible_indices.len().max(1);
         self.last_layout = demand.layout;
         self.last_visible_indices_count = visible_indices_count;
-        self.last_masonry_rows = demand.masonry_rows.clamp(2, 10);
+        // 100 columns is the ceiling the `Max items per row` setting allows.
+        self.last_masonry_rows = demand.masonry_rows.clamp(2, 100);
         self.strip_visible_item_equivalent = demand
             .strip_visible_item_equivalent
             .filter(|value| value.is_finite())

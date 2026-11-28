@@ -65,7 +65,8 @@ impl ImageViewer {
             .filter_map(crate::settings_registry::app_consequence)
         {
             match consequence {
-                crate::settings_registry::AppConsequence::MasonryItemsPerRow => {
+                crate::settings_registry::AppConsequence::MasonryItemsPerRow
+                | crate::settings_registry::AppConsequence::MasonryItemsPerRowMax => {
                     self.set_masonry_items_per_row(self.config.masonry_items_per_row)
                 }
                 crate::settings_registry::AppConsequence::AlphaOpaqueFallback => {

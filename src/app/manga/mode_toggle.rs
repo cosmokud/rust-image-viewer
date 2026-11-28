@@ -14,8 +14,13 @@ impl ImageViewer {
         self.toggle_strip_mode(MangaLayoutMode::Gallery);
     }
 
+    /// Upper bound the masonry column count may reach, from the `Max items per row` setting.
+    pub(crate) fn masonry_items_per_row_cap(&self) -> usize {
+        self.config.masonry_items_per_row_max.clamp(2, 100)
+    }
+
     pub(crate) fn set_masonry_items_per_row(&mut self, items_per_row: usize) {
-        let items_per_row = items_per_row.clamp(2, 10);
+        let items_per_row = items_per_row.clamp(2, self.masonry_items_per_row_cap());
         if self.masonry_items_per_row == items_per_row {
             return;
         }

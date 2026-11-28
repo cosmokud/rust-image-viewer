@@ -55,6 +55,7 @@ impl Config {
             manga_inertial_friction: 0.33,
             manga_arrow_scroll_speed: 140.0,
             masonry_items_per_row: 5,
+            masonry_items_per_row_max: 10,
             manga_virtualization_backend: MangaVirtualizationBackend::RTree,
             manga_autoscroll_dead_zone_px: 14.0,
             manga_autoscroll_base_speed_multiplier: 5.0,

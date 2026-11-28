@@ -234,6 +234,12 @@ impl ImageViewer {
                     let controls = ui.available_width().max(80.0);
                     match setting.control() {
                         crate::settings_registry::RowControl::Slider { min, max, decimals } => {
+                            // The column count stops at the cap set by its own row.
+                            let max = if setting.key == "masonry_items_per_row" {
+                                self.masonry_items_per_row_cap() as f64
+                            } else {
+                                max
+                            };
                             let (row_changed, row_write_now) = self.draw_settings_number_control(
                                 ui, setting, min, max, decimals, controls,
                             );

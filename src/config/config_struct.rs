@@ -103,6 +103,8 @@ pub struct Config {
     pub manga_arrow_scroll_speed: f32,
     /// Masonry mode: number of items per row
     pub masonry_items_per_row: usize,
+    /// Masonry mode: upper bound `masonry_items_per_row` may reach (2-100)
+    pub masonry_items_per_row_max: usize,
     /// Manga mode viewport virtualization backend.
     /// Default is `rtree`; users can switch to `linear` or `auto` in config.ini.
     pub manga_virtualization_backend: MangaVirtualizationBackend,

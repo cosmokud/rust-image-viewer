@@ -73,7 +73,7 @@ impl MangaLoader {
     /// Grid layouts get row-scaled 384/768 caps; strip gets its fractional look window.
     pub(crate) fn probe_window(demand: &Demand<'_>) -> (usize, usize) {
         if demand.layout.is_grid() {
-            let rows = demand.masonry_rows.clamp(2, 10);
+            let rows = demand.masonry_rows.clamp(2, 100);
             let directional_visible = demand.visible_indices.len().max(1);
             let forward = directional_visible
                 .saturating_mul(2)
@@ -108,7 +108,7 @@ impl MangaLoader {
     ) -> usize {
         let visible = demand.visible_page_count.max(visible_indices_count).max(1);
         let mut target = if demand.layout.is_grid() {
-            let rows = demand.masonry_rows.clamp(2, 10);
+            let rows = demand.masonry_rows.clamp(2, 100);
             let zoom_factor = if demand.zoom <= 0.35 {
                 4
             } else if demand.zoom <= 0.55 {
@@ -159,7 +159,7 @@ impl MangaLoader {
                 .visible_indices
                 .len()
                 .max(1)
-                .max(demand.masonry_rows.clamp(2, 10).saturating_mul(4));
+                .max(demand.masonry_rows.clamp(2, 100).saturating_mul(4));
             target = target.min(byte_limited_capacity.max(keep_floor));
         }
 
@@ -183,7 +183,7 @@ impl MangaLoader {
     /// Jump-prime window (behind, ahead) for a destination far from the current demand.
     pub(crate) fn prime_window(&self) -> (usize, usize) {
         if self.last_layout.is_grid() {
-            let rows = self.last_masonry_rows.clamp(2, 10);
+            let rows = self.last_masonry_rows.clamp(2, 100);
             let visible = self.last_visible_indices_count.max(1);
             (
                 visible.max(rows.saturating_mul(4)),

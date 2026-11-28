@@ -42,7 +42,8 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `manga_wheel_edge_spring_hz`                   | `4.5`           | Edge overscroll return stiffness.                  |
 | `manga_inertial_friction`                      | `0.33`          | Keyboard / page / autoscroll friction.             |
 | `manga_arrow_scroll_speed`                     | `140`           | Base arrow-key pan distance.                       |
-| `masonry_items_per_row`                        | `5`             | Number of columns in Masonry.                      |
+| `masonry_items_per_row`                        | `5`             | Number of columns in Masonry (capped by `masonry_items_per_row_max`). |
+| `masonry_items_per_row_max`                    | `10`            | Upper limit for `masonry_items_per_row` (2-100).   |
 | `manga_autoscroll_dead_zone_px`                | `14.0`          | Freehand autoscroll dead zone around the anchor.   |
 | `manga_autoscroll_base_speed_multiplier`       | `5.0`           | Base autoscroll speed multiplier.                  |
 | `manga_autoscroll_min_speed_multiplier`        | `0.6`           | Lower autoscroll speed bound.                      |
