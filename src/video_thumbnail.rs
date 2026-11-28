@@ -66,6 +66,12 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
 
     use crate::video_player::run_gst_with_timeout;
 
+    // A pathologically nested ISO-BMFF file overflows qtdemux's stack, which no
+    // error path can catch; treat it as "no dimensions" instead of opening it.
+    if crate::video_player::reject_pathological_container(path).is_err() {
+        return None;
+    }
+
     static GST_INIT: std::sync::OnceLock<Result<(), ()>> = std::sync::OnceLock::new();
     let init_result = GST_INIT.get_or_init(|| {
         let result = gst::init().map_err(|_| ());

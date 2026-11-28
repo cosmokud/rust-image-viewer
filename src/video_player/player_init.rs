@@ -194,6 +194,9 @@ impl VideoPlayer {
         source_dimensions: Option<(u32, u32)>,
         output_dimensions: Option<(u32, u32)>,
     ) -> Result<Self, String> {
+        // Deeply nested boxes overflow qtdemux's streaming-thread stack before
+        // a bus error can be delivered, so refuse the file before any pipeline exists.
+        reject_pathological_container(path)?;
         apply_decoder_preference_windows(
             prefer_hardware_decode,
             disable_hardware_decode,

@@ -85,6 +85,12 @@ pub(crate) fn extract_first_frame_attempt(
     use gstreamer_app as gst_app;
     use gstreamer_video as gst_video;
 
+    // Deeply nested boxes overflow qtdemux's streaming-thread stack; skip the
+    // file rather than creating the pipeline that walks it.
+    if crate::video_player::reject_pathological_container(path).is_err() {
+        return None;
+    }
+
     let uri = gst::glib::filename_to_uri(path, None).ok()?.to_string();
     let pipeline_str = format!(
         "uridecodebin uri=\"{}\" name=dec ! videoconvert ! videoscale ! \

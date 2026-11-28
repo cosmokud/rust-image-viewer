@@ -417,7 +417,8 @@ impl GpuProbe {
 
         let source_dimensions = probe_video_dimensions_without_gstreamer(path)
             .or_else(|| probe_video_dimensions_with_gstreamer(path));
-        let source_pixels = source_dimensions.map(|(w, h)| u64::from(w) * u64::from(h));
+        let source_pixels =
+            source_dimensions.map(|(w, h)| u64::from(w).saturating_mul(u64::from(h)));
         // Default is what the viewer asks for: native resolution, bounded at the largest surface
         // the GPU path can carry. `RIV_GPU_PROBE_OUTPUT_SIDE=native` requests the unbounded path
         // (the one a 4096x6216 clip has no frames for) and `=n` an explicit bound.
@@ -428,7 +429,7 @@ impl GpuProbe {
         say(&format!(
             "=== play {label} source={source_dimensions:?} ({} MiB per BGRA frame) output={output_dimensions:?}; {}",
             source_pixels
-                .map(|pixels| pixels * 4 / (1024 * 1024))
+                .map(|pixels| pixels.saturating_mul(4) / (1024 * 1024))
                 .unwrap_or(0),
             self.memory_line()
         ));
