@@ -105,14 +105,10 @@ impl LoadedImage {
                 (width, height, data.to_vec())
             };
 
-            total_decoded_bytes += pixels.len();
+            let frame = ImageFrame::from_rgba(pixels, final_w, final_h, delay_ms);
+            total_decoded_bytes = total_decoded_bytes.saturating_add(frame.memory_bytes());
 
-            frames.push(ImageFrame {
-                pixels,
-                width: final_w,
-                height: final_h,
-                delay_ms,
-            });
+            frames.push(frame);
 
             // Stop if we have exceeded the memory budget.
             if total_decoded_bytes >= MAX_ANIMATION_MEMORY {

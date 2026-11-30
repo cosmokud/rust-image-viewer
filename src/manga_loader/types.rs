@@ -43,12 +43,15 @@ pub enum MangaMediaType {
     Video,
 }
 
-/// A decoded image ready for GPU upload (pre-converted & premultiplied off the UI thread).
+/// A decoded image ready for GPU upload.
 #[derive(Clone)]
 pub struct DecodedImage {
     pub index: usize,
     pub path: PathBuf,
-    pub color_image: egui::ColorImage,
+    /// Pre-converted egui `ColorImage` built on a worker thread for zero-copy upload.
+    pub color_image: Option<Arc<egui::ColorImage>>,
+    /// Vertical tile strips for tall strip/webtoon images (when `color_image` is `None`).
+    pub tiles: Option<Vec<DecodedTile>>,
     pub width: u32,
     pub height: u32,
     /// Original dimensions from file header (may differ from texture dims if downscaled)
@@ -70,17 +73,37 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    #[inline]
-    pub fn pixel_bytes(&self) -> usize {
-        self.color_image
-            .pixels
-            .len()
-            .saturating_mul(std::mem::size_of::<egui::Color32>())
+    pub fn is_empty(&self) -> bool {
+        let single_empty = self
+            .color_image
+            .as_ref()
+            .map_or(true, |img| img.pixels.is_empty());
+        let tiles_empty = self.tiles.as_ref().map_or(true, |tiles| {
+            tiles.is_empty() || tiles.iter().all(|t| t.color_image.pixels.is_empty())
+        });
+        single_empty && tiles_empty
     }
 
+    pub fn memory_bytes(&self) -> usize {
+        let single_bytes = self
+            .color_image
+            .as_ref()
+            .map_or(0, |img| img.pixels.len().saturating_mul(4));
+        let tile_bytes: usize = self
+            .tiles
+            .as_ref()
+            .map_or(0, |tiles| tiles.iter().map(|t| t.rgba_byte_len()).sum());
+        single_bytes.saturating_add(tile_bytes)
+    }
+
+    pub fn rgba_byte_len(&self) -> usize {
+        self.memory_bytes()
+    }
+
+    /// Resident RGBA bytes this payload holds (single image or tile strips).
     #[inline]
-    pub fn has_pixels(&self) -> bool {
-        !self.color_image.pixels.is_empty()
+    pub fn pixel_bytes(&self) -> usize {
+        self.memory_bytes()
     }
 }
 
@@ -88,7 +111,7 @@ impl DecodedImage {
 pub(crate) const LARGE_DROP_MIN_BYTES: usize = 512 * 1024;
 
 /// Lowers the current worker thread priority so background decode/probe/free work never
-/// starves the UI, OpenGL, or DWM compositor threads at high refresh rates.
+/// starves the UI, GPU upload, or DWM compositor threads at high refresh rates.
 pub(crate) fn set_current_thread_below_normal() {
     #[cfg(windows)]
     unsafe {
@@ -99,7 +122,7 @@ pub(crate) fn set_current_thread_below_normal() {
     }
 }
 
-/// Worker count for background decode pools, leaving cores headroom for UI + OpenGL + DWM.
+/// Worker count for background decode pools, leaving cores headroom for UI + GPU + DWM.
 pub(crate) fn decode_worker_thread_count() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -131,18 +154,17 @@ pub(crate) fn defer_large_drop<T: Send + 'static>(item: T) {
     let _ = tx.send(Box::new(item));
 }
 
-pub(crate) fn drop_color_image_off_thread(image: egui::ColorImage) {
+pub(crate) fn drop_color_image_off_thread(image: Option<Arc<egui::ColorImage>>) {
     let bytes = image
-        .pixels
-        .len()
-        .saturating_mul(std::mem::size_of::<egui::Color32>());
+        .as_ref()
+        .map_or(0, |img| img.pixels.len().saturating_mul(4));
     if bytes >= LARGE_DROP_MIN_BYTES {
         defer_large_drop(image);
     }
 }
 
 pub(crate) fn drop_decoded_batch_off_thread(items: Vec<DecodedImage>) {
-    let total_bytes: usize = items.iter().map(DecodedImage::pixel_bytes).sum();
+    let total_bytes: usize = items.iter().map(DecodedImage::memory_bytes).sum();
     if total_bytes >= LARGE_DROP_MIN_BYTES {
         defer_large_drop(items);
     }
@@ -160,8 +182,10 @@ pub struct LoadRequest {
     pub target_texture_side: u32,
     pub downscale_filter: FilterType,
     pub gif_filter: FilterType,
-    pub priority: i32, // Lower = higher priority
     pub queued_at: Instant,
+    /// True in strip/tall mode where tall static images slice into vertical tiles instead of
+    /// downscaling height to `max_texture_side`.
+    pub allow_vertical_tiling: bool,
 }
 
 #[derive(Clone)]

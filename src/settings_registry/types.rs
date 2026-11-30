@@ -82,11 +82,13 @@ pub enum RowControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppConsequence {
     MasonryItemsPerRow,
+    MasonryItemsPerRowMax,
     AlphaOpaqueFallback,
     DecodeMegapixels,
     ParallelLargeDecodes,
     LargeDecodeThreshold,
     DecodeMemoryGuard,
+    TextureCacheBudget,
 }
 
 /// `Text` carries the raw INI string for `Rgb`/`Key`/`Modifier`/`Binding`/`BindingList`

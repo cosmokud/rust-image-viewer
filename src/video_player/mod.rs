@@ -9,6 +9,7 @@
 //! | Windows GStreamer environment discovery | [`env`] |
 //! | Decoder preference/rank policy, demotions, candidates | [`decoders`], [`demotions`], [`candidates`] |
 //! | VP8/VP9 alpha handling and the opaque fallback memo | [`alpha`] |
+//! | ISO-BMFF nesting guard before `qtdemux` | [`container_guard`] |
 //! | Building the pipeline with fallback | [`create`] |
 //! | Hardware-acceleration probes | [`caps`] |
 //! | Public types (seek mode, tracks, subtitle selection, frames) | [`types`] |
@@ -31,6 +32,7 @@ pub(crate) mod alpha;
 pub(crate) mod bus_errors;
 pub(crate) mod candidates;
 pub(crate) mod caps;
+pub(crate) mod container_guard;
 pub(crate) mod control;
 pub(crate) mod create;
 pub(crate) mod d3d11;
@@ -58,6 +60,7 @@ pub(crate) use alpha::*;
 pub(crate) use bus_errors::*;
 pub(crate) use candidates::*;
 pub(crate) use caps::*;
+pub(crate) use container_guard::*;
 pub(crate) use control::*;
 pub(crate) use create::*;
 pub(crate) use d3d11::*;

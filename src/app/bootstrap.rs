@@ -22,6 +22,15 @@ pub(crate) fn main() -> eframe::Result<()> {
         std::process::exit(crate::probe_video::run(&paths));
     }
 
+    // GPU probe mode: the same load steps under a live wgpu device, so a folder that takes the
+    // device down names the step instead of closing the viewer with nothing to diagnose.
+    if let Some((mode, paths)) = crate::probe_gpu::requested(&args) {
+        std::env::set_var("RIV_DIAG", "1");
+        install_panic_report_hook();
+        crate::diag::init();
+        std::process::exit(crate::probe_gpu::run(mode, &paths));
+    }
+
     init_runtime_diagnostics();
     install_panic_report_hook();
 
@@ -151,21 +160,13 @@ pub(crate) fn main() -> eframe::Result<()> {
     // Configure native options
     //
     // IMPORTANT NOTE ON VRAM USAGE:
-    // This application uses OpenGL (via eframe/glow) for hardware-accelerated rendering.
-    // OpenGL requires a GPU context which allocates a base amount of VRAM (~10-20MB) for:
-    // - Framebuffers (front/back buffers for double-buffering)
+    // This application uses wgpu (DX12/Vulkan on Windows) via eframe/egui-wgpu for
+    // hardware-accelerated rendering, which allocates a base amount of VRAM for:
+    // - Swapchain surfaces (front/back buffers)
     // - Default font texture atlas
-    // - Shader programs
+    // - Shader pipelines
     //
-    // To achieve TRUE ZERO VRAM (like XnViewMP), the application would need to be rewritten
-    // to use pure software rendering (GDI/GDI+ on Windows), which would:
-    // - Eliminate all GPU acceleration
-    // - Make zooming/panning less smooth
-    // - Increase CPU usage for rendering
-    // - Require a complete architectural rewrite
-    //
-    // The current optimizations minimize VRAM usage as much as possible while retaining
-    // hardware acceleration benefits:
+    // The current configuration minimizes VRAM usage while retaining GPU acceleration:
     // - No MSAA (multisampling)
     // - No depth buffer
     // - No stencil buffer
@@ -174,13 +175,80 @@ pub(crate) fn main() -> eframe::Result<()> {
     // - Smart repaint scheduling (no repainting when idle)
     //
     // Note: We don't set fullscreen in the viewport to avoid triggering NVIDIA GSYNC
+    let mut surface_config = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
+    surface_config.present_mode = if config.vsync {
+        eframe::wgpu::PresentMode::AutoVsync
+    } else {
+        eframe::wgpu::PresentMode::AutoNoVsync
+    };
+
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    #[cfg(target_os = "windows")]
+    {
+        wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env()
+            .unwrap_or(eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN);
+        // Both backends are enabled, and `request_adapter` walks them in bit order, which puts
+        // Vulkan first: the viewer then draws through Vulkan while every video path here is
+        // written for DX12 (zero-copy D3D12 interop, the DXGI memory/removal diagnostics) and
+        // GStreamer decodes through D3D12 anyway. Prefer a DX12 adapter that can present to the
+        // window; Vulkan stays the fallback for a machine where DX12 cannot.
+        wgpu_setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            use eframe::wgpu;
+
+            let usable: Vec<&wgpu::Adapter> = adapters
+                .iter()
+                .filter(|adapter| match surface {
+                    Some(surface) => adapter.is_surface_supported(surface),
+                    None => true,
+                })
+                .collect();
+            let picked = usable
+                .iter()
+                .copied()
+                .find(|adapter| adapter.get_info().backend == wgpu::Backend::Dx12)
+                .or_else(|| {
+                    usable.iter().copied().find(|adapter| {
+                        adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
+                    })
+                })
+                .or_else(|| usable.first().copied());
+            picked.cloned().ok_or_else(|| {
+                format!(
+                    "no wgpu adapter can present to this window ({} enumerated)",
+                    adapters.len()
+                )
+            })
+        }));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env()
+            .unwrap_or(eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL);
+    }
+    wgpu_setup.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+            eframe::wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            eframe::wgpu::Limits::default()
+        };
+        eframe::wgpu::DeviceDescriptor {
+            label: Some("rust-image-viewer wgpu device"),
+            required_limits: base_limits.using_resolution(adapter.limits()),
+            ..Default::default()
+        }
+    });
+
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        surface: surface_config,
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+        ..Default::default()
+    };
+
     let options = eframe::NativeOptions {
         // Keep the renderer lightweight at idle. This viewer renders 2D UI + a single image/video
         // texture; MSAA and a depth buffer are not required for perceptible quality.
-        renderer: eframe::Renderer::Glow,
-        // Configurable via [Settings].vsync in the preset .ini (default: true).
-        // Keep enabled by default for smoother presentation and no tearing.
-        vsync: config.vsync,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         // VRAM/GPU optimization: Disable MSAA and depth buffer (not needed for 2D image viewer)
         // This reduces GPU memory allocation significantly
         multisampling: 0,

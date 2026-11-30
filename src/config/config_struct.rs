@@ -103,6 +103,8 @@ pub struct Config {
     pub manga_arrow_scroll_speed: f32,
     /// Masonry mode: number of items per row
     pub masonry_items_per_row: usize,
+    /// Masonry mode: upper bound `masonry_items_per_row` may reach (2-100)
+    pub masonry_items_per_row_max: usize,
     /// Manga mode viewport virtualization backend.
     /// Default is `rtree`; users can switch to `linear` or `auto` in config.ini.
     pub manga_virtualization_backend: MangaVirtualizationBackend,
@@ -182,8 +184,6 @@ pub struct Config {
     pub use_hardware_acceleration: bool,
     /// Prefer GStreamer D3D12 video decoders on Windows when available.
     pub enable_d3d12: bool,
-    /// Enable CUDA acceleration path when runtime support is available.
-    pub enable_cuda: bool,
 
     /// Maximum size for metadata_cache.redb in MiB.
     /// This covers persistent metadata (dimensions, file type, animation).
@@ -192,6 +192,9 @@ pub struct Config {
     /// Maximum RAM budget for per-folder masonry metadata preload snapshots in MiB.
     /// Default is 2048 (2 GiB).
     pub masonry_metadata_ram_cache_limit_mb: u64,
+    /// Budget in MiB for textures the gallery/strip cache keeps resident. Nothing is evicted
+    /// below it, so scrolling back to a thumbnail that still fits is a redraw, not a re-decode.
+    pub texture_cache_vram_limit_mb: u64,
 
     // ============ PERFORMANCE SETTINGS ============
     /// Ceiling, in megapixels, for one decoded still image. Files whose header declares more

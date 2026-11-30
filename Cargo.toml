@@ -16,13 +16,16 @@ build = "build.rs"
 [features]
 default = []
 mimalloc-allocator = ["dep:mimalloc"]
+turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 # GUI framework
-eframe = { version = "0.29" }
-egui = "0.29"
+eframe = "0.37"
+egui = "0.37"
+egui-wgpu = "0.37"
 # egui_extras powers SVG/icon loaders for egui::Image::include_image usage.
-egui_extras = { version = "0.29", features = ["image", "svg"] }
+egui_extras = { version = "0.37", features = ["image", "svg"] }
+wgpu = "30.0"
 
 # Image handling
 image = { version = "0.25", default-features = false, features = ["webp", "ico", "tiff"] }
@@ -32,6 +35,9 @@ zune-core = "0.5"
 # (src/codecs/webp.rs:6 upstream), so the feature is what keeps webp compiling.
 zune-image = { version = "0.5", default-features = false, features = ["jpeg", "png", "webp", "bmp", "psd", "jpeg-xl", "simd"] }
 webp-animation = "0.10"
+libwebp-sys2 = "0.2"
+kamadak-exif = "0.6"
+turbojpeg = { version = "1.5", optional = true }
 imagesize = "0.13"
 fast_image_resize = "6.0"
 memmap2 = "0.9"
@@ -78,7 +84,7 @@ winapi = { version = "0.3", features = ["winuser", "wingdi", "dwmapi", "libloade
 clipboard-win = "5.4"
 # Same version eframe/winit use, so `HasWindowHandle` is the trait `CreationContext` implements.
 raw-window-handle = "0.6"
-windows = { version = "0.58", features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
 [build-dependencies]
 # For build script to copy default config template (assets/config.ini) and embed Windows icon (.ico)

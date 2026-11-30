@@ -5,6 +5,52 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Uploads an RGBA (or CPU-converted NV12 / SharedGpu fallback) video frame into an `egui::TextureHandle`,
+/// downscaling to `target_side` only when needed.
+pub(crate) fn upload_video_frame_rgba_fallback(
+    ctx: &egui::Context,
+    slot_name: &str,
+    existing: Option<&mut egui::TextureHandle>,
+    frame: &VideoFrame,
+    target_side: u32,
+    downscale_filter: FilterType,
+    policy: &crate::texture_upload::UploadPolicy,
+) -> (egui::TextureHandle, u32, u32) {
+    let rgba_cow: std::borrow::Cow<'_, [u8]> = match &frame.pixel_format {
+        VideoPixelFormat::Rgba => std::borrow::Cow::Borrowed(&frame.pixels),
+        VideoPixelFormat::Nv12 { .. } | VideoPixelFormat::SharedGpu(_) => {
+            std::borrow::Cow::Owned(video_frame_to_rgba(frame))
+        }
+    };
+    let no_downscale = frame.width <= target_side && frame.height <= target_side;
+    let downscaled = (!no_downscale).then(|| {
+        downscale_rgba_if_needed(
+            frame.width,
+            frame.height,
+            rgba_cow.as_ref(),
+            target_side,
+            downscale_filter,
+        )
+    });
+    let (w, h) = downscaled
+        .as_ref()
+        .map(|(w, h, _)| (*w, *h))
+        .unwrap_or((frame.width, frame.height));
+    let pixels = match downscaled.as_ref() {
+        Some((_, _, pixels)) => crate::texture_upload::PixelSource::Rgba(pixels.as_ref()),
+        None => match &frame.pixel_format {
+            VideoPixelFormat::Rgba => {
+                crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels)
+            }
+            VideoPixelFormat::Nv12 { .. } | VideoPixelFormat::SharedGpu(_) => {
+                crate::texture_upload::PixelSource::Rgba(rgba_cow.as_ref())
+            }
+        },
+    };
+    let uploaded = crate::texture_upload::upload(ctx, slot_name, existing, pixels, (w, h), policy);
+    (uploaded.handle, w, h)
+}
+
 impl ImageViewer {
     pub(crate) fn gstreamer_missing_video_error_text() -> &'static str {
         GSTREAMER_MISSING_VIDEO_ERROR_TEXT
@@ -25,7 +71,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn is_video_playback_preview_mode(&self) -> bool {
-        self.is_video_playback_unavailable_active() && self.video_texture.is_some()
+        self.is_video_playback_unavailable_active() && self.has_solo_video_surface()
     }
 
     pub(crate) fn set_video_playback_unavailable_for_path(
@@ -70,7 +116,7 @@ impl ImageViewer {
             .as_ref()
             .map_or(false, |pending| pending.path == *path);
 
-        if !has_pending_for_path && self.video_texture.is_none() {
+        if !has_pending_for_path && !self.has_solo_video_surface() {
             if let Some(thumbnail) = extract_video_first_frame_thumbnail(path, target_side) {
                 self.pending_video_thumbnail_placeholder = Some(PendingVideoThumbnailPlaceholder {
                     path: path.clone(),
@@ -218,6 +264,7 @@ impl ImageViewer {
                 1.4_f32,
                 egui::Color32::from_rgba_unmultiplied(252, 127, 38, (235.0 * fade) as u8),
             ),
+            egui::StrokeKind::Middle,
         );
 
         let text_left = panel_rect.left() + 18.0;

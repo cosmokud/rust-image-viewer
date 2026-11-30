@@ -89,7 +89,9 @@ impl ImageViewer {
 
         let screen_x = self.screen_size.x.round();
         let len = self.image_list.len();
-        let items_per_row = self.masonry_items_per_row.clamp(2, 10);
+        let items_per_row = self
+            .masonry_items_per_row
+            .clamp(2, self.masonry_items_per_row_cap());
 
         let needs_recompute = !self.masonry_layout_valid
             || (self.masonry_layout_screen_x - screen_x).abs() > 1e-6
@@ -207,7 +209,10 @@ impl ImageViewer {
 
         let first_visible = *visible_indices.first().unwrap_or(&0);
         let last_visible = *visible_indices.last().unwrap_or(&first_visible);
-        let buffer = self.masonry_items_per_row.clamp(2, 10).saturating_mul(4);
+        let buffer = self
+            .masonry_items_per_row
+            .clamp(2, self.masonry_items_per_row_cap())
+            .saturating_mul(4);
         let start = first_visible.saturating_sub(buffer);
         let end = last_visible
             .saturating_add(buffer)

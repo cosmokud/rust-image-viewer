@@ -168,7 +168,10 @@ impl Config {
                         "upscale_filter"
                         | "manga_hover_autoplay_resume_delay_ms"
                         | "masonry_hover_autoplay_resume_delay_ms"
-                        | "hover_autoplay_resume_delay_ms" => {}
+                        | "hover_autoplay_resume_delay_ms"
+                        | "enable_cuda"
+                        | "cuda"
+                        | "cuda_acceleration" => {}
                         "background_r" => {
                             if let Ok(v) = value.parse::<u8>() {
                                 config.background_rgb[0] = v;

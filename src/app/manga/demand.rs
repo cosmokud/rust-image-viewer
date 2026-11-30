@@ -147,9 +147,6 @@ impl ImageViewer {
     /// whose index no longer exists. Runs at `UNLOADABLE_STAMP_RECHECK` pace: one `stat` per
     /// marked file per interval, never per frame.
     pub(crate) fn manga_refresh_unloadable_media(&mut self) {
-        if self.manga_navigation_active_for_heavy_work() {
-            return;
-        }
         let now = Instant::now();
         if now < self.manga_unloadable_recheck_at + Self::UNLOADABLE_STAMP_RECHECK {
             return;
@@ -187,7 +184,7 @@ impl ImageViewer {
         }
     }
 
-    /// Placeholder for a tile whose file cannot be drawn: the X replaces the hourglass, and
+    /// Placeholder for a tile whose file cannot be drawn: the X replaces the loading card, and
     /// nothing above this point may request a decode or a spinner for it again.
     pub(crate) fn paint_unloadable_media_placeholder(
         &self,
@@ -282,50 +279,44 @@ impl ImageViewer {
 
         // Out of retries on an image that still renders nothing: the file is broken, so give it
         // the X card. Videos are excluded: a video with no thumbnail is still playable.
-        let mut exhausted = std::mem::take(&mut self.manga_repair_exhausted_scratch);
-        exhausted.clear();
-        for &index in visible {
-            if !self.manga_media_is_unloadable(index)
-                && self
-                    .manga_loader
-                    .as_ref()
-                    .is_some_and(|loader| loader.retry_blocked(index))
-                && self.image_list.get(index).is_some_and(|path| {
-                    crate::image_loader::is_supported_image(path)
-                        && !self
-                            .manga_texture_cache
-                            .contains_for_path(index, path.as_path())
-                })
-            {
-                exhausted.push(index);
-            }
-        }
-        for &index in &exhausted {
+        let exhausted: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|&index| {
+                !self.manga_media_is_unloadable(index)
+                    && self
+                        .manga_loader
+                        .as_ref()
+                        .is_some_and(|loader| loader.retry_blocked(index))
+                    && self.image_list.get(index).is_some_and(|path| {
+                        crate::image_loader::is_supported_image(path)
+                            && !self
+                                .manga_texture_cache
+                                .contains_for_path(index, path.as_path())
+                    })
+            })
+            .collect();
+        for index in exhausted {
             self.manga_mark_media_unloadable(index);
         }
-        self.manga_repair_exhausted_scratch = exhausted;
 
-        let mut missing = std::mem::take(&mut self.manga_repair_missing_scratch);
-        missing.clear();
-        for &index in visible {
-            if !self.manga_media_is_unloadable(index) && self.manga_visible_texture_missed(index) {
-                missing.push(index);
-            }
-        }
+        let missing: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|&index| {
+                !self.manga_media_is_unloadable(index) && self.manga_visible_texture_missed(index)
+            })
+            .collect();
 
         // Prune timers for tiles that have a texture again or scrolled out of view.
-        if !self.manga_texture_missing_since.is_empty() {
-            self.manga_texture_missing_since
-                .retain(|index, _| missing.contains(index));
-        }
-        if !self.manga_texture_heal_budget.is_empty() {
-            self.manga_texture_heal_budget
-                .retain(|index, (_, window_start)| {
-                    missing.contains(index)
-                        && now.saturating_duration_since(*window_start)
-                            < Self::MANGA_TEXTURE_HEAL_WINDOW
-                });
-        }
+        self.manga_texture_missing_since
+            .retain(|index, _| missing.contains(index));
+        self.manga_texture_heal_budget
+            .retain(|index, (_, window_start)| {
+                missing.contains(index)
+                    && now.saturating_duration_since(*window_start)
+                        < Self::MANGA_TEXTURE_HEAL_WINDOW
+            });
 
         let mut still_missing = false;
         let mut repairs: Vec<usize> = Vec::new();
@@ -355,7 +346,6 @@ impl ImageViewer {
                 repairs.push(index);
             }
         }
-        self.manga_repair_missing_scratch = missing;
 
         for index in repairs {
             let claimed = self
@@ -379,10 +369,12 @@ impl ImageViewer {
     /// Force-clear loader work that has been in flight far too long: a hung decode or a
     /// generation-dropped dimension probe otherwise blocks its index for the session.
     pub(crate) fn manga_evict_stale_work(&mut self, now: Instant) {
+        // Only work a worker has started can be stuck. Queued work is waiting for the screen to
+        // be served first, which is the scheduler doing its job, not a hung decode.
         let Some((inflight, pending_probes)) = self
             .manga_loader
             .as_ref()
-            .map(|loader| loader.inflight_index_snapshot())
+            .map(|loader| loader.decoding_index_snapshot())
         else {
             return;
         };
@@ -456,10 +448,14 @@ impl ImageViewer {
             return;
         }
 
-        // Throttle updates to prevent cache churn during rapid scrolling.
-        // While a long-strip video is actively playing, reduce placeholder churn.
+        // Throttle updates to prevent cache churn while the viewport is still.
+        // While a long-strip video is actively playing, reduce placeholder churn; while the
+        // viewport moves, run per frame so a tile entering the window is queued on the frame it
+        // appears (the screen-priority queue is what keeps the order correct).
         let min_update_interval = if self.manga_strip_focused_video_playing() {
             Duration::from_millis(Self::MANGA_STRIP_PLAYBACK_PRELOAD_INTERVAL_MS)
+        } else if self.manga_navigation_active_for_heavy_work() {
+            Self::MANGA_NAV_PRELOAD_INTERVAL
         } else {
             Duration::from_millis(50)
         };
@@ -475,9 +471,9 @@ impl ImageViewer {
         // Sample how many items are on screen now.
         // Long strip also derives a fractional viewport-coverage estimate from this set so
         // partial pages do not trigger oversized forward/backward probe windows.
-        let mut visible_indices = std::mem::take(&mut self.manga_preload_visible_scratch);
-        self.manga_collect_visible_indices_into(&mut visible_indices);
+        let visible_indices = self.manga_collect_visible_indices();
         let visible_indices_count = visible_indices.len().max(1);
+        // Whole-page count for the viewport: the collected visible set is the truth here.
         let visible_page_count = visible_indices_count;
         let viewport_top = self.manga_scroll_offset.max(0.0);
         let viewport_bottom = viewport_top + self.screen_size.y.max(1.0);
@@ -504,6 +500,20 @@ impl ImageViewer {
 
         let scrolling_up = self.manga_scroll_offset < prev_scroll_pos - 0.5;
         let moving_up = scrolling_up || self.manga_scroll_velocity < -0.5;
+        let navigation_active_for_screen = self.manga_navigation_active_for_heavy_work();
+        // Serve the on-screen band in viewport order: the tile the viewport is about to need
+        // first. The loader turns that order into priorities, so a visible tile always outranks
+        // every speculative request still queued.
+        let serve_order = self.manga_visible_serve_order(
+            &visible_indices,
+            moving_up,
+            navigation_active_for_screen,
+        );
+        self.manga_screen_priority_signature = Self::manga_screen_priority_signature(
+            &visible_indices,
+            moving_up,
+            navigation_active_for_screen,
+        );
         let preserve_recent_cache = if is_masonry {
             self.masonry_navigation_active_for_heavy_work()
                 || self.masonry_navigation_was_active
@@ -519,22 +529,14 @@ impl ImageViewer {
             .max(Self::MANGA_CACHE_MIN_ENTRIES);
         let (downscale_filter, gif_filter) = self.manga_decode_filters_for_strip_mode();
         let force_triangle_filters = self.manga_should_force_triangle_filters();
-        let mut cached_indices = std::mem::take(&mut self.manga_cached_indices_scratch);
-        self.manga_texture_cache
-            .cached_indices_into(&mut cached_indices);
-        let mut cached_entry_bytes = std::mem::take(&mut self.manga_cached_entry_bytes_scratch);
-        self.manga_texture_cache
-            .cached_entries_bytes_into(&mut cached_entry_bytes);
-        let cached_resident_bytes = self.manga_texture_cache.resident_bytes();
         let layout = self.mode().layout();
-        let navigation_active = self.manga_navigation_active_for_heavy_work();
-        let masonry_rows = self.masonry_items_per_row.clamp(2, 10);
+        let navigation_active = self.masonry_navigation_active_for_heavy_work();
+        let masonry_rows = self
+            .masonry_items_per_row
+            .clamp(2, self.masonry_items_per_row_cap());
 
         let plan = {
             let Some(loader) = self.manga_loader.as_mut() else {
-                self.manga_preload_visible_scratch = visible_indices;
-                self.manga_cached_indices_scratch = cached_indices;
-                self.manga_cached_entry_bytes_scratch = cached_entry_bytes;
                 return;
             };
 
@@ -542,7 +544,7 @@ impl ImageViewer {
                 image_list: &self.image_list,
                 layout,
                 anchor_index: current_visible_index,
-                visible_indices: &visible_indices,
+                visible_indices: &serve_order,
                 visible_page_count,
                 strip_visible_item_equivalent,
                 max_texture_side: self.max_texture_side,
@@ -552,38 +554,81 @@ impl ImageViewer {
                 force_triangle_filters,
                 masonry_rows,
                 zoom: self.zoom,
-                scrolling_up,
                 moving_up,
                 navigation_active,
                 preserve_recent_cache,
                 previous_cache_capacity,
-                cached_indices: &cached_indices,
-                cached_resident_bytes,
-                cached_entry_bytes: &cached_entry_bytes,
             })
         };
-        self.manga_preload_visible_scratch = visible_indices;
-        self.manga_cached_indices_scratch = cached_indices;
-        self.manga_cached_entry_bytes_scratch = cached_entry_bytes;
 
         self.manga_cache_target_capacity = plan.cache_capacity;
         self.manga_texture_cache
-            .set_pinned_indices_slice(&plan.pinned_indices);
-        let cache_evicted = self.manga_texture_cache.set_limits_and_maybe_evict(
-            self.manga_cache_target_capacity,
-            plan.vram_budget_bytes,
-            navigation_active,
-        );
-        for idx in &plan.evicted_indices {
-            self.manga_texture_cache.remove(*idx);
-        }
-        if !cache_evicted.is_empty() {
-            if let Some(loader) = self.manga_loader.as_mut() {
-                loader.forget_indices(cache_evicted);
-            }
-        }
+            .set_pinned_indices(plan.pinned_indices);
 
         // Now that layout is stabilized, update the last scroll position.
         self.manga_last_scroll_position = self.manga_scroll_offset;
+    }
+
+    /// Visible-set signature the decode queue was last re-keyed from.
+    fn manga_screen_priority_signature(
+        visible: &[usize],
+        moving_up: bool,
+        navigation_active: bool,
+    ) -> (usize, usize, usize, bool, bool) {
+        (
+            visible.first().copied().unwrap_or(usize::MAX),
+            visible.last().copied().unwrap_or(usize::MAX),
+            visible.len(),
+            moving_up,
+            navigation_active,
+        )
+    }
+
+    /// Frame-path screen sync for the decode queue.
+    ///
+    /// The preload pass above is throttled (16 ms while the viewport moves, 50 ms when it is
+    /// still) because it does real window maths; the queue's order cannot wait for it. This
+    /// re-keys the pending decodes from the visible set the draw pass just collected — a tile that
+    /// scrolled into view jumps every speculative request, and work the viewport left behind is
+    /// demoted or dropped — so "what is on screen wins" holds on the very frame the viewport
+    /// moves, not on the next preload tick.
+    pub(crate) fn manga_retarget_pending_loads(&mut self, visible: &[usize]) {
+        if self.mode().is_solo() || self.image_list.is_empty() {
+            return;
+        }
+        if !self
+            .manga_loader
+            .as_ref()
+            .is_some_and(|loader| loader.pending_loads() > 0)
+        {
+            return;
+        }
+
+        let moving_up = self.manga_scroll_velocity < -0.5
+            || self.manga_scroll_offset < self.manga_last_scroll_position - 0.5;
+        let navigation_active = self.manga_navigation_active_for_heavy_work();
+        let signature =
+            Self::manga_screen_priority_signature(visible, moving_up, navigation_active);
+        if signature == self.manga_screen_priority_signature {
+            return;
+        }
+        self.manga_screen_priority_signature = signature;
+
+        let serve_order = self.manga_visible_serve_order(visible, moving_up, navigation_active);
+        let screen_items = if self.mode().is_masonry() {
+            visible.len().max(1)
+        } else {
+            self.manga_visible_strip_equivalent_last.ceil().max(1.0) as usize
+        };
+        let screen = crate::manga_loader::ScreenView {
+            visible: &serve_order,
+            anchor: self.manga_index_at_y(self.manga_scroll_offset.max(0.0)),
+            moving_up,
+            screen_items,
+            retarget: true,
+        };
+        if let Some(loader) = self.manga_loader.as_mut() {
+            loader.retarget_pending(&screen);
+        }
     }
 }

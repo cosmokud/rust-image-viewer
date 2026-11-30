@@ -53,10 +53,6 @@ impl MangaLoader {
     /// Create a new manga loader with background thread pool.
     pub fn new() -> Self {
         let LoaderChannels {
-            request_tx,
-            request_rx,
-            urgent_request_tx,
-            urgent_request_rx,
             result_tx,
             result_rx,
             dim_request_tx,
@@ -67,11 +63,16 @@ impl MangaLoader {
             dim_result_rx,
         } = LoaderChannels::bounded();
 
+        let (scheduler, wake_rx) = WorkQueue::new();
+
         let loading_indices = Arc::new(RwLock::new(HashMap::new()));
         let loaded_levels = Arc::new(RwLock::new(HashMap::new()));
         let retry_state = Arc::new(RwLock::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicUsize::new(0));
+
+        // Dedicated decode pool: decode work must not compete with the global Rayon pool that
+        // thumbnails and previews also use, and its threads run below normal priority.
         let decode_pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(decode_worker_thread_count())
@@ -88,7 +89,7 @@ impl MangaLoader {
                 }),
         );
 
-        // Spawn a coordinator thread that processes requests using the dedicated decode pool.
+        // Spawn a coordinator thread that processes requests using the decode pool
         let loading_clone = Arc::clone(&loading_indices);
         let loaded_clone = Arc::clone(&loaded_levels);
         let retry_clone = Arc::clone(&retry_state);
@@ -96,10 +97,11 @@ impl MangaLoader {
         let generation_clone = Arc::clone(&generation);
         let decode_pool_clone = Arc::clone(&decode_pool);
 
+        let scheduler_clone = Arc::clone(&scheduler);
         crate::async_runtime::spawn_blocking_or_thread("manga-loader-coordinator", move || {
             Self::coordinator_loop(
-                request_rx,
-                urgent_request_rx,
+                scheduler_clone,
+                wake_rx,
                 result_tx,
                 loading_clone,
                 loaded_clone,
@@ -201,8 +203,7 @@ impl MangaLoader {
         });
 
         Self {
-            request_tx,
-            urgent_request_tx,
+            scheduler,
             result_rx,
             loading_indices,
             loaded_levels,
@@ -240,30 +241,36 @@ impl Default for MangaLoader {
 
 impl Drop for MangaLoader {
     fn drop(&mut self) {
-        // Signal shutdown to coordinator thread
+        // Signal shutdown to coordinator thread, and wake it so the exit does not wait out the
+        // park interval.
         self.shutdown.store(true, Ordering::Release);
+        self.scheduler.wake();
     }
 }
 
 impl MangaTextureCache {
+    /// Count-bounded cache used by the cache tests.
+    #[cfg(test)]
     pub fn new(max_entries: usize) -> Self {
+        let capacity = NonZeroUsize::new(max_entries.max(1)).expect("cache capacity is non-zero");
         Self {
             pinned_entries: HashMap::with_capacity(max_entries),
-            // Unbounded internally so `LruCache::put` / `resize` never silently drop
-            // entries without subtracting `resident_bytes` and reporting evicted indices;
-            // `max_entries` and `vram_budget_bytes` are enforced in `evict_to_capacity_with_policy`.
-            unpinned_entries: LruCache::unbounded(),
-            max_entries: max_entries.max(1),
+            unpinned_entries: LruCache::new(capacity),
+            max_bytes: usize::MAX,
             pinned_indices: HashSet::new(),
-            last_pinned_sorted: Vec::new(),
-            resident_bytes: 0,
-            vram_budget_bytes: MANGA_CACHE_BUDGET_BYTES_IDLE,
+            resident_total_bytes: 0,
         }
     }
-}
 
-impl Default for MangaTextureCache {
-    fn default() -> Self {
-        Self::new(DEFAULT_CACHED_TEXTURES)
+    /// Cache bounded by resident texture bytes (`texture_cache_vram_limit_mb`). The byte budget
+    /// is the only eviction trigger: nothing is released while the cache fits it.
+    pub fn with_byte_budget(max_bytes: usize) -> Self {
+        Self {
+            pinned_entries: HashMap::new(),
+            unpinned_entries: LruCache::unbounded(),
+            max_bytes: max_bytes.max(1),
+            pinned_indices: HashSet::new(),
+            resident_total_bytes: 0,
+        }
     }
 }

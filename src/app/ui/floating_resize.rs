@@ -53,7 +53,7 @@ impl ImageViewer {
                 let inner_size = ctx
                     .input(|i| i.raw.viewport().inner_rect)
                     .map(|r| r.size())
-                    .unwrap_or_else(|| ctx.screen_rect().size());
+                    .unwrap_or_else(|| ctx.content_rect().size());
 
                 self.resize_start_outer_pos = Some(outer_pos);
                 self.resize_start_inner_size = Some(inner_size);

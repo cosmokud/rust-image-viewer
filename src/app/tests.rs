@@ -85,6 +85,44 @@ pub(crate) fn refused_video_play_does_not_latch_focus() {
 }
 
 #[test]
+pub(crate) fn masonry_hover_playback_gate_blocks_failed_and_over_budget_tiles() {
+    let mut viewer = ImageViewer::default();
+    assert!(
+        viewer.masonry_video_playback_block(0).is_none(),
+        "a healthy tile may autoplay on hover"
+    );
+
+    assert_eq!(
+        MasonryVideoBlock::PlaybackFailed.label(),
+        None,
+        "a failed tile shows the X alone, without a caption"
+    );
+    assert_eq!(MasonryVideoBlock::DeviceLost.label(), Some("GPU lost"));
+
+    viewer
+        .manga_video_failed
+        .insert(0, std::time::Instant::now());
+    assert_eq!(
+        viewer.masonry_video_playback_block(0),
+        Some(MasonryVideoBlock::PlaybackFailed)
+    );
+
+    viewer.manga_video_failed.clear();
+    viewer.manga_texture_cache.max_bytes = 1024;
+    viewer.manga_texture_cache.resident_total_bytes = 2048;
+    assert_eq!(
+        viewer.masonry_video_playback_block(0),
+        Some(MasonryVideoBlock::GpuMemoryExhausted)
+    );
+
+    viewer.manga_texture_cache.resident_total_bytes = 512;
+    assert!(
+        viewer.masonry_video_playback_block(0).is_none(),
+        "the gate clears once the cache is back under budget"
+    );
+}
+
+#[test]
 pub(crate) fn mailbox_byte_budget_prunes_speculative_entries_only() {
     let mib = 1024 * 1024;
     // Band-sorted: visible first, then speculative, farthest last.
@@ -258,6 +296,7 @@ pub(crate) fn solo_texture_dims_must_match_loaded_frame() {
         width: 1600,
         height: 900,
         delay_ms: 0,
+        color_image: None,
     };
 
     assert!(ImageViewer::solo_texture_dims_match_frame(
@@ -1534,15 +1573,34 @@ pub(crate) fn upload_budgets_and_active_scroll_gating_scale_with_refresh_rate() 
     }
 }
 
+/// Drain the loader's decode queue in service order (test seam for the screen-priority queue).
+fn drain_preload_requests(viewer: &ImageViewer) -> Vec<crate::manga_loader::LoadRequest> {
+    viewer
+        .manga_loader
+        .as_ref()
+        .and_then(|loader| loader.probe.as_ref())
+        .map(|probe| {
+            probe
+                .scheduler
+                .drain()
+                .into_iter()
+                .map(|scheduled| scheduled.item)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn make_test_decoded_page(index: usize, path: PathBuf, width: u32, height: u32) -> DecodedImage {
     let pixel_count = (width as usize) * (height as usize);
     DecodedImage {
         index,
         path,
-        color_image: egui::ColorImage {
+        color_image: Some(std::sync::Arc::new(egui::ColorImage {
             size: [width as usize, height as usize],
+            source_size: egui::vec2(width as f32, height as f32),
             pixels: vec![egui::Color32::from_rgb(180, 120, 60); pixel_count],
-        },
+        })),
+        tiles: None,
         width,
         height,
         original_width: width,
@@ -1784,7 +1842,11 @@ pub(crate) fn upload_byte_budgets_large_caps_no_midscroll_upgrades_and_frame_bac
         .manga_decoded_mailbox
         .push_back(make_test_decoded_page(0, paths[0].clone(), 512, 512));
     viewer.manga_process_pending_loads(&ctx);
-    assert_eq!(viewer.manga_texture_cache.resident_bytes(), 512 * 512 * 4);
+    // Single-texture entries are accounted with their whole mipmap chain (4/3 of the RGBA bytes).
+    assert_eq!(
+        viewer.manga_texture_cache.resident_bytes(),
+        (512 * 512 * 4) * 4 / 3
+    );
 
     // Activate scroll: make pages 0, 1, 2 visible in Gallery/Long Strip.
     set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::LongStrip));
@@ -1877,15 +1939,9 @@ pub(crate) fn masonry_static_respects_caps_hysteresis_and_settle_debounce() {
         MangaMediaType::StaticImage,
         true,
     ));
-    let nav_req = viewer
-        .manga_loader
-        .as_ref()
-        .unwrap()
-        .probe
-        .as_ref()
-        .unwrap()
-        .urgent
-        .try_recv()
+    let nav_req = drain_preload_requests(&viewer)
+        .into_iter()
+        .next()
         .expect("nav fill request");
     let expected_nav_cap = MangaLoader::quantize_target_texture_side(
         viewer.masonry_navigation_target_side_cap(),
@@ -1908,15 +1964,9 @@ pub(crate) fn masonry_static_respects_caps_hysteresis_and_settle_debounce() {
         MangaMediaType::StaticImage,
         false,
     ));
-    let fill_req = viewer
-        .manga_loader
-        .as_ref()
-        .unwrap()
-        .probe
-        .as_ref()
-        .unwrap()
-        .urgent
-        .try_recv()
+    let fill_req = drain_preload_requests(&viewer)
+        .into_iter()
+        .next()
         .expect("settled fill request");
     let expected_fill_cap = MangaLoader::quantize_target_texture_side(
         viewer.masonry_fill_target_side_cap(),
@@ -2598,4 +2648,36 @@ pub(crate) fn wheel_nav_grace_and_600ms_settle_debounce_hold_heavy_work_between_
     assert!(viewer.manga_settle_debounce_remaining().is_none());
     assert!(viewer.masonry_begin_quality_refine_if_due(false));
     assert!(viewer.manga_settle_upgrade_wake().is_none());
+}
+#[test]
+pub(crate) fn folder_thumbnail_priority_orders_cards_by_screen_position() {
+    let top = ImageViewer::folder_placeholder_thumbnail_priority(Some(10.0));
+    let bottom = ImageViewer::folder_placeholder_thumbnail_priority(Some(800.0));
+
+    assert!(
+        top < bottom,
+        "the card nearer the top of the screen goes first"
+    );
+    assert!(
+        bottom < PRIORITY_OFF_SCREEN_BASE,
+        "every painted card outranks every demoted one"
+    );
+    // A caller with no geometry (a dialog preview) still counts as on screen.
+    assert_eq!(
+        ImageViewer::folder_placeholder_thumbnail_priority(None),
+        PRIORITY_ON_SCREEN_BASE
+    );
+}
+
+#[test]
+pub(crate) fn folder_thumbnail_requests_are_tracked_as_pending() {
+    let mut viewer = ImageViewer::default();
+    let path = std::env::temp_dir().join("riv_folder_thumb_missing.png");
+    let _ = std::fs::remove_file(&path);
+
+    assert!(viewer.request_folder_placeholder_thumbnail_load(&path, Some(40.0)));
+    assert!(
+        viewer.folder_placeholder_thumbnail_pending.contains(&path),
+        "a queued thumbnail must hold its pending budget until its result lands"
+    );
 }

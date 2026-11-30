@@ -150,31 +150,34 @@ impl MangaLoader {
         self.loading_indices.read().get(&index).copied() == Some(self.current_generation)
     }
 
-    /// Snapshot of in-flight work for the caller's stall tracking:
-    /// `(indices decoding, indices awaiting a dimension probe)`.
-    pub fn inflight_index_snapshot(&self) -> (Vec<usize>, Vec<usize>) {
-        (
-            self.loading_indices.read().keys().copied().collect(),
-            self.dim_pending.iter().copied().collect(),
-        )
+    /// Snapshot of work for the caller's stall tracking:
+    /// `(indices a worker has started decoding, indices awaiting a dimension probe)`.
+    ///
+    /// A request waiting in the priority queue is deliberately excluded: it is behind the
+    /// screen's work by design, and the stale-work sweep must not reclaim it as if a decode had
+    /// hung.
+    pub fn decoding_index_snapshot(&self) -> (Vec<usize>, Vec<usize>) {
+        let loading = self.loading_indices.read();
+        let decoding = loading
+            .keys()
+            .copied()
+            .filter(|index| !self.scheduler.contains(index))
+            .collect();
+        (decoding, self.dim_pending.iter().copied().collect())
     }
 
     /// Sync jump-tracking to an externally handled visible-index change.
     ///
     /// Masonry scrollbar dragging can jump far enough that the UI already knows it has
-    /// repositioned. Cancel stale work once, then stop `prefetch` from treating the same
-    /// jump as a fresh one.
-    pub fn sync_visible_index(&mut self, visible_index: usize, cancel_pending: bool) {
+    /// repositioned. Only the direction and position are recorded: pending decodes are kept,
+    /// because they still land in the cache and returning to this position should be a redraw.
+    pub fn sync_visible_index(&mut self, visible_index: usize) {
         let previous_index = self.last_visible_index;
 
         if visible_index > previous_index {
             self.scroll_direction = 1;
         } else if visible_index < previous_index {
             self.scroll_direction = -1;
-        }
-
-        if cancel_pending {
-            self.cancel_all();
         }
 
         self.last_visible_index = visible_index;

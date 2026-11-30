@@ -38,11 +38,11 @@ mod tests {
             Some("vp8dec")
         );
         assert_eq!(
-            software_fallback_for("nvav1dec", |name| name == "dav1ddec"),
+            software_fallback_for("d3d11av1dec", |name| name == "dav1ddec"),
             Some("dav1ddec")
         );
         assert_eq!(
-            software_fallback_for("nvav1dec", |name| name == "avdec_av1"),
+            software_fallback_for("d3d11av1dec", |name| name == "avdec_av1"),
             Some("avdec_av1")
         );
         // Unknown factory: no family, no fallback claim.
@@ -109,19 +109,16 @@ mod tests {
     #[test]
     pub(crate) fn decoder_fallback_tier_order_is_stable() {
         // Guard against accidentally reordering the demotion tiers: d3d12 first, then
-        // d3d11, then CUDA/software. Any timeout beyond the tiers must not recurse.
+        // d3d11/software. Any timeout beyond the tiers must not recurse.
         assert_eq!(D3D12_DECODER_FACTORIES.len(), 6);
         assert_eq!(D3D11_DECODER_FACTORIES.len(), 6);
-        assert_eq!(CUDA_DECODER_FACTORIES.len(), 6);
         assert!(D3D12_DECODER_FACTORIES.contains(&"d3d12av1dec"));
         assert!(D3D11_DECODER_FACTORIES.contains(&"d3d11av1dec"));
-        assert!(CUDA_DECODER_FACTORIES.contains(&"nvav1dec"));
 
         // AV1-specific demotion list must cover every AV1 hardware decoder.
-        assert_eq!(AV1_HARDWARE_DECODER_FACTORIES.len(), 3);
+        assert_eq!(AV1_HARDWARE_DECODER_FACTORIES.len(), 2);
         assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"d3d12av1dec"));
         assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"d3d11av1dec"));
-        assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"nvav1dec"));
     }
 
     #[cfg(target_os = "windows")]
@@ -131,7 +128,7 @@ mod tests {
         // d3d12av1dec stability demotion must come after the D3D12 ranks.
         let d3d12_available = detect_video_acceleration_capabilities().d3d12_available;
         std::env::remove_var("GST_PLUGIN_FEATURE_RANK");
-        apply_decoder_preference_windows(true, false, false, true);
+        apply_decoder_preference_windows(true, false, true);
         let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
             .expect("ranks must be set in hardware-preferred mode");
         if d3d12_available {
@@ -249,5 +246,471 @@ mod tests {
             assert!(!alpha_opaque_memoized(&path));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn forward_yuv_u8(
+        r: f32,
+        g: f32,
+        b: f32,
+        kr: f32,
+        kb: f32,
+        range: VideoColorRange,
+    ) -> (u8, u8, u8) {
+        let kg = 1.0 - kr - kb;
+        let y_f = kr * r + kg * g + kb * b;
+        let cb_f = (b - y_f) / (2.0 * (1.0 - kb));
+        let cr_f = (r - y_f) / (2.0 * (1.0 - kr));
+        match range {
+            VideoColorRange::Limited => (
+                (16.0 + 219.0 * y_f).round().clamp(0.0, 255.0) as u8,
+                (128.0 + 224.0 * cb_f).round().clamp(0.0, 255.0) as u8,
+                (128.0 + 224.0 * cr_f).round().clamp(0.0, 255.0) as u8,
+            ),
+            VideoColorRange::Full => (
+                (255.0 * y_f).round().clamp(0.0, 255.0) as u8,
+                (128.0 + 255.0 * cb_f).round().clamp(0.0, 255.0) as u8,
+                (128.0 + 255.0 * cr_f).round().clamp(0.0, 255.0) as u8,
+            ),
+        }
+    }
+
+    #[test]
+    pub(crate) fn yuv_to_rgb_matches_bt601_bt709_bt2020_limited_and_full_references() {
+        let matrices = [
+            (VideoColorMatrix::Bt601, 0.299f32, 0.114f32),
+            (VideoColorMatrix::Bt709, 0.2126f32, 0.0722f32),
+            (VideoColorMatrix::Bt2020, 0.2627f32, 0.0593f32),
+        ];
+        let colors = [
+            [0.0f32, 0.0, 0.0], // black
+            [1.0f32, 1.0, 1.0], // white
+            [1.0f32, 0.0, 0.0], // pure red
+            [0.0f32, 1.0, 0.0], // pure green
+            [0.0f32, 0.0, 1.0], // pure blue
+        ];
+
+        for (matrix, kr, kb) in matrices {
+            for range in [VideoColorRange::Limited, VideoColorRange::Full] {
+                for expected in colors {
+                    let (y, u, v) =
+                        forward_yuv_u8(expected[0], expected[1], expected[2], kr, kb, range);
+                    let rgb = yuv_to_rgb_f32(
+                        y as f32 / 255.0,
+                        u as f32 / 255.0,
+                        v as f32 / 255.0,
+                        matrix,
+                        range,
+                    );
+                    for c in 0..3 {
+                        assert!(
+                            (rgb[c] - expected[c]).abs() < 0.02,
+                            "matrix={matrix:?} range={range:?} expected={expected:?} got={rgb:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    pub(crate) fn nv12_frame_to_rgba_handles_even_odd_and_strided_frames() {
+        // Odd 5x3 NV12 frame with padded y_stride=8, uv_offset=32, uv_stride=8.
+        let mut pixels = vec![0xAAu8; 32 + 16];
+        // Row 0..3 Y values: top row limited black (16), bottom two rows limited white (235).
+        for col in 0..5 {
+            pixels[col] = 16;
+            pixels[8 + col] = 235;
+            pixels[16 + col] = 235;
+        }
+        // UV rows (2 rows of 3 UV pairs = 6 bytes per row, neutral chroma 128).
+        for uv_row in 0..2 {
+            for i in 0..6 {
+                pixels[32 + uv_row * 8 + i] = 128;
+            }
+        }
+
+        let frame = VideoFrame {
+            pixels: Bytes::from(pixels),
+            width: 5,
+            height: 3,
+            pts: None,
+            pixel_format: VideoPixelFormat::Nv12 {
+                y_stride: 8,
+                uv_offset: 32,
+                uv_stride: 8,
+                matrix: VideoColorMatrix::Bt709,
+                range: VideoColorRange::Limited,
+            },
+        };
+        assert!(frame.has_valid_pixels());
+
+        let rgba = nv12_frame_to_rgba(&frame);
+        assert_eq!(rgba.len(), 5 * 3 * 4);
+        // Row 0: pure black
+        for col in 0..5 {
+            let base = col * 4;
+            assert_eq!(&rgba[base..base + 4], &[0, 0, 0, 255]);
+        }
+        // Rows 1..2: pure white
+        for row in 1..3 {
+            for col in 0..5 {
+                let base = (row * 5 + col) * 4;
+                assert_eq!(&rgba[base..base + 4], &[255, 255, 255, 255]);
+            }
+        }
+
+        // Truncated frame must report invalid pixels and return empty Vec without panicking.
+        let bad = VideoFrame {
+            pixels: Bytes::from_static(&[0u8; 10]),
+            width: 5,
+            height: 3,
+            pts: None,
+            pixel_format: frame.pixel_format,
+        };
+        assert!(!bad.has_valid_pixels());
+        assert!(nv12_frame_to_rgba(&bad).is_empty());
+    }
+
+    #[test]
+    pub(crate) fn repack_nv12_planes_packs_tight_and_padded_stride_slice_height() {
+        // 1) Fast-path tight stride (6x4)
+        let src_y_tight: Vec<u8> = (0..24).collect();
+        let src_uv_tight: Vec<u8> = (100..112).collect();
+        let mut dst = BytesMut::new();
+        let (ys, uv_off, uvs) =
+            repack_nv12_planes(&src_y_tight, 6, &src_uv_tight, 6, 6, 4, &mut dst)
+                .expect("tight NV12 repack must succeed");
+        assert_eq!((ys, uv_off, uvs), (6, 24, 6));
+        assert_eq!(&dst[..24], &src_y_tight[..]);
+        assert_eq!(&dst[24..36], &src_uv_tight[..]);
+
+        // 2) Padded row stride (e.g. DXVA 128-byte aligned stride) + padded slice height (16 for 6px tall)
+        // with odd width 5x5 (UV width = 3 texels = 6 bytes per row, 3 UV rows).
+        let y_stride = 128usize;
+        let uv_stride = 128usize;
+        let slice_h = 16usize;
+        let mut src_y = vec![0xEEu8; y_stride * slice_h];
+        let mut src_uv = vec![0xDDu8; uv_stride * (slice_h / 2)];
+        for row in 0..5 {
+            for col in 0..5 {
+                src_y[row * y_stride + col] = (row * 10 + col) as u8;
+            }
+        }
+        for row in 0..3 {
+            for col in 0..6 {
+                src_uv[row * uv_stride + col] = (100 + row * 10 + col) as u8;
+            }
+        }
+
+        let (ys2, uv_off2, uvs2) =
+            repack_nv12_planes(&src_y, y_stride, &src_uv, uv_stride, 5, 5, &mut dst)
+                .expect("strided odd NV12 repack must succeed");
+        assert_eq!((ys2, uv_off2, uvs2), (5, 25, 6));
+        assert_eq!(dst.len(), 25 + 18);
+        for row in 0..5 {
+            for col in 0..5 {
+                assert_eq!(dst[row * 5 + col], (row * 10 + col) as u8);
+            }
+        }
+        for row in 0..3 {
+            for col in 0..6 {
+                assert_eq!(dst[25 + row * 6 + col], (100 + row * 10 + col) as u8);
+            }
+        }
+    }
+
+    #[test]
+    pub(crate) fn appsink_caps_builder_prefers_nv12_with_rgba_fallback_for_gpu_scaling() {
+        let gpu_caps = build_video_appsink_caps_string(None);
+        assert!(gpu_caps.contains("NV12"), "gpu_caps={gpu_caps}");
+        assert!(gpu_caps.contains("RGBA"), "gpu_caps={gpu_caps}");
+        assert!(!gpu_caps.contains("width="), "gpu_caps={gpu_caps}");
+        assert!(
+            !gpu_caps.contains("colorimetry=sRGB"),
+            "NV12 caps must not constrain colorimetry=sRGB: {gpu_caps}"
+        );
+
+        let fixed_caps = build_video_appsink_caps_string(Some((640, 360)));
+        assert_eq!(
+            fixed_caps,
+            "video/x-raw,format=RGBA,colorimetry=sRGB,width=640,height=360,pixel-aspect-ratio=1/1"
+        );
+
+        if VideoPlayer::ensure_init().is_ok() {
+            let parsed_gpu = build_video_appsink_caps(None).expect("GPU caps must parse");
+            assert_eq!(parsed_gpu.size(), 1);
+            let parsed_fixed =
+                build_video_appsink_caps(Some((640, 360))).expect("Fixed caps must parse");
+            assert_eq!(parsed_fixed.size(), 1);
+
+            // Verify process_video_sample packs NV12 + VideoMeta without triggering RGBA range expansion.
+            let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, 4, 4)
+                .colorimetry(
+                    &gst_video::VideoColorimetry::from_str("bt709").expect("bt709 colorimetry"),
+                )
+                .build()
+                .expect("build VideoInfo");
+            let caps = info.to_caps().expect("VideoInfo to Caps");
+            let y_stride = 64i32;
+            let uv_stride = 64i32;
+            let uv_offset = 64usize * 8; // padded slice height 8 for 4px video
+            let mut raw = vec![0x77u8; uv_offset + 64 * 4];
+            for row in 0..4usize {
+                for col in 0..4usize {
+                    raw[row * y_stride as usize + col] = 200;
+                }
+            }
+            for row in 0..2usize {
+                for col in 0..4usize {
+                    raw[uv_offset + row * uv_stride as usize + col] = 128;
+                }
+            }
+            let mut buffer = gst::Buffer::from_mut_slice(raw);
+            {
+                let buf_mut = buffer.get_mut().unwrap();
+                gst_video::VideoMeta::add_full(
+                    buf_mut,
+                    gst_video::VideoFrameFlags::empty(),
+                    gst_video::VideoFormat::Nv12,
+                    4,
+                    4,
+                    &[0, uv_offset],
+                    &[y_stride, uv_stride],
+                )
+                .expect("attach VideoMeta");
+            }
+            let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+            let state = VideoState {
+                frame_queue: Mutex::new(VecDeque::new()),
+                frame_queue_capacity: AtomicUsize::new(4),
+                buffer_pool: ArrayQueue::new(4),
+                video_width: AtomicU32::new(0),
+                video_height: AtomicU32::new(0),
+                seek_in_progress: AtomicBool::new(false),
+                needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+                samples: AtomicU64::new(0),
+                d3d11_sync_fence: Mutex::new(None),
+            };
+            process_video_sample(sample, &state);
+            assert_eq!(state.samples.load(Ordering::Acquire), 1);
+            assert_eq!(
+                state.needs_range_expand.load(Ordering::Acquire),
+                RANGE_EXPAND_UNKNOWN
+            );
+            let popped = state.pop_latest_frame().expect("NV12 sample must enqueue");
+            assert_eq!(popped.width, 4);
+            assert_eq!(popped.height, 4);
+            assert_eq!(
+                popped.pixel_format,
+                VideoPixelFormat::Nv12 {
+                    y_stride: 4,
+                    uv_offset: 16,
+                    uv_stride: 4,
+                    matrix: VideoColorMatrix::Bt709,
+                    range: VideoColorRange::Limited,
+                }
+            );
+            assert_eq!(popped.pixels.len(), 24);
+            assert!(popped.pixels[..16].iter().all(|&b| b == 200));
+            assert!(popped.pixels[16..24].iter().all(|&b| b == 128));
+        }
+    }
+
+    #[test]
+    pub(crate) fn zero_copy_appsink_caps_builder_supports_d3d12_d3d11_and_fallbacks() {
+        let d3d12_caps =
+            build_video_appsink_caps_string_with_zero_copy(None, Some(SharedGpuBackend::D3D12));
+        assert!(
+            d3d12_caps.starts_with("video/x-raw(memory:D3D12Memory),format=(string)BGRA;"),
+            "d3d12_caps={d3d12_caps}"
+        );
+        assert!(d3d12_caps.contains("NV12") && d3d12_caps.contains("RGBA"));
+
+        let d3d11_caps =
+            build_video_appsink_caps_string_with_zero_copy(None, Some(SharedGpuBackend::D3D11));
+        assert!(
+            d3d11_caps.starts_with("video/x-raw(memory:D3D11Memory),format=(string)BGRA;"),
+            "d3d11_caps={d3d11_caps}"
+        );
+        assert!(d3d11_caps.contains("NV12") && d3d11_caps.contains("RGBA"));
+
+        let sw_caps = build_video_appsink_caps_string_with_zero_copy(None, None);
+        assert_eq!(sw_caps, "video/x-raw,format=(string){ NV12, RGBA }");
+
+        let fixed_caps = build_video_appsink_caps_string_with_zero_copy(
+            Some((320, 180)),
+            Some(SharedGpuBackend::D3D12),
+        );
+        assert_eq!(
+            fixed_caps,
+            "video/x-raw,format=RGBA,colorimetry=sRGB,width=320,height=180,pixel-aspect-ratio=1/1"
+        );
+
+        assert_eq!(select_zero_copy_backend(false, None, false, true), None);
+        assert_eq!(
+            select_zero_copy_backend(true, Some((320, 180)), false, true),
+            None
+        );
+        assert_eq!(select_zero_copy_backend(true, None, true, true), None);
+
+        if VideoPlayer::ensure_init().is_ok() {
+            let parsed_d3d12 =
+                build_video_appsink_caps_with_zero_copy(None, Some(SharedGpuBackend::D3D12))
+                    .expect("D3D12 caps must parse");
+            assert_eq!(parsed_d3d12.size(), 2);
+            assert!(parsed_d3d12
+                .features(0)
+                .is_some_and(|f| f.contains("memory:D3D12Memory")));
+
+            let parsed_d3d11 =
+                build_video_appsink_caps_with_zero_copy(None, Some(SharedGpuBackend::D3D11))
+                    .expect("D3D11 caps must parse");
+            assert_eq!(parsed_d3d11.size(), 2);
+            assert!(parsed_d3d11
+                .features(0)
+                .is_some_and(|f| f.contains("memory:D3D11Memory")));
+
+            let parsed_none = build_video_appsink_caps_with_zero_copy(None, None)
+                .expect("fallback caps must parse");
+            assert_eq!(parsed_none.size(), 1);
+        }
+    }
+
+    #[test]
+    pub(crate) fn shared_gpu_video_frame_validation_and_bgra_fallback() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Bgra, 2, 1)
+            .build()
+            .expect("build BGRA VideoInfo");
+        let caps = info.to_caps().expect("BGRA caps");
+        let raw_bgra = vec![0x10u8, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let buffer = gst::Buffer::from_mut_slice(raw_bgra);
+        let sample = Arc::new(gst::Sample::builder().buffer(&buffer).caps(&caps).build());
+
+        // Borrowed dummy handle (`owns_handle = false`) must validate and drop safely without
+        // attempting CloseHandle, while `video_frame_to_rgba` reads back & swizzles BGRA -> RGBA.
+        let valid_shared = Arc::new(SharedGpuVideoFrame {
+            backend: SharedGpuBackend::D3D12,
+            nt_handle: 0x1234,
+            owns_handle: false,
+            subresource_index: 0,
+            sample: Arc::clone(&sample),
+            width: 2,
+            height: 1,
+            format: gst_video::VideoFormat::Bgra,
+        });
+        let valid_frame = VideoFrame {
+            pixels: Bytes::new(),
+            width: 2,
+            height: 1,
+            pts: None,
+            pixel_format: VideoPixelFormat::SharedGpu(Arc::clone(&valid_shared)),
+        };
+        assert!(valid_frame.has_valid_pixels());
+        assert_eq!(
+            video_frame_to_rgba(&valid_frame),
+            vec![0x30, 0x20, 0x10, 0x40, 0x70, 0x60, 0x50, 0x80]
+        );
+
+        let zero_dim_frame = VideoFrame {
+            width: 0,
+            ..valid_frame.clone()
+        };
+        assert!(!zero_dim_frame.has_valid_pixels());
+
+        let mismatch_dim_frame = VideoFrame {
+            width: 4,
+            ..valid_frame.clone()
+        };
+        assert!(!mismatch_dim_frame.has_valid_pixels());
+
+        let null_handle_frame = VideoFrame {
+            pixel_format: VideoPixelFormat::SharedGpu(Arc::new(SharedGpuVideoFrame {
+                backend: SharedGpuBackend::D3D11,
+                nt_handle: 0,
+                owns_handle: false,
+                subresource_index: 0,
+                sample: Arc::clone(&sample),
+                width: 2,
+                height: 1,
+                format: gst_video::VideoFormat::Bgra,
+            })),
+            ..valid_frame.clone()
+        };
+        assert!(!null_handle_frame.has_valid_pixels());
+
+        let wrong_format_frame = VideoFrame {
+            pixel_format: VideoPixelFormat::SharedGpu(Arc::new(SharedGpuVideoFrame {
+                backend: SharedGpuBackend::D3D12,
+                nt_handle: 0x1234,
+                owns_handle: false,
+                subresource_index: 0,
+                sample: Arc::clone(&sample),
+                width: 2,
+                height: 1,
+                format: gst_video::VideoFormat::Rgba,
+            })),
+            ..valid_frame
+        };
+        assert!(!wrong_format_frame.has_valid_pixels());
+
+        // System-memory BGRA sample cannot produce a shared handle, so process_video_sample
+        // must fall back cleanly to packed RGBA instead of dropping the frame.
+        let state = VideoState {
+            frame_queue: Mutex::new(VecDeque::new()),
+            frame_queue_capacity: AtomicUsize::new(4),
+            buffer_pool: ArrayQueue::new(4),
+            video_width: AtomicU32::new(0),
+            video_height: AtomicU32::new(0),
+            seek_in_progress: AtomicBool::new(false),
+            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+            samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
+        };
+        let owned_sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+        process_video_sample(owned_sample, &state);
+        let popped = state
+            .pop_latest_frame()
+            .expect("system BGRA fallback must enqueue RGBA frame");
+        assert_eq!(popped.pixel_format, VideoPixelFormat::Rgba);
+        assert_eq!(
+            popped.pixels.as_ref(),
+            &[0x30, 0x20, 0x10, 0x40, 0x70, 0x60, 0x50, 0x80]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    pub(crate) fn windows_d3d12_and_d3d11_memory_api_symbols_resolve() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+
+        let sys_buffer = gst::Buffer::from_mut_slice(vec![0u8; 64]);
+        let sys_mem = sys_buffer.peek_memory(0);
+        let sys_mem_ptr = sys_mem.as_mut_ptr();
+
+        if gst::ElementFactory::find("d3d12convert").is_some() {
+            let api = d3d12_memory_api()
+                .expect("d3d12_memory_api symbols must load when gstd3d12 plugin exists");
+            assert_ne!(api.is_d3d12_memory as usize, 0);
+            assert_ne!(api.memory_sync as usize, 0);
+            assert_ne!(api.get_subresource_index as usize, 0);
+            assert_ne!(api.get_nt_handle as usize, 0);
+            assert_eq!(unsafe { (api.is_d3d12_memory)(sys_mem_ptr) }, 0);
+        }
+
+        if gst::ElementFactory::find("d3d11convert").is_some() {
+            let api = d3d11_memory_api()
+                .expect("d3d11_memory_api symbols must load when gstd3d11 plugin exists");
+            assert_ne!(api.is_d3d11_memory as usize, 0);
+            assert_ne!(api.get_native_type as usize, 0);
+            assert_ne!(api.get_subresource_index as usize, 0);
+            assert_ne!(api.get_nt_handle as usize, 0);
+            assert_eq!(unsafe { (api.is_d3d11_memory)(sys_mem_ptr) }, 0);
+        }
     }
 }

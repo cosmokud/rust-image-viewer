@@ -10,7 +10,7 @@
 
 <p align="center">
   Free &amp; portable Windows 10/11 photo, GIF, WebP, PSD, and video viewer featuring<br/>
-  zero-flicker scroll zoom, hardware-accelerated video playback (D3D12, D3D11, CUDA), animated media support, and a dedicated Stash organizer.
+  zero-flicker scroll zoom, hardware-accelerated video playback (D3D12, D3D11), animated media support, and a dedicated Stash organizer.
 </p>
 
 <p align="center">
@@ -72,7 +72,7 @@ It is not a bloated photo editor, cloud-synced cataloger, or heavy DAM. It focus
 - **Long Strip & Masonry Fullscreen Layouts:** Switch seamlessly between **Long Strip** (continuous vertical scrolling ideal for sequential frames, reference sheets, and multi-page image sets) and **Masonry** (dense multi-column grid for browsing large photo and media directories). Both use directional prefetching, LOD buckets, and self-healing visible tiles to stay smooth across thousands of items.
 - **Instant Large-Folder Navigation:** Natural filename sorting, single-instance window reuse, drag-and-drop loading, and a persistent metadata cache that makes reopening large directories noticeably faster.
 - **Unified Animated GIF, Animated WebP & Video Playback:** Play animated GIFs, animated WebP files, and videos directly alongside static photos in the same viewer—including inside Long Strip and Masonry grids, where frames decode only for visible tiles.
-- **Hardware-Accelerated Video Player (GStreamer):** GPU-accelerated decoding via **D3D12**, **D3D11**, and **CUDA** with automatic fallback to software decode if a hardware decoder stalls, plus embedded and external subtitle and audio track selection.
+- **Hardware-Accelerated Video Player (GStreamer):** GPU-accelerated decoding via **D3D12** and **D3D11** with automatic fallback to software decode if a hardware decoder stalls, plus embedded and external subtitle and audio track selection.
 - **Dedicated Stash Window for Asset Curation:** Mark, collect, filter, preview, and organize files across multiple folders in a standalone gallery window with drag-and-drop, badges, and a file details inspector.
 - **Safe File Management with Full Undo & Redo:** Use `Ctrl+Z` / `Ctrl+Y` to undo or redo Recycle Bin deletions, file renames, and Stash changes behind detached confirmation dialogs that verify the file is still restorable.
 - **Searchable Settings UI & Plain `.ini` Config:** Manage live presets, reset individual options to defaults, or edit every parameter directly in a human-readable `.ini` file.
@@ -155,7 +155,7 @@ Image viewing (including animated GIF, WebP, and PSD) works immediately with zer
 1. If you use the **bundled installer**, GStreamer is configured automatically.
 2. If you use the **portable executable** or `-no-gstreamer` installer, download and install the **64-bit MSVC runtime** from [gstreamer.freedesktop.org/download](https://gstreamer.freedesktop.org/download/).
 
-Hardware decoding via **D3D12** and **CUDA** is detected automatically—if GPU drivers or runtimes are unavailable, playback falls back to **D3D11** or software decoding with zero manual configuration.
+Hardware decoding via **D3D12** is detected automatically—if GPU drivers or runtimes are unavailable, playback falls back to **D3D11** or software decoding with zero manual configuration.
 
 ---
 
@@ -270,7 +270,7 @@ At a high level, a single synchronous **`egui`** UI thread drives the borderless
 - **Decode Worker Pool & LRU Cache:** Decodes images off-thread with bounded memory usage.
 - **Paced Texture Uploader:** Uploads GPU textures per frame to prevent frame drops during rapid scrolling.
 - **Persistent Metadata Cache:** Accelerates repeat visits to folders containing thousands of files.
-- **Tiered GStreamer Video Pipeline:** Attempts D3D12/CUDA/D3D11 hardware decoding and automatically steps down to software decoding if a hardware path stalls.
+- **Tiered GStreamer Video Pipeline:** Attempts D3D12/D3D11 hardware decoding and automatically steps down to software decoding if a hardware path stalls.
 - **Unified Tile Demand Planner:** Powers both Long Strip and Masonry with visible-tile tracking, directional prefetch margins, and LOD target sizing so thousand-item scrolls remain memory- and CPU-bounded.
 
 ---

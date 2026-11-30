@@ -38,15 +38,15 @@ impl ImageViewer {
             let mut write_now = false;
             // Two stacked fills give the card a 1px border without a stroke (see
             // `ui_paint_surface`): strokes are what made the old card edges look aliased.
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(UI_BORDER)
-                .rounding(12.0)
-                .inner_margin(egui::Margin::same(1.0))
+                .corner_radius(12.0)
+                .inner_margin(1)
                 .show(ui, |ui| {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(UI_SURFACE)
-                        .rounding(11.0)
-                        .inner_margin(egui::Margin::symmetric(16.0, 6.0))
+                        .corner_radius(11.0)
+                        .inner_margin(egui::Margin::symmetric(16, 6))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 2.0;
@@ -86,7 +86,7 @@ impl ImageViewer {
         let mut widest = 0.0_f32;
         for id in ids {
             let setting = &crate::settings_registry::SETTINGS[*id];
-            let needed = ui.fonts(|fonts| {
+            let needed = ui.fonts_mut(|fonts| {
                 fonts
                     .layout_no_wrap(setting.label.to_owned(), font.clone(), UI_TEXT)
                     .size()

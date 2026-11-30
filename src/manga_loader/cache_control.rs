@@ -39,7 +39,8 @@ impl MangaLoader {
         self.generation
             .store(self.current_generation, Ordering::Release);
 
-        // Clear indices
+        // Clear indices. Queued work is dropped too: it belongs to the list that just went away.
+        self.scheduler.clear();
         self.loading_indices.write().clear();
         self.loaded_levels.write().clear();
         self.retry_state.write().clear();
@@ -61,8 +62,6 @@ impl MangaLoader {
         // Drain result channel
         while self.result_rx.try_recv().is_ok() {}
 
-        // Note: we can't directly drain the request channel from here because we only own
-        // the Sender; cancellation is handled via generation checks in the coordinator.
         self.stats = LoaderStats::default();
     }
 
@@ -113,7 +112,9 @@ impl MangaLoader {
         self.stats.images_pending = self.loading_indices.read().len();
     }
 
-    /// Cancel all pending work (large jumps like Home/End, fast scrollbar drags, exit).
+    /// Cancel all pending work when leaving the current position entirely (exit, strip
+    /// return, list change). Scrolling and Home/End jumps must not call this: their decodes
+    /// stay useful because the texture cache keeps everything under the byte budget.
     /// Stale in-flight results are dropped by generation checks in the coordinator.
     pub fn cancel_all(&mut self) {
         // Increment generation to invalidate in-flight requests
@@ -122,7 +123,10 @@ impl MangaLoader {
         self.generation
             .store(self.current_generation, Ordering::Release);
 
-        // Clear loading indices (they'll be re-requested around the new position)
+        // Clear loading indices (they'll be re-requested around the new position). The queue is
+        // dropped as well: its entries are the old position's screen, and the generation bump
+        // would only make the coordinator skip them one by one.
+        self.scheduler.clear();
         self.loading_indices.write().clear();
 
         // Drain result channel to clear stale decoded images.
@@ -201,7 +205,6 @@ impl MangaTextureCache {
         self.pinned_entries.clear();
         self.unpinned_entries.clear();
         self.pinned_indices.clear();
-        self.last_pinned_sorted.clear();
-        self.resident_bytes = 0;
+        self.resident_total_bytes = 0;
     }
 }

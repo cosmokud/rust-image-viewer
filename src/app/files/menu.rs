@@ -60,8 +60,8 @@ impl ImageViewer {
         target_index: usize,
     ) -> f32 {
         let labels = self.file_action_menu_labels(target_index);
-        let font_id = egui::TextStyle::Body.resolve(ctx.style().as_ref());
-        let widest_label = ctx.fonts(|fonts| {
+        let font_id = egui::TextStyle::Body.resolve(ctx.global_style().as_ref());
+        let widest_label = ctx.fonts_mut(|fonts| {
             labels
                 .iter()
                 .map(|label| {
@@ -139,6 +139,24 @@ impl ImageViewer {
                 .get(*index)
                 .is_some_and(|path| path_is_targeted(path))
         });
+        let mut dropped_gpu = Vec::new();
+        self.manga_video_gpu_surfaces.retain(|index, _| {
+            let remove = image_list
+                .get(*index)
+                .is_some_and(|path| path_is_targeted(path));
+            if remove {
+                dropped_gpu.push(*index);
+            }
+            !remove
+        });
+        if let Some(ref rs) = self.wgpu_render_state {
+            for idx in dropped_gpu {
+                crate::wgpu_shaders::remove_gpu_video_surface(
+                    rs,
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(idx),
+                );
+            }
+        }
         self.manga_video_texture_paths
             .retain(|index, path| image_list.get(*index) == Some(path) && !path_is_targeted(path));
         if removed_focused_manga_video {

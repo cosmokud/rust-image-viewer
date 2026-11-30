@@ -169,7 +169,7 @@ pub(crate) fn settings_tab_strip_width(ctx: &egui::Context) -> f32 {
         .iter()
         .enumerate()
         .map(|(index, slot)| {
-            let label = ctx.fonts(|fonts| {
+            let label = ctx.fonts_mut(|fonts| {
                 fonts
                     .layout_no_wrap(slot.label().to_owned(), font.clone(), UI_TEXT)
                     .size()
@@ -663,6 +663,7 @@ pub(crate) struct StashVideoPreview {
     pub(crate) player_path: Option<PathBuf>,
     pub(crate) texture: Option<egui::TextureHandle>,
     pub(crate) texture_size: egui::Vec2,
+    pub(crate) gpu_surface: Option<crate::wgpu_shaders::GpuVideoSurfaceKind>,
     /// Video that failed once, so hovering it again does not start another decode.
     pub(crate) failed_path: Option<PathBuf>,
 }
@@ -677,6 +678,7 @@ impl Default for StashVideoPreview {
             player_path: None,
             texture: None,
             texture_size: egui::Vec2::ZERO,
+            gpu_surface: None,
             failed_path: None,
         }
     }
@@ -690,6 +692,7 @@ impl StashVideoPreview {
         self.player_path = None;
         self.texture = None;
         self.texture_size = egui::Vec2::ZERO;
+        self.gpu_surface = None;
         self.failed_path = None;
     }
 }
@@ -1026,8 +1029,17 @@ pub(crate) struct FloatingFullscreenViewState {
 }
 
 #[derive(Clone)]
+pub(crate) enum ModeSwitchPlaceholderPayload {
+    Texture(egui::TextureHandle),
+    GpuVideoSurface {
+        kind: crate::wgpu_shaders::GpuVideoSurfaceKind,
+        key: crate::wgpu_shaders::VideoSurfaceKey,
+    },
+}
+
+#[derive(Clone)]
 pub(crate) struct ModeSwitchPlaceholder {
-    pub(crate) texture: egui::TextureHandle,
+    pub(crate) payload: ModeSwitchPlaceholderPayload,
     pub(crate) dims: (u32, u32),
     pub(crate) media_type: MediaType,
 }
@@ -1080,7 +1092,7 @@ pub(crate) enum FolderPlaceholderThumbnailMediaKind {
 pub(crate) struct FolderPlaceholderThumbnailDecoded {
     pub(crate) path: PathBuf,
     pub(crate) stamp: FileStamp,
-    pub(crate) pixels: Vec<u8>,
+    pub(crate) color_image: Arc<egui::ColorImage>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) media_kind: FolderPlaceholderThumbnailMediaKind,
@@ -1114,7 +1126,6 @@ pub(crate) struct FolderPlaceholderThumbnailLoadRequest {
     pub(crate) max_texture_side: u32,
     pub(crate) downscale_filter: FilterType,
     pub(crate) gif_filter: FilterType,
-    pub(crate) priority: i64,
 }
 
 pub(crate) enum SoloProbeRequest {
@@ -1168,8 +1179,8 @@ pub(crate) enum MediaLoadRequest {
         initial_volume: f64,
         prefer_hardware_decode: bool,
         disable_hardware_decode: bool,
-        enable_cuda_decode: bool,
         enable_d3d12_decode: bool,
+        prefer_zero_copy_gpu: bool,
         output_bounds: Option<(u32, u32)>,
         resume_position_secs: Option<f64>,
     },

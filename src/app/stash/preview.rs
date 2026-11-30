@@ -9,6 +9,16 @@ use crate::prelude::*;
 pub(crate) const STASH_PREVIEW_TEXTURE_SIDE: u32 = 720;
 
 impl ImageViewer {
+    pub(crate) fn clear_stash_video_preview(&mut self) {
+        self.stash.preview.clear();
+        if let Some(ref rs) = self.wgpu_render_state {
+            crate::wgpu_shaders::remove_gpu_video_surface(
+                rs,
+                crate::wgpu_shaders::VideoSurfaceKey::Stash,
+            );
+        }
+    }
+
     /// Video under the pointer, unless it already failed: a failed tile must not start another
     /// decode every time the pointer crosses it.
     pub(crate) fn stash_hovered_video_path(&self) -> Option<PathBuf> {
@@ -33,6 +43,13 @@ impl ImageViewer {
             self.stash.preview.player_path = None;
             self.stash.preview.texture = None;
             self.stash.preview.texture_size = egui::Vec2::ZERO;
+            self.stash.preview.gpu_surface = None;
+            if let Some(ref rs) = self.wgpu_render_state {
+                crate::wgpu_shaders::remove_gpu_video_surface(
+                    rs,
+                    crate::wgpu_shaders::VideoSurfaceKey::Stash,
+                );
+            }
             if let Some(path) = target {
                 self.start_stash_video_preview(path);
             }
@@ -50,12 +67,15 @@ impl ImageViewer {
 
         self.stash.preview.request_id = self.stash.preview.request_id.saturating_add(1);
         let request_id = self.stash.preview.request_id;
-        let (
-            prefer_hardware_decode,
-            disable_hardware_decode,
-            enable_cuda_decode,
-            enable_d3d12_decode,
-        ) = self.effective_video_decoder_preferences();
+        let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
+            self.effective_video_decoder_preferences();
+        let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
+        let output_bounds = if self.wgpu_render_state.is_some() {
+            let max_side = max_video_output_side(self.max_texture_side);
+            Some((max_side, max_side))
+        } else {
+            Some((STASH_PREVIEW_TEXTURE_SIDE, STASH_PREVIEW_TEXTURE_SIDE))
+        };
 
         self.stash
             .preview
@@ -68,9 +88,9 @@ impl ImageViewer {
                 initial_volume: 1.0,
                 prefer_hardware_decode,
                 disable_hardware_decode,
-                enable_cuda_decode,
                 enable_d3d12_decode,
-                output_bounds: Some((STASH_PREVIEW_TEXTURE_SIDE, STASH_PREVIEW_TEXTURE_SIDE)),
+                prefer_zero_copy_gpu,
+                output_bounds,
             });
     }
 
@@ -121,6 +141,8 @@ impl ImageViewer {
             base_upload_policy_inputs(self).policy(crate::texture_upload::UploadKind::VideoFrame);
         let filter = self.config.downscale_filter.to_image_filter();
         let loop_video = self.config.video_loop;
+        let max_side = self.max_texture_side.max(1);
+        let render_state = self.wgpu_render_state.as_ref();
 
         let preview = &mut self.stash.preview;
         let mut uploaded = false;
@@ -134,32 +156,42 @@ impl ImageViewer {
             }
 
             if let Some(frame) = player.get_frame() {
-                let side = STASH_PREVIEW_TEXTURE_SIDE;
-                let no_downscale = frame.width <= side && frame.height <= side;
-                let downscaled = (!no_downscale).then(|| {
-                    downscale_rgba_if_needed(frame.width, frame.height, &frame.pixels, side, filter)
-                });
-                let (width, height) = downscaled
-                    .as_ref()
-                    .map(|(width, height, _)| (*width, *height))
-                    .unwrap_or((frame.width, frame.height));
-                let pixels = match downscaled.as_ref() {
-                    Some((_, _, pixels)) => {
-                        crate::texture_upload::PixelSource::Rgba(pixels.as_ref())
-                    }
-                    None => crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels),
-                };
+                let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
+                    .then(|| {
+                        render_state.and_then(|rs| {
+                            crate::wgpu_shaders::upload_gpu_video_frame(
+                                rs,
+                                crate::wgpu_shaders::VideoSurfaceKey::Stash,
+                                &frame,
+                            )
+                        })
+                    })
+                    .flatten();
 
-                let uploaded_frame = crate::texture_upload::upload(
-                    ctx,
-                    "stash_video_preview",
-                    preview.texture.as_mut(),
-                    pixels,
-                    (width, height),
-                    &policy,
-                );
-                preview.texture = Some(uploaded_frame.handle);
-                preview.texture_size = egui::vec2(width as f32, height as f32);
+                if let Some(surface_kind) = uploaded_gpu {
+                    preview.texture = None;
+                    preview.gpu_surface = Some(surface_kind);
+                    preview.texture_size = egui::vec2(frame.width as f32, frame.height as f32);
+                } else {
+                    preview.gpu_surface = None;
+                    if let Some(rs) = render_state {
+                        crate::wgpu_shaders::remove_gpu_video_surface(
+                            rs,
+                            crate::wgpu_shaders::VideoSurfaceKey::Stash,
+                        );
+                    }
+                    let (handle, width, height) = upload_video_frame_rgba_fallback(
+                        ctx,
+                        "stash_video_preview",
+                        preview.texture.as_mut(),
+                        &frame,
+                        STASH_PREVIEW_TEXTURE_SIDE,
+                        filter,
+                        &policy,
+                    );
+                    preview.texture = Some(handle);
+                    preview.texture_size = egui::vec2(width as f32, height as f32);
+                }
                 uploaded = true;
             }
         }

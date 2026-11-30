@@ -140,12 +140,7 @@ impl ImageViewer {
 
         LoadedImage::from_single_frame(
             path,
-            ImageFrame {
-                pixels,
-                width: SIZE as u32,
-                height: SIZE as u32,
-                delay_ms: 0,
-            },
+            ImageFrame::from_rgba(pixels, SIZE as u32, SIZE as u32, 0),
             SIZE as u32,
             SIZE as u32,
         )
@@ -339,7 +334,7 @@ impl ImageViewer {
                 center,
                 egui::vec2(body.width() * 0.26, body.height() * 0.28),
             );
-            painter.rect_stroke(icon, 3.0, stroke);
+            painter.rect_stroke(icon, 3.0, stroke, egui::StrokeKind::Middle);
         }
     }
 
@@ -426,7 +421,9 @@ impl ImageViewer {
                     let fitted_size = egui::vec2(image_size.x * scale, image_size.y * scale);
                     let fitted_rect = egui::Rect::from_center_size(tile_rect.center(), fitted_size);
                     painter.image(texture_id, fitted_rect, uv, egui::Color32::WHITE);
-                } else if self.request_folder_placeholder_thumbnail_load(media_path) {
+                } else if self
+                    .request_folder_placeholder_thumbnail_load(media_path, Some(tile_rect.top()))
+                {
                     paint_static_hourglass_placeholder(painter, tile_rect, 3.0);
                 } else if self.unloadable_files.contains_key(media_path) {
                     // Undrawable thumbnail: the X replaces the hourglass and no decode is queued.
@@ -483,6 +480,7 @@ impl ImageViewer {
                     1.0_f32,
                     egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26),
                 ),
+                egui::StrokeKind::Middle,
             );
         }
 

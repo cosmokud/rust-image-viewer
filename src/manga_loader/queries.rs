@@ -43,6 +43,12 @@ impl MangaLoader {
         }
     }
 
+    /// Screen-priority queue counters for the diag overlay: decodes queued right now, plus how
+    /// many the screen policy has dropped and re-keyed since the loader started.
+    pub fn screen_priority_stats(&self) -> crate::work_queue::QueueStats {
+        self.scheduler.stats()
+    }
+
     /// (in-flight decode loads, retry-state entries) for the diag frame line.
     pub fn diag_counts(&self) -> (usize, usize) {
         (

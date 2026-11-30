@@ -19,6 +19,24 @@ pub fn extract_video_first_frame_without_gstreamer(
     }
 }
 
+/// Keep a thumbnail/probe pipeline on software decoders.
+///
+/// `uridecodebin` otherwise picks the D3D12 hardware decoder for these short-lived
+/// pipelines, once per tile. A folder sweep then leaves a trail of decoder devices and
+/// shared-texture handles behind it, which can exhaust GPU memory and lose the wgpu
+/// device that egui draws through. Playback keeps the hardware decoder.
+pub(crate) fn force_software_decoding(pipeline: &gstreamer::Pipeline) {
+    use gstreamer::prelude::*;
+
+    let Some(decodebin) = pipeline.by_name("dec") else {
+        return;
+    };
+    // Builds without the property keep their default decoder choice.
+    if decodebin.find_property("force-sw-decoders").is_some() {
+        let _ = decodebin.set_property("force-sw-decoders", true);
+    }
+}
+
 /// Probe exact video dimensions without relying on GStreamer runtime DLLs.
 pub fn probe_video_dimensions_without_gstreamer(path: &Path) -> Option<(u32, u32)> {
     #[cfg(target_os = "windows")]
@@ -48,6 +66,12 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
 
     use crate::video_player::run_gst_with_timeout;
 
+    // A pathologically nested ISO-BMFF file overflows qtdemux's stack, which no
+    // error path can catch; treat it as "no dimensions" instead of opening it.
+    if crate::video_player::reject_pathological_container(path).is_err() {
+        return None;
+    }
+
     static GST_INIT: std::sync::OnceLock<Result<(), ()>> = std::sync::OnceLock::new();
     let init_result = GST_INIT.get_or_init(|| {
         let result = gst::init().map_err(|_| ());
@@ -68,6 +92,7 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
 
     let pipeline = gst::parse::launch(&pipeline_str).ok()?;
     let pipeline = pipeline.downcast::<gst::Pipeline>().ok()?;
+    force_software_decoding(&pipeline);
     let appsink = pipeline
         .by_name("sink")?
         .dynamic_cast::<gst_app::AppSink>()
@@ -182,8 +207,9 @@ fn probe_video_dimensions_from_shell_item(
     use std::os::windows::ffi::OsStrExt;
 
     use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::UI::Shell::IShellItem2;
-    use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 
     fn property_key(canonical_name: &str) -> Option<PROPERTYKEY> {
         let mut key = PROPERTYKEY::default();
@@ -229,7 +255,7 @@ fn extract_video_thumbnail_windows(
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
@@ -248,22 +274,23 @@ fn extract_video_thumbnail_windows(
                 .ok()?
         };
 
+        let hobj: HGDIOBJ = hbitmap.into();
         let converted = unsafe {
             let mut bitmap = BITMAP::default();
             if GetObjectW(
-                hbitmap,
+                hobj,
                 size_of::<BITMAP>() as i32,
                 Some((&mut bitmap as *mut BITMAP).cast()),
             ) == 0
             {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
             let width = bitmap.bmWidth;
             let height = bitmap.bmHeight;
             if width <= 0 || height <= 0 {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
@@ -285,13 +312,13 @@ fn extract_video_thumbnail_windows(
                     .saturating_mul(4)
             ];
             if pixels.is_empty() {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
             let hdc = CreateCompatibleDC(None);
             if hdc.0.is_null() {
-                let _ = DeleteObject(hbitmap);
+                let _ = DeleteObject(hobj);
                 return None;
             }
 
@@ -306,7 +333,7 @@ fn extract_video_thumbnail_windows(
             );
 
             let _ = DeleteDC(hdc);
-            let _ = DeleteObject(hbitmap);
+            let _ = DeleteObject(hobj);
 
             if copied == 0 {
                 return None;

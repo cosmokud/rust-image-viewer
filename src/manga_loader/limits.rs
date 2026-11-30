@@ -36,12 +36,31 @@ use std::time::{Duration, Instant};
 /// This bounds memory usage even if the main thread is slow to consume results.
 pub(crate) const MAX_PENDING_UPLOADS: usize = 128;
 
-/// Maximum number of images to keep in the texture cache.
-/// Beyond this, the oldest entries are evicted to control VRAM usage.
-pub(crate) const DEFAULT_CACHED_TEXTURES: usize = 128;
+/// Decode priorities: lower is served first, and the bands are what make the viewport win.
+///
+/// A visible tile sits far below every speculative request, so a scroll that leaves stale work
+/// queued cannot delay what the screen shows. `retry_visible` keeps its own band above the
+/// viewport band: it repairs a tile the loader believes is already done.
+pub(crate) const PRIORITY_URGENT_RETRY: i32 = -200_000;
 
-/// Small dedicated queue for visible-item retries that should not wait behind preload churn.
-pub(crate) const URGENT_REQUEST_QUEUE_CAPACITY: usize = 128;
+/// A jump destination (`prime`): the tile the viewport is travelling to outranks even the tiles
+/// still on screen, because they are about to be replaced.
+pub(crate) const PRIORITY_JUMP_TARGET: i32 = -150_000;
+
+pub(crate) const PRIORITY_ON_SCREEN_BASE: i32 = -100_000;
+
+pub(crate) const PRIORITY_OFF_SCREEN_BASE: i32 = 0;
+
+/// How many viewports of runway stay queued around the visible band.
+///
+/// Pending work beyond this is dropped instead of decoded: it is "way too far" to compete with
+/// the screen, and it is re-requested the moment it comes back. Two viewports keeps a small
+/// reversal instant while a fling stops paying for the region it left behind.
+pub(crate) const SCREEN_DROP_RADIUS_SCREENS: usize = 2;
+
+/// Hard bound on queued (not yet started) decodes. The keep window normally bounds this; the
+/// cap is the insurance against a pathological layout.
+pub(crate) const MAX_PENDING_REQUESTS: usize = 512;
 
 /// Directional preload window multipliers derived from the actual number of visible items.
 /// The scroll direction gets 2x visible items ahead; the reverse direction gets 1x behind.
@@ -63,11 +82,6 @@ pub(crate) const MIN_PRELOAD_BEHIND: usize = 6;
 pub(crate) const MAX_PRELOAD_AHEAD: usize = 256;
 
 pub(crate) const MAX_PRELOAD_BEHIND: usize = 128;
-
-/// If the visible index jumps by more than this many pages, treat it as a "large jump".
-///
-/// For large jumps we want latency (load the target page ASAP) over throughput (prefetch neighbors).
-pub(crate) const LARGE_JUMP_INDEX_THRESHOLD: usize = 32;
 
 /// Maximum number of dimension probe items to include in a single request.
 /// Larger values increase background throughput but can increase burstiness.

@@ -65,7 +65,9 @@ impl ImageViewer {
     ) -> u32 {
         let max_side = self.max_texture_side.max(1);
         let zoom = self.zoom.max(0.0001);
-        let rows = self.masonry_items_per_row.clamp(2, 10) as f32;
+        let rows = self
+            .masonry_items_per_row
+            .clamp(2, self.masonry_items_per_row_cap()) as f32;
 
         // Baseline uses viewport width split by rows and is normalized to a 1024px
         // reference at 3440px / 5 rows / 100% zoom before quality boost.

@@ -25,8 +25,11 @@ pub(crate) use crate::image_loader::{
 pub(crate) use crate::image_resize::downscale_rgba_if_needed;
 
 pub(crate) use crate::manga_loader::{
-    DecodedImage, MangaLoader, MangaMediaType, MangaTextureCache, RetryRepair, VisibleRetry,
-    LOD_SIDE_BUCKETS,
+    compute_tall_tiled_dimensions, eviction_keep_tile_range, should_tile_vertically,
+    slice_rgba_into_vertical_tiles, visible_tile_range, DecodedImage, DecodedTile, MangaLoader,
+    MangaMediaType, MangaTextureCache, MangaTileSlot, RetryRepair, TiledMangaTexture, VisibleRetry,
+    LOD_SIDE_BUCKETS, MANGA_TALL_ASPECT_RATIO, MANGA_TALL_TILE_MIN_HEIGHT, MANGA_TILE_HEIGHT,
+    PRIORITY_JUMP_TARGET, PRIORITY_OFF_SCREEN_BASE, PRIORITY_ON_SCREEN_BASE, PRIORITY_URGENT_RETRY,
 };
 
 pub(crate) use crate::manga_spatial::{MangaSpatialIndex, SpatialRect, STRIP_QUERY_HALF_WIDTH};
@@ -45,8 +48,9 @@ pub(crate) use crate::single_instance::{FileReceiver, SingleInstanceResult};
 
 pub(crate) use crate::video_player::{
     create_video_player_with_fallback, detect_video_acceleration_capabilities, format_duration,
-    gstreamer_runtime_available, run_gst_with_timeout, VideoPlayer, VideoSeekMode,
-    VideoSubtitleSelection, VideoTrackInfo,
+    gstreamer_runtime_available, run_gst_with_timeout, video_frame_to_rgba, SharedGpuBackend,
+    SharedGpuVideoFrame, VideoColorMatrix, VideoColorRange, VideoFrame, VideoPixelFormat,
+    VideoPlayer, VideoSeekMode, VideoSubtitleSelection, VideoTrackInfo,
 };
 
 pub(crate) use crate::video_thumbnail::{
@@ -93,5 +97,3 @@ pub(crate) use windows::{
     Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
     Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
 };
-
-pub(crate) use eframe::glow::HasContext;

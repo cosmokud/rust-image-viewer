@@ -85,6 +85,12 @@ pub(crate) fn extract_first_frame_attempt(
     use gstreamer_app as gst_app;
     use gstreamer_video as gst_video;
 
+    // Deeply nested boxes overflow qtdemux's streaming-thread stack; skip the
+    // file rather than creating the pipeline that walks it.
+    if crate::video_player::reject_pathological_container(path).is_err() {
+        return None;
+    }
+
     let uri = gst::glib::filename_to_uri(path, None).ok()?.to_string();
     let pipeline_str = format!(
         "uridecodebin uri=\"{}\" name=dec ! videoconvert ! videoscale ! \
@@ -93,12 +99,18 @@ pub(crate) fn extract_first_frame_attempt(
     );
     let pipeline = gst::parse::launch(&pipeline_str).ok()?;
     let pipeline = pipeline.downcast::<gst::Pipeline>().ok()?;
+    crate::video_thumbnail::force_software_decoding(&pipeline);
     let appsink = pipeline
         .by_name("sink")?
         .dynamic_cast::<gst_app::AppSink>()
         .ok()?;
 
-    let frame_data: Arc<Mutex<Option<(Vec<u8>, u32, u32)>>> = Arc::new(Mutex::new(None));
+    // Pixels, final size, original size. The downscale happens here, on the streaming thread,
+    // against the mapped buffer: a 4096x6216 frame is 97 MiB, and copying it whole first (as the
+    // tile path used to) costs that much resident memory per decode, with every video in a folder
+    // queued for one.
+    type ExtractedFrame = (Vec<u8>, u32, u32, u32, u32);
+    let frame_data: Arc<Mutex<Option<ExtractedFrame>>> = Arc::new(Mutex::new(None));
     let frame_data_clone = Arc::clone(&frame_data);
 
     appsink.set_callbacks(
@@ -110,8 +122,21 @@ pub(crate) fn extract_first_frame_attempt(
                             let width = video_info.width();
                             let height = video_info.height();
                             if let Ok(map) = buffer.map_readable() {
-                                let pixels = map.as_slice().to_vec();
-                                *frame_data_clone.lock() = Some((pixels, width, height));
+                                let (final_width, final_height, final_pixels) =
+                                    downscale_rgba_if_needed(
+                                        width,
+                                        height,
+                                        map.as_slice(),
+                                        max_texture_side,
+                                        FilterType::Triangle,
+                                    );
+                                *frame_data_clone.lock() = Some((
+                                    final_pixels.into_owned(),
+                                    final_width,
+                                    final_height,
+                                    width,
+                                    height,
+                                ));
                             }
                         }
                     }
@@ -203,21 +228,13 @@ pub(crate) fn extract_first_frame_attempt(
         pipeline_null.set_state(gst::State::Null)
     });
 
-    let (pixels, width, height) = extracted_frame?;
-    if pixels.is_empty() || width == 0 || height == 0 {
+    let (pixels, final_width, final_height, width, height) = extracted_frame?;
+    if pixels.is_empty() || final_width == 0 || final_height == 0 {
         return None;
     }
 
-    let (final_width, final_height, final_pixels) = downscale_rgba_if_needed(
-        width,
-        height,
-        &pixels,
-        max_texture_side,
-        FilterType::Triangle,
-    );
-
     Some(FirstFrame::new(
-        final_pixels.into_owned(),
+        pixels,
         final_width,
         final_height,
         width,

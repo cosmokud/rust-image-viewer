@@ -115,7 +115,8 @@ pub(crate) fn int_setting_value(kind: SettingKind, value: f64) -> f64 {
     rounded
 }
 
-/// Keeps the autoscroll min/max pairs ordered: the key the caller just wrote wins.
+/// Keeps paired settings ordered: the autoscroll min/max pairs, and the masonry column count
+/// under its own cap. The key the caller just wrote wins.
 pub(crate) fn enforce_cross_guards(config: &mut Config, key: &str) {
     match key {
         "manga_autoscroll_min_speed_multiplier" | "manga_autoscroll_max_speed_multiplier" => {
@@ -127,6 +128,12 @@ pub(crate) fn enforce_cross_guards(config: &mut Config, key: &str) {
                 } else {
                     config.manga_autoscroll_min_speed_multiplier = max;
                 }
+            }
+        }
+        "masonry_items_per_row" | "masonry_items_per_row_max" => {
+            // The cap wins over the column count: lowering it pulls the current value down.
+            if config.masonry_items_per_row > config.masonry_items_per_row_max {
+                config.masonry_items_per_row = config.masonry_items_per_row_max;
             }
         }
         "manga_autoscroll_min_speed_px_per_sec" | "manga_autoscroll_max_speed_px_per_sec" => {

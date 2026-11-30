@@ -39,7 +39,7 @@ impl ImageViewer {
                 .as_ref()
                 .map(|img| img.path.clone())
                 .or_else(|| self.current_media_path()),
-            Some(MediaType::Video) if self.video_texture.is_some() => self
+            Some(MediaType::Video) if self.has_solo_video_surface() => self
                 .current_video_path
                 .clone()
                 .or_else(|| self.current_media_path()),
@@ -108,12 +108,23 @@ impl ImageViewer {
 
     pub(crate) fn remove_manga_video_texture(&mut self, index: usize) {
         self.manga_video_textures.remove(&index);
+        self.manga_video_gpu_surfaces.remove(&index);
         self.manga_video_texture_paths.remove(&index);
+        if let Some(ref rs) = self.wgpu_render_state {
+            crate::wgpu_shaders::remove_gpu_video_surface(
+                rs,
+                crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+            );
+        }
     }
 
     pub(crate) fn clear_manga_video_textures(&mut self) {
         self.manga_video_textures.clear();
+        self.manga_video_gpu_surfaces.clear();
         self.manga_video_texture_paths.clear();
+        if let Some(ref rs) = self.wgpu_render_state {
+            crate::wgpu_shaders::clear_manga_gpu_video_surfaces(rs);
+        }
     }
 
     pub(crate) fn manga_media_type_for_current_media(

@@ -45,10 +45,12 @@ mod tests {
             .collect()
     }
 
+    /// `_cached` is kept in the signature so callers can describe what the cache holds; the
+    /// demand plan no longer evicts by window, so it is unused.
     pub(crate) fn demand<'a>(
         list: &'a [PathBuf],
         visible: &'a [usize],
-        cached: &'a [usize],
+        _cached: &'a [usize],
         anchor: usize,
         layout: MangaLayoutMode,
     ) -> Demand<'a> {
@@ -66,14 +68,10 @@ mod tests {
             force_triangle_filters: false,
             masonry_rows: 3,
             zoom: 1.0,
-            scrolling_up: false,
             moving_up: false,
             navigation_active: false,
             preserve_recent_cache: false,
             previous_cache_capacity: MANGA_CACHE_MIN_ENTRIES,
-            cached_indices: cached,
-            cached_resident_bytes: 0,
-            cached_entry_bytes: &[],
         }
     }
 
@@ -90,24 +88,51 @@ mod tests {
         (start, end)
     }
 
+    /// Drain the decode queue in service order (lowest priority first). Draining is the test
+    /// equivalent of the coordinator popping a wave.
     pub(crate) fn preload_requests(loader: &MangaLoader) -> Vec<LoadRequest> {
         loader
             .probe
             .as_ref()
             .expect("probe channels")
-            .requests
-            .try_iter()
+            .scheduler
+            .drain()
+            .into_iter()
+            .map(|scheduled| scheduled.item)
             .collect()
     }
 
-    pub(crate) fn urgent_requests(loader: &MangaLoader) -> Vec<LoadRequest> {
+    /// The decode queue in service order, without draining it.
+    pub(crate) fn peek_requests(loader: &MangaLoader) -> Vec<Scheduled<LoadRequest>> {
         loader
             .probe
             .as_ref()
             .expect("probe channels")
-            .urgent
-            .try_iter()
-            .collect()
+            .scheduler
+            .peek()
+    }
+
+    /// Queued entries that are visible-repair requests (`retry_visible`).
+    pub(crate) fn urgent_requests(loader: &MangaLoader) -> Vec<Scheduled<LoadRequest>> {
+        let mut urgent = Vec::new();
+        let mut rest = Vec::new();
+        for scheduled in loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .scheduler
+            .drain()
+        {
+            if scheduled.priority <= PRIORITY_URGENT_RETRY {
+                urgent.push(scheduled);
+            } else {
+                rest.push(scheduled);
+            }
+        }
+        for scheduled in rest {
+            loader.enqueue_load(scheduled.priority, scheduled.item);
+        }
+        urgent
     }
 
     pub(crate) fn inject_dimensions(
@@ -360,6 +385,200 @@ mod tests {
     }
 
     #[test]
+    pub(crate) fn on_screen_tiles_are_served_before_the_speculative_runway() {
+        let list = paths(200);
+        let mut loader = MangaLoader::without_workers();
+        // The caller hands the visible band in serve order (leading edge first).
+        loader.demand(&demand(
+            &list,
+            &[60usize, 61, 62],
+            &[],
+            60,
+            MangaLayoutMode::Masonry,
+        ));
+
+        let requests = peek_requests(&loader);
+        assert!(!requests.is_empty());
+        assert_eq!(
+            requests
+                .iter()
+                .take(3)
+                .map(|req| req.item.index)
+                .collect::<Vec<_>>(),
+            vec![60, 61, 62],
+            "the visible band must be the first wave"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|req| req.priority < PRIORITY_OFF_SCREEN_BASE)
+                .count(),
+            3,
+            "only on-screen tiles may own the negative priority band"
+        );
+
+        // The runway ahead of the viewport is nearer than the region behind it.
+        let first_ahead = requests
+            .iter()
+            .find(|req| req.item.index > 62)
+            .unwrap()
+            .item
+            .index;
+        let first_behind = requests
+            .iter()
+            .find(|req| req.item.index < 60)
+            .unwrap()
+            .item
+            .index;
+        assert!(first_ahead.abs_diff(62) <= first_behind.abs_diff(60));
+    }
+
+    #[test]
+    pub(crate) fn a_settled_screen_never_drops_what_it_just_queued() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        let demand = demand(&list, &[100usize], &[], 100, MangaLayoutMode::Masonry);
+        loader.demand(&demand);
+        let queued = peek_requests(&loader).len();
+        let dropped = loader.screen_priority_stats().dropped;
+
+        // The same viewport again: nothing to re-key, and above all nothing to drop. The keep
+        // window has to be a superset of the prefetch window on both sides, or a pass would drop
+        // the runway it just queued and the next pass would queue it again.
+        loader.demand(&demand);
+        assert_eq!(
+            loader.screen_priority_stats().dropped,
+            dropped,
+            "a settled screen must not churn its own runway"
+        );
+        assert_eq!(peek_requests(&loader).len(), queued);
+    }
+
+    #[test]
+    pub(crate) fn a_jump_destination_outranks_the_screen_it_is_replacing() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        loader.demand(&demand(
+            &list,
+            &[10usize],
+            &[],
+            10,
+            MangaLayoutMode::Masonry,
+        ));
+
+        // Home/End and scrollbar jumps prime the destination without retargeting the queue.
+        loader.prime(
+            &list,
+            300,
+            MAX_SIDE,
+            TARGET_SIDE,
+            FilterType::Triangle,
+            FilterType::Triangle,
+            false,
+        );
+
+        let requests = peek_requests(&loader);
+        assert_eq!(requests.first().map(|req| req.item.index), Some(300));
+        assert_eq!(requests[0].priority, PRIORITY_JUMP_TARGET);
+        let still_on_screen = requests
+            .iter()
+            .find(|req| req.item.index == 10)
+            .expect("the old screen must not be dropped by a prime");
+        assert!(still_on_screen.priority > PRIORITY_JUMP_TARGET);
+        assert!(still_on_screen.priority < PRIORITY_OFF_SCREEN_BASE);
+    }
+
+    #[test]
+    pub(crate) fn retarget_promotes_a_queued_tile_that_scrolled_into_view() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        loader.demand(&demand(
+            &list,
+            &[100usize],
+            &[],
+            100,
+            MangaLayoutMode::Masonry,
+        ));
+
+        let speculative = peek_requests(&loader)
+            .into_iter()
+            .find(|req| req.item.index == 110)
+            .expect("110 is inside the keep window")
+            .priority;
+        assert!(speculative >= PRIORITY_OFF_SCREEN_BASE);
+
+        // The frame-path sync sees the viewport land on 110: the queued entry must jump bands
+        // without being decoded twice.
+        let screen = ScreenView {
+            visible: &[110],
+            anchor: 110,
+            moving_up: false,
+            screen_items: 1,
+            retarget: true,
+        };
+        assert!(loader.retarget_pending(&screen) > 0);
+
+        let promoted = peek_requests(&loader)
+            .into_iter()
+            .find(|req| req.item.index == 110)
+            .expect("still queued")
+            .priority;
+        assert!(promoted < PRIORITY_OFF_SCREEN_BASE);
+        assert!(promoted < speculative);
+    }
+
+    #[test]
+    pub(crate) fn leaving_the_keep_window_drops_pending_work_and_rearms_it() {
+        let list = paths(400);
+        let mut loader = MangaLoader::without_workers();
+        loader.demand(&demand(
+            &list,
+            &[10usize],
+            &[],
+            10,
+            MangaLayoutMode::LongStrip,
+        ));
+        assert!(peek_requests(&loader)
+            .iter()
+            .any(|req| req.item.index == 10));
+        assert!(loader.is_index_in_flight(10));
+
+        // Jump far away: index 10 is more than two screens behind the new viewport.
+        loader.demand(&demand(
+            &list,
+            &[200usize],
+            &[],
+            200,
+            MangaLayoutMode::LongStrip,
+        ));
+        assert!(
+            !peek_requests(&loader)
+                .iter()
+                .any(|req| req.item.index == 10),
+            "work the viewport left behind must not stay queued"
+        );
+        assert!(
+            !loader.is_index_in_flight(10),
+            "a dropped request must stop reading as in-flight, or it can never be re-requested"
+        );
+        assert!(peek_requests(&loader)
+            .iter()
+            .any(|req| req.item.index == 200));
+
+        // Coming back re-requests it: the drop was never a permanent decision.
+        loader.demand(&demand(
+            &list,
+            &[10usize],
+            &[],
+            10,
+            MangaLayoutMode::LongStrip,
+        ));
+        assert!(peek_requests(&loader)
+            .iter()
+            .any(|req| req.item.index == 10));
+    }
+
+    #[test]
     pub(crate) fn demand_lod_side_quantizes_up_and_caps_by_source_box() {
         let list = paths(10);
         let visible = [0usize];
@@ -492,11 +711,15 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn demand_evicts_outside_keep_window_but_never_visible_items() {
+    pub(crate) fn demand_keeps_loaded_entries_outside_the_prefetch_window() {
         let list = paths(300);
         let visible = [40usize, 41];
         let cached = [0usize, 41, 90, 200];
         let mut loader = MangaLoader::without_workers();
+        for idx in cached {
+            loader.loaded_levels.write().insert(idx, TARGET_SIDE);
+        }
+
         let plan = loader.demand(&demand(
             &list,
             &visible,
@@ -505,35 +728,150 @@ mod tests {
             MangaLayoutMode::Masonry,
         ));
 
-        assert_eq!(plan.evicted_indices.len(), 3);
-        assert!(plan.evicted_indices.contains(&0));
-        assert!(plan.evicted_indices.contains(&90));
-        assert!(plan.evicted_indices.contains(&200));
-        assert!(!plan.evicted_indices.contains(&41));
-        // Evicted indices lose their loaded bookkeeping so they can be re-requested.
-        assert!(loader.loaded_levels.read().is_empty());
+        assert_eq!(plan.pinned_indices, visible.to_vec());
+        // Scrolling away must not discard the level of a tile that is still cached: the texture
+        // cache alone decides what to release, and only when its byte budget is exceeded.
+        for idx in cached {
+            assert!(
+                loader.loaded_levels.read().contains_key(&idx),
+                "index {idx} was forgotten by demand"
+            );
+        }
+    }
+
+    /// One 256x256 RGBA texture plus its mip allowance, as the cache accounts it.
+    pub(crate) const TILE_256_BYTES: usize = 256 * 256 * 4 * 4 / 3;
+
+    pub(crate) fn test_texture(ctx: &egui::Context, name: &str, side: u32) -> egui::TextureHandle {
+        let pixels = vec![egui::Color32::WHITE; (side * side) as usize];
+        ctx.load_texture(
+            name,
+            egui::ColorImage::new([side as usize, side as usize], pixels),
+            egui::TextureOptions::NEAREST,
+        )
     }
 
     #[test]
-    pub(crate) fn demand_eviction_keeps_pinned_visible_set_intact() {
-        let list = paths(400);
-        let visible: Vec<usize> = (100..170).collect();
-        let cached = [0usize, 299, 300];
-        let mut loader = MangaLoader::without_workers();
-        let plan = loader.demand(&demand(
-            &list,
-            &visible,
-            &cached,
-            100,
-            MangaLayoutMode::Masonry,
-        ));
+    pub(crate) fn texture_cache_keeps_entries_that_fit_the_byte_budget() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(4 * 1024 * 1024);
 
-        assert!(visible
-            .iter()
-            .all(|idx| !plan.evicted_indices.contains(idx)));
-        assert!(plan.evicted_indices.contains(&299));
-        assert!(plan.evicted_indices.contains(&300));
-        assert!(!plan.evicted_indices.contains(&0));
+        for idx in 0..3 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            let evicted = cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+            assert!(evicted.is_empty(), "index {idx} evicted under budget");
+        }
+
+        assert_eq!(cache.total_entries(), 3);
+        assert_eq!(cache.resident_bytes(), 3 * TILE_256_BYTES);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
+    }
+
+    #[test]
+    pub(crate) fn tiled_slot_gpu_handles_keep_the_resident_total_in_sync() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(64 * 1024 * 1024);
+        let path = PathBuf::from("tall_page.png");
+        let source =
+            crate::texture_upload::rgba_slice_to_color_image(64, 64, &vec![10; 64 * 64 * 4]);
+        let tiled = TiledMangaTexture {
+            tile_height: 64,
+            slots: vec![MangaTileSlot {
+                y_start: 0,
+                height: 64,
+                source,
+                gpu: None,
+            }],
+        };
+        cache.insert_tiled(0, path.clone(), tiled, 64, 64, MangaMediaType::StaticImage);
+        let cpu_bytes = 64 * 64 * 4;
+        let gpu_bytes = 64 * 64 * 4 * 4 / 3;
+        assert_eq!(cache.resident_bytes(), cpu_bytes);
+
+        let texture = test_texture(&ctx, "slot", 64);
+        assert!(cache.set_tiled_slot_gpu(0, &path, 0, texture));
+        assert_eq!(cache.resident_bytes(), cpu_bytes + gpu_bytes);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
+
+        // Keep only slot 1: the single slot here is released back to its CPU-only size.
+        assert_eq!(cache.evict_tiled_gpu_handles_except(0, Some(1..=1)), 1);
+        assert_eq!(cache.resident_bytes(), cpu_bytes);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
+
+        cache.remove(0);
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
+    }
+
+    #[test]
+    pub(crate) fn texture_cache_evicts_lru_only_when_over_the_byte_budget() {
+        let ctx = egui::Context::default();
+        // Room for exactly one 256x256 tile.
+        let mut cache = MangaTextureCache::with_byte_budget(TILE_256_BYTES + 1024);
+
+        for idx in 0..3 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+        }
+
+        assert_eq!(cache.cached_indices(), vec![2]);
+    }
+
+    #[test]
+    pub(crate) fn texture_cache_never_evicts_pinned_visible_tiles() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(TILE_256_BYTES + 1024);
+        cache.set_pinned_indices([0]);
+
+        for idx in 0..2 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+        }
+
+        assert_eq!(cache.cached_indices(), vec![0]);
+        assert!(cache.contains_for_path(0, Path::new("img0.png")));
+    }
+
+    #[test]
+    pub(crate) fn lowering_the_byte_budget_releases_off_screen_entries() {
+        let ctx = egui::Context::default();
+        let mut cache = MangaTextureCache::with_byte_budget(4 * 1024 * 1024);
+        for idx in 0..3 {
+            let texture = test_texture(&ctx, &format!("t{idx}"), 256);
+            cache.insert_with_type(
+                idx,
+                PathBuf::from(format!("img{idx}.png")),
+                texture,
+                256,
+                256,
+                MangaMediaType::StaticImage,
+            );
+        }
+
+        let evicted = cache.set_max_bytes(TILE_256_BYTES + 1024);
+        assert_eq!(evicted, vec![0, 1]);
+        assert_eq!(cache.cached_indices(), vec![2]);
     }
 
     #[test]
@@ -590,7 +928,7 @@ mod tests {
         let list = paths(400);
         let mut loader = MangaLoader::without_workers();
 
-        // First demand absorbs the initial far-jump cancel; the second must not.
+        // First demand establishes the baseline window; the second is a one-index scroll.
         loader.last_visible_index = 200;
         loader.demand(&demand(&list, &[200], &[], 200, MangaLayoutMode::Masonry));
         let _ = preload_requests(&loader);
@@ -641,8 +979,8 @@ mod tests {
 
         let urgent = urgent_requests(&loader);
         assert_eq!(urgent.len(), 1);
-        assert_eq!(urgent[0].index, 7);
-        assert_eq!(urgent[0].priority, -200_000);
+        assert_eq!(urgent[0].item.index, 7);
+        assert_eq!(urgent[0].priority, PRIORITY_URGENT_RETRY);
 
         // Already in flight: a second retry must not stack another request.
         assert!(!loader.retry_visible(&retry));
@@ -702,19 +1040,26 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn sync_visible_index_cancels_on_far_jump_and_tracks_direction() {
+    pub(crate) fn sync_visible_index_keeps_pending_work_and_tracks_direction() {
         let list = paths(300);
         let visible = [10usize];
         let mut loader = MangaLoader::without_workers();
         loader.demand(&demand(&list, &visible, &[], 10, MangaLayoutMode::Masonry));
-        assert!(loader.backlog().loads > 0);
+        let loads_before = loader.backlog().loads;
+        assert!(loads_before > 0);
+        let generation_before = loader.current_generation;
 
-        loader.sync_visible_index(280, true);
-        assert_eq!(loader.backlog().loads, 0);
+        loader.sync_visible_index(280);
+        assert_eq!(
+            loader.backlog().loads,
+            loads_before,
+            "a far jump must keep in-flight decodes so scrolling back is a redraw"
+        );
+        assert_eq!(loader.current_generation, generation_before);
         assert_eq!(loader.scroll_direction, 1);
         assert_eq!(loader.last_visible_index, 280);
 
-        loader.sync_visible_index(3, false);
+        loader.sync_visible_index(3);
         assert_eq!(loader.scroll_direction, -1);
         assert_eq!(loader.last_visible_index, 3);
     }
@@ -1032,20 +1377,26 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn inflight_snapshot_covers_loads_and_pending_probes() {
+    pub(crate) fn decoding_snapshot_excludes_queued_work_and_covers_pending_probes() {
         let list = paths(20);
         let visible = [3usize];
         let mut loader = MangaLoader::without_workers();
         loader.demand(&demand(&list, &visible, &[], 3, MangaLayoutMode::Masonry));
 
-        let (loading, probing) = loader.inflight_index_snapshot();
-        assert!(loading.contains(&3));
+        // Queued, not decoding: the scheduler owns it until a worker pops it.
+        let (decoding, probing) = loader.decoding_index_snapshot();
+        assert!(!decoding.contains(&3));
         assert!(!probing.is_empty());
+
+        // Popping the entry is what makes it a live decode.
+        let _ = preload_requests(&loader);
+        let (decoding, _) = loader.decoding_index_snapshot();
+        assert!(decoding.contains(&3));
 
         loader.reset_index_state_for(3);
         loader.drop_dim_pending(3);
-        let (loading, probing) = loader.inflight_index_snapshot();
-        assert!(!loading.contains(&3));
+        let (decoding, probing) = loader.decoding_index_snapshot();
+        assert!(!decoding.contains(&3));
         assert!(!probing.contains(&3));
     }
 
@@ -1358,63 +1709,6 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn long_strip_demand_retains_cache_under_vram_budget_and_defers_nav_eviction() {
-        let list = paths(200);
-        let visible = [40usize, 41];
-        // Indices 0..3 and 120..123 sit far outside Long Strip's keep window around 40.
-        let cached = [0usize, 1, 2, 40, 41, 120, 121];
-        let entry_bytes: Vec<(usize, usize)> =
-            cached.iter().map(|&idx| (idx, 20 * 1024 * 1024)).collect();
-
-        // 1) Under VRAM budget (140 MiB <= 768 MiB idle): keep all cached pages warm!
-        let mut loader = MangaLoader::without_workers();
-        let mut d = demand(&list, &visible, &cached, 40, MangaLayoutMode::LongStrip);
-        d.cached_resident_bytes = 140 * 1024 * 1024;
-        d.cached_entry_bytes = &entry_bytes;
-        let plan = loader.demand(&d);
-        assert!(
-            plan.evicted_indices.is_empty(),
-            "Long Strip under VRAM budget must not thrash pages outside keep_window: {:?}",
-            plan.evicted_indices
-        );
-
-        // 2) Over idle VRAM budget (e.g. 900 MiB across entries): evict furthest first until <= budget.
-        let heavy_bytes: Vec<(usize, usize)> = vec![
-            (0, 100 * 1024 * 1024),
-            (1, 100 * 1024 * 1024),
-            (2, 100 * 1024 * 1024),
-            (40, 100 * 1024 * 1024),
-            (41, 100 * 1024 * 1024),
-            (120, 200 * 1024 * 1024),
-            (121, 200 * 1024 * 1024),
-        ];
-        let mut d_over = demand(&list, &visible, &cached, 40, MangaLayoutMode::LongStrip);
-        d_over.cached_resident_bytes = 900 * 1024 * 1024; // > 768 MiB
-        d_over.cached_entry_bytes = &heavy_bytes;
-        let plan_over = loader.demand(&d_over);
-        // Distance from 40: idx 121 is furthest (81), idx 120 is next (80); freeing 200 MiB drops 900 -> 700 <= 768 MiB.
-        assert_eq!(plan_over.evicted_indices, vec![121]);
-        assert!(!plan_over.evicted_indices.contains(&40));
-        assert!(!plan_over.evicted_indices.contains(&41));
-
-        // 3) Active navigation defers non-critical eviction while <= 1.25x safety ceiling (640 MiB).
-        let mut d_nav_safe = demand(&list, &visible, &cached, 40, MangaLayoutMode::LongStrip);
-        d_nav_safe.navigation_active = true;
-        d_nav_safe.cached_resident_bytes = 600 * 1024 * 1024; // > 512 MiB nav budget, <= 640 MiB ceiling
-        d_nav_safe.cached_entry_bytes = &heavy_bytes;
-        let plan_nav_safe = loader.demand(&d_nav_safe);
-        assert!(plan_nav_safe.evicted_indices.is_empty());
-
-        // Above 1.25x safety ceiling while navigating: trims furthest entries safely.
-        let mut d_nav_unsafe = demand(&list, &visible, &cached, 40, MangaLayoutMode::LongStrip);
-        d_nav_unsafe.navigation_active = true;
-        d_nav_unsafe.cached_resident_bytes = 900 * 1024 * 1024;
-        d_nav_unsafe.cached_entry_bytes = &heavy_bytes;
-        let plan_nav_unsafe = loader.demand(&d_nav_unsafe);
-        assert!(!plan_nav_unsafe.evicted_indices.is_empty());
-    }
-
-    #[test]
     pub(crate) fn background_large_drop_executes_off_calling_thread() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
@@ -1449,109 +1743,5 @@ mod tests {
         }
         assert!(ran.load(Ordering::Acquire));
         assert!(different_thread.load(Ordering::Acquire));
-    }
-
-    #[test]
-    pub(crate) fn manga_texture_cache_never_leaks_resident_bytes_or_evictions_on_unpin_shrink_or_insert(
-    ) {
-        let ctx = egui::Context::default();
-        let make_handle = |name: &str, w: u32, h: u32| {
-            ctx.load_texture(
-                name,
-                egui::ColorImage::new([w as usize, h as usize], egui::Color32::BLACK),
-                egui::TextureOptions::LINEAR,
-            )
-        };
-        let sum_cached_bytes = |cache: &MangaTextureCache| -> usize {
-            let mut entries = Vec::new();
-            cache.cached_entries_bytes_into(&mut entries);
-            entries.into_iter().map(|(_, bytes)| bytes).sum()
-        };
-
-        let mut cache = MangaTextureCache::new(6);
-        let large_vram = 128 * 1024 * 1024;
-        cache.set_limits_and_maybe_evict(6, large_vram, false);
-
-        // Insert 5 entries (indices 0..5), each 100x50 = 20_000 bytes.
-        for i in 0..5 {
-            let p = PathBuf::from(format!("page_{i}.png"));
-            let h = make_handle(&format!("t_{i}"), 100, 50);
-            let evicted = cache.insert_with_type(i, p, h, 100, 50, MangaMediaType::StaticImage);
-            assert!(evicted.is_empty());
-        }
-        assert_eq!(cache.resident_bytes(), 5 * 20_000);
-        assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
-
-        // (a1) Shrink max_entries while deferred: nothing is silently dropped by LruCache::resize.
-        let deferred_evicted = cache.set_limits_and_maybe_evict(3, large_vram, true);
-        assert!(deferred_evicted.is_empty());
-        assert_eq!(cache.resident_bytes(), 5 * 20_000);
-        assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
-
-        // (a2) Settle shrink max_entries to 3: returns exact 2 LRU evicted indices & subtracts bytes.
-        let settled_evicted = cache.set_limits_and_maybe_evict(3, large_vram, false);
-        assert_eq!(settled_evicted, vec![0, 1]);
-        assert_eq!(cache.resident_bytes(), 3 * 20_000);
-        assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
-
-        // (b) Pin 4 entries (> max_entries=3) then unpin all past max_entries: no silent drop in set_pinned_indices!
-        cache.set_pinned_indices([2, 3, 4, 10, 11]);
-        for &idx in &[10usize, 11] {
-            let p = PathBuf::from(format!("page_{idx}.png"));
-            let h = make_handle(&format!("t_{idx}"), 50, 50); // 10_000 bytes each
-            let evicted = cache.insert_with_type_and_eviction_policy(
-                idx,
-                p,
-                h,
-                50,
-                50,
-                MangaMediaType::StaticImage,
-                false,
-                true,
-            );
-            assert!(evicted.is_empty());
-        }
-        assert_eq!(cache.resident_bytes(), 3 * 20_000 + 2 * 10_000);
-        assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
-
-        // Unpin all while max_entries=3 (5 cached total): resident_bytes must stay exact until explicit evict.
-        cache.set_pinned_indices(std::iter::empty());
-        assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
-        assert_eq!(cache.resident_bytes(), 3 * 20_000 + 2 * 10_000);
-
-        let after_unpin_evicted = cache.set_limits_and_maybe_evict(3, large_vram, false);
-        assert_eq!(after_unpin_evicted.len(), 2);
-        assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
-
-        // (c) Insert new entries at max_entries=3: evicts oldest, updates resident_bytes, reports evicted indices.
-        for (idx, w, h) in [(20usize, 80u32, 80u32), (21usize, 90u32, 90u32)] {
-            let p = PathBuf::from(format!("page_{idx}.png"));
-            let handle = make_handle(&format!("t_{idx}"), w, h);
-            let evicted = cache.insert_with_type_and_eviction_policy(
-                idx,
-                p,
-                handle,
-                w,
-                h,
-                MangaMediaType::StaticImage,
-                false,
-                false,
-            );
-            assert_eq!(evicted.len(), 1);
-            assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
-        }
-
-        // Replacing an existing entry updates resident_bytes without leaking old dimensions.
-        let replace_handle = make_handle("t_21_upgrade", 120, 120);
-        let evicted = cache.insert_with_type(
-            21,
-            PathBuf::from("page_21.png"),
-            replace_handle,
-            120,
-            120,
-            MangaMediaType::StaticImage,
-        );
-        assert!(evicted.is_empty());
-        assert_eq!(cache.resident_bytes(), sum_cached_bytes(&cache));
     }
 }

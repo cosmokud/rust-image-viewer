@@ -429,7 +429,7 @@ fn erase_window_background(hwnd: HWND, hdc: winapi::shared::windef::HDC) -> bool
         let have_client = GetClientRect(hwnd, &mut client) != 0;
         if have_client {
             FillRect(hdc, &client, brush);
-            // A drawing-context fill is only worth doing if it reaches the surface an OpenGL
+            // A drawing-context fill is only worth doing if it reaches the surface a GPU-backed
             // window is composited from: the pixel is read back to say that it did.
             let readback = if fs_trace_enabled() {
                 use winapi::um::wingdi::GetPixel;
@@ -2296,6 +2296,39 @@ pub fn sync_main_window_cursor_pos(hwnd: HWND) {
     }
 }
 
+/// Gives a borderless window the whole of its client area.
+///
+/// winit extends the client area over the window for an undecorated window, but leaves one row
+/// of non-client area at the top (and pushes the client one row past the bottom) while the
+/// undecorated drop shadow is on — which eframe requests for every borderless window. That row
+/// belongs to no widget: a click on the window's top edge is swallowed before it reaches the app,
+/// and fullscreen keeps a dead row where the display's top pixel should be. Answering the message
+/// here removes the shadow's row.
+///
+/// A maximized window is the exception: the shell sizes its outer rectangle by the frame, so its
+/// client stays the display's work area, exactly the answer winit gives for that case.
+unsafe fn cover_window_with_client_area(hwnd: HWND, lparam: LPARAM) {
+    use winapi::um::winuser::{
+        GetMonitorInfoW, IsZoomed, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
+        NCCALCSIZE_PARAMS,
+    };
+
+    if lparam == 0 || IsZoomed(hwnd) == 0 {
+        return;
+    }
+
+    let params = lparam as *mut NCCALCSIZE_PARAMS;
+    let monitor = MonitorFromRect(&(*params).rgrc[0], MONITOR_DEFAULTTONULL);
+    if monitor.is_null() {
+        return;
+    }
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(monitor, &mut info) != 0 {
+        (*params).rgrc[0] = info.rcWork;
+    }
+}
+
 unsafe extern "system" fn scale_change_wndproc(
     hwnd: HWND,
     msg: UINT,
@@ -2306,9 +2339,9 @@ unsafe extern "system" fn scale_change_wndproc(
         CallWindowProcW, GetKeyState, SC_MAXIMIZE, VK_CONTROL, VK_MENU, VK_SHIFT, WA_INACTIVE,
         WM_ACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
         WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_RBUTTONDOWN, WM_SIZE,
-        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-        WM_XBUTTONDOWN,
+        WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_RBUTTONDOWN,
+        WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
+        WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
     };
 
     let previous = PREVIOUS_WNDPROC.load(Ordering::SeqCst);
@@ -2475,6 +2508,14 @@ unsafe extern "system" fn scale_change_wndproc(
             return 0;
         }
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_NCCALCSIZE {
+        if wparam == 0 {
+            return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+        }
+        cover_window_with_client_area(hwnd, lparam);
+        return 0;
     }
 
     if msg == WM_GETMINMAXINFO {
@@ -2717,6 +2758,44 @@ fn focused_app_window() -> Option<HWND> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(foreground, &mut pid);
         (pid != 0 && pid == GetCurrentProcessId()).then_some(foreground)
+    }
+}
+
+/// Takes the compositor's frame off a borderless window.
+///
+/// Windows 11 still gives the window its own frame while the caption styles winit needs for
+/// maximize are present: a 1 px border in the system colour is drawn over the outermost pixel of
+/// the picture on every side, and the corners are rounded so the desktop shows through them. The
+/// app draws its own chrome, so both are turned off. The attributes exist from Windows 11 on;
+/// older systems reject them, leaving the window as it was.
+pub fn remove_dwm_window_frame(hwnd: HWND) {
+    use winapi::um::dwmapi::DwmSetWindowAttribute;
+
+    if hwnd.is_null() {
+        return;
+    }
+
+    // DWMWA_WINDOW_CORNER_PREFERENCE and DWMWA_BORDER_COLOR are newer than the winapi crate's
+    // table; DWMWCP_DONOTROUND and DWMWA_COLOR_NONE ("no border") come from the same headers.
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    let attribute_size = std::mem::size_of::<u32>() as u32;
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &DWMWCP_DONOTROUND as *const u32 as *const _,
+            attribute_size,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &DWMWA_COLOR_NONE as *const u32 as *const _,
+            attribute_size,
+        );
     }
 }
 
@@ -3145,6 +3224,7 @@ pub fn install_scale_change_guard(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook);
     }
     install_app_icons(hwnd);
+    remove_dwm_window_frame(hwnd);
     strip_thick_frame(hwnd);
     disable_window_transitions(hwnd);
     spawn_win_chord_watch(hwnd);

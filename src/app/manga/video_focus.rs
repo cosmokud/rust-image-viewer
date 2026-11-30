@@ -73,6 +73,68 @@ impl ImageViewer {
         }
     }
 
+    pub(crate) fn upload_manga_video_frame(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        frame: VideoFrame,
+        upload_side: u32,
+        downscale_filter: FilterType,
+    ) {
+        let max_side = self.max_texture_side.max(1);
+        let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
+            .then(|| {
+                self.wgpu_render_state.as_ref().and_then(|rs| {
+                    crate::wgpu_shaders::upload_gpu_video_frame(
+                        rs,
+                        crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+                        &frame,
+                    )
+                })
+            })
+            .flatten();
+
+        if let Some(surface_kind) = uploaded_gpu {
+            self.manga_video_textures.remove(&index);
+            self.manga_video_gpu_surfaces
+                .insert(index, (surface_kind, frame.width, frame.height));
+        } else {
+            self.manga_video_gpu_surfaces.remove(&index);
+            if let Some(ref rs) = self.wgpu_render_state {
+                crate::wgpu_shaders::remove_gpu_video_surface(
+                    rs,
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+                );
+            }
+
+            // Live video textures are updated every frame; the module's VideoFrame policy keeps
+            // mipmaps off because the shader scales on the GPU.
+            let policy = base_upload_policy_inputs(self)
+                .policy(crate::texture_upload::UploadKind::VideoFrame);
+            let (handle, w, h) = upload_video_frame_rgba_fallback(
+                ctx,
+                &format!("manga_video_{}", index),
+                self.manga_video_textures
+                    .get_mut(&index)
+                    .map(|(texture, _, _)| texture),
+                &frame,
+                upload_side,
+                downscale_filter,
+                &policy,
+            );
+            if let Some((_, stored_w, stored_h)) = self.manga_video_textures.get_mut(&index) {
+                *stored_w = w;
+                *stored_h = h;
+            } else {
+                self.manga_video_textures.insert(index, (handle, w, h));
+            }
+        }
+
+        if let Some(path) = self.image_list.get(index).cloned() {
+            self.manga_video_texture_paths.insert(index, path);
+        }
+    }
+
     /// Poll video frames for manga mode and update textures.
     pub(crate) fn manga_update_video_textures(&mut self, ctx: &egui::Context) {
         if self.mode().is_solo() {
@@ -89,6 +151,7 @@ impl ImageViewer {
             };
             let mut video_dimensions_changed = false;
             let mut focused_position_to_record = None;
+            let mut frame_to_upload = None;
 
             if let Some(player) = self.manga_video_players.get_mut(&focused_idx) {
                 // Detect a frozen decoder early and demote the AV1 hardware decoders so
@@ -128,59 +191,23 @@ impl ImageViewer {
                         }
                     }
 
-                    let no_downscale = frame.width <= upload_side && frame.height <= upload_side;
-                    // Live video textures are updated every frame; the module's VideoFrame
-                    // policy keeps mipmaps off because the sink already outputs
-                    // near-display resolution.
-                    let policy = base_upload_policy_inputs(self)
-                        .policy(crate::texture_upload::UploadKind::VideoFrame);
-                    let downscaled = (!no_downscale).then(|| {
-                        downscale_rgba_if_needed(
-                            frame.width,
-                            frame.height,
-                            &frame.pixels,
-                            upload_side,
-                            if self.manga_should_force_triangle_filters() {
-                                FilterType::Triangle
-                            } else {
-                                self.config.downscale_filter.to_image_filter()
-                            },
-                        )
-                    });
-                    let (w, h) = downscaled
-                        .as_ref()
-                        .map(|(w, h, _)| (*w, *h))
-                        .unwrap_or((frame.width, frame.height));
-                    let pixels = match downscaled.as_ref() {
-                        Some((_, _, pixels)) => {
-                            crate::texture_upload::PixelSource::Rgba(pixels.as_ref())
-                        }
-                        None => crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels),
-                    };
-
-                    let uploaded = crate::texture_upload::upload(
-                        ctx,
-                        &format!("manga_video_{}", focused_idx),
-                        self.manga_video_textures
-                            .get_mut(&focused_idx)
-                            .map(|(texture, _, _)| texture),
-                        pixels,
-                        (w, h),
-                        &policy,
-                    );
-                    if let Some((_, stored_w, stored_h)) =
-                        self.manga_video_textures.get_mut(&focused_idx)
-                    {
-                        *stored_w = w;
-                        *stored_h = h;
-                    } else {
-                        self.manga_video_textures
-                            .insert(focused_idx, (uploaded.handle, w, h));
-                    }
-                    if let Some(path) = self.image_list.get(focused_idx).cloned() {
-                        self.manga_video_texture_paths.insert(focused_idx, path);
-                    }
+                    frame_to_upload = Some(frame);
                 }
+            }
+
+            if let Some(frame) = frame_to_upload {
+                let downscale_filter = if self.manga_should_force_triangle_filters() {
+                    FilterType::Triangle
+                } else {
+                    self.config.downscale_filter.to_image_filter()
+                };
+                self.upload_manga_video_frame(
+                    ctx,
+                    focused_idx,
+                    frame,
+                    upload_side,
+                    downscale_filter,
+                );
             }
 
             if let Some(position) = focused_position_to_record {

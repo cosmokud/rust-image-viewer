@@ -1,6 +1,8 @@
 //! Single home for GPU texture uploads: filter choice, mipmap decision and the
 //! reuse-vs-create branch. Callers only produce pixels and pick the cache slot.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::config::TextureFilter;
@@ -35,6 +37,39 @@ pub fn oversized_payload_reason(
             "{}x{} exceeds the {} px texture side",
             size.0, size.1, side
         ));
+    }
+    None
+}
+
+/// Validates a vertically-tiled payload per tile against `max_texture_side` and checks that
+/// the aggregate RGBA footprint stays within `MAX_UPLOAD_RGBA_BYTES`.
+pub fn oversized_tiled_payload_reason(
+    tiles: &[crate::manga_loader::DecodedTile],
+    total_rgba_bytes: usize,
+    max_texture_side: u32,
+) -> Option<String> {
+    if tiles.is_empty() {
+        return Some("tiled payload has no tiles".to_string());
+    }
+    if total_rgba_bytes > MAX_UPLOAD_RGBA_BYTES {
+        return Some(format!(
+            "rgba {} MiB exceeds the {} MiB upload ceiling",
+            total_rgba_bytes / (1024 * 1024),
+            MAX_UPLOAD_RGBA_BYTES / (1024 * 1024)
+        ));
+    }
+    for (idx, tile) in tiles.iter().enumerate() {
+        let size = (tile.width(), tile.height);
+        if size.0 == 0 || size.1 == 0 {
+            return Some(format!(
+                "tile {} has empty dimensions {}x{}",
+                idx, size.0, size.1
+            ));
+        }
+        if let Some(reason) = oversized_payload_reason(size, tile.rgba_byte_len(), max_texture_side)
+        {
+            return Some(format!("tile {}: {}", idx, reason));
+        }
     }
     None
 }
@@ -236,13 +271,100 @@ pub struct UploadPolicy {
     pub frame_budget_tight: bool,
 }
 
-/// Pixels for an upload. `OpaqueBytes` is the zero-copy video path; `ColorImage` is pre-converted off-thread.
+/// Pixels for an upload. `ColorImage` is the zero-copy UI-thread path (pre-built off-thread).
 pub enum PixelSource<'a> {
+    ColorImage(&'a Arc<egui::ColorImage>),
     Rgba(&'a [u8]),
-    /// Zero-copy video path; falls back to a plain conversion when the layout is rejected.
+    /// Fast video path for opaque RGBA frames; falls back to plain conversion if length mismatches.
     OpaqueBytes(&'a Bytes),
-    /// Pre-converted and premultiplied `egui::ColorImage` built off the UI thread.
-    ColorImage(egui::ColorImage),
+}
+
+const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
+const _: () = assert!(std::mem::align_of::<egui::Color32>() == 4);
+
+/// Fast block-wise scan verifying every pixel has `alpha == 255`.
+#[inline]
+pub(crate) fn is_all_opaque_rgba(rgba: &[u8]) -> bool {
+    if rgba.len() % 4 != 0 {
+        return false;
+    }
+
+    for block in rgba.chunks(4096) {
+        let mut acc = 0xFFu8;
+        let mut chunks = block.chunks_exact(32);
+        for c in &mut chunks {
+            acc &= c[3] & c[7] & c[11] & c[15] & c[19] & c[23] & c[27] & c[31];
+        }
+        for c in chunks.remainder().chunks_exact(4) {
+            acc &= c[3];
+        }
+        if acc != 0xFF {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Copies already-opaque `[r, g, b, 255]` bytes into a properly aligned `Vec<egui::Color32>`.
+///
+/// In `egui 0.37` (`ecolor::Color32`), `Color32` is `#[repr(C)] #[repr(align(4))]` wrapping `[u8; 4]`,
+/// so an existing `Vec<u8>` (allocated with alignment 1) cannot be reinterpreted via
+/// `Vec::from_raw_parts` without violating allocator layout invariants. Copying into a fresh
+/// `Vec<Color32>` with a single `memcpy` avoids per-pixel conversion loops and keeps deallocation sound.
+fn opaque_rgba_to_color_vec(rgba: &[u8]) -> Vec<egui::Color32> {
+    debug_assert_eq!(rgba.len() % 4, 0);
+    let pixel_count = rgba.len() / 4;
+    let mut out = Vec::<egui::Color32>::with_capacity(pixel_count);
+    if pixel_count > 0 {
+        // SAFETY:
+        // - `Color32` is `#[repr(C)] #[repr(align(4))]` wrapping `[u8; 4]` with size 4.
+        // - `out` has capacity for `pixel_count` `Color32`s and alignment 4 >= 1.
+        // - `rgba` has exact byte length `pixel_count * 4` and does not alias `out`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                rgba.as_ptr(),
+                out.as_mut_ptr() as *mut u8,
+                pixel_count * 4,
+            );
+            out.set_len(pixel_count);
+        }
+    }
+    out
+}
+
+/// Converts unmultiplied RGBA bytes into a `ColorImage` for worker-thread preparation.
+///
+/// - If all pixels are opaque (`a == 255`), copies raw bytes with a single `memcpy` (no per-pixel math).
+/// - If any pixel has `a < 255`, premultiplies using `egui::Color32::from_rgba_unmultiplied`.
+pub fn rgba_slice_to_color_image(width: u32, height: u32, rgba: &[u8]) -> Arc<egui::ColorImage> {
+    let w = width as usize;
+    let h = height as usize;
+    let Some(expected_len) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return Arc::new(egui::ColorImage::new([0, 0], Vec::new()));
+    };
+    if w == 0 || h == 0 || rgba.len() != expected_len {
+        return Arc::new(egui::ColorImage::new([0, 0], Vec::new()));
+    }
+
+    let pixels = if is_all_opaque_rgba(rgba) {
+        opaque_rgba_to_color_vec(rgba)
+    } else {
+        let mut out = Vec::with_capacity(w * h);
+        for px in rgba.chunks_exact(4) {
+            out.push(egui::Color32::from_rgba_unmultiplied(
+                px[0], px[1], px[2], px[3],
+            ));
+        }
+        out
+    };
+
+    Arc::new(egui::ColorImage::new([w, h], pixels))
+}
+
+/// Consumes an owned RGBA `Vec<u8>` on a worker thread and returns an `Arc<egui::ColorImage>`.
+pub fn rgba_vec_to_color_image(width: u32, height: u32, pixels: Vec<u8>) -> Arc<egui::ColorImage> {
+    rgba_slice_to_color_image(width, height, &pixels)
 }
 
 pub struct UploadResult {
@@ -265,7 +387,7 @@ pub fn upload(
 ) -> UploadResult {
     let mipmap_enabled = wants_mipmap(policy, size);
     let options = policy.filter.to_egui_options_with_mipmap(mipmap_enabled);
-    let image = color_image(pixels, size);
+    let image = image_data(pixels, size);
 
     match slot {
         Some(texture) => {
@@ -287,6 +409,56 @@ pub fn upload(
             }
         }
     }
+}
+
+/// Uploads a frame, reusing `pre_built` zero-copy when `size` already fits within `max_side`.
+/// Falls back to resizing `rgba_pixels` and uploading `PixelSource::Rgba` when downscaling is required.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_frame_with_limit(
+    ctx: &egui::Context,
+    name: &str,
+    slot: Option<&mut egui::TextureHandle>,
+    pre_built: Option<&Arc<egui::ColorImage>>,
+    rgba_pixels: &[u8],
+    size: (u32, u32),
+    max_side: u32,
+    filter: image::imageops::FilterType,
+    policy: &UploadPolicy,
+) -> (UploadResult, (u32, u32)) {
+    let fits_limit = max_side == 0 || (size.0 <= max_side && size.1 <= max_side);
+    if fits_limit {
+        if let Some(color_img) = pre_built.filter(|img| {
+            img.size == [size.0 as usize, size.1 as usize]
+                && img.pixels.len() == (size.0 as usize).saturating_mul(size.1 as usize)
+        }) {
+            let res = upload(
+                ctx,
+                name,
+                slot,
+                PixelSource::ColorImage(color_img),
+                size,
+                policy,
+            );
+            return (res, size);
+        }
+    }
+
+    let (w, h, pixels) = crate::image_resize::downscale_rgba_if_needed(
+        size.0,
+        size.1,
+        rgba_pixels,
+        max_side,
+        filter,
+    );
+    let res = upload(
+        ctx,
+        name,
+        slot,
+        PixelSource::Rgba(pixels.as_ref()),
+        (w, h),
+        policy,
+    );
+    (res, (w, h))
 }
 
 impl UploadPolicy {
@@ -322,80 +494,53 @@ fn wants_mipmap(policy: &UploadPolicy, size: (u32, u32)) -> bool {
     (min_side as f32) >= policy.display_min_side * MEANINGFUL_MINIFY_RATIO
 }
 
-fn color_image(pixels: PixelSource<'_>, size: (u32, u32)) -> egui::ColorImage {
-    let size = [size.0 as usize, size.1 as usize];
+fn image_data(pixels: PixelSource<'_>, size: (u32, u32)) -> egui::ImageData {
     match pixels {
-        PixelSource::Rgba(rgba) => egui::ColorImage::from_rgba_unmultiplied(size, rgba),
-        PixelSource::OpaqueBytes(bytes) => {
-            match try_color_image_from_opaque_rgba_bytes(size, bytes.clone()) {
-                Ok(color_image) => color_image,
-                Err(rgba) => egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+        PixelSource::ColorImage(image) => egui::ImageData::Color(Arc::clone(image)),
+        PixelSource::Rgba(rgba) => {
+            let expected_len = (size.0 as usize)
+                .saturating_mul(size.1 as usize)
+                .saturating_mul(4);
+            if size.0 > 0 && size.1 > 0 && rgba.len() == expected_len {
+                egui::ImageData::Color(rgba_slice_to_color_image(size.0, size.1, rgba))
+            } else {
+                egui::ImageData::Color(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                    [size.0 as usize, size.1 as usize],
+                    rgba,
+                )))
             }
         }
-        PixelSource::ColorImage(image) => image,
-    }
-}
-
-fn try_reinterpret_opaque_rgba_vec(
-    size: [usize; 2],
-    pixels_vec: Vec<u8>,
-) -> Result<egui::ColorImage, Vec<u8>> {
-    let expected_len = size[0].saturating_mul(size[1]).saturating_mul(4);
-    if expected_len != pixels_vec.len() {
-        return Err(pixels_vec);
-    }
-    if !pixels_vec
-        .capacity()
-        .is_multiple_of(std::mem::size_of::<egui::Color32>())
-    {
-        return Err(pixels_vec);
-    }
-
-    // Video frames negotiated as RGBA (and opaque decoded images) have alpha == 255.
-    // Color32 has the same byte layout for opaque sRGBA, so this avoids egui's per-pixel copy/premultiply loop.
-    debug_assert_eq!(std::mem::size_of::<egui::Color32>(), 4);
-    debug_assert_eq!(std::mem::align_of::<egui::Color32>(), 1);
-    let mut pixels_vec = std::mem::ManuallyDrop::new(pixels_vec);
-    let color_len = pixels_vec.len() / 4;
-    let color_cap = pixels_vec.capacity() / 4;
-    let color_ptr = pixels_vec.as_mut_ptr() as *mut egui::Color32;
-    let pixels = unsafe { Vec::from_raw_parts(color_ptr, color_len, color_cap) };
-
-    Ok(egui::ColorImage { size, pixels })
-}
-
-/// Converts an owned unmultiplied RGBA buffer into a premultiplied `egui::ColorImage`
-/// off the UI thread, using a zero-copy reinterpret fast path when every pixel is opaque.
-pub fn rgba_vec_to_color_image(size: (u32, u32), pixels: Vec<u8>) -> egui::ColorImage {
-    let size = [size.0 as usize, size.1 as usize];
-    let expected_len = size[0].saturating_mul(size[1]).saturating_mul(4);
-    if expected_len == 0 || pixels.len() != expected_len {
-        return egui::ColorImage::default();
-    }
-
-    let all_opaque = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-    if all_opaque {
-        match try_reinterpret_opaque_rgba_vec(size, pixels) {
-            Ok(image) => image,
-            Err(pixels) => egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+        PixelSource::OpaqueBytes(bytes) => {
+            let dims = [size.0 as usize, size.1 as usize];
+            let image = match try_color_image_from_opaque_rgba_bytes(dims, bytes) {
+                Ok(color_image) => color_image,
+                Err(rgba) => egui::ColorImage::from_rgba_unmultiplied(dims, rgba),
+            };
+            egui::ImageData::Color(Arc::new(image))
         }
-    } else {
-        egui::ColorImage::from_rgba_unmultiplied(size, &pixels)
     }
 }
 
-fn try_color_image_from_opaque_rgba_bytes(
+fn try_color_image_from_opaque_rgba_bytes<'a>(
     size: [usize; 2],
-    pixels: Bytes,
-) -> Result<egui::ColorImage, Bytes> {
-    let expected_len = size[0].saturating_mul(size[1]).saturating_mul(4);
+    pixels: &'a [u8],
+) -> Result<egui::ColorImage, &'a [u8]> {
+    let Some(expected_len) = size[0]
+        .checked_mul(size[1])
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Err(pixels);
+    };
     if expected_len != pixels.len() {
         return Err(pixels);
     }
 
-    let pixels_mut = pixels.try_into_mut()?;
-    let pixels_vec: Vec<u8> = pixels_mut.into();
-    try_reinterpret_opaque_rgba_vec(size, pixels_vec).map_err(Bytes::from)
+    // Video frames negotiated as RGBA are opaque; copy directly into aligned Color32 storage
+    // without running egui's per-pixel alpha premultiplication loop.
+    Ok(egui::ColorImage::new(
+        size,
+        opaque_rgba_to_color_vec(pixels),
+    ))
 }
 
 #[cfg(test)]
@@ -620,38 +765,42 @@ mod tests {
     }
 
     #[test]
-    fn rgba_vec_to_color_image_opaque_fast_path_matches_egui() {
-        let rgba: Vec<u8> = (0..16)
-            .flat_map(|i| [(i * 15) as u8, (255 - i * 11) as u8, (i * 7) as u8, 255])
-            .collect();
-        let expected = egui::ColorImage::from_rgba_unmultiplied([4, 4], &rgba);
-        let actual = rgba_vec_to_color_image((4, 4), rgba);
-
-        assert_eq!(actual.size, [4, 4]);
+    fn rgba_vec_to_color_image_opaque_matches_egui() {
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for i in 0..(64 * 64) {
+            rgba.push((i & 0xff) as u8);
+            rgba.push(((i * 3) & 0xff) as u8);
+            rgba.push(((i * 7) & 0xff) as u8);
+            rgba.push(255);
+        }
+        let expected = egui::ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
+        let actual = rgba_vec_to_color_image(64, 64, rgba);
+        assert_eq!(actual.size, expected.size);
         assert_eq!(actual.pixels, expected.pixels);
     }
 
     #[test]
-    fn rgba_vec_to_color_image_alpha_premultiplies_matching_egui() {
-        let rgba = vec![
-            200, 100, 50, 0, // fully transparent
-            200, 100, 50, 128, // half transparent
-            200, 100, 50, 200, // semi-transparent
-            200, 100, 50, 255, // opaque
-        ];
-        let expected = egui::ColorImage::from_rgba_unmultiplied([2, 2], &rgba);
-        let actual = rgba_vec_to_color_image((2, 2), rgba);
-
-        assert_eq!(actual.size, [2, 2]);
+    fn rgba_vec_to_color_image_alpha_premultiplies_like_egui() {
+        let mut rgba = Vec::new();
+        for a in [0u8, 1, 64, 127, 128, 254, 255] {
+            for r in [0u8, 37, 128, 255] {
+                rgba.extend_from_slice(&[r, r.wrapping_add(50), 255 - r, a]);
+            }
+        }
+        // 7 alpha levels x 4 red levels = 28 pixels.
+        assert_eq!(rgba.len(), 28 * 4);
+        let expected = egui::ColorImage::from_rgba_unmultiplied([4, 7], &rgba);
+        let actual = rgba_vec_to_color_image(4, 7, rgba);
+        assert_eq!(actual.size, expected.size);
         assert_eq!(actual.pixels, expected.pixels);
     }
 
     #[test]
     fn rgba_vec_to_color_image_empty_or_mismatched_returns_default() {
-        let empty = rgba_vec_to_color_image((0, 0), Vec::new());
+        let empty = rgba_vec_to_color_image(0, 0, Vec::new());
         assert!(empty.pixels.is_empty());
 
-        let mismatched = rgba_vec_to_color_image((2, 2), vec![255; 8]);
+        let mismatched = rgba_vec_to_color_image(2, 2, vec![255; 8]);
         assert!(mismatched.pixels.is_empty());
     }
 
@@ -677,5 +826,76 @@ mod tests {
         let settled_policy = policy.policy(UploadKind::MangaPage);
         assert!(settled_policy.mipmap_enabled((1000, 1000)));
         assert!(!settled_policy.mipmap_deferred((1000, 1000)));
+    }
+
+    #[test]
+    fn pixel_source_color_image_passes_same_arc_without_copy() {
+        let arc = rgba_vec_to_color_image(2, 2, vec![255; 16]);
+        let data = image_data(PixelSource::ColorImage(&arc), (2, 2));
+        match data {
+            egui::ImageData::Color(passed) => assert!(Arc::ptr_eq(&arc, &passed)),
+        }
+    }
+
+    #[test]
+    fn oversized_tiled_payload_validates_each_tile_against_max_texture_side() {
+        let tile = |w: u32, h: u32| crate::manga_loader::DecodedTile {
+            y_start: 0,
+            height: h,
+            color_image: rgba_vec_to_color_image(w, h, vec![255; (w * h * 4) as usize]),
+        };
+
+        // Total height 10_000 > max_texture_side 4096, but each tile <= 2048 so it passes.
+        let tiles = vec![
+            tile(64, 2048),
+            tile(64, 2048),
+            tile(64, 2048),
+            tile(64, 2048),
+            tile(64, 1808),
+        ];
+        let total_bytes: usize = tiles.iter().map(|t| t.rgba_byte_len()).sum();
+        assert_eq!(
+            oversized_tiled_payload_reason(&tiles, total_bytes, 4096),
+            None
+        );
+
+        // A tile exceeding max_texture_side is refused.
+        let bad_tiles = vec![tile(64, 2048), tile(64, 4097)];
+        let bad_bytes: usize = bad_tiles.iter().map(|t| t.rgba_byte_len()).sum();
+        let reason = oversized_tiled_payload_reason(&bad_tiles, bad_bytes, 4096)
+            .expect("tile exceeding max_texture_side must be rejected");
+        assert!(reason.contains("texture side"));
+
+        // Aggregate exceeding MAX_UPLOAD_RGBA_BYTES is refused.
+        let ceiling_reason =
+            oversized_tiled_payload_reason(&tiles, MAX_UPLOAD_RGBA_BYTES + 4, 8192)
+                .expect("aggregate over upload ceiling must be rejected");
+        assert!(ceiling_reason.contains("upload ceiling"));
+    }
+
+    #[test]
+    fn texture_options_use_clamp_to_edge() {
+        for filter in [TextureFilter::Nearest, TextureFilter::Linear] {
+            for mipmap in [false, true] {
+                assert_eq!(
+                    filter.to_egui_options_with_mipmap(mipmap).wrap_mode,
+                    egui::TextureWrapMode::ClampToEdge
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_bytes_converts_safely_in_debug_builds() {
+        let bytes = Bytes::from(vec![10u8, 20, 30, 255, 40, 50, 60, 255]);
+        let img = try_color_image_from_opaque_rgba_bytes([2, 1], &bytes)
+            .expect("opaque bytes must convert cleanly");
+        assert_eq!(
+            img.pixels,
+            vec![
+                egui::Color32::from_rgb(10, 20, 30),
+                egui::Color32::from_rgb(40, 50, 60),
+            ]
+        );
     }
 }

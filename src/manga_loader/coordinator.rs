@@ -33,11 +33,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Coordinator loop that processes requests in parallel using the dedicated decode pool.
+    /// Coordinator loop that processes requests in parallel using Rayon.
+    ///
+    /// The shared queue hands out the lowest priority first, so the batch is already ordered by
+    /// the screen: the visible band, then the speculative runway. It is popped in waves of one
+    /// pool width, which keeps the work that has left the queue (and can no longer be retargeted)
+    /// to at most one wave.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn coordinator_loop(
-        request_rx: Receiver<LoadRequest>,
-        urgent_request_rx: Receiver<LoadRequest>,
+        scheduler: Arc<WorkQueue<usize, LoadRequest>>,
+        wake_rx: Receiver<()>,
         result_tx: Sender<DecodedImage>,
         loading_indices: Arc<RwLock<HashMap<usize, usize>>>,
         loaded_levels: Arc<RwLock<HashMap<usize, u32>>>,
@@ -47,59 +52,26 @@ impl MangaLoader {
         decode_pool: Arc<rayon::ThreadPool>,
     ) {
         set_current_thread_below_normal();
-        // Collect requests in batches for parallel processing
-        let mut batch: Vec<LoadRequest> = Vec::with_capacity(16);
+        // One wave is one full pool. A deeper batch would only make queued work staler before a
+        // worker starts it: after a wave finishes, the next pop sees the freshly re-keyed queue.
+        let wave = decode_pool.current_num_threads().max(2);
 
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
 
-            // Collect available requests (non-blocking after first)
-            batch.clear();
-
-            // Prefer urgent visible retries so sharpening upgrades do not wait behind preload work.
-            crossbeam_channel::select! {
-                recv(urgent_request_rx) -> req => {
-                    if let Ok(req) = req {
-                        batch.push(req);
-                    } else {
-                        continue;
-                    }
-                }
-                recv(request_rx) -> req => {
-                    if let Ok(req) = req {
-                        batch.push(req);
-                    } else {
-                        continue;
-                    }
-                }
-                default(std::time::Duration::from_millis(500)) => continue,
+            if scheduler.is_empty() && !crate::work_queue::park_for_work(&wake_rx) {
+                break;
+            }
+            if shutdown.load(Ordering::Relaxed) {
+                break;
             }
 
-            while batch.len() < 32 {
-                match urgent_request_rx.try_recv() {
-                    Ok(req) => batch.push(req),
-                    Err(crossbeam_channel::TryRecvError::Empty) => break,
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => break,
-                }
-            }
-
-            // Drain any additional pending requests (non-blocking)
-            while batch.len() < 32 {
-                match request_rx.try_recv() {
-                    Ok(req) => batch.push(req),
-                    Err(crossbeam_channel::TryRecvError::Empty) => break,
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => break,
-                }
-            }
-
+            let mut batch = scheduler.pop_batch(wave);
             if batch.is_empty() {
                 continue;
             }
-
-            // Sort by priority (lower = higher priority = process first)
-            batch.sort_by_key(|r| r.priority);
 
             // Get current generation for filtering stale requests
             let current_gen = generation.load(Ordering::Acquire);
@@ -187,13 +159,22 @@ impl MangaLoader {
                         // A decoded payload with empty pixels/dimensions is still useful for metadata
                         // (e.g., video dimension fallback), but does not satisfy texture preloading.
                         let has_usable_pixels =
-                            decoded.has_pixels() && decoded.width > 0 && decoded.height > 0;
+                            !decoded.is_empty() && decoded.width > 0 && decoded.height > 0;
                         // A gated-probe miss is not a file failure: counting it spent the whole
                         // video retry budget in one or two frame passes and the tile then never
                         // re-requested itself for the session.
                         let deferred = decoded.deferred;
 
-                        let loaded_side = decoded.width.max(decoded.height);
+                        let loaded_side = if decoded.tiles.is_some() {
+                            if decoded.width >= decoded.original_width && decoded.original_width > 0
+                            {
+                                decoded.width.max(decoded.height)
+                            } else {
+                                decoded.requested_side.max(decoded.width)
+                            }
+                        } else {
+                            decoded.width.max(decoded.height)
+                        };
 
                         match result_tx.try_send(decoded) {
                             Ok(_) => {
@@ -231,32 +212,23 @@ impl MangaLoader {
                 true
             };
 
-            // IMPORTANT: for "urgent" requests (negative priority), decode the single highest
-            // priority request first (serially) so it is not competing with neighbor prefetch.
-            // This is the key to making far jumps feel instant.
-            let urgent_head = batch.first().map_or(false, |r| r.priority < 0);
-            let mut start_index = 0usize;
+            // The on-screen head is decoded here, on the coordinator thread, instead of on the
+            // pool: it then starts even while every pool thread is still busy with the previous
+            // wave. That is what makes a tile that just scrolled into view appear immediately
+            // rather than one wave late.
+            let head = if batch.len() > 1 && batch[0].priority < PRIORITY_OFF_SCREEN_BASE {
+                Some(batch.remove(0).item)
+            } else {
+                None
+            };
 
-            if urgent_head {
-                if let Some(first) = batch.first() {
-                    let (idx, req_generation, outcome) = process_one(first);
-                    if !publish_one(idx, req_generation, outcome) {
-                        return;
-                    }
-                    start_index = 1;
-                }
-            }
-
-            if start_index >= batch.len() {
-                continue;
-            }
-
-            let parallel_len = batch.len() - start_index;
+            let parallel_len = batch.len();
             let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded();
             let mut disconnected = false;
 
             decode_pool.scope(|scope| {
-                for req in batch[start_index..].iter() {
+                for scheduled in batch.iter() {
+                    let req = &scheduled.item;
                     let outcome_tx = outcome_tx.clone();
                     scope.spawn(move |_| {
                         let outcome = process_one(req);
@@ -266,14 +238,23 @@ impl MangaLoader {
 
                 drop(outcome_tx);
 
-                for _ in 0..parallel_len {
-                    let Ok((idx, req_generation, outcome)) = outcome_rx.recv() else {
-                        break;
-                    };
-
+                if let Some(head) = head.as_ref() {
+                    let (idx, req_generation, outcome) = process_one(head);
                     if !publish_one(idx, req_generation, outcome) {
                         disconnected = true;
-                        break;
+                    }
+                }
+
+                if !disconnected {
+                    for _ in 0..parallel_len {
+                        let Ok((idx, req_generation, outcome)) = outcome_rx.recv() else {
+                            break;
+                        };
+
+                        if !publish_one(idx, req_generation, outcome) {
+                            disconnected = true;
+                            break;
+                        }
                     }
                 }
             });

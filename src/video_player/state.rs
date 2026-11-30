@@ -36,6 +36,8 @@ pub(crate) struct VideoState {
     pub(crate) needs_range_expand: AtomicI8,
     /// Samples the appsink callbacks accepted; `--probe-video` reads it over a fixed window.
     pub(crate) samples: AtomicU64,
+    /// Cached D3D11 fence for flushing/waiting before D3D12 reads a shared NT handle.
+    pub(crate) d3d11_sync_fence: Mutex<Option<D3D11SyncFence>>,
 }
 
 pub(crate) const RANGE_EXPAND_UNKNOWN: i8 = -1;
@@ -171,6 +173,9 @@ impl VideoState {
     }
 
     pub(crate) fn recycle_buffer(&self, bytes: Bytes) {
+        if bytes.is_empty() {
+            return;
+        }
         if let Ok(mut reusable) = bytes.try_into_mut() {
             reusable.clear();
             let _ = self.buffer_pool.push(reusable);

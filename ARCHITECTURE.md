@@ -57,6 +57,7 @@ src/
   metadata_cache/         persistent redb dimension cache + its writer thread
   settings_registry/      declarative setting table + generic get/set + preset files
   video_player/           GStreamer pipeline, decoder ranks, alpha handling, zero-copy frames
+  wgpu_shaders/           WGSL GPU scaling, NV12 YUV->RGB shader, D3D12/D3D11 zero-copy renderer
   app_dirs.rs  async_runtime.rs  cache_key.rs  diag.rs  first_frame.rs
   folder_travel_cache.rs  image_resize.rs  manga_spatial.rs  media_index.rs  perf_metrics.rs
   probe_video.rs  single_instance.rs  texture_upload.rs  video_thumbnail.rs
@@ -87,6 +88,7 @@ than one file.
 | `src/media_index.rs` | `MediaDirectoryIndex`: LRU of scanned directories (64 by default) | Removes a directory rescan per next/previous step |
 | `src/metadata_cache/` | Persistent dimensions/type/animation cache (redb + writer thread) | Warm opens without touching the file |
 | `src/perf_metrics.rs` | `Metric`, `PerfMetrics`: `hdrhistogram` windows, p95 and counters | Feeds the FPS/metrics overlay |
+| `src/probe_gpu.rs` | `--probe-gpu` / `--probe-gpu-play` headless GPU probes | Names the step that takes the device down, and what a video costs in VRAM |
 | `src/probe_video.rs` | `--probe-video` headless decode probe | Diagnoses a decoder stack without a GUI |
 | `src/single_instance.rs` | Named mutex + namespaced socket handoff (Windows) | A second launch reuses the open window |
 | `src/texture_upload.rs` | `UploadKind`, `UploadPolicy`, `upload`, mipmap gate, size ceiling | The only place textures are created/updated |
@@ -117,7 +119,7 @@ Children reach the fields through `use crate::app::*;`.
 src/app/
   mod.rs                  ImageViewer struct + consts + Default + Drop + child wiring
   bootstrap.rs            main(): diagnostics, single instance, pre-window sizing, run_native
-  app_loop.rs             impl eframe::App: update() and clear_color()
+  app_loop.rs             impl eframe::App: logic(), ui() and clear_color()
   state.rs                owned state types (menus, modals, layouts, snapshots)
   cache_state.rs          decoded-image / texture cache entries and byte limits
   core_state.rs           small cross-cutting queries (list signature, exit locks)
@@ -161,7 +163,7 @@ Quick index of the hot entry points:
 
 | Question | Location |
 | --- | --- |
-| What runs each frame, in what order? | `src/app/app_loop.rs` (`impl eframe::App::update`) |
+| What runs each frame, in what order? | `src/app/app_loop.rs` (`impl eframe::App::{logic, ui}`) |
 | Where does a file get opened? | `src/app/media/load.rs` (`load_media`, `load_media_internal`) |
 | Where is next/prev decided? | `src/app/navigation.rs` |
 | Where is the solo texture uploaded? | `src/app/ui/texture.rs` (`update_texture`) |
@@ -184,7 +186,7 @@ Two structural notes:
 
 - Multi-item fullscreen browsing is called "manga mode" in the code. It has two layouts:
   `LongStrip` and `Masonry` (plus `Gallery`, a grid variant that shares the masonry layout
-  maths but keeps a fixed 2–10 items per row).
+  maths but keeps the 2–100 items-per-row range every grid layout uses).
 - Windows packaging is NSIS-first; WiX-era installs are migration targets only.
 
 ---
@@ -198,6 +200,8 @@ In order:
 1. `--probe-video` short-circuit: `probe_video::requested_paths`, set `RIV_DIAG=1`,
    `install_panic_report_hook()`, `diag::init()`, `probe_video::run(paths)`, `exit(code)`.
    Deliberately *not* `mark_ui_thread()` — the probe blocks on purpose.
+   `--probe-gpu` / `--probe-gpu-play` short-circuit the same way (`probe_gpu::requested`,
+   `probe_gpu::run`), with a wgpu device held open for the duration.
 2. `init_runtime_diagnostics()` (tracing filter from `RIV_LOG` / `RUST_LOG`, `RIV_PUFFIN`).
 3. `install_panic_report_hook()` — the panic report goes to `%TEMP%\rust-image-viewer\panic.log`.
 4. Windows only: `windows_env::refresh_process_path_from_registry()`, so a launch from an
@@ -224,13 +228,13 @@ Sizing happens *before* `run_native` to avoid a flash of a default-sized window.
   `start_visible = !gstreamer_available`); real placement waits for dimensions or first-frame
   readiness (`ImageViewer::show_window_if_ready`). The window is not parked at
   `(-10000, -10000)`, so OS and egui rect bookkeeping stay valid. `init_viewer` cloaks the HWND
-  (`windows_env::set_window_cloaked`, `DWMWA_CLOAK`) before frame 1, because eframe 0.29 calls
-  `set_visible(true)` unconditionally on its first frame. Startup then places the window with a
+  (`windows_env::set_window_cloaked`, `DWMWA_CLOAK`) before frame 1, because eframe calls
+  `set_visible(true)` unconditionally after frame 1. Startup then places the window with a
   synchronous `windows_env::set_window_rect` after `windows_env::clear_posted_window_rect`, so an
   async `WM_PLACE_RECT` queued earlier cannot overwrite the startup rectangle.
 - **Reveal**: `show_window_if_ready` returns true on the exact frame it sets
   `startup_window_shown`, and arms `StartupRevealState`. Every later frame records
-  `note_startup_reveal_frame_painted(screen_rect().size())`; `maybe_uncloak_startup_window` runs at
+  `note_startup_reveal_frame_painted(content_rect().size())`; `maybe_uncloak_startup_window` runs at
   the top of the frame *after* one at the target size has swapped
   (`STARTUP_REVEAL_SIZE_TOLERANCE_PT = 2.0`), falling back to
   `STARTUP_REVEAL_MAX_MISMATCHED_FRAMES = 3` painted frames or the
@@ -245,10 +249,12 @@ window on a scaled display and push the title-bar buttons off screen.
 
 ### 3.3 `NativeOptions`
 
-`renderer: Glow`, `vsync` from config, `multisampling: 0`, `depth_buffer: 0`, `stencil_buffer: 0`,
-`with_decorations(false)`, `with_transparent(false)`, icon from `build_app_icon()`,
-`with_visible(start_visible)`, min inner size 200×150, pre-computed inner size and position,
-`with_drag_and_drop(true)`.
+`renderer: Wgpu` (`DX12 | VULKAN` on Windows, `PRIMARY | GL` elsewhere), `wgpu_options` with
+`SurfaceConfig::LOW_LATENCY` (present mode from `config.vsync`) and `device_descriptor` requesting
+adapter resolution limits (`max_texture_dimension_2d`), `multisampling: 0`, `depth_buffer: 0`,
+`stencil_buffer: 0`, `with_decorations(false)`, `with_transparent(false)`, icon from
+`build_app_icon()`, `with_visible(start_visible)`, min inner size 48×48, pre-computed inner size
+and position, `with_drag_and_drop(true)`.
 
 The app draws its own title bar, so there are no native decorations. MSAA/depth/stencil are
 dropped because the frame is 2D UI plus one media texture.
@@ -261,8 +267,9 @@ groups a Start-Menu launch and a file-association launch under one button.
 ### 3.4 `ImageViewer::new` / `init_viewer` (`src/app/mod.rs`, `src/app/decode.rs`)
 
 `init_viewer` stores the single-instance receiver and installs the wake callback, captures the
-runtime `MAX_TEXTURE_SIZE` from the GL backend, applies background visuals from config, adjusts
-double-click timing, and issues the first `load_image` / `load_media_internal`.
+runtime `max_texture_dimension_2d` from `wgpu_render_state.device.limits()`, applies background
+visuals from config, adjusts double-click timing, and issues the first `load_image` /
+`load_media_internal`.
 
 ### 3.5 Multi-monitor geometry
 
@@ -279,8 +286,9 @@ double-click timing, and issues the first `load_image` / `load_media_internal`.
 
 ## 4. The frame loop (`src/app/app_loop.rs`)
 
-`impl eframe::App::update` is the heartbeat. The order is deliberate; it is biased toward
-"consume async results, upload what matters, then draw the correct geometry once".
+`impl eframe::App::ui` (plus `logic` for minimized-state pausing) is the heartbeat. The order is
+deliberate; it is biased toward "consume async results, upload what matters, then draw the correct
+geometry once".
 
 1. **Exit short-circuit.** Window close / confirmed exit / shortcut → `begin_fast_app_exit`;
    if `should_short_circuit_frame_for_exit`, send the close viewport commands and return.
@@ -289,7 +297,7 @@ double-click timing, and issues the first `load_image` / `load_media_internal`.
    solo probe results, solo media load, folder placeholder preview scans and thumbnail loads,
    focused manga-video load (skipped while in strip), audio track switches, file-size probes,
    then `ensure_current_file_size_label`.
-4. **Sync geometry**: monitor size, `self.screen_size = ctx.screen_rect().size()`,
+4. **Sync geometry**: monitor size, `self.screen_size = ctx.content_rect().size()`,
    `track_display_scale_change`, `enforce_floating_window_buttons_on_display`.
 5. **Minimized guard**: pause a playing video, return without requesting a repaint.
 6. FPS sampling, lazy Windows CJK font install (only if the filename needs it), one-shot startup
@@ -373,7 +381,7 @@ Code: `src/app/media/swap.rs` (capture/drop/freeze), `src/app/ui/texture.rs` (ap
 ### 5.4 Solo image path
 
 1. Compute the expected display size, then a texture side through the shared LOD buckets, clamped
-   to source size and `MAX_TEXTURE_SIZE`.
+   to source size and `max_texture_side`.
 2. Try `decoded_image_cache` (a `moka::sync::Cache` keyed by path + file stamp + side bucket,
    weighted, `DECODED_IMAGE_CACHE_MAX_BYTES = 384 MiB`, entries above 96 MiB skipped).
 3. Otherwise ask `MediaLoadCoordinator` for an async first-frame decode, which directly captures
@@ -431,6 +439,7 @@ display-sized requests → pinned visible cache → bounded background decode �
 | Diag tracing | `trace.rs` |
 | Data types for the UI (`DecodedImage`, requests, results) | `types.rs`, `demand_types.rs` |
 | The struct, its channels and probes | `loader.rs` |
+| Screen-priority decode queue (shared with the UI) | `src/work_queue.rs` |
 | Construction / teardown | `ctor.rs` |
 | Dimension queueing, chunks, parking, warm-up | `dim_base.rs` |
 | Read-only queries, demand accounting | `queries.rs` |
@@ -448,18 +457,22 @@ display-sized requests → pinned visible cache → bounded background decode �
 ### 6.2 Unified `Demand` / `DemandPlan`
 
 Hand-sequencing preload ranges from the UI is gone. `MangaLoader::demand(&Demand)` takes the
-current UI state (visible indices, anchor, layout, LOD target side, filters, scroll direction,
-cached indices) and returns a `DemandPlan` (cache capacity, pinned set, evictions). `take` then
+current UI state (visible indices, anchor, layout, LOD target side, filters, scroll direction)
+and returns a `DemandPlan` (prefetch capacity hint, pinned set). `take` then
 hands decoded textures and dimension updates back on the UI thread. One call per frame decides
 everything — see `queries.rs::demand_outstanding` for "is the pump needed" and `take.rs` for the
 result drain.
 
 ### 6.3 Bounded worker topology
 
-- decode request queue: 256
-- urgent visible-retry queue: 128 (`URGENT_REQUEST_QUEUE_CAPACITY`)
+- decode queue: `src/work_queue.rs`, bounded by the screen's keep window and capped at
+  `MAX_PENDING_REQUESTS = 512`
 - decoded result mailbox: 128 (`MAX_PENDING_UPLOADS`)
 - dimension request/result channels: 64 each
+
+The decode queue is not a FIFO channel. It is a shared `WorkQueue` the UI thread re-keys while
+work waits, so a bounded channel can no longer wedge a visible tile behind a scroll burst — the
+reason the old 256/128 channels were replaced.
 
 Plus the UI-side decoded mailbox (`MANGA_DECODED_MAILBOX_MAX_ITEMS = 64`,
 `..._MAX_BYTES = 512 MiB`), which keeps speculative results off the draw path.
@@ -486,11 +499,39 @@ Look-ahead `2×`, look-behind `1×` visible equivalents; floors 12/6, caps 256/1
 (`limits.rs`). Strip uses *fractional* visible equivalents so three partially visible tall pages
 do not inflate the window.
 
-### 6.6 Large jumps
+### 6.6 Screen priority
 
-A visible-index change of more than `LARGE_JUMP_INDEX_THRESHOLD = 32` bumps the generation,
-cancels pending work and enqueues the destination as a negative-priority urgent request.
-Latency at the destination beats throughput over the skipped region.
+What the viewport shows always wins, and it wins on the frame the viewport moves, not on the next
+throttled preload pass:
+
+- **Bands** (`limits.rs`): visible-repair `-200_000`, jump destination `-150_000`, on-screen
+  `-100_000 + rank`, speculative `>= 0`. `rank` is the visible tile's position in serve order.
+- **Serve order** (`app/manga/spatial.rs::manga_visible_serve_order`): visible tiles ordered by
+  their on-screen top, reversed while scrolling down, so the row the viewport is about to reveal
+  is decoded first.
+- **Heartbeat** (`app/manga/demand.rs::manga_retarget_pending_loads`): every frame whose visible
+  set changed re-keys the whole pending queue from the current screen
+  (`manga_loader/prefetch.rs::retarget_pending`). Queued work is never decoded at a stale priority.
+- **Drop radius**: pending work outside the keep window — the prefetch window plus
+  `SCREEN_DROP_RADIUS_SCREENS = 2` viewports on each side — is removed instead of decoded, and its
+  `loading_indices` mark is cleared so the tile re-requests itself when it comes back. A fling
+  therefore stops paying for the region it left behind, and nothing is lost permanently.
+- **Worker side** (`manga_loader/coordinator.rs`): the coordinator pops one wave (`num_threads`)
+  at a time, lowest priority first. An on-screen head is decoded on the coordinator thread itself
+  so it starts even while every pool thread is still busy with the previous wave. A deeper batch
+  would only make queued work staler before a worker could start it.
+
+The same policy runs the folder-placeholder thumbnail workers (`app/workers.rs`): the draw path
+re-keys every card it paints to the top band ordered by screen position, and
+`folder_placeholder_thumbnail_refresh_priority` demotes cards that stopped being painted and drops
+the ones that have been off screen longer than
+`FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_DROP_AFTER`.
+
+Home/End jumps and scrollbar drags take the `prime` path: the destination is a
+`PRIORITY_JUMP_TARGET` request and nothing is cancelled. In-flight and queued decodes for the
+region left behind still complete into the texture cache, and scrolling back to them is a redraw.
+Only navigation that leaves manga mode entirely (exit, returning from a strip, a list change)
+calls `cancel_all` and bumps the generation.
 
 ### 6.7 Self-healing visible tiles
 
@@ -510,7 +551,7 @@ Code: `src/manga_loader/retry.rs`, `src/manga_loader/retry_visible.rs`, `src/app
 
 Shared buckets `96,128,192,256,384,512,768,1024,1536,2048,3072,4096`
 (`manga_loader/constants.rs::LOD_SIDE_BUCKETS`). Requests round up to the next bucket, are
-clamped to source size and `MAX_TEXTURE_SIZE`, and the loader tracks the highest side loaded per
+clamped to source size and `max_texture_side`, and the loader tracks the highest side loaded per
 index to skip redundant work.
 
 Policy knobs in `ImageViewer` (`src/app/mod.rs` consts):
@@ -547,11 +588,20 @@ Code: `src/app/manga/mailbox.rs` (batch limit), `src/app/manga/process_loads.rs`
 ### 6.11 `MangaTextureCache`
 
 Pinned set (`HashMap`, visible indices) plus unpinned LRU. A plain LRU would evict on-screen
-tiles. Default 128 entries. The target capacity comes from the loader's `cache_capacity_target`
-(`src/manga_loader/prefetch.rs`) against the byte budgets in `src/manga_loader/budget.rs`
-(`MASONRY_CACHE_BUDGET_BYTES_IDLE = 768 MiB`, `..._NAV = 512 MiB`), is clamped to
-`MANGA_CACHE_MIN_ENTRIES = 64` … 1024, and is applied per frame with `set_max_entries` in
-`src/app/manga/upload.rs` and `src/app/manga/demand.rs`.
+tiles. Retention is a byte budget (`texture_cache_vram_limit_mb`, default 1024 MiB, applied with
+`set_max_bytes`): entries are released least-recently-used and only when the resident bytes
+(uploaded textures plus the CPU sources kept for tiled pages) exceed it. The per-frame
+evict-all-the-time path is gone, so a returning tile that still fits is redrawn instead of
+decoded again. `cache_capacity_target` in `src/manga_loader/prefetch.rs` survives only as a
+prefetch/preload sizing hint (clamped to `MANGA_CACHE_MIN_ENTRIES = 64` … 1024);
+The byte budget is the only eviction trigger — there is no entry-count ceiling, so a folder
+whose tiles fit stays fully resident however many items it has.
+
+Resident bytes are a running total updated by every insert, remove, texture replacement and
+tiled-slot GPU upload/release, so each budget check is O(1) instead of summing every cached
+entry per upload. Tiled slots are only mutated through `set_tiled_slot_gpu` and
+`evict_tiled_*` for the same reason; the cache tests compare the total against a full
+recomputation.
 
 ### 6.12 Layout caches
 
@@ -693,10 +743,15 @@ and animated WebP, which is what lets one seekbar serve both (§11.6).
 
 ### 10.1 Pipeline (`src/video_player/player_init.rs`, `create.rs`)
 
-`playbin3` with `playbin` fallback, `glib::filename_to_uri` for the URI, a custom sink bin
-(`videoconvert → videoscale → appsink`), RGBA + sRGB caps, optional D3D11 zero-copy caps
-(`d3d11.rs`) and native texture extraction, plus an audio bin with volume and `autoaudiosink`.
-D3D12 extraction lives in `d3d12.rs`.
+`playbin3` with `playbin` fallback, `glib::filename_to_uri` for the URI, plus an audio bin with
+volume and `autoaudiosink`. On Windows with the `wgpu` DX12 backend, full-resolution playback prefers
+`d3d12upload → d3d12convert → appsink` (`video/x-raw(memory:D3D12Memory),format=BGRA`) or
+`d3d11upload → d3d11convert → appsink` (`video/x-raw(memory:D3D11Memory),format=BGRA`) with
+automatic fallback to `NV12` / `RGBA` caps (`videoconvert → appsink`) when zero-copy links fail or
+hardware decoding is disabled. Borrowed NT handles are extracted and synchronized in `d3d12.rs` /
+`d3d11.rs`, imported into `wgpu` via `OpenSharedHandle` (`src/wgpu_shaders/d3d_video.rs`), while
+`NV12` frames render via the WGSL compute/fragment conversion path (`src/wgpu_shaders/nv12_video.rs`)
+and CPU consumers/fixed-dimension thumbnails use `RGBA`.
 
 ### 10.2 Decoder discovery and rank policy (`env.rs`, `decoders.rs`, `demotions.rs`,
 `candidates.rs`)
@@ -704,11 +759,11 @@ D3D12 extraction lives in `d3d12.rs`.
 - Infer the GStreamer prefix from the loaded DLL, search `PATH` and common installs, prepend
   `bin`/plugin dirs, set `GST_PLUGIN_SCANNER`, and point `GST_REGISTRY` at a writable per-user
   path.
-- Ranks via `GST_PLUGIN_FEATURE_RANK`: D3D12 first, D3D11 next, CUDA optional, the D3D12 AV1
+- Ranks via `GST_PLUGIN_FEATURE_RANK`: D3D12 first, D3D11 next, the D3D12 AV1
   decoder deliberately below D3D11 AV1 (it has hung pipelines on some NVIDIA drivers). Ranks are
   applied before any `gst::init` and re-applied on live features afterwards, because probe
   workers may initialize GStreamer first.
-- Hardware tiers demote under pressure — `d3d12 → d3d11 → cuda → software` — for the rest of the
+- Hardware tiers demote under pressure — `d3d12 → d3d11 → software` — for the rest of the
   session, with a 60 s cooldown before a demoted factory can be reinstated.
 
 Every blocking GStreamer call (`set_state`, seek, query) goes through
@@ -731,7 +786,10 @@ the autoplugged path and the recorded reason. Config key `video_alpha_opaque_fal
 Two paths: a lightweight dimension probe (GStreamer preroll capped at ~1.5 s, or Windows shell
 metadata without GStreamer) and a first-frame pipeline (300 ms preroll, accurate seek to 0, up to
 3 s for a frame). Since 0.4.3 *every* video tile's first frame goes through the alpha-aware
-extractor, which is why a WebM with an alpha track also produces a thumbnail.
+extractor, which is why a WebM with an alpha track also produces a thumbnail. Both pipelines set
+`uridecodebin::force-sw-decoders`, so the per-tile work stays on software decoders: a hardware
+decoder per probed file leaves decoder devices and shared-texture handles behind, which is how a
+folder sweep exhausted GPU memory. Playback still uses the ranked hardware decoders.
 
 ### 10.5 Frame queue and reuse (`state.rs`, `player_frames.rs`)
 
@@ -749,11 +807,90 @@ scales toward the viewport instead of decoding full-size frames.
 
 ### 10.7 Focus policy in strip/masonry
 
-Videos show thumbnails until focus is warranted; only one tile plays at a time. Masonry focuses
-by hover with a configurable autoplay-resume delay; visible previews keep a RAM-only resume map
+Videos show thumbnails until focus is warranted; only one tile plays at a time. Masonry autoplays
+the hovered video tile, but only after a cheap safety gate clears it
+(`masonry_video_playback_block`, `src/app/manga/video_safety.rs`): a lost device, a tile whose
+player already failed in this window, or a texture cache over its VRAM budget blocks playback,
+and the tile paints an X card (`paint_tile_playback_blocked_glyph`) instead of a play glyph. A
+tile that failed to play shows the X alone; the two device/VRAM states also caption it. There is
+no size limit on what may play: the decoder that cannot handle a frame is demoted, not the file
+rejected. Hover previews also decode at the tile's on-screen size
+(`masonry_hover_video_output_bounds`) rather than the adapter maximum: a full-size output surface
+costs hundreds of megabytes per hovered video, which is what made sweeping a video-heavy folder
+exhaust GPU memory. Long Strip plays the focused video; visible previews keep a RAM-only resume map
 pruned by spatial visibility (`src/app/video/resume.rs`); a focused load resumes from the last
 preview position and keeps mute/volume when output bounds change. Long Strip keeps focused
 playback at source quality and does not restart on zoom.
+
+A decoder that accepts a stream but never fills the appsink is treated as a decoder failure
+during player construction (`src/video_player/create.rs`): when a playing pipeline delivers no
+frame within its first-frame grace period (short for a hardware decoder, longer for software),
+every decoder that pipeline autoplugged is demoted and the load retried. A hardware demotion
+forces the codec's software fallback ahead of the remaining hardware tier; a silent software
+decoder is demoted in favour of the next installed software decoder for its codec
+(`demote_silent_software_decoder`, `src/video_player/demotions.rs`). The chain therefore walks
+D3D12 → D3D11 → software, and openh264dec → avdec_h264 when even the first software decoder
+rejects the frame: a level-6 4096×6216 H.264 clip, which the D3D12 decoder reports no frames for
+and openh264dec cannot decode, plays through avdec_h264 instead of being refused.
+
+The rank changes a load makes are undone as soon as its pipeline exists, newest first, because
+the ranks only steer decoder selection while a pipeline prerolls (`reinstate_demotions_since`).
+That keeps one silent file from moving every other file of the same codec onto software decoding
+for the cooldown. The decoders a path was found silent on are also remembered for ten minutes
+(`SILENT_DECODERS`), so re-opening that file skips straight to the decoder that works instead of
+paying each first-frame timeout again.
+
+A stream larger than `HARDWARE_DECODE_MAX_SIDE` (4096) never reaches a hardware decoder at all
+(`demote_hardware_decoders_for_load`). `d3d12h264dec` accepts a 4096×6216 level-6 H.264 stream
+and then delivers nothing; the attempt itself faults the NVIDIA driver
+(`DXGI_ERROR_DRIVER_INTERNAL_ERROR`, 200 MiB of an 11 GiB budget in use, and `VK_ERROR_DEVICE_LOST`
+when wgpu draws through Vulkan). That removal is adapter-wide, so it takes the viewer's own device
+down — the "crash" was the driver, not the player, and a demotion after the fact cannot undo it.
+The gate runs before the first pipeline is built, is scoped to the load by `RestoreDecoderRanks`,
+and leaves every source at or below 4096 (4096×2160 included) on its hardware decoder.
+
+A retry only counts as progress when it retires a decoder this load has not already tried. Two
+software decoders are the case that does not: demoting `openh264dec` forces `avdec_h264` ahead of
+it, and demoting `avdec_h264` forces `openh264dec` back, so the pair re-ranks each other forever
+while every round rebuilds the pipeline. `MAX_DECODER_ATTEMPTS` caps the loop as well; without
+both, a file that no installed decoder can play never finishes its load.
+
+### 10.5 Native-resolution video is bounded per side
+
+The zero-copy path asks the decoder for a surface at the source size and lets the shader scale
+it. `d3d12upload`/`d3d12convert` accept a 4096×6216 H.264 stream and then deliver no sample at
+all, which turns into a silent preview and a full retry chain; the same file decodes at
+2698×4096 through the CPU convert/scale path (measured with `--probe-gpu-play`). Solo, long-strip
+and stash previews therefore cap their native-resolution bound at `MAX_VIDEO_GPU_SIDE` (4096):
+anything that fits keeps zero-copy at native resolution, anything larger is scaled down for the
+GPU. The same bound is what keeps a 25 MP frame from becoming a 101 MiB texture per buffer.
+
+A cached D3D shared handle pins the decoder-pool buffer it was opened from, so the handle cache
+also evicts by bytes (`MAX_CACHED_HANDLE_BYTES`, 192 MiB per surface) on top of its count ceiling.
+
+A lost wgpu device is now reported rather than silently fatal (`src/app/device_loss.rs`): the
+device-lost callback and the out-of-memory uncaptured error write `device-loss.log` beside
+`panic.log`, and the frame loop leaves before the next frame uploads through the dead device
+(which otherwise panics inside egui-wgpu's staging-buffer path under `panic = "abort"`). The
+line now carries DXGI's own verdict (`ID3D12Device::GetDeviceRemovedReason`: a TDR, a driver
+fault, or a refused allocation) and the local/non-local VRAM budget at that instant, which is
+what separates memory pressure from a hung command.
+
+### 10.6 GPU probes (`--probe-gpu`, `--probe-gpu-play`)
+
+The viewer draws through DX12 on Windows: `native_adapter_selector` in `bootstrap.rs` picks a
+DX12 adapter that can present to the window instead of letting `request_adapter` walk the
+backends in bit order (which puts Vulkan first). Every video path here is DX12 code — the
+zero-copy D3D12 interop, the DXGI memory/removal diagnostics — while GStreamer decodes through
+D3D12 regardless, so Vulkan is only the fallback. The chosen adapter, backend and DX12-ness are
+logged once as `[gpu]` at startup.
+
+Both hold a DX12 wgpu device open with no window and no input. `--probe-gpu <path|folder>` runs
+the tile path per file — shell video dimensions, GStreamer dimension probe, first-frame
+thumbnail, mipmapped texture — and reports the step after which the device was lost
+(`RIV_GPU_PROBE_THREADS=n` runs them concurrently, like the decode workers). `--probe-gpu-play`
+runs the real zero-copy playback path and reports frames delivered, frames imported, and VRAM;
+`RIV_GPU_PROBE_OUTPUT_SIDE=native` removes the bound above to reproduce the no-frames case.
 
 ---
 
@@ -1010,7 +1147,8 @@ active Criterion harness; `benches/` is present but empty.
 | Persistent dimension cache | `src/metadata_cache/` | No repeated header probes |
 | Solo decoded-image cache | `src/app/cache_state.rs` | Warm back/forward navigation |
 | Directional prefetch | `src/manga_loader/prefetch.rs` | Work follows the scroll direction |
-| Large-jump cancellation | `src/manga_loader/coordinator.rs` | Destination latency over throughput |
+| Screen-priority decode queue | `src/work_queue.rs` | On-screen tiles always start first |
+| Off-screen work dropped | `src/manga_loader/prefetch.rs` | A fling stops paying for what it left |
 | Urgent visible retries | `src/manga_loader/retry_visible.rs` | On-screen tiles jump the queue |
 | R-tree viewport queries | `src/manga_spatial.rs` | Visibility work stays sublinear |
 | LOD side buckets | `src/manga_loader/constants.rs` | No reload churn on tiny zoom deltas |
@@ -1037,6 +1175,13 @@ active Criterion harness; `benches/` is present but empty.
 | Lazy CJK font load | `src/app/window/startup.rs` | Large fonts only when needed |
 | Reactive idle rendering | `src/app/app_loop.rs` | No idle repaint |
 | Centralized texture reuse | `src/texture_upload.rs` | One filter/mipmap/handle policy |
+| WGSL GPU texture scaling | `src/wgpu_shaders/scaling.rs` | Sub-UV crop, rotation, flip, and Lanczos/Mitchell/Bilinear/Nearest filter on GPU |
+| NV12 WGSL video shader | `src/wgpu_shaders/nv12_video.rs` | Uploads planar Y + UV planes directly and converts BT.601/709/2020 on GPU |
+| D3D12/D3D11 zero-copy shared GPU textures | `src/wgpu_shaders/d3d_video.rs`, `src/video_player/{d3d12.rs, d3d11.rs}` | Imports GStreamer shared NT handles directly into `wgpu` DX12 with handle caching and sample retention |
+| Vertical manga tiling | `src/manga_loader/tiling.rs` | Splits tall strip images across max-GPU-side tile textures |
+| Off-UI `Color32` pixel conversion | `src/image_loader/`, `src/manga_loader/tiling.rs` | Builds `egui::ColorImage` buffers on worker threads instead of the UI thread |
+| Native C `libwebp` decode scaling | `src/image_loader/webp_native.rs` | Decodes & downscales static WebP directly inside `libwebp` |
+| Embedded EXIF thumbnail fast-path | `src/image_loader/exif.rs` | Extracts IFD1 JPEG thumbnails directly for low-side LOD loads |
 
 ---
 
@@ -1048,7 +1193,9 @@ active Criterion harness; `benches/` is present but empty.
 | --- | --- |
 | `eframe` | Application shell, renderer integration, viewport commands |
 | `egui` | Widgets, input, texture handles, geometry, custom title bar |
+| `egui-wgpu` | `egui` `wgpu` renderer integration (`RenderState`, `WgpuConfiguration`) |
 | `egui_extras` | SVG/icon loaders for `include_image!` |
+| `wgpu` | Cross-platform GPU abstraction (DX12 / Vulkan on Windows) |
 | `tokio` | Shared background runtime, OS-thread fallback |
 | `tracing`, `tracing-subscriber` | Structured runtime diagnostics |
 | `puffin` | Optional profiling scopes (`RIV_PUFFIN`) |

@@ -55,7 +55,11 @@ impl ImageViewer {
                         .min(self.image_list.len().saturating_sub(1)),
                 )
             };
-            let preload_window = 96usize.max(self.masonry_items_per_row.clamp(2, 10) * 48);
+            let preload_window = 96usize.max(
+                self.masonry_items_per_row
+                    .clamp(2, self.masonry_items_per_row_cap())
+                    * 48,
+            );
             self.masonry_metadata_preload_cursor = self
                 .current_index
                 .min(self.masonry_metadata_preload_total.saturating_sub(1))
@@ -218,7 +222,11 @@ impl ImageViewer {
         let preload_cursor = self
             .masonry_metadata_preload_cursor
             .min(total.saturating_sub(1));
-        let preload_window = 96usize.max(self.masonry_items_per_row.clamp(2, 10) * 48);
+        let preload_window = 96usize.max(
+            self.masonry_items_per_row
+                .clamp(2, self.masonry_items_per_row_cap())
+                * 48,
+        );
         let preload_end = (preload_cursor + preload_window).min(total);
         let folder_ready = self
             .image_list
@@ -328,11 +336,11 @@ impl ImageViewer {
         let loaded = self.masonry_metadata_preload_loaded.min(total);
         let progress_ratio = (loaded as f32 / total as f32).clamp(0.0, 1.0);
         let progress_text = format!("Warming layout  {} / {}", loaded, total);
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let panel_width = (screen_rect.width() - 48.0).clamp(280.0, 420.0);
         let panel_size = egui::vec2(panel_width, 144.0);
 
-        egui::Area::new(egui::Id::new("masonry_metadata_loading_overlay"))
+        egui::Area::new(egui::Id::unique("masonry_metadata_loading_overlay"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
@@ -357,6 +365,7 @@ impl ImageViewer {
                         1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(130, 188, 255, 72),
                     ),
+                    egui::StrokeKind::Middle,
                 );
 
                 ui.painter().text(

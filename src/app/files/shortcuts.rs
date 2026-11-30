@@ -154,12 +154,11 @@ impl ImageViewer {
                     .pointer
                     .interact_pos()
                     .or_else(|| input.pointer.hover_pos())?;
-                if self.pointer_over_shortcut_blocking_ui(Some(pointer_pos), input.screen_rect) {
+                let content_rect = input.content_rect();
+                if self.pointer_over_shortcut_blocking_ui(Some(pointer_pos), content_rect) {
                     return None;
                 }
-                if !manga_fullscreen
-                    && !self.point_over_current_media(pointer_pos, input.screen_rect)
-                {
+                if !manga_fullscreen && !self.point_over_current_media(pointer_pos, content_rect) {
                     return None;
                 }
 
@@ -187,7 +186,7 @@ impl ImageViewer {
             return;
         };
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let mut close_menu = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let menu_content_width = self.file_action_menu_content_width(ctx, menu_state.target_index);
         let menu_outer_width = menu_content_width + 20.0;
@@ -203,18 +202,18 @@ impl ImageViewer {
             ),
         );
 
-        let menu_response = egui::Area::new(egui::Id::new("file_action_menu"))
+        let menu_response = egui::Area::new(egui::Id::unique("file_action_menu"))
             .fixed_pos(menu_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 244))
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
                     ))
-                    .rounding(14.0)
-                    .inner_margin(egui::Margin::same(10.0))
+                    .corner_radius(14.0)
+                    .inner_margin(10)
                     .show(ui, |ui| {
                         ui.set_width(menu_content_width);
 

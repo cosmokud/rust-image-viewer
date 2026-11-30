@@ -234,6 +234,12 @@ impl ImageViewer {
                     let controls = ui.available_width().max(80.0);
                     match setting.control() {
                         crate::settings_registry::RowControl::Slider { min, max, decimals } => {
+                            // The column count stops at the cap set by its own row.
+                            let max = if setting.key == "masonry_items_per_row" {
+                                self.masonry_items_per_row_cap() as f64
+                            } else {
+                                max
+                            };
                             let (row_changed, row_write_now) = self.draw_settings_number_control(
                                 ui, setting, min, max, decimals, controls,
                             );
@@ -346,12 +352,11 @@ impl ImageViewer {
                             let mut output =
                                 egui::TextEdit::singleline(&mut self.settings.texts[id])
                                     .hint_text(hint)
-                                    .vertical_align(egui::Align::Center)
+                                    .align(egui::Align2::LEFT_CENTER)
                                     .font(egui::FontId::monospace(11.5))
-                                    .margin(egui::Margin::symmetric(TEXT_FIELD_PADDING_X, 0.0))
+                                    .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                                     .min_size(egui::vec2(0.0, SETTINGS_INPUT_HEIGHT))
                                     .desired_width(controls)
-                                    .horizontal_align(egui::Align::LEFT)
                                     .layouter(&mut layouter)
                                     .show(ui);
                             tame_triple_click(ui, &mut output);

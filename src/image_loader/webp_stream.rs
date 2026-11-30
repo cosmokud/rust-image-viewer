@@ -135,12 +135,7 @@ impl LoadedImage {
 
             // Skip the first frame — the caller already has it.
             if frame_index > 0 {
-                let img_frame = ImageFrame {
-                    pixels,
-                    width: final_w,
-                    height: final_h,
-                    delay_ms,
-                };
+                let img_frame = ImageFrame::from_rgba(pixels, final_w, final_h, delay_ms);
                 // If send fails, the receiver was dropped (user navigated away).
                 if tx.send(img_frame).is_err() {
                     return;
@@ -234,12 +229,7 @@ impl LoadedImage {
 
         Ok(LoadedImage {
             path: path.to_path_buf(),
-            frames: vec![ImageFrame {
-                pixels,
-                width: final_w,
-                height: final_h,
-                delay_ms,
-            }],
+            frames: vec![ImageFrame::from_rgba(pixels, final_w, final_h, delay_ms)],
             current_frame: 0,
             last_frame_time: Instant::now(),
             original_width: final_w,

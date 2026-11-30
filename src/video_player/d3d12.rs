@@ -1,73 +1,38 @@
-//! Zero-copy D3D12 frame extraction.
+//! Zero-copy D3D12 shared NT-handle frame extraction.
 
 #![allow(unused_imports)]
 
 use super::*;
 
-use crate::app_dirs;
-use bytes::{Bytes, BytesMut};
-use crossbeam_queue::ArrayQueue;
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
-use image_simd::u16x8;
-use parking_lot::Mutex;
-use rayon::prelude::*;
-use std::cell::Cell;
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
 
-/// Borrowed Direct3D 12 texture metadata for a GStreamer D3D12-backed sample.
-///
-/// The resource pointer is owned by the underlying GStreamer buffer. Keep the
-/// `gst::Sample` alive until the renderer has finished using this frame.
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy)]
-pub struct VideoD3D12Frame {
-    pub resource: *mut std::ffi::c_void,
-    pub subresource_index: u32,
-    pub width: u32,
-    pub height: u32,
-    pub format: gst_video::VideoFormat,
+pub(crate) fn is_valid_win32_handle(raw: *mut std::ffi::c_void) -> bool {
+    !raw.is_null() && (raw as isize) != -1
 }
 
-/// Appsink caps for a strict Windows D3D12 zero-copy video path.
+/// Extracts a D3D12 zero-copy shared NT-handle frame from a `GstD3D12Memory`-backed `gst::Sample`.
 ///
-/// This is staged for a future renderer import path. It rejects system-memory
-/// frames and must not be combined with `Buffer::map_readable()`.
+/// Calls `gst_d3d12_memory_sync` so pending GPU decode/conversion completes before `wgpu` samples
+/// the texture, then retrieves the borrowed NT handle via `gst_d3d12_memory_get_nt_handle`
+/// (`owns_handle = false`; GStreamer's `GstD3D12Memory` owns the handle).
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
-pub fn d3d12_zero_copy_video_caps(
-    output_dimensions: Option<(u32, u32)>,
-) -> Result<gst::Caps, String> {
-    let caps = match output_dimensions {
-        Some((width, height)) if width > 0 && height > 0 => format!(
-            "video/x-raw(memory:D3D12Memory),format=BGRA,width={},height={},pixel-aspect-ratio=1/1",
-            width, height
-        ),
-        _ => "video/x-raw(memory:D3D12Memory),format=BGRA".to_string(),
-    };
-
-    gst::Caps::from_str(&caps).map_err(|e| format!("Failed to create D3D12 caps: {}", e))
-}
-
-/// Extract the native ID3D12Resource pointer from a D3D12 appsink sample.
-///
-/// Returns `None` for system-memory buffers or when the GStreamer D3D12 helper
-/// DLL is unavailable. This function intentionally avoids mapping the buffer.
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-pub fn extract_d3d12_frame_from_sample(sample: &gst::Sample) -> Option<VideoD3D12Frame> {
+pub fn extract_d3d12_shared_frame_from_sample(
+    sample: &Arc<gst::Sample>,
+) -> Option<SharedGpuVideoFrame> {
     let buffer = sample.buffer()?;
     let caps = sample.caps()?;
     let video_info = gst_video::VideoInfo::from_caps(caps).ok()?;
+    if video_info.format() != gst_video::VideoFormat::Bgra
+        || video_info.width() == 0
+        || video_info.height() == 0
+    {
+        return None;
+    }
+
     let api = d3d12_memory_api()?;
 
     for idx in 0..buffer.n_memory() {
@@ -79,15 +44,29 @@ pub fn extract_d3d12_frame_from_sample(sample: &gst::Sample) -> Option<VideoD3D1
             continue;
         }
 
-        let resource = unsafe { (api.get_resource_handle)(memory_ptr) };
-        if resource.is_null() {
-            continue;
+        if unsafe { (api.memory_sync)(memory_ptr) } == 0 {
+            return None;
         }
 
-        let subresource_index = unsafe { (api.get_subresource_index)(memory_ptr) };
-        return Some(VideoD3D12Frame {
-            resource,
+        let mut subresource_index: u32 = 0;
+        let sub_ok =
+            unsafe { (api.get_subresource_index)(memory_ptr, 0, &mut subresource_index) } != 0;
+        if !sub_ok {
+            subresource_index = 0;
+        }
+
+        let mut nt_handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        let handle_ok = unsafe { (api.get_nt_handle)(memory_ptr, &mut nt_handle) } != 0;
+        if !handle_ok || !is_valid_win32_handle(nt_handle) {
+            return None;
+        }
+
+        return Some(SharedGpuVideoFrame {
+            backend: SharedGpuBackend::D3D12,
+            nt_handle: nt_handle as usize,
+            owns_handle: false,
             subresource_index,
+            sample: Arc::clone(sample),
             width: video_info.width(),
             height: video_info.height(),
             format: video_info.format(),
@@ -98,28 +77,34 @@ pub fn extract_d3d12_frame_from_sample(sample: &gst::Sample) -> Option<VideoD3D1
 }
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct D3D12MemoryApi {
     pub(crate) is_d3d12_memory:
         unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> gst::glib::ffi::gboolean,
-    pub(crate) get_resource_handle:
-        unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> *mut std::ffi::c_void,
-    pub(crate) get_subresource_index: unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> u32,
+    pub(crate) memory_sync:
+        unsafe extern "C" fn(*mut gst::ffi::GstMemory) -> gst::glib::ffi::gboolean,
+    pub(crate) get_subresource_index:
+        unsafe extern "C" fn(*mut gst::ffi::GstMemory, u32, *mut u32) -> gst::glib::ffi::gboolean,
+    pub(crate) get_nt_handle: unsafe extern "C" fn(
+        *mut gst::ffi::GstMemory,
+        *mut *mut std::ffi::c_void,
+    ) -> gst::glib::ffi::gboolean,
 }
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 pub(crate) fn d3d12_memory_api() -> Option<D3D12MemoryApi> {
-    pub(crate) static API: OnceLock<Option<D3D12MemoryApi>> = OnceLock::new();
+    static API: OnceLock<Option<D3D12MemoryApi>> = OnceLock::new();
     *API.get_or_init(load_d3d12_memory_api)
 }
 
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
 pub(crate) fn load_d3d12_memory_api() -> Option<D3D12MemoryApi> {
     use std::ffi::CString;
     use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryA};
+
+    if !gstreamer_runtime_available() {
+        return None;
+    }
 
     unsafe fn symbol<T>(module: winapi::shared::minwindef::HMODULE, name: &str) -> Option<T> {
         let c_name = CString::new(name).ok()?;
@@ -138,7 +123,8 @@ pub(crate) fn load_d3d12_memory_api() -> Option<D3D12MemoryApi> {
 
     Some(D3D12MemoryApi {
         is_d3d12_memory: unsafe { symbol(module, "gst_is_d3d12_memory")? },
-        get_resource_handle: unsafe { symbol(module, "gst_d3d12_memory_get_resource_handle")? },
+        memory_sync: unsafe { symbol(module, "gst_d3d12_memory_sync")? },
         get_subresource_index: unsafe { symbol(module, "gst_d3d12_memory_get_subresource_index")? },
+        get_nt_handle: unsafe { symbol(module, "gst_d3d12_memory_get_nt_handle")? },
     })
 }

@@ -328,7 +328,7 @@ impl ImageViewer {
                     ui.add_space(6.0);
 
                     let subtitle_popup_id = Self::manga_video_subtitle_popup_id(video_idx);
-                    let subtitle_popup_open = ui.memory(|mem| mem.is_popup_open(subtitle_popup_id));
+                    let subtitle_popup_open = egui::Popup::is_id_open(ui.ctx(), subtitle_popup_id);
                     let subtitle_btn = Self::video_control_icon_button(
                         ui,
                         VideoControlIcon::SubtitleTracks,
@@ -337,7 +337,7 @@ impl ImageViewer {
                         subtitle_popup_open,
                     );
                     if subtitle_btn.clicked() {
-                        ui.memory_mut(|mem| mem.toggle_popup(subtitle_popup_id));
+                        egui::Popup::toggle_id(ui.ctx(), subtitle_popup_id);
                     }
                     let external_subtitle_tracks = if subtitle_popup_open || subtitle_btn.clicked()
                     {
@@ -360,7 +360,7 @@ impl ImageViewer {
                     }
 
                     let audio_popup_id = Self::manga_video_audio_popup_id(video_idx);
-                    let audio_popup_open = ui.memory(|mem| mem.is_popup_open(audio_popup_id));
+                    let audio_popup_open = egui::Popup::is_id_open(ui.ctx(), audio_popup_id);
                     let audio_btn = Self::video_control_icon_button(
                         ui,
                         VideoControlIcon::AudioTracks,
@@ -369,7 +369,7 @@ impl ImageViewer {
                         audio_popup_open,
                     );
                     if audio_btn.clicked() {
-                        ui.memory_mut(|mem| mem.toggle_popup(audio_popup_id));
+                        egui::Popup::toggle_id(ui.ctx(), audio_popup_id);
                     }
                     if let Some(selected_track) = Self::draw_audio_track_popup(
                         ui,

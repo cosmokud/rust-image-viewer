@@ -64,44 +64,45 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         43 => SettingValue::Bool(config.maximize_to_borderless_fullscreen),
         44 => SettingValue::Num(config.metadata_cache_max_size_mb as f64),
         45 => SettingValue::Num(config.masonry_metadata_ram_cache_limit_mb as f64),
+        145 => SettingValue::Num(config.texture_cache_vram_limit_mb as f64),
+        49 => SettingValue::Num(config.masonry_items_per_row_max as f64),
         46 => SettingValue::Bool(config.confirm_delete_to_recycle_bin),
         47 => SettingValue::Bool(config.auto_unmark_after_paste),
         48 => SettingValue::Num(config.masonry_items_per_row as f64),
-        49 => SettingValue::Text(config.manga_virtualization_backend.as_str().to_string()),
-        50 => SettingValue::Text(if config.video_muted_remember {
+        50 => SettingValue::Text(config.manga_virtualization_backend.as_str().to_string()),
+        51 => SettingValue::Text(if config.video_muted_remember {
             "remember".to_string()
         } else if config.video_muted_by_default {
             "true".to_string()
         } else {
             "false".to_string()
         }),
-        51 => {
+        52 => {
             if config.video_volume_remember {
                 SettingValue::Text("remember".to_string())
             } else {
                 SettingValue::Num(config.video_default_volume)
             }
         }
-        52 => SettingValue::Bool(config.video_loop),
-        53 => SettingValue::Text(config.video_seek_policy.as_str().to_string()),
-        54 => SettingValue::Bool(config.video_prefer_hardware_decode),
-        55 => SettingValue::Bool(config.video_disable_hardware_decode),
-        56 => SettingValue::Bool(config.videos_only_navigation),
-        57 => SettingValue::Text(optional_binding_to_string(
+        53 => SettingValue::Bool(config.video_loop),
+        54 => SettingValue::Text(config.video_seek_policy.as_str().to_string()),
+        55 => SettingValue::Bool(config.video_prefer_hardware_decode),
+        56 => SettingValue::Bool(config.video_disable_hardware_decode),
+        57 => SettingValue::Bool(config.videos_only_navigation),
+        58 => SettingValue::Text(optional_binding_to_string(
             config.video_priority_previous_file_binding.as_ref(),
         )),
-        58 => SettingValue::Text(optional_binding_to_string(
+        59 => SettingValue::Text(optional_binding_to_string(
             config.video_priority_next_file_binding.as_ref(),
         )),
-        59 => SettingValue::Text(optional_binding_to_string(
+        60 => SettingValue::Text(optional_binding_to_string(
             config.video_priority_play_pause_binding.as_ref(),
         )),
-        60 => SettingValue::Bool(config.show_fps),
-        61 => SettingValue::Num(config.show_fps_update_interval_ms as f64),
-        62 => SettingValue::Bool(config.show_loading_spinners),
-        63 => SettingValue::Bool(config.use_hardware_acceleration),
-        64 => SettingValue::Bool(config.enable_d3d12),
-        65 => SettingValue::Bool(config.enable_cuda),
+        61 => SettingValue::Bool(config.show_fps),
+        62 => SettingValue::Num(config.show_fps_update_interval_ms as f64),
+        63 => SettingValue::Bool(config.show_loading_spinners),
+        64 => SettingValue::Bool(config.use_hardware_acceleration),
+        65 => SettingValue::Bool(config.enable_d3d12),
         66 => SettingValue::Num(config.max_decode_megapixels as f64),
         67 => SettingValue::Num(config.large_decode_threshold_megapixels as f64),
         68 => SettingValue::Num(config.parallel_large_decodes as f64),
@@ -210,15 +211,14 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         43 => config.maximize_to_borderless_fullscreen = value,
         46 => config.confirm_delete_to_recycle_bin = value,
         47 => config.auto_unmark_after_paste = value,
-        52 => config.video_loop = value,
-        54 => config.video_prefer_hardware_decode = value,
-        55 => config.video_disable_hardware_decode = value,
-        56 => config.videos_only_navigation = value,
-        60 => config.show_fps = value,
-        62 => config.show_loading_spinners = value,
-        63 => config.use_hardware_acceleration = value,
-        64 => config.enable_d3d12 = value,
-        65 => config.enable_cuda = value,
+        53 => config.video_loop = value,
+        55 => config.video_prefer_hardware_decode = value,
+        56 => config.video_disable_hardware_decode = value,
+        57 => config.videos_only_navigation = value,
+        61 => config.show_fps = value,
+        63 => config.show_loading_spinners = value,
+        64 => config.use_hardware_acceleration = value,
+        65 => config.enable_d3d12 = value,
         75 => config.manga_mipmap_static = value,
         76 => config.manga_mipmap_video_thumbnails = value,
         143 => config.video_alpha_opaque_fallback = value,
@@ -263,8 +263,10 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         33 => config.manga_autoscroll_arrow_alpha = value as u8,
         44 => config.metadata_cache_max_size_mb = value as u64,
         45 => config.masonry_metadata_ram_cache_limit_mb = value as u64,
+        145 => config.texture_cache_vram_limit_mb = value.max(32.0) as u64,
+        49 => config.masonry_items_per_row_max = value as usize,
         48 => config.masonry_items_per_row = value as usize,
-        61 => config.show_fps_update_interval_ms = value as u64,
+        62 => config.show_fps_update_interval_ms = value as u64,
         66 => config.max_decode_megapixels = value.max(1.0) as u64,
         67 => config.large_decode_threshold_megapixels = value.max(1.0) as u32,
         68 => config.parallel_large_decodes = value as u8,
@@ -297,22 +299,22 @@ pub(crate) fn set_text(config: &mut Config, setting: &Setting, text: &str) -> Re
                 parse_or_err(text, WindowTitlePathMode::from_str(text))?
         }
         38 => config.fullscreen_mode = parse_or_err(text, FullscreenMode::from_str(text))?,
-        49 => {
+        50 => {
             config.manga_virtualization_backend =
                 parse_or_err(text, MangaVirtualizationBackend::from_str(text))?
         }
-        50 => set_video_muted(config, text)?,
-        51 => set_video_volume(config, text)?,
-        53 => config.video_seek_policy = parse_or_err(text, VideoSeekPolicy::from_str(text))?,
-        57 => {
+        51 => set_video_muted(config, text)?,
+        52 => set_video_volume(config, text)?,
+        54 => config.video_seek_policy = parse_or_err(text, VideoSeekPolicy::from_str(text))?,
+        58 => {
             config.video_priority_previous_file_binding =
                 parse_or_err(text, parse_optional_binding(text))?
         }
-        58 => {
+        59 => {
             config.video_priority_next_file_binding =
                 parse_or_err(text, parse_optional_binding(text))?
         }
-        59 => {
+        60 => {
             config.video_priority_play_pause_binding =
                 parse_or_err(text, parse_optional_binding(text))?
         }

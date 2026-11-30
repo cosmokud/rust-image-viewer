@@ -40,6 +40,7 @@ mod metadata_cache;
 
 mod perf_metrics;
 
+mod probe_gpu;
 mod probe_video;
 
 mod settings_registry;
@@ -54,6 +55,10 @@ mod video_player;
 mod video_thumbnail;
 
 mod viewer_mode;
+
+mod wgpu_shaders;
+
+mod work_queue;
 
 mod window_geometry;
 

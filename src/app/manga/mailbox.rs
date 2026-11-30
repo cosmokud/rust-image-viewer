@@ -210,7 +210,9 @@ impl ImageViewer {
         navigation_active: bool,
     ) -> usize {
         let near_radius = if self.mode().is_masonry() {
-            self.masonry_items_per_row.clamp(2, 10).saturating_mul(3)
+            self.masonry_items_per_row
+                .clamp(2, self.masonry_items_per_row_cap())
+                .saturating_mul(3)
         } else {
             visible_set.len().max(2)
         };
@@ -303,7 +305,7 @@ impl ImageViewer {
         budget.extend(
             self.manga_decoded_mailbox
                 .iter()
-                .map(|decoded| (decoded.index, decoded.pixel_bytes())),
+                .map(|decoded| (decoded.index, decoded.rgba_byte_len())),
         );
         let keep = Self::manga_decoded_mailbox_keep_count(&budget, visible_set);
         self.manga_mailbox_budget_scratch = budget;
@@ -332,9 +334,8 @@ impl ImageViewer {
             return;
         }
 
-        let jumped_far = self.current_index.abs_diff(previous_visible_index) > 32;
         if let Some(loader) = self.manga_loader.as_mut() {
-            loader.sync_visible_index(self.current_index, jumped_far);
+            loader.sync_visible_index(self.current_index);
         }
     }
 }

@@ -121,7 +121,12 @@ impl ImageViewer {
             .saturating_add(1)
             .max(1);
         let output_bounds = if self.mode().is_masonry() {
-            self.manga_video_output_bounds_for_index(index)
+            // Grid hover playback is a preview: keep the decode surface at tile size.
+            self.masonry_hover_video_output_bounds(index)
+        } else if self.wgpu_render_state.is_some() {
+            // Native resolution, bounded by what the GPU path can carry; see MAX_VIDEO_GPU_SIDE.
+            let max_side = max_video_output_side(self.max_texture_side);
+            Some((max_side, max_side))
         } else {
             // Long-strip focused playback stays at source quality.
             None
@@ -136,12 +141,9 @@ impl ImageViewer {
 
         let saved_position = self.manga_video_preview_resume_by_path.get(&path).copied();
 
-        let (
-            prefer_hardware_decode,
-            disable_hardware_decode,
-            enable_cuda_decode,
-            enable_d3d12_decode,
-        ) = self.effective_video_decoder_preferences();
+        let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
+            self.effective_video_decoder_preferences();
+        let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
         self.manga_video_load_coordinator
             .submit(MangaFocusedVideoLoadRequest {
                 request_id,
@@ -151,8 +153,8 @@ impl ImageViewer {
                 initial_volume,
                 prefer_hardware_decode,
                 disable_hardware_decode,
-                enable_cuda_decode,
                 enable_d3d12_decode,
+                prefer_zero_copy_gpu,
                 output_bounds,
                 autoplay,
                 seamless_lod_refresh,
@@ -305,55 +307,8 @@ impl ImageViewer {
                                 index,
                                 MangaMediaType::Video,
                             );
-                            let no_downscale =
-                                frame.width <= target_side && frame.height <= target_side;
-                            let policy = base_upload_policy_inputs(self)
-                                .policy(crate::texture_upload::UploadKind::VideoFrame);
-                            let frame = frame;
-                            let downscaled = (!no_downscale).then(|| {
-                                downscale_rgba_if_needed(
-                                    frame.width,
-                                    frame.height,
-                                    &frame.pixels,
-                                    target_side,
-                                    self.config.downscale_filter.to_image_filter(),
-                                )
-                            });
-                            let (w, h) = downscaled
-                                .as_ref()
-                                .map(|(w, h, _)| (*w, *h))
-                                .unwrap_or((frame.width, frame.height));
-                            let pixels = match downscaled.as_ref() {
-                                Some((_, _, pixels)) => {
-                                    crate::texture_upload::PixelSource::Rgba(pixels.as_ref())
-                                }
-                                None => {
-                                    crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels)
-                                }
-                            };
-
-                            let uploaded = crate::texture_upload::upload(
-                                ctx,
-                                &format!("manga_video_{}", index),
-                                self.manga_video_textures
-                                    .get_mut(&index)
-                                    .map(|(texture, _, _)| texture),
-                                pixels,
-                                (w, h),
-                                &policy,
-                            );
-                            if let Some((_, stored_w, stored_h)) =
-                                self.manga_video_textures.get_mut(&index)
-                            {
-                                *stored_w = w;
-                                *stored_h = h;
-                            } else {
-                                self.manga_video_textures
-                                    .insert(index, (uploaded.handle, w, h));
-                            }
-                            if let Some(path) = self.image_list.get(index).cloned() {
-                                self.manga_video_texture_paths.insert(index, path);
-                            }
+                            let filter = self.config.downscale_filter.to_image_filter();
+                            self.upload_manga_video_frame(ctx, index, frame, target_side, filter);
                             if let Some(position) = displayed_position {
                                 self.manga_record_video_preview_resume_secs(index, position);
                             }

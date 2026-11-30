@@ -7,7 +7,7 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn fullscreen_layout_ready(&self, ctx: &egui::Context) -> bool {
-        let viewport = ctx.screen_rect().size();
+        let viewport = ctx.content_rect().size();
 
         // Both targets of the fullscreen window are the *current* display's:
         // native maximize gives the work area, borderless fullscreen the whole display.

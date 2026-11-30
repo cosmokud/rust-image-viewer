@@ -69,12 +69,12 @@ impl LoadedImage {
                 (src_w_u32, src_h_u32, pixels)
             };
 
-        Ok(ImageFrame {
-            pixels: final_pixels,
-            width: final_w,
-            height: final_h,
+        Ok(ImageFrame::from_rgba(
+            final_pixels,
+            final_w,
+            final_h,
             delay_ms,
-        })
+        ))
     }
 
     /// Fast load for animated WebP: decode only the first frame so the UI can

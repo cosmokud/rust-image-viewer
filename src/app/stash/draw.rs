@@ -88,12 +88,14 @@ impl ImageViewer {
         let mut close_window = false;
         // The dialog is drawn in its own monochrome theme; egui keeps one style per context, so
         // it is installed for the duration of this window's frame and handed back afterwards.
-        let viewer_style = ctx.style();
+        let viewer_style = ctx.global_style();
         let mut stash_style = settings_style(viewer_style.as_ref());
         // Hover cards answer a third sooner than egui's default half-second delay.
         stash_style.interaction.tooltip_delay *= 2.0 / 3.0;
-        ctx.set_style(stash_style);
-        ctx.show_viewport_immediate(viewport_id, viewport_builder, |ctx, _class| {
+        ctx.set_global_style(stash_style);
+        ctx.show_viewport_immediate(viewport_id, viewport_builder, |root_ui, _class| {
+            let ctx_owned = root_ui.ctx().clone();
+            let ctx = &ctx_owned;
             // A decorated window brings its own close button, minimize and taskbar entry.
             if ctx.input(|input| input.viewport().close_requested()) {
                 close_window = true;
@@ -152,19 +154,16 @@ impl ImageViewer {
             self.update_stash_video_preview(ctx);
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(UI_CONTENT))
-                .show(ctx, |ui| {
-                    egui::Frame::none()
-                        .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                .frame(egui::Frame::NONE.fill(UI_CONTENT))
+                .show(root_ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(16, 12))
                         .show(ui, |ui| {
                             self.draw_stash_command_bar(ui);
                         });
                     ui_divider(ui);
-                    egui::Frame::none()
-                        .inner_margin(egui::Margin::symmetric(
-                            STASH_BODY_MARGIN_X,
-                            STASH_BODY_MARGIN_Y,
-                        ))
+                    egui::Frame::NONE
+                        .inner_margin(egui::vec2(STASH_BODY_MARGIN_X, STASH_BODY_MARGIN_Y))
                         .show(ui, |ui| {
                             self.draw_stash_body(ui, ctx);
                         });
@@ -175,7 +174,7 @@ impl ImageViewer {
             // it without taking the keyboard focus back.
             self.stash_raise_window(ctx);
         });
-        ctx.set_style(viewer_style);
+        ctx.set_global_style(viewer_style);
 
         if close_window {
             // Dropping the viewport closes the window in this frame instead of leaving an empty
@@ -212,7 +211,7 @@ impl ImageViewer {
                 if total == 1 { "file" } else { "files" }
             ),
         };
-        let count_width = ui.fonts(|fonts| {
+        let count_width = ui.fonts_mut(|fonts| {
             fonts
                 .layout_no_wrap(
                     count_text.clone(),
@@ -243,10 +242,10 @@ impl ImageViewer {
             );
             let mut output = egui::TextEdit::singleline(&mut self.stash.search)
                 .hint_text("Filter stash")
-                .vertical_align(egui::Align::Center)
+                .align(egui::Align2::LEFT_CENTER)
                 // The visible box (and so the gap after it) is exactly `search_width`.
                 .desired_width((search_width - 2.0 * STASH_SEARCH_MARGIN_X).max(24.0))
-                .margin(egui::Margin::symmetric(STASH_SEARCH_MARGIN_X, 0.0))
+                .margin(egui::vec2(STASH_SEARCH_MARGIN_X, 0.0))
                 .min_size(egui::vec2(0.0, STASH_SEARCH_HEIGHT))
                 .layouter(&mut layouter)
                 .show(ui);
@@ -531,8 +530,12 @@ impl ImageViewer {
                     0.0,
                     egui::Color32::from_rgba_unmultiplied(214, 216, 220, 30),
                 );
-                ui.painter()
-                    .rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, UI_ACCENT));
+                ui.painter().rect_stroke(
+                    rect,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, UI_ACCENT),
+                    egui::StrokeKind::Middle,
+                );
                 ctx.request_repaint();
             }
         }
@@ -588,26 +591,49 @@ impl ImageViewer {
         ui_paint_surface(ui.painter(), rect, 10.0, UI_SURFACE, Some(border));
 
         let inner = rect.shrink(8.0);
-        let live_preview = (response.hovered()
+        let is_hovered_playing = response.hovered()
             && self
                 .stash
                 .preview
                 .player_path
                 .as_ref()
-                .is_some_and(|playing| playing == path))
-        .then(|| {
-            self.stash
-                .preview
-                .texture
-                .as_ref()
-                .map(|texture| (texture.id(), self.stash.preview.texture_size))
-        })
-        .flatten();
+                .is_some_and(|playing| playing == path);
+        let live_gpu_surface = is_hovered_playing
+            .then_some(self.stash.preview.gpu_surface)
+            .flatten()
+            .zip(Some(self.stash.preview.texture_size).filter(|size| size.x > 0.0 && size.y > 0.0));
+        let live_preview = is_hovered_playing
+            .then(|| {
+                self.stash
+                    .preview
+                    .texture
+                    .as_ref()
+                    .map(|texture| (texture.id(), self.stash.preview.texture_size))
+            })
+            .flatten();
 
-        if let Some((texture_id, size)) = live_preview {
+        if let Some((surface_kind, size)) = live_gpu_surface.filter(|(surface_kind, size)| {
+            Self::fitted_stash_preview_rect(inner, *size).is_some_and(|fitted| {
+                crate::wgpu_shaders::paint_gpu_video_surface(
+                    ui.ctx(),
+                    ui.painter(),
+                    self.wgpu_render_state.as_ref(),
+                    *surface_kind,
+                    crate::wgpu_shaders::VideoSurfaceKey::Stash,
+                    fitted,
+                    0,
+                    false,
+                    false,
+                    self.config.texture_filter_video,
+                    egui::Color32::WHITE,
+                )
+            })
+        }) {
+            let _ = (surface_kind, size);
+        } else if let Some((texture_id, size)) = live_preview {
             Self::paint_stash_preview(ui, inner, texture_id, size);
         } else {
-            let thumbnail = self.stash_thumbnail_texture(path, new_loads);
+            let thumbnail = self.stash_thumbnail_texture(path, new_loads, Some(rect.top()));
 
             if let Some((texture_id, size)) = thumbnail {
                 Self::paint_stash_preview(ui, inner, texture_id, size);
@@ -687,6 +713,14 @@ impl ImageViewer {
         });
     }
 
+    fn fitted_stash_preview_rect(rect: egui::Rect, size: egui::Vec2) -> Option<egui::Rect> {
+        if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        Some(egui::Rect::from_center_size(rect.center(), size * scale))
+    }
+
     /// Aspect-preserving fit: the preview is centred inside `rect`, never stretched.
     fn paint_stash_preview(
         ui: &egui::Ui,
@@ -694,11 +728,9 @@ impl ImageViewer {
         texture_id: egui::TextureId,
         size: egui::Vec2,
     ) {
-        if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        let Some(fitted) = Self::fitted_stash_preview_rect(rect, size) else {
             return;
-        }
-        let scale = (rect.width() / size.x).min(rect.height() / size.y);
-        let fitted = egui::Rect::from_center_size(rect.center(), size * scale);
+        };
         ui.painter().image(
             texture_id,
             fitted,
@@ -708,10 +740,10 @@ impl ImageViewer {
     }
 
     fn draw_stash_details(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(UI_WINDOW)
-            .rounding(10.0)
-            .inner_margin(egui::Margin::same(12.0))
+            .corner_radius(10.0)
+            .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
@@ -725,7 +757,7 @@ impl ImageViewer {
                 };
                 let info = self.stash_item_info(&path);
                 let mut details_loads = 1usize;
-                let preview = self.stash_thumbnail_texture(&path, &mut details_loads);
+                let preview = self.stash_thumbnail_texture(&path, &mut details_loads, None);
 
                 // The image takes every pixel the column can give it and its height is capped
                 // at whatever is left of the window once the caption and the metadata are
@@ -785,7 +817,7 @@ fn stash_path_label(ui: &mut egui::Ui, path: &str, size: f32) {
     let overlay = path_layout_job(ui, path, size, egui::Color32::TRANSPARENT);
     // Both jobs are built before the label allocates: the wrap width is the same for both.
     let response = ui.label(primary);
-    let galley = ui.fonts(|fonts| fonts.layout_job(overlay));
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(overlay));
     ui.painter().galley(
         response.rect.min + egui::vec2(0.45, 0.35),
         galley,
@@ -882,14 +914,14 @@ fn label_layout_job(ui: &egui::Ui, text: &str, size: f32) -> egui::text::LayoutJ
 /// Height a label wraps to at `size`, measured against the column width without drawing it.
 fn wrapped_label_height(ui: &egui::Ui, text: &str, size: f32) -> f32 {
     let job = label_layout_job(ui, text, size);
-    ui.fonts(|fonts| fonts.layout_job(job).rect.height())
+    ui.fonts_mut(|fonts| fonts.layout_job(job).rect.height())
 }
 
 /// Unwrapped width of a label at `size`.
 fn wrapped_label_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
     let mut job = label_layout_job(ui, text, size);
     job.wrap.max_width = f32::INFINITY;
-    ui.fonts(|fonts| fonts.layout_job(job).rect.width())
+    ui.fonts_mut(|fonts| fonts.layout_job(job).rect.width())
 }
 
 /// Square icon chip for the command bar: the icon carries the action, the hover text explains

@@ -118,16 +118,14 @@ impl ImageViewer {
             egui::Button::new(format!("{} FPS", self.webp_custom_fps)),
         );
         if fps_list_button.clicked() {
-            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+            egui::Popup::toggle_id(ui.ctx(), popup_id);
         }
 
-        let close_on_click_outside = egui::popup::PopupCloseBehavior::CloseOnClickOutside;
-        let _ = egui::popup::popup_below_widget(
-            ui,
-            popup_id,
-            &fps_list_button,
-            close_on_click_outside,
-            |ui| {
+        let _ = egui::Popup::from_response(&fps_list_button)
+            .id(popup_id)
+            .open_memory(None)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 ui.set_min_width(120.0);
 
                 for fps in [120_u32, 90, 60, 30, 24] {
@@ -137,7 +135,7 @@ impl ImageViewer {
                         self.webp_custom_fps_input = clamped.to_string();
                         self.webp_fps_override = Some(clamped);
                         self.webp_show_custom_fps_slider = true;
-                        ui.memory_mut(|mem| mem.close_popup());
+                        ui.close();
                         ctx.request_repaint();
                     }
                 }
@@ -148,7 +146,7 @@ impl ImageViewer {
                     let mut layouter =
                         text_field_layouter(egui::TextStyle::Body.resolve(ui.style()), 22.0);
                     let mut output = egui::TextEdit::singleline(&mut self.webp_custom_fps_input)
-                        .margin(egui::Margin::symmetric(TEXT_FIELD_PADDING_X, 0.0))
+                        .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                         .min_size(egui::vec2(64.0, 22.0))
                         .desired_width(64.0)
                         .layouter(&mut layouter)
@@ -165,7 +163,7 @@ impl ImageViewer {
                             self.webp_custom_fps_input = clamped.to_string();
                             self.webp_fps_override = Some(clamped);
                             self.webp_show_custom_fps_slider = true;
-                            ui.memory_mut(|mem| mem.close_popup());
+                            ui.close();
                             ctx.request_repaint();
                         }
                     }
@@ -176,13 +174,12 @@ impl ImageViewer {
                     self.webp_custom_fps = default_custom_fps;
                     self.webp_custom_fps_input = default_custom_fps.to_string();
                     self.webp_show_custom_fps_slider = true;
-                    ui.memory_mut(|mem| mem.close_popup());
+                    ui.close();
                     ctx.request_repaint();
                 }
 
                 ui.rect_contains_pointer(ui.min_rect())
-            },
-        );
+            });
 
         ui.spacing_mut().item_spacing.x = old_item_spacing_x;
     }

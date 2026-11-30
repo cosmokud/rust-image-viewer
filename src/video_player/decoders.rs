@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 pub(crate) fn apply_decoder_preference_windows(
     prefer_hardware_decode: bool,
     disable_hardware_decode: bool,
-    enable_cuda_decode: bool,
     enable_d3d12_decode: bool,
 ) {
     pub(crate) const D3D12_DECODE_RANKS: &str =
@@ -35,8 +34,6 @@ pub(crate) fn apply_decoder_preference_windows(
     pub(crate) const D3D11_DECODE_RANKS: &str =
         "d3d11h264dec:512,d3d11h265dec:512,d3d11vp8dec:512,d3d11vp9dec:512,d3d11av1dec:512,d3d11mpeg2dec:512,\
 avdec_h264:0,avdec_h265:0,avdec_hevc:0,avdec_vp8:0,avdec_vp9:0,avdec_av1:0,avdec_mpeg2video:0";
-    pub(crate) const CUDA_DECODE_RANKS: &str =
-        "nvh264dec:300,nvh265dec:300,nvvp9dec:300,nvav1dec:300,cudah264dec:300,cudah265dec:300";
     pub(crate) const DISABLE_HW_DECODE_RANKS: &str =
         "d3d12h264dec:0,d3d12h265dec:0,d3d12vp8dec:0,d3d12vp9dec:0,d3d12av1dec:0,d3d12mpeg2dec:0,\
 d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpeg2dec:0";
@@ -71,9 +68,6 @@ d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpe
         // to avoid surprising users who explicitly chose software decoding.
         rank_overrides.push(AV1_D3D12_STABILITY_RANK);
     }
-    if enable_cuda_decode {
-        rank_overrides.push(CUDA_DECODE_RANKS);
-    }
 
     if !rank_overrides.is_empty() {
         std::env::set_var("GST_PLUGIN_FEATURE_RANK", rank_overrides.join(","));
@@ -84,7 +78,6 @@ d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpe
 pub(crate) fn apply_decoder_preference_windows(
     _prefer_hardware_decode: bool,
     _disable_hardware_decode: bool,
-    _enable_cuda_decode: bool,
     _enable_d3d12_decode: bool,
 ) {
 }
@@ -107,15 +100,6 @@ pub(crate) const D3D11_DECODER_FACTORIES: &[&str] = &[
     "d3d11mpeg2dec",
 ];
 
-pub(crate) const CUDA_DECODER_FACTORIES: &[&str] = &[
-    "nvh264dec",
-    "nvh265dec",
-    "nvvp9dec",
-    "nvav1dec",
-    "cudah264dec",
-    "cudah265dec",
-];
-
 /// One codec's decoders, split so a demotion can be backed by an *installed* software decoder
 /// instead of by whatever the current rank table happens to keep autopluggable.
 pub(crate) struct DecoderFamily {
@@ -127,11 +111,11 @@ pub(crate) struct DecoderFamily {
 
 pub(crate) const DECODER_FAMILIES: &[DecoderFamily] = &[
     DecoderFamily {
-        hardware: &["d3d12h264dec", "d3d11h264dec", "nvh264dec", "cudah264dec"],
+        hardware: &["d3d12h264dec", "d3d11h264dec"],
         software: &["openh264dec", "avdec_h264"],
     },
     DecoderFamily {
-        hardware: &["d3d12h265dec", "d3d11h265dec", "nvh265dec", "cudah265dec"],
+        hardware: &["d3d12h265dec", "d3d11h265dec"],
         software: &["avdec_h265", "avdec_hevc"],
     },
     DecoderFamily {
@@ -139,11 +123,11 @@ pub(crate) const DECODER_FAMILIES: &[DecoderFamily] = &[
         software: &["vp8dec", "avdec_vp8"],
     },
     DecoderFamily {
-        hardware: &["d3d12vp9dec", "d3d11vp9dec", "nvvp9dec"],
+        hardware: &["d3d12vp9dec", "d3d11vp9dec"],
         software: &["vp9dec", "avdec_vp9"],
     },
     DecoderFamily {
-        hardware: &["d3d12av1dec", "d3d11av1dec", "nvav1dec"],
+        hardware: &["d3d12av1dec", "d3d11av1dec"],
         software: &["dav1ddec", "av1dec", "avdec_av1"],
     },
     DecoderFamily {

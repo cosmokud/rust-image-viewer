@@ -9,6 +9,7 @@ impl ImageViewer {
     /// Update texture for current frame (handles both images and video)
     /// Returns true if a repaint is needed for animations
     pub(crate) fn update_texture(&mut self, ctx: &egui::Context) -> bool {
+        self.solo_texture_updated_this_frame = false;
         let mut needs_repaint = false;
         let mut activate_deferred_video_swap = false;
         let mut solo_displayed_video_position = None;
@@ -67,7 +68,7 @@ impl ImageViewer {
         }
 
         if matches!(self.current_media_type, Some(MediaType::Video))
-            && (self.video_texture.is_none() || self.retained_media_placeholder_visible)
+            && (!self.has_solo_video_surface() || self.retained_media_placeholder_visible)
         {
             let current_path = self.image_list.get(self.current_index).cloned();
             let should_upload_placeholder = self
@@ -78,12 +79,25 @@ impl ImageViewer {
                 if let Some(placeholder) = self.pending_video_thumbnail_placeholder.take() {
                     let placeholder_path = placeholder.path.clone();
                     let policy = self.solo_video_thumbnail_policy();
+                    let source = match placeholder.thumbnail.color_image.as_ref() {
+                        Some(img) => crate::texture_upload::PixelSource::ColorImage(img),
+                        None => {
+                            crate::texture_upload::PixelSource::Rgba(&placeholder.thumbnail.pixels)
+                        }
+                    };
+                    self.solo_video_gpu_surface = None;
+                    if let Some(ref rs) = self.wgpu_render_state {
+                        crate::wgpu_shaders::remove_gpu_video_surface(
+                            rs,
+                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                        );
+                    }
                     self.video_texture = Some(
                         crate::texture_upload::upload(
                             ctx,
                             "video-thumbnail-placeholder",
                             None,
-                            crate::texture_upload::PixelSource::Rgba(&placeholder.thumbnail.pixels),
+                            source,
                             (placeholder.thumbnail.width, placeholder.thumbnail.height),
                             &policy,
                         )
@@ -185,13 +199,6 @@ impl ImageViewer {
                     self.config.downscale_filter.to_image_filter()
                 };
 
-                let (w, h, pixels) = downscale_rgba_if_needed(
-                    frame.width,
-                    frame.height,
-                    &frame.pixels,
-                    self.max_texture_side,
-                    downscale_filter,
-                );
                 // Animated frames resolve to the animated filter without mipmaps; static
                 // images follow the display-size mipmap policy.
                 let kind = if img.is_animated() {
@@ -200,18 +207,22 @@ impl ImageViewer {
                     crate::texture_upload::UploadKind::StaticImage
                 };
                 let policy = solo_static_inputs.policy(kind);
-                let uploaded = crate::texture_upload::upload(
+                let (uploaded, (w, h)) = crate::texture_upload::upload_frame_with_limit(
                     ctx,
                     "image",
                     self.texture.as_mut(),
-                    crate::texture_upload::PixelSource::Rgba(pixels.as_ref()),
-                    (w, h),
+                    frame.color_image.as_ref(),
+                    &frame.pixels,
+                    (frame.width, frame.height),
+                    self.max_texture_side,
+                    downscale_filter,
                     &policy,
                 );
                 self.image_texture_mipmap_enabled = uploaded.mipmap_enabled;
                 self.texture = Some(uploaded.handle);
                 self.image_texture_dims = Some((w, h));
                 self.texture_frame = img.current_frame_index();
+                self.solo_texture_updated_this_frame = true;
             }
 
             // Only request repaint for animated images that are not paused
@@ -264,46 +275,53 @@ impl ImageViewer {
                 activate_deferred_video_swap = self.defer_media_view_reset;
                 solo_displayed_video_position = frame.pts;
 
-                // Live video frames change continuously, so per-frame mipmap generation is wasted
-                // work. Thumbnails still use the manga_mipmap_video_thumbnails setting elsewhere.
-                let policy = solo_video_policy;
+                let max_side = self.max_texture_side.max(1);
+                let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
+                    .then(|| {
+                        self.wgpu_render_state.as_ref().and_then(|rs| {
+                            crate::wgpu_shaders::upload_gpu_video_frame(
+                                rs,
+                                crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                                &frame,
+                            )
+                        })
+                    })
+                    .flatten();
 
-                let no_downscale = frame.width <= current_video_target_side
-                    && frame.height <= current_video_target_side;
-                let downscaled = (!no_downscale).then(|| {
-                    downscale_rgba_if_needed(
-                        frame.width,
-                        frame.height,
-                        &frame.pixels,
+                if let Some(surface_kind) = uploaded_gpu {
+                    self.video_texture = None;
+                    self.solo_video_gpu_surface = Some((surface_kind, frame.width, frame.height));
+                    if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
+                        self.video_texture_source_path = current_video_path.clone();
+                    }
+                    self.video_texture_dims = Some((frame.width, frame.height));
+                } else {
+                    self.solo_video_gpu_surface = None;
+                    if let Some(ref rs) = self.wgpu_render_state {
+                        crate::wgpu_shaders::remove_gpu_video_surface(
+                            rs,
+                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                        );
+                    }
+
+                    // Live video frames change continuously, so per-frame mipmap generation is
+                    // wasted work. Reuse the same GPU texture across frames to avoid allocations.
+                    let policy = solo_video_policy;
+                    let (handle, w, h) = upload_video_frame_rgba_fallback(
+                        ctx,
+                        "video",
+                        self.video_texture.as_mut(),
+                        &frame,
                         current_video_target_side,
                         solo_video_upload_filter,
-                    )
-                });
-                let (w, h) = downscaled
-                    .as_ref()
-                    .map(|(w, h, _)| (*w, *h))
-                    .unwrap_or((frame.width, frame.height));
-                let pixels = match downscaled.as_ref() {
-                    Some((_, _, pixels)) => {
-                        crate::texture_upload::PixelSource::Rgba(pixels.as_ref())
+                        &policy,
+                    );
+                    self.video_texture = Some(handle);
+                    if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
+                        self.video_texture_source_path = current_video_path.clone();
                     }
-                    None => crate::texture_upload::PixelSource::OpaqueBytes(&frame.pixels),
-                };
-
-                // Reuse the same GPU texture across frames to avoid per-frame allocations.
-                let uploaded = crate::texture_upload::upload(
-                    ctx,
-                    "video",
-                    self.video_texture.as_mut(),
-                    pixels,
-                    (w, h),
-                    &policy,
-                );
-                self.video_texture = Some(uploaded.handle);
-                if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
-                    self.video_texture_source_path = current_video_path.clone();
+                    self.video_texture_dims = Some((w, h));
                 }
-                self.video_texture_dims = Some((w, h));
                 needs_repaint = true;
             }
 

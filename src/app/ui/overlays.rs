@@ -133,7 +133,7 @@ impl ImageViewer {
         const BUTTON_COUNT: f32 = 4.0;
 
         let button_size_x = Self::TITLE_BAR_BUTTON_SIZE.x;
-        let gap = ctx.style().spacing.item_spacing.x;
+        let gap = ctx.global_style().spacing.item_spacing.x;
         let cluster_w = (button_size_x * BUTTON_COUNT) + (gap * (BUTTON_COUNT - 1.0));
         let width =
             (cluster_w + Self::TITLE_BAR_BUTTON_TRAILING_GAP + 1.0).min(screen_rect.width());

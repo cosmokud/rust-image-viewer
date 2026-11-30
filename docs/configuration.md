@@ -42,7 +42,8 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `manga_wheel_edge_spring_hz`                   | `4.5`           | Edge overscroll return stiffness.                  |
 | `manga_inertial_friction`                      | `0.33`          | Keyboard / page / autoscroll friction.             |
 | `manga_arrow_scroll_speed`                     | `140`           | Base arrow-key pan distance.                       |
-| `masonry_items_per_row`                        | `5`             | Number of columns in Masonry.                      |
+| `masonry_items_per_row`                        | `5`             | Number of columns in Masonry (capped by `masonry_items_per_row_max`). |
+| `masonry_items_per_row_max`                    | `10`            | Upper limit for `masonry_items_per_row` (2-100).   |
 | `manga_autoscroll_dead_zone_px`                | `14.0`          | Freehand autoscroll dead zone around the anchor.   |
 | `manga_autoscroll_base_speed_multiplier`       | `5.0`           | Base autoscroll speed multiplier.                  |
 | `manga_autoscroll_min_speed_multiplier`        | `0.6`           | Lower autoscroll speed bound.                      |
@@ -70,13 +71,14 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `show_fps_update_interval_ms` | `500`   | Diagnostics overlay refresh cadence in milliseconds.      |
 | `use_hardware_acceleration`   | `true`  | Master switch for hardware-accelerated paths.             |
 | `enable_d3d12`                | `true`  | Prefer D3D12 decoders (falls back to D3D11).              |
-| `enable_cuda`                 | `true`  | Enable CUDA decoder preference where supported.           |
 | `max_decode_megapixels`       | `256`   | Largest still image the decoder opens, in decimal megapixels (`width x height / 1,000,000`); raise it for 150-200 MP panoramas, lower it to cap RAM. The Settings slider covers 8-1024; typing in the number box or editing this key accepts any larger value (e.g. `10000`) as it stands. |
 | `large_decode_threshold_megapixels` | `64` | Images above this size count as large: they take the limited slots below and are the ones checked against free RAM. Slider 8-256; typed or hand-edited values are honoured as they stand. |
 | `parallel_large_decodes`      | `1`     | How many images above the threshold may decode at once. 1 bounds the peak memory of a gallery sweep; raise it on a big-RAM machine. |
 | `decode_memory_guard`         | `true`  | Refuse a decode that needs more than half of the memory Windows reports as available, instead of thrashing the pagefile. |
+| `texture_cache_vram_limit_mb` | `1024`  | Budget in MB for textures the gallery/long-strip cache keeps resident. Nothing is evicted below it; least-recently-used off-screen tiles are released only when it is exceeded. Visible tiles are never evicted, and decoded tiled-page pixels count too. |
 
-The last four form the **Decode Limits** card in Settings -> Performance. For the two megapixel
+The four decode rows form the **Decode Limits** card in Settings -> Performance; the cache
+budget is the **Texture cache** card. For the two megapixel
 rows the slider range is a convenience: typing a number into the box next to it, or writing the
 key in `config.ini`, is not limited to that range, and the value is used exactly as written.
 

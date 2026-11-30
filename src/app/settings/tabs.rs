@@ -10,11 +10,11 @@ impl ImageViewer {
     /// own monochrome theme on top of the settings body. Returns the user's choice this frame.
     pub(crate) fn draw_settings_confirm(&self, ctx: &egui::Context) -> Option<bool> {
         let pending = self.settings.pending_confirm.as_ref()?;
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
 
         // Backdrop: opaque enough to read as a modal, and clickable so the settings underneath
         // cannot be edited while the confirmation is open.
-        egui::Area::new(egui::Id::new("settings_confirm_backdrop"))
+        egui::Area::new(egui::Id::unique("settings_confirm_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -25,21 +25,21 @@ impl ImageViewer {
 
         let mut choice = None;
         let panel_width = 400.0_f32.min((screen.width() - 40.0).max(240.0));
-        egui::Area::new(egui::Id::new("settings_confirm_dialog"))
+        egui::Area::new(egui::Id::unique("settings_confirm_dialog"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.allocate_ui(egui::vec2(panel_width, 0.0), |ui| {
                     // Two fills instead of a stroke: the same border trick the settings cards use.
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(UI_BORDER)
-                        .rounding(14.0)
-                        .inner_margin(egui::Margin::same(1.0))
+                        .corner_radius(14.0)
+                        .inner_margin(1)
                         .show(ui, |ui| {
-                            egui::Frame::none()
+                            egui::Frame::NONE
                                 .fill(UI_WINDOW)
-                                .rounding(13.0)
-                                .inner_margin(egui::Margin::symmetric(20.0, 18.0))
+                                .corner_radius(13.0)
+                                .inner_margin(egui::Margin::symmetric(20, 18))
                                 .show(ui, |ui| {
                                     ui.set_min_width(panel_width - 42.0);
                                     ui.label(
@@ -158,9 +158,11 @@ impl ImageViewer {
         // so the monochrome dialog style is installed for the duration of the dialog's frame:
         // combo popups and tooltips read the context style when they are created. It is handed
         // back before the viewer draws again.
-        let viewer_style = ctx.style();
-        ctx.set_style(settings_style(viewer_style.as_ref()));
-        ctx.show_viewport_immediate(viewport_id, viewport_builder, |ctx, _class| {
+        let viewer_style = ctx.global_style();
+        ctx.set_global_style(settings_style(viewer_style.as_ref()));
+        ctx.show_viewport_immediate(viewport_id, viewport_builder, |root_ui, _class| {
+            let ctx_owned = root_ui.ctx().clone();
+            let ctx = &ctx_owned;
             // A decorated window brings its own close button; both paths share `close_modal`.
             if ctx.input(|input| input.viewport().close_requested()) {
                 close_modal = true;
@@ -201,10 +203,10 @@ impl ImageViewer {
 
             self.begin_settings_row_rects();
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(UI_CONTENT))
-                .show(ctx, |ui| {
-                    egui::Frame::none()
-                        .inner_margin(egui::Margin::symmetric(SETTINGS_CONTENT_MARGIN_X, 16.0))
+                .frame(egui::Frame::NONE.fill(UI_CONTENT))
+                .show(root_ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::vec2(SETTINGS_CONTENT_MARGIN_X, 16.0))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 // ---------------------------------------------------- header
@@ -239,10 +241,10 @@ impl ImageViewer {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            egui::Frame::none()
+                                            egui::Frame::NONE
                                                 .fill(UI_WINDOW)
-                                                .rounding(9.0)
-                                                .inner_margin(egui::Margin::symmetric(11.0, 6.0))
+                                                .corner_radius(9.0)
+                                                .inner_margin(egui::Margin::symmetric(11, 6))
                                                 .show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         let (glyph_rect, _) = ui
@@ -275,9 +277,9 @@ impl ImageViewer {
                                                                 &mut self.settings.search,
                                                             )
                                                             .hint_text("Search settings")
-                                                            .vertical_align(egui::Align::Center)
-                                                            .frame(false)
-                                                            .margin(egui::Margin::symmetric(
+                                                            .align(egui::Align2::LEFT_CENTER)
+                                                            .frame(egui::Frame::NONE)
+                                                            .margin(egui::vec2(
                                                                 TEXT_FIELD_PADDING_X,
                                                                 0.0,
                                                             ))
@@ -523,7 +525,7 @@ impl ImageViewer {
             self.draw_settings_row_menu(ctx);
         });
 
-        ctx.set_style(viewer_style);
+        ctx.set_global_style(viewer_style);
 
         if let Some(action) = action {
             self.apply_settings_preset_action(action);

@@ -101,7 +101,8 @@ impl ImageViewer {
             }
         } else {
             let visible_hint = self.masonry_visible_density_hint();
-            let row_scale: f32 = match self.masonry_items_per_row.clamp(2, 10) {
+            let row_cap = self.masonry_items_per_row_cap();
+            let row_scale: f32 = match self.masonry_items_per_row.clamp(2, row_cap) {
                 2 | 3 => 1.10,
                 4 => 1.06,
                 5 => 1.02,
@@ -244,26 +245,39 @@ impl ImageViewer {
         target_side
     }
 
-    pub(crate) fn manga_video_output_bounds_for_index(
-        &mut self,
-        index: usize,
-    ) -> Option<(u32, u32)> {
-        if index >= self.image_list.len() {
-            return None;
+    pub(crate) fn manga_index_uses_vertical_tiling(&self, index: usize) -> bool {
+        if self.mode().is_solo() || self.mode().is_masonry() {
+            return false;
         }
-
-        let max_side = self.max_texture_side.max(1);
-        let target_side = self
-            .manga_target_texture_side_for_dynamic_media(index, MangaMediaType::Video)
-            .clamp(1, max_side);
-        Some((target_side, target_side))
+        let Some(path) = self.image_list.get(index) else {
+            return false;
+        };
+        if !crate::image_loader::is_supported_image(path) || Self::path_is_gif(path) {
+            return false;
+        }
+        let Some(loader) = self.manga_loader.as_ref() else {
+            return false;
+        };
+        if matches!(
+            loader.get_media_type(index),
+            Some(MangaMediaType::AnimatedImage | MangaMediaType::Video)
+        ) {
+            return false;
+        }
+        loader
+            .get_dimensions(index)
+            .is_some_and(|(w, h)| should_tile_vertically(w, h, self.max_texture_side))
     }
 
     pub(crate) fn manga_clamp_target_side_to_source(&self, index: usize, target_side: u32) -> u32 {
+        let tiled = self.manga_index_uses_vertical_tiling(index);
         self.manga_loader
             .as_ref()
             .and_then(|loader| loader.get_dimensions(index))
-            .map(|(w, h)| target_side.min(w.max(h).max(1)))
+            .map(|(w, h)| {
+                let source_cap = if tiled { w.max(1) } else { w.max(h).max(1) };
+                target_side.min(source_cap)
+            })
             .unwrap_or(target_side)
     }
 
@@ -283,6 +297,16 @@ impl ImageViewer {
 
         let source_w = source_w.max(1);
         let source_h = source_h.max(1);
+        if self.manga_index_uses_vertical_tiling(index) {
+            return compute_tall_tiled_dimensions(
+                source_w,
+                source_h,
+                bucket_side.max(1),
+                self.max_texture_side,
+                crate::texture_upload::MAX_UPLOAD_RGBA_BYTES,
+            );
+        }
+
         let source_long = source_w.max(source_h).max(1);
         let clamped_side = bucket_side
             .max(1)
@@ -398,6 +422,20 @@ impl ImageViewer {
 
         if media_type != MangaMediaType::StaticImage {
             let side = self.manga_retry_target_side_for_rect(index, image_rect);
+            return (side, side);
+        }
+
+        if self.manga_index_uses_vertical_tiling(index) {
+            let max_side = self.max_texture_side.max(1);
+            let desired_width = (image_rect.width().max(1.0)
+                * Self::MANGA_DYNAMIC_TARGET_OVERSCAN
+                * self.manga_lod_target_scale_factor())
+            .ceil() as u32;
+            let quantized = MangaLoader::quantize_target_texture_side(desired_width, max_side)
+                .max(self.manga_target_texture_side.min(max_side));
+            let side = self
+                .manga_clamp_target_side_to_source(index, quantized)
+                .clamp(1, max_side);
             return (side, side);
         }
 

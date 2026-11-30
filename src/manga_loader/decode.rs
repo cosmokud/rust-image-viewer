@@ -100,7 +100,7 @@ impl MangaLoader {
             crate::diag::trace_file("decode-file", || {
                 let (width, height, rgba_bytes) = decoded
                     .as_ref()
-                    .map(|image| (image.width, image.height, image.pixel_bytes()))
+                    .map(|image| (image.width, image.height, image.rgba_byte_len()))
                     .unwrap_or((0, 0, 0));
                 let declared = declared
                     .map(|(w, h)| format!("{}x{}", w, h))
@@ -147,24 +147,33 @@ impl MangaLoader {
                     Some(frame) => {
                         clear_probe_cooldown(req.index);
                         let resize_started = Instant::now();
-                        let (width, height, pixels) = downscale_rgba_if_needed(
-                            frame.width,
-                            frame.height,
-                            &frame.pixels,
-                            effective_texture_side,
-                            req.downscale_filter,
-                        );
+                        let (width, height, color_image) = if frame.width <= effective_texture_side
+                            && frame.height <= effective_texture_side
+                            && frame.color_image.is_some()
+                        {
+                            (frame.width, frame.height, frame.color_image)
+                        } else {
+                            let (w, h, pixels) = downscale_rgba_if_needed(
+                                frame.width,
+                                frame.height,
+                                &frame.pixels,
+                                effective_texture_side,
+                                req.downscale_filter,
+                            );
+                            let color_img = crate::texture_upload::rgba_vec_to_color_image(
+                                w,
+                                h,
+                                pixels.into_owned(),
+                            );
+                            (w, h, Some(color_img))
+                        };
                         let resize_time = resize_started.elapsed();
-
-                        let color_image = crate::texture_upload::rgba_vec_to_color_image(
-                            (width, height),
-                            pixels.into_owned(),
-                        );
 
                         Some(DecodedImage {
                             index: req.index,
                             path: req.path.clone(),
                             color_image,
+                            tiles: None,
                             width,
                             height,
                             original_width: frame.original_width,
@@ -187,7 +196,8 @@ impl MangaLoader {
                         Some(DecodedImage {
                             index: req.index,
                             path: req.path.clone(),
-                            color_image: egui::ColorImage::default(),
+                            color_image: None,
+                            tiles: None,
                             width: 0,
                             height: 0,
                             original_width,
@@ -219,18 +229,81 @@ impl MangaLoader {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"));
 
-                // For >=12 MP static images in Long Strip, use CatmullRom instead of Lanczos3 to cut
-                // downscale CPU work 2-3x while keeping high visual crispness.
-                let is_large_static = u64::from(original_width)
-                    .saturating_mul(u64::from(original_height))
-                    >= 12 * 1_000_000;
-                let downscale_filter =
-                    if is_large_static && req.downscale_filter == FilterType::Lanczos3 {
-                        FilterType::CatmullRom
-                    } else {
-                        req.downscale_filter
-                    };
+                let downscale_filter = req.downscale_filter;
                 let gif_filter = req.gif_filter;
+
+                if req.allow_vertical_tiling
+                    && !is_animated_webp
+                    && !is_gif
+                    && should_tile_vertically(original_width, original_height, req.max_texture_side)
+                {
+                    let (target_w, target_h) = compute_tall_tiled_dimensions(
+                        original_width,
+                        original_height,
+                        effective_texture_side,
+                        req.max_texture_side,
+                        crate::texture_upload::MAX_UPLOAD_RGBA_BYTES,
+                    );
+                    let decode_max_side = if target_h < original_height {
+                        Some(target_h.max(1))
+                    } else {
+                        None
+                    };
+                    let (source_width, source_height, dec_w, dec_h, pixels) =
+                        LoadedImage::load_static_raw_rgba(&req.path, decode_max_side).ok()?;
+
+                    let resize_started = Instant::now();
+                    let (final_w, final_h) = compute_tall_tiled_dimensions(
+                        dec_w,
+                        dec_h,
+                        effective_texture_side,
+                        req.max_texture_side,
+                        crate::texture_upload::MAX_UPLOAD_RGBA_BYTES,
+                    );
+                    let (final_w, final_h, rgba_cow): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+                        if dec_w == final_w && dec_h == final_h && target_w > 0 {
+                            (dec_w, dec_h, std::borrow::Cow::Borrowed(&pixels))
+                        } else {
+                            let resized = crate::image_resize::resize_rgba(
+                                dec_w,
+                                dec_h,
+                                &pixels,
+                                final_w,
+                                final_h,
+                                downscale_filter,
+                            )
+                            .ok()?;
+                            (final_w, final_h, std::borrow::Cow::Owned(resized))
+                        };
+                    let tile_height = MANGA_TILE_HEIGHT.min(req.max_texture_side.max(1));
+                    let tiles = slice_rgba_into_vertical_tiles(
+                        final_w,
+                        final_h,
+                        rgba_cow.as_ref(),
+                        tile_height,
+                    );
+                    if tiles.is_empty() {
+                        return None;
+                    }
+                    let resize_time = resize_started.elapsed();
+
+                    return Some(DecodedImage {
+                        index: req.index,
+                        path: req.path.clone(),
+                        color_image: None,
+                        tiles: Some(tiles),
+                        width: final_w,
+                        height: final_h,
+                        original_width: source_width,
+                        original_height: source_height,
+                        media_type: MangaMediaType::StaticImage,
+                        requested_side: effective_texture_side,
+                        queue_wait: Duration::ZERO,
+                        decode_time: Duration::ZERO,
+                        resize_time,
+                        deferred: false,
+                    });
+                }
 
                 let mut img = if is_animated_webp || is_gif {
                     LoadedImage::load_first_frame_thumbnail(
@@ -259,27 +332,34 @@ impl MangaLoader {
                     MangaMediaType::StaticImage
                 };
 
-                let frame = img.current_frame_data();
+                let frame = img.frames.into_iter().next()?;
 
                 // Downscale if needed (should already be done by loader, but safety check)
                 let resize_started = Instant::now();
-                let (width, height, pixels) = downscale_rgba_if_needed(
-                    frame.width,
-                    frame.height,
-                    &frame.pixels,
-                    effective_texture_side,
-                    downscale_filter,
-                );
+                let (width, height, color_image) = if frame.width <= effective_texture_side
+                    && frame.height <= effective_texture_side
+                    && frame.color_image.is_some()
+                {
+                    (frame.width, frame.height, frame.color_image)
+                } else {
+                    let (w, h, pixels) = downscale_rgba_if_needed(
+                        frame.width,
+                        frame.height,
+                        &frame.pixels,
+                        effective_texture_side,
+                        downscale_filter,
+                    );
+                    let color_img =
+                        crate::texture_upload::rgba_vec_to_color_image(w, h, pixels.into_owned());
+                    (w, h, Some(color_img))
+                };
                 let resize_time = resize_started.elapsed();
-                let color_image = crate::texture_upload::rgba_vec_to_color_image(
-                    (width, height),
-                    pixels.into_owned(),
-                );
 
                 Some(DecodedImage {
                     index: req.index,
                     path: req.path.clone(),
                     color_image,
+                    tiles: None,
                     width,
                     height,
                     original_width,
@@ -321,7 +401,17 @@ impl MangaLoader {
 
         self.dimension_cache
             .get(&index)
-            .map(|(width, height, _)| quantized.min((*width).max(*height).max(1)))
+            .map(|(width, height, media_type)| {
+                let source_limit = if !self.last_layout.is_grid()
+                    && *media_type == MangaMediaType::StaticImage
+                    && should_tile_vertically(*width, *height, max_texture_side)
+                {
+                    (*width).max(1)
+                } else {
+                    (*width).max(*height).max(1)
+                };
+                quantized.min(source_limit)
+            })
             .unwrap_or(quantized)
     }
 

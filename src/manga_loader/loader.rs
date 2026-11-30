@@ -34,10 +34,13 @@ use std::time::{Duration, Instant};
 
 /// High-performance manga image loader with parallel decoding.
 pub struct MangaLoader {
-    /// Channel to send load requests to worker threads
-    pub(crate) request_tx: Sender<LoadRequest>,
-    /// Channel for visible-item retries that should bypass normal preload backlog.
-    pub(crate) urgent_request_tx: Sender<LoadRequest>,
+    /// Screen-prioritized decode queue shared with the coordinator thread.
+    ///
+    /// The UI thread owns the order: it re-keys entries as the viewport moves (visible first,
+    /// speculative by distance) and drops the ones that are too far away to matter. The
+    /// coordinator pops the lowest priority first, so what it starts is always the freshest
+    /// view of what the screen needs.
+    pub(crate) scheduler: Arc<WorkQueue<usize, LoadRequest>>,
     /// Channel to receive decoded images from worker threads
     pub(crate) result_rx: Receiver<DecodedImage>,
     /// Indices currently being loaded for the active generation.
@@ -96,9 +99,9 @@ pub struct MangaLoader {
 
 #[cfg(test)]
 pub(crate) struct LoaderProbe {
-    pub(crate) requests: Receiver<LoadRequest>,
-    pub(crate) urgent: Receiver<LoadRequest>,
+    pub(crate) scheduler: Arc<WorkQueue<usize, LoadRequest>>,
     pub(crate) dim_requests: Receiver<DimRequest>,
+
     pub(crate) dim_background_requests: Receiver<DimRequest>,
     pub(crate) dim_results: Sender<DimResult>,
 }
@@ -112,10 +115,6 @@ pub struct LoaderStats {
 
 /// Channels a loader owns or keeps private to its workers.
 pub(crate) struct LoaderChannels {
-    pub(crate) request_tx: Sender<LoadRequest>,
-    pub(crate) request_rx: Receiver<LoadRequest>,
-    pub(crate) urgent_request_tx: Sender<LoadRequest>,
-    pub(crate) urgent_request_rx: Receiver<LoadRequest>,
     pub(crate) result_tx: Sender<DecodedImage>,
     pub(crate) result_rx: Receiver<DecodedImage>,
     pub(crate) dim_request_tx: Sender<DimRequest>,
@@ -128,10 +127,8 @@ pub(crate) struct LoaderChannels {
 
 impl LoaderChannels {
     pub(crate) fn bounded() -> Self {
-        // Bounded channels prevent unbounded memory growth under scroll bursts.
-        let (request_tx, request_rx) = crossbeam_channel::bounded::<LoadRequest>(256);
-        let (urgent_request_tx, urgent_request_rx) =
-            crossbeam_channel::bounded::<LoadRequest>(URGENT_REQUEST_QUEUE_CAPACITY);
+        // Bounded channels prevent unbounded memory growth under scroll bursts. The decode
+        // queue itself is a `WorkQueue`: bounded by the screen's keep window, not by a channel.
         let (result_tx, result_rx) =
             crossbeam_channel::bounded::<DecodedImage>(MAX_PENDING_UPLOADS);
         let (dim_request_tx, dim_request_rx) = crossbeam_channel::bounded::<DimRequest>(64);
@@ -140,10 +137,6 @@ impl LoaderChannels {
         let (dim_result_tx, dim_result_rx) = crossbeam_channel::bounded::<DimResult>(64);
 
         Self {
-            request_tx,
-            request_rx,
-            urgent_request_tx,
-            urgent_request_rx,
             result_tx,
             result_rx,
             dim_request_tx,

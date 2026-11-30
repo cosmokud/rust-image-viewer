@@ -59,7 +59,7 @@ impl ImageViewer {
                 // Safety fallback: don't stay hidden forever.
                 let ready = self.media_display_dimensions().is_some()
                     && !self.pending_media_layout
-                    && self.video_texture.is_some();
+                    && self.has_solo_video_surface();
                 ready || self.startup_hide_started_at.elapsed() > Duration::from_secs(2)
             }
         }

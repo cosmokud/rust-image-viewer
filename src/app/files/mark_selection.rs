@@ -84,7 +84,12 @@ impl ImageViewer {
         };
         let overlay_rect = rect.shrink(1.5);
 
-        painter.rect_stroke(overlay_rect, 0.0, egui::Stroke::new(2.0_f32, border_color));
+        painter.rect_stroke(
+            overlay_rect,
+            0.0,
+            egui::Stroke::new(2.0_f32, border_color),
+            egui::StrokeKind::Middle,
+        );
         paint_mark_chip(
             painter,
             overlay_rect,

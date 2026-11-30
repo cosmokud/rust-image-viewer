@@ -470,11 +470,6 @@ pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 74] = [
     ),
     (
         IniSection::Performance,
-        &["enable_cuda", "cuda", "cuda_acceleration"],
-        "enable_cuda",
-    ),
-    (
-        IniSection::Performance,
         &["enable_d3d12", "d3d12", "d3d12_acceleration"],
         "enable_d3d12",
     ),
@@ -520,6 +515,15 @@ pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 74] = [
         IniSection::Performance,
         &["manga_mipmap_static", "mipmap_static"],
         "manga_mipmap_static",
+    ),
+    (
+        IniSection::Performance,
+        &[
+            "texture_cache_vram_limit_mb",
+            "texture_cache_limit_mb",
+            "vram_cache_limit_mb",
+        ],
+        "texture_cache_vram_limit_mb",
     ),
     (
         IniSection::Performance,

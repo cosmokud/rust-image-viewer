@@ -7,27 +7,27 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn solo_video_audio_popup_id() -> egui::Id {
-        egui::Id::new("solo_video_audio_tracks_popup")
+        egui::Id::unique("solo_video_audio_tracks_popup")
     }
 
     pub(crate) fn solo_video_subtitle_popup_id() -> egui::Id {
-        egui::Id::new("solo_video_subtitle_tracks_popup")
+        egui::Id::unique("solo_video_subtitle_tracks_popup")
     }
 
     pub(crate) fn manga_video_audio_popup_id(video_idx: usize) -> egui::Id {
-        egui::Id::new(("manga_video_audio_tracks_popup", video_idx))
+        egui::Id::unique(("manga_video_audio_tracks_popup", video_idx))
     }
 
     pub(crate) fn manga_video_subtitle_popup_id(video_idx: usize) -> egui::Id {
-        egui::Id::new(("manga_video_subtitle_tracks_popup", video_idx))
+        egui::Id::unique(("manga_video_subtitle_tracks_popup", video_idx))
     }
 
     pub(crate) fn solo_webp_fps_popup_id() -> egui::Id {
-        egui::Id::new("solo_webp_fps_popup")
+        egui::Id::unique("solo_webp_fps_popup")
     }
 
     pub(crate) fn manga_webp_fps_popup_id(gif_idx: usize) -> egui::Id {
-        egui::Id::new(("manga_webp_fps_popup", gif_idx))
+        egui::Id::unique(("manga_webp_fps_popup", gif_idx))
     }
 
     pub(crate) fn path_is_webp(path: &Path) -> bool {
@@ -275,7 +275,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn draw_subtitle_track_popup(
-        ui: &mut egui::Ui,
+        _ui: &mut egui::Ui,
         popup_id: egui::Id,
         button_response: &egui::Response,
         embedded_tracks: &[VideoTrackInfo],
@@ -283,14 +283,12 @@ impl ImageViewer {
         current_selection: &VideoSubtitleSelection,
     ) -> Option<VideoSubtitleSelection> {
         let mut selected_track = None;
-        let close_on_click_outside = egui::popup::PopupCloseBehavior::CloseOnClickOutside;
 
-        let _ = egui::popup::popup_below_widget(
-            ui,
-            popup_id,
-            button_response,
-            close_on_click_outside,
-            |ui| {
+        let _ = egui::Popup::from_response(button_response)
+            .id(popup_id)
+            .open_memory(None)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 ui.set_min_width(260.0);
 
                 let off_selected = matches!(current_selection, VideoSubtitleSelection::Off);
@@ -302,7 +300,7 @@ impl ImageViewer {
                     if !off_selected {
                         selected_track = Some(VideoSubtitleSelection::Off);
                     }
-                    ui.memory_mut(|mem| mem.close_popup());
+                    ui.close();
                 }
 
                 if !embedded_tracks.is_empty() {
@@ -326,7 +324,7 @@ impl ImageViewer {
                                 selected_track =
                                     Some(VideoSubtitleSelection::Embedded(track.index));
                             }
-                            ui.memory_mut(|mem| mem.close_popup());
+                            ui.close();
                         }
                     }
                 }
@@ -352,7 +350,7 @@ impl ImageViewer {
                                 selected_track =
                                     Some(VideoSubtitleSelection::External(option.path.clone()));
                             }
-                            ui.memory_mut(|mem| mem.close_popup());
+                            ui.close();
                         }
                     }
                 }
@@ -366,14 +364,13 @@ impl ImageViewer {
                 }
 
                 ui.rect_contains_pointer(ui.min_rect())
-            },
-        );
+            });
 
         selected_track
     }
 
     pub(crate) fn update_bottom_overlays_visibility(&mut self, ctx: &egui::Context) -> bool {
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let mouse_pos = ctx.input(|i| i.pointer.hover_pos());
 
         let hover_bottom = mouse_pos

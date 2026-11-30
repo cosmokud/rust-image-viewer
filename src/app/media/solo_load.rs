@@ -91,13 +91,19 @@ impl ImageViewer {
         } else {
             self.config.video_default_volume
         };
-        let (
-            prefer_hardware_decode,
-            disable_hardware_decode,
-            enable_cuda_decode,
-            enable_d3d12_decode,
-        ) = self.effective_video_decoder_preferences();
-        let output_bounds = self.async_video_output_bounds_for_solo();
+        let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
+            self.effective_video_decoder_preferences();
+        let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
+        // With wgpu active, cap at the largest surface the GPU path can carry so normal videos
+        // decode at native resolution via NV12 without CPU videoscale/videoconvert; the shader
+        // scales to the window. Anything past that bound takes the scaled path instead, because
+        // the zero-copy converter delivers no frames at all for a 4096x6216 stream.
+        let output_bounds = if self.wgpu_render_state.is_some() {
+            let max_side = max_video_output_side(self.max_texture_side);
+            Some((max_side, max_side))
+        } else {
+            self.async_video_output_bounds_for_solo()
+        };
 
         self.pending_media_load = Some(PendingMediaLoad {
             request_id,
@@ -122,8 +128,8 @@ impl ImageViewer {
             initial_volume,
             prefer_hardware_decode,
             disable_hardware_decode,
-            enable_cuda_decode,
             enable_d3d12_decode,
+            prefer_zero_copy_gpu,
             output_bounds,
             resume_position_secs: saved_position,
         });

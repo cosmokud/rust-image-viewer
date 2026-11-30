@@ -7,7 +7,9 @@ use crate::prelude::*;
 
 impl ImageViewer {
     /// Draw images in manga (vertical strip) mode
-    pub(crate) fn draw_manga_mode(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn draw_manga_mode(&mut self, root_ui: &mut egui::Ui) -> bool {
+        let ctx_owned = root_ui.ctx().clone();
+        let ctx = &ctx_owned;
         crate::diag::note_stage("manga_layout");
         if self.mode().is_solo() || !self.mode().is_fullscreen() {
             return false;
@@ -28,6 +30,8 @@ impl ImageViewer {
         }
 
         self.manga_placeholder_spinners_left = Self::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
+        self.manga_tile_uploads_left = Self::MANGA_TILE_UPLOAD_MAX_PER_FRAME;
+        self.manga_tile_uploads_pending_repaint = false;
 
         self.manga_prune_ttv_pending();
 
@@ -48,7 +52,7 @@ impl ImageViewer {
             self.tick_strip_background_dimension_warmup();
         }
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let screen_width = screen_rect.width();
         let screen_height = screen_rect.height();
         let mut animation_active = false;
@@ -182,6 +186,7 @@ impl ImageViewer {
                     unit,
                     delta,
                     modifiers,
+                    ..
                 } = e
                 else {
                     continue;
@@ -504,8 +509,6 @@ impl ImageViewer {
             {
                 animation_active = true;
                 if let Some(pos) = pointer_pos {
-                    let previous_visible_index = self.current_index;
-
                     // Calculate scroll position from mouse Y
                     let relative_y = (pos.y - 10.0 - scrollbar_height / 2.0)
                         / (scrollbar_track_height - scrollbar_height);
@@ -522,9 +525,8 @@ impl ImageViewer {
                     self.manga_update_current_index();
 
                     if self.mode().is_masonry() {
-                        let jumped_far = self.current_index.abs_diff(previous_visible_index) > 32;
                         if let Some(loader) = self.manga_loader.as_mut() {
-                            loader.sync_visible_index(self.current_index, jumped_far);
+                            loader.sync_visible_index(self.current_index);
                         }
                     }
 
@@ -1150,8 +1152,8 @@ impl ImageViewer {
         // Draw images in vertical strip
         let mut requested_visible_retry = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(self.background_color32()))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(self.background_color32()))
+            .show(root_ui, |ui| {
                 if self.mode().is_masonry() {
                     self.masonry_ensure_layout_cache();
                     let viewport_top = self.manga_scroll_offset.max(0.0);
@@ -1375,9 +1377,12 @@ impl ImageViewer {
                             1.5_f32,
                             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
                         ),
+                        egui::StrokeKind::Middle,
                     );
                 }
             });
+
+        self.manga_evict_distant_tiled_gpu_handles(screen_height);
 
         if self.mode().is_masonry() && self.masonry_metadata_overlay_visible() {
             self.draw_masonry_metadata_loading_overlay(ctx);
@@ -1446,5 +1451,54 @@ impl ImageViewer {
             || has_active_animation
             || has_pending_focused_video_load
             || requested_visible_retry
+            || self.manga_tile_uploads_pending_repaint
+    }
+
+    /// Evict GPU tile handles on any cached tiled page far outside the viewport
+    /// (`> MANGA_TILE_EVICT_VIEWPORT_PADDING` viewport heights away) to keep VRAM bounded.
+    fn manga_evict_distant_tiled_gpu_handles(&mut self, screen_height: f32) {
+        let tiled_indices = self.manga_texture_cache.tiled_indices();
+        if tiled_indices.is_empty() {
+            return;
+        }
+
+        let viewport_top = 0.0f32;
+        let viewport_bottom = screen_height.max(1.0);
+        let is_masonry = self.mode().is_masonry();
+        let zoom = self.zoom.max(0.0001);
+
+        for idx in tiled_indices {
+            let Some((tex_h, tile_height)) = self.manga_texture_cache.peek_tiled_metrics(idx)
+            else {
+                continue;
+            };
+            let bounds = if is_masonry {
+                self.masonry_layout_items.get(idx).copied().map(|item| {
+                    let slot_rect =
+                        item.to_screen_rect(zoom, self.offset.x, self.manga_scroll_offset);
+                    let display_rect = self.masonry_item_display_rect(idx, slot_rect);
+                    (display_rect.top(), display_rect.height())
+                })
+            } else {
+                let display_height = self.manga_page_height_cached(idx).max(1.0);
+                let y_offset = self.manga_page_start_y(idx) - self.manga_scroll_offset;
+                Some((y_offset, display_height))
+            };
+
+            let keep_range = bounds.and_then(|(rect_top, rect_height)| {
+                eviction_keep_tile_range(
+                    rect_top,
+                    rect_height,
+                    viewport_top,
+                    viewport_bottom,
+                    tex_h,
+                    tile_height,
+                    Self::MANGA_TILE_EVICT_VIEWPORT_PADDING,
+                    Self::MANGA_TILE_PREFETCH_MARGIN,
+                )
+            });
+            self.manga_texture_cache
+                .evict_tiled_gpu_handles_except(idx, keep_range);
+        }
     }
 }

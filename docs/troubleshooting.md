@@ -4,7 +4,7 @@
 
 1. `Failed to create video pipeline` — GStreamer playback plugins were not found. Install the runtime and restart the app.
 2. Unstable decode — try `disable_hardware_decode = true`.
-3. Hardware decode not being selected — keep `prefer_hardware_decode = true`, enable `enable_d3d12` / `enable_cuda`, and verify GPU drivers.
+3. Hardware decode not being selected — keep `prefer_hardware_decode = true`, enable `enable_d3d12`, and verify GPU drivers.
 4. Decode shows unavailable — check GStreamer runtime and GPU drivers, then restart.
 5. Stale `PATH` — restart the app after installing GStreamer so the refreshed environment and plugin registry are picked up.
 6. Hardware decoder hangs — the app demotes the offending tier automatically and retries with the next one down to software. Restart to reset demotion.

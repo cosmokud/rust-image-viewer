@@ -46,7 +46,7 @@ pub(crate) fn apply_windows_cjk_fonts(
     for (name, bytes) in font_data {
         fonts
             .font_data
-            .insert(name.clone(), egui::FontData::from_owned(bytes));
+            .insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
 
         // Put CJK fonts first so they are preferred for matching glyphs.
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
@@ -156,7 +156,7 @@ pub(crate) fn open_path_with_shell_dialog(
     };
 
     // Modal: this returns once the user picked an app or cancelled.
-    let result = unsafe { SHOpenWithDialog(WindowsHwnd(parent as *mut _), &info) };
+    let result = unsafe { SHOpenWithDialog(Some(WindowsHwnd(parent as *mut _)), &info) };
 
     if should_uninitialize {
         unsafe {

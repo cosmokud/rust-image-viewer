@@ -75,6 +75,24 @@ pub(crate) fn even_video_dimension(value: f64, source_limit: u32) -> u32 {
     dimension.max(1)
 }
 
+/// Largest video surface the native-resolution GPU path may be asked for, per side.
+///
+/// `d3d12upload`/`d3d12convert` accept a 4096x6216 H.264 stream and then deliver no sample at
+/// all: the zero-copy pipeline plays nothing and the decoder-demotion retry spends its whole
+/// budget on it (measured with `--probe-gpu-play`, see `probe_gpu.rs`). The same file decodes
+/// at 2698x4096 through the CPU `videoscale`/`videoconvert` path. Capping the requested side
+/// here keeps every video that fits (4096x2160 included) on zero-copy at native resolution and
+/// scales only what the GPU path cannot carry.
+///
+/// The bound is also what keeps a 25 MP frame from becoming a 101 MiB GPU texture per buffer.
+pub(crate) const MAX_VIDEO_GPU_SIDE: u32 = 4096;
+
+/// The adapter limit, capped at [`MAX_VIDEO_GPU_SIDE`], for callers that request native video
+/// resolution and let the shader scale it to the window.
+pub(crate) fn max_video_output_side(adapter_max_side: u32) -> u32 {
+    adapter_max_side.max(1).min(MAX_VIDEO_GPU_SIDE)
+}
+
 pub(crate) fn video_output_dimensions_for_bounds(
     source_dimensions: Option<(u32, u32)>,
     output_bounds: Option<(u32, u32)>,
@@ -120,20 +138,13 @@ impl ImageViewer {
         detect_video_acceleration_capabilities().hardware_decode_available
     }
 
-    pub(crate) fn use_cuda_decode_enabled(&self) -> bool {
-        self.use_hardware_acceleration_enabled()
-            && self.config.enable_cuda
-            && detect_video_acceleration_capabilities().cuda_available
-    }
-
-    pub(crate) fn effective_video_decoder_preferences(&self) -> (bool, bool, bool, bool) {
+    pub(crate) fn effective_video_decoder_preferences(&self) -> (bool, bool, bool) {
         if !self.use_hardware_acceleration_enabled() {
-            return (false, true, false, false);
+            return (false, true, false);
         }
 
         let disable_hardware_decode = self.config.video_disable_hardware_decode;
         let prefer_hardware_decode = self.config.video_prefer_hardware_decode;
-        let enable_cuda_decode = !disable_hardware_decode && self.use_cuda_decode_enabled();
         let enable_d3d12_decode = !disable_hardware_decode
             && self.config.enable_d3d12
             && detect_video_acceleration_capabilities().d3d12_available;
@@ -141,9 +152,14 @@ impl ImageViewer {
         (
             prefer_hardware_decode,
             disable_hardware_decode,
-            enable_cuda_decode,
             enable_d3d12_decode,
         )
+    }
+
+    pub(crate) fn prefer_zero_copy_gpu(&self) -> bool {
+        self.wgpu_render_state
+            .as_ref()
+            .is_some_and(crate::wgpu_shaders::d3d_video::is_wgpu_dx12_backend)
     }
 
     pub(crate) fn mipmap_static_enabled(&self) -> bool {
@@ -203,17 +219,35 @@ impl ImageViewer {
         // Mark the start of the hidden startup period.
         viewer.startup_hide_started_at = Instant::now();
 
-        // Determine the maximum texture size supported by the active backend.
-        // This viewer uses eframe's OpenGL (glow) integration; oversized textures can crash.
+        // Capture egui-wgpu render state and register custom WGSL scaling, NV12, and D3D zero-copy pipelines.
+        viewer.wgpu_render_state = cc.wgpu_render_state.clone();
+        if let Some(ref render_state) = viewer.wgpu_render_state {
+            // The backend decides whether the zero-copy D3D12 interop and the DXGI diagnostics
+            // are available at all, and the two backends fail differently; name it in the log
+            // before the first frame.
+            let info = render_state.adapter.get_info();
+            let dx12 =
+                unsafe { render_state.device.as_hal::<eframe::wgpu::hal::api::Dx12>() }.is_some();
+            crate::diag::write_line(&format!(
+                "[gpu] adapter={} backend={:?} type={:?} dx12={} max_texture={}",
+                info.name,
+                info.backend,
+                info.device_type,
+                dx12,
+                render_state.device.limits().max_texture_dimension_2d
+            ));
+            crate::wgpu_shaders::scaling::register_scaling_resources(render_state);
+            crate::wgpu_shaders::register_video_shader_resources(render_state);
+            crate::app::device_loss::install(render_state);
+        }
+
+        // Determine the maximum texture size supported by the active wgpu device;
+        // oversized textures can trigger wgpu validation errors.
         let queried_max_texture_side = cc
-            .gl
+            .wgpu_render_state
             .as_ref()
-            .and_then(|gl| unsafe {
-                gl.get_parameter_i32(eframe::glow::MAX_TEXTURE_SIZE)
-                    .try_into()
-                    .ok()
-            })
-            .filter(|side: &u32| *side >= 512);
+            .map(|render_state| render_state.device.limits().max_texture_dimension_2d)
+            .filter(|side| *side >= 512);
 
         // Fall back to a modern-safe default when the backend cannot report limits.
         viewer.max_texture_side = queried_max_texture_side.unwrap_or(8192);
@@ -244,7 +278,7 @@ impl ImageViewer {
                     viewer.main_hwnd = hwnd;
                     let native_hwnd = hwnd as winapi::shared::windef::HWND;
                     crate::windows_env::install_scale_change_guard(native_hwnd);
-                    // Cloak before frame 1: eframe 0.29 unconditionally calls set_visible(true) on first frame.
+                    // Cloak before frame 1: eframe unconditionally calls set_visible(true) after frame 1.
                     if !start_visible {
                         viewer.startup_window_cloaked =
                             crate::windows_env::set_window_cloaked(native_hwnd, true);

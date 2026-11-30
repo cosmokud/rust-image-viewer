@@ -91,6 +91,42 @@ pub struct ImageFrame {
     pub width: u32,
     pub height: u32,
     pub delay_ms: u32,
+    /// Pre-converted egui `ColorImage` built off the UI thread for zero-copy upload.
+    pub color_image: Option<std::sync::Arc<egui::ColorImage>>,
+}
+
+impl ImageFrame {
+    /// Builds an `ImageFrame` and pre-converts its RGBA pixels into an `Arc<egui::ColorImage>`
+    /// on the calling worker thread.
+    pub fn from_rgba(pixels: Vec<u8>, width: u32, height: u32, delay_ms: u32) -> Self {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        let color_image =
+            if width > 0 && height > 0 && expected_len.is_some_and(|len| pixels.len() == len) {
+                Some(crate::texture_upload::rgba_slice_to_color_image(
+                    width, height, &pixels,
+                ))
+            } else {
+                None
+            };
+        Self {
+            pixels,
+            width,
+            height,
+            delay_ms,
+            color_image,
+        }
+    }
+
+    /// Total pixel buffer bytes held by this frame (`pixels` plus any pre-built `color_image`).
+    pub fn memory_bytes(&self) -> usize {
+        self.pixels.len().saturating_add(
+            self.color_image
+                .as_ref()
+                .map_or(0, |img| img.pixels.len().saturating_mul(4)),
+        )
+    }
 }
 
 pub(crate) enum AnimationStorage {

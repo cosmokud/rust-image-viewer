@@ -40,32 +40,63 @@ impl ImageViewer {
                     .or_else(|| self.image.as_ref().map(|img| img.display_dimensions()))?;
 
                 Some(ModeSwitchPlaceholder {
-                    texture,
+                    payload: ModeSwitchPlaceholderPayload::Texture(texture),
                     dims,
                     media_type: MediaType::Image,
                 })
             }
             MediaType::Video => {
-                // FIX: If we have an active fullscreen video texture, use it.
-                // OTHERWISE, if we are in manga/masonry mode, pull the active hovered video texture!
-                let (texture, dims) = if let Some(tex) = self.video_texture.as_ref() {
+                // FIX: If we have an active fullscreen video texture/surface, use it.
+                // OTHERWISE, if we are in manga/masonry mode, pull the active hovered video!
+                let (payload, dims) = if let Some(tex) = self.video_texture.as_ref() {
                     let d = self.video_texture_dims.or_else(|| {
                         self.video_player.as_ref().and_then(|player| {
                             let dims = player.dimensions();
                             (dims.0 > 0 && dims.1 > 0).then_some(dims)
                         })
                     })?;
-                    (tex.clone(), d)
+                    (ModeSwitchPlaceholderPayload::Texture(tex.clone()), d)
+                } else if let Some((surface_kind, w, h)) = self.solo_video_gpu_surface {
+                    let d = self
+                        .video_texture_dims
+                        .or_else(|| {
+                            self.video_player.as_ref().and_then(|player| {
+                                let dims = player.dimensions();
+                                (dims.0 > 0 && dims.1 > 0).then_some(dims)
+                            })
+                        })
+                        .unwrap_or((w, h));
+                    (
+                        ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                            kind: surface_kind,
+                            key: crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                        },
+                        d,
+                    )
                 } else if self.mode().is_manga() {
-                    // Grab the exact frame the masonry video was just playing!
-                    let (tex, w, h) = self.manga_video_textures.get(&self.current_index)?;
-                    (tex.clone(), (*w, *h))
+                    if let Some((tex, w, h)) = self.manga_video_textures.get(&self.current_index) {
+                        (ModeSwitchPlaceholderPayload::Texture(tex.clone()), (*w, *h))
+                    } else if let Some(&(surface_kind, w, h)) =
+                        self.manga_video_gpu_surfaces.get(&self.current_index)
+                    {
+                        (
+                            ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                                kind: surface_kind,
+                                key: crate::wgpu_shaders::VideoSurfaceKey::Manga(
+                                    self.current_index,
+                                ),
+                            },
+                            (w, h),
+                        )
+                    } else {
+                        return None;
+                    }
                 } else {
                     return None;
                 };
 
                 Some(ModeSwitchPlaceholder {
-                    texture,
+                    payload,
                     dims,
                     media_type: MediaType::Video,
                 })
@@ -85,12 +116,8 @@ impl ImageViewer {
         }
 
         if self.video_player.is_none() {
-            if let Some(texture) = self.video_texture.take() {
-                drop(texture);
-            }
+            self.clear_solo_video_surface();
             self.last_video_frame = None;
-            self.video_texture_source_path = None;
-            self.video_texture_dims = None;
         }
     }
 

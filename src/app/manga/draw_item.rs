@@ -100,13 +100,38 @@ impl ImageViewer {
             && is_video
             && self.manga_video_load_pending_for_index(idx);
 
+        // Grid tiles autoplay on hover only when the safety gate clears them. A blocked tile
+        // keeps its poster and says why on the X card instead of offering a play glyph.
+        let playback_block = if is_video && self.mode().is_masonry() {
+            self.masonry_video_playback_block(idx)
+        } else {
+            None
+        };
+
         if is_video {
             // Video item: prioritize live video texture, fall back to first-frame thumbnail
             if !self.manga_video_texture_matches(idx) {
                 self.remove_manga_video_texture(idx);
             }
 
-            if let Some((texture, tex_w, tex_h)) = self.manga_video_textures.get(&idx) {
+            let live_video_drawn = if let Some(&(surface_kind, tex_w, tex_h)) =
+                self.manga_video_gpu_surfaces.get(&idx)
+            {
+                let draw_rect = gallery_fit_rect(image_rect, tex_w, tex_h);
+                crate::wgpu_shaders::paint_gpu_video_surface(
+                    ui.ctx(),
+                    ui.painter(),
+                    self.wgpu_render_state.as_ref(),
+                    surface_kind,
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(idx),
+                    draw_rect,
+                    0,
+                    false,
+                    false,
+                    self.config.texture_filter_video,
+                    egui::Color32::WHITE,
+                )
+            } else if let Some((texture, tex_w, tex_h)) = self.manga_video_textures.get(&idx) {
                 // Live video frame available - use it
                 let draw_rect = gallery_fit_rect(image_rect, *tex_w, *tex_h);
                 ui.painter().image(
@@ -115,7 +140,12 @@ impl ImageViewer {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
+                true
+            } else {
+                false
+            };
 
+            if live_video_drawn {
                 // Draw play indicator only when not actively playing.
                 let is_playing = self
                     .manga_video_players
@@ -123,26 +153,39 @@ impl ImageViewer {
                     .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
-                    let icon_bg_rect =
-                        egui::Rect::from_center_size(image_rect.center(), egui::Vec2::splat(50.0));
-                    ui.painter().rect_filled(
-                        icon_bg_rect,
-                        25.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 128),
-                    );
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▶",
-                        egui::FontId::proportional(28.0),
-                        egui::Color32::WHITE,
-                    );
+                    if let Some(block) = playback_block {
+                        Self::paint_tile_playback_blocked_glyph(
+                            ui.painter(),
+                            image_rect,
+                            block.label(),
+                        );
+                    } else {
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                    }
                 }
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-video fullscreen.
                 // Keeps only the strip-entry frame visible until manga cache catches up.
                 if self.strip_entry_video_texture_matches_placeholder_path() {
-                    if let Some(texture) = self.video_texture.as_ref() {
+                    if let Some((surface_kind, w, h)) = self
+                        .solo_video_gpu_surface
+                        .filter(|_| self.video_texture.is_none())
+                    {
+                        let draw_rect = gallery_fit_rect(image_rect, w, h);
+                        let _ = crate::wgpu_shaders::paint_gpu_video_surface(
+                            ui.ctx(),
+                            ui.painter(),
+                            self.wgpu_render_state.as_ref(),
+                            surface_kind,
+                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                            draw_rect,
+                            0,
+                            false,
+                            false,
+                            self.config.texture_filter_video,
+                            egui::Color32::WHITE,
+                        );
+                    } else if let Some(texture) = self.video_texture.as_ref() {
                         let draw_rect = self
                             .video_texture_dims
                             .map(|(w, h)| gallery_fit_rect(image_rect, w, h))
@@ -156,24 +199,10 @@ impl ImageViewer {
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
-                        ui.painter().text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "🎬",
-                            egui::FontId::proportional(32.0),
-                            egui::Color32::from_gray(100),
-                        );
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "🎬",
-                        egui::FontId::proportional(32.0),
-                        egui::Color32::from_gray(100),
-                    );
                 }
 
                 if video_thumbnail_retry_allowed {
@@ -206,32 +235,32 @@ impl ImageViewer {
                     .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
-                    // Draw a play icon overlay to indicate it's a video
-                    let icon_bg_rect =
-                        egui::Rect::from_center_size(image_rect.center(), egui::Vec2::splat(60.0));
-                    ui.painter().rect_filled(
-                        icon_bg_rect,
-                        30.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                    );
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▶",
-                        egui::FontId::proportional(32.0),
-                        egui::Color32::WHITE,
-                    );
+                    if let Some(block) = playback_block {
+                        Self::paint_tile_playback_blocked_glyph(
+                            ui.painter(),
+                            image_rect,
+                            block.label(),
+                        );
+                    } else {
+                        // Transparent monochrome play glyph: the tile is a video, not a button.
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                    }
                 }
 
-                if video_thumbnail_retry_allowed
+                let thumbnail_upgrade_pending = video_thumbnail_retry_allowed
                     && self.manga_texture_upgrade_needed(
                         tex_w,
                         tex_h,
                         final_retry_dims.0,
                         final_retry_dims.1,
                         retry_media_type,
-                    )
-                {
+                    );
+                if thumbnail_upgrade_pending {
+                    // A low-resolution first frame is still loading: keep the spinner up until
+                    // the sharper texture lands, not just until the first frame appears.
+                    let time = ui.input(|i| i.time);
+                    paint_loading_spinner(ui.painter(), image_rect, time);
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -241,16 +270,17 @@ impl ImageViewer {
                     );
                 }
             } else {
-                // Video not yet loaded - draw placeholder with video icon
+                // Video not yet loaded: an empty placeholder plus the loading spinner. No
+                // clapperboard icon, so a loading tile never shows two glyphs at once.
                 ui.painter()
                     .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
-                ui.painter().text(
-                    image_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "🎬",
-                    egui::FontId::proportional(32.0),
-                    egui::Color32::from_gray(100),
-                );
+                if let Some(block) = playback_block {
+                    Self::paint_tile_playback_blocked_glyph(
+                        ui.painter(),
+                        image_rect,
+                        block.label(),
+                    );
+                }
                 self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
                 if video_thumbnail_retry_allowed {
@@ -284,23 +314,57 @@ impl ImageViewer {
                     .get_texture_info_for_path(idx, path)
             }) {
                 let draw_rect = gallery_fit_rect(image_rect, tex_w, tex_h);
-                ui.painter().image(
+                let texture_filter = if is_animated_image {
+                    self.config.texture_filter_animated
+                } else {
+                    self.config.texture_filter_static
+                };
+                let updated_this_frame = self.manga_anim_updated_this_frame.contains(&idx);
+                if !crate::wgpu_shaders::scaling::paint_scaled_image(
+                    ui.ctx(),
+                    ui.painter(),
+                    self.wgpu_render_state.as_ref(),
                     texture_id,
+                    Some([tex_w as usize, tex_h as usize]),
+                    updated_this_frame,
                     draw_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    0,
+                    false,
+                    false,
+                    texture_filter,
                     egui::Color32::WHITE,
-                );
+                ) {
+                    ui.painter().image(
+                        texture_id,
+                        draw_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
 
-                // Show loading spinner only for the focused animated image.
+                // The spinner stays up while the texture is still below its target side
+                // (a blurry low-LOD fill) as well as while a focused animation streams.
+                let texture_upgrade_pending = self.manga_texture_upgrade_needed(
+                    tex_w,
+                    tex_h,
+                    final_retry_dims.0,
+                    final_retry_dims.1,
+                    retry_media_type,
+                );
                 let is_focused_anim = self.manga_focused_anim_index == Some(idx);
                 let still_streaming = self
                     .manga_anim_stream_done
                     .get(&idx)
                     .map_or(false, |&done| !done);
                 let has_active_stream = self.manga_anim_streams.contains_key(&idx);
-                if is_focused_anim && (still_streaming || has_active_stream) {
+                if texture_upgrade_pending
+                    || (is_focused_anim && (still_streaming || has_active_stream))
+                {
                     let time = ui.input(|i| i.time);
                     paint_loading_spinner(ui.painter(), image_rect, time);
+                    if texture_upgrade_pending {
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
                 }
 
                 if is_animated_image {
@@ -312,32 +376,11 @@ impl ImageViewer {
                             .is_some_and(|img| img.is_animated());
 
                     if !is_actively_animating {
-                        let icon_bg_rect = egui::Rect::from_center_size(
-                            image_rect.center(),
-                            egui::Vec2::splat(60.0),
-                        );
-                        ui.painter().rect_filled(
-                            icon_bg_rect,
-                            30.0,
-                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                        );
-                        ui.painter().text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "▶",
-                            egui::FontId::proportional(32.0),
-                            egui::Color32::WHITE,
-                        );
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
                     }
                 }
 
-                if self.manga_texture_upgrade_needed(
-                    tex_w,
-                    tex_h,
-                    final_retry_dims.0,
-                    final_retry_dims.1,
-                    retry_media_type,
-                ) {
+                if texture_upgrade_pending {
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -346,6 +389,27 @@ impl ImageViewer {
                         navigation_active_for_visible_retry,
                     );
                 }
+            } else if let Some((path, (tex_w, tex_h, tile_height))) =
+                media_path.as_deref().and_then(|path| {
+                    self.manga_texture_cache
+                        .peek_tiled_dimensions_for_path(idx, path)
+                        .map(|dims| (path, dims))
+                })
+            {
+                requested_retry |= self.draw_tiled_manga_image_item(
+                    ui,
+                    idx,
+                    path,
+                    image_rect,
+                    tex_w,
+                    tex_h,
+                    tile_height,
+                    gallery_mode,
+                    retry_media_type,
+                    final_retry_target_side,
+                    final_retry_dims,
+                    navigation_active_for_visible_retry,
+                );
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-image fullscreen.
                 // Keeps only the strip-entry image visible while manga textures are still loading.
@@ -355,33 +419,42 @@ impl ImageViewer {
                             .image_texture_dims
                             .map(|(w, h)| gallery_fit_rect(image_rect, w, h))
                             .unwrap_or(image_rect);
-                        ui.painter().image(
+                        let texture_filter = if is_animated_image {
+                            self.config.texture_filter_animated
+                        } else {
+                            self.config.texture_filter_static
+                        };
+                        if !crate::wgpu_shaders::scaling::paint_scaled_image(
+                            ui.ctx(),
+                            ui.painter(),
+                            self.wgpu_render_state.as_ref(),
                             texture.id(),
+                            Some(texture.size()),
+                            self.solo_texture_updated_this_frame,
                             draw_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            0,
+                            false,
+                            false,
+                            texture_filter,
                             egui::Color32::WHITE,
-                        );
+                        ) {
+                            ui.painter().image(
+                                texture.id(),
+                                draw_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
-                        ui.painter().text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "⏳",
-                            egui::FontId::proportional(24.0),
-                            egui::Color32::from_gray(80),
-                        );
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "⏳",
-                        egui::FontId::proportional(24.0),
-                        egui::Color32::from_gray(80),
-                    );
                 }
 
                 requested_retry |= self.manga_request_retry_for_visible_item(
@@ -392,35 +465,13 @@ impl ImageViewer {
                     navigation_active_for_visible_retry,
                 );
             } else {
-                // Image not loaded yet - draw a placeholder
+                // Image not loaded yet - an empty placeholder plus the loading spinner.
                 ui.painter()
                     .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
-
-                // Draw a subtle loading spinner or indicator
-                ui.painter().text(
-                    image_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "⏳",
-                    egui::FontId::proportional(24.0),
-                    egui::Color32::from_gray(80),
-                );
                 self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
                 if is_animated_image {
-                    let icon_bg_rect =
-                        egui::Rect::from_center_size(image_rect.center(), egui::Vec2::splat(60.0));
-                    ui.painter().rect_filled(
-                        icon_bg_rect,
-                        30.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                    );
-                    ui.painter().text(
-                        image_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "▶",
-                        egui::FontId::proportional(32.0),
-                        egui::Color32::WHITE,
-                    );
+                    Self::paint_tile_play_glyph(ui.painter(), image_rect);
                 }
 
                 self.manga_mark_placeholder_visible(idx);
@@ -447,5 +498,202 @@ impl ImageViewer {
         }
 
         requested_retry
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tiled_manga_image_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        idx: usize,
+        path: &Path,
+        image_rect: egui::Rect,
+        tex_w: u32,
+        tex_h: u32,
+        tile_height: u32,
+        gallery_mode: bool,
+        retry_media_type: MangaMediaType,
+        final_retry_target_side: u32,
+        final_retry_dims: (u32, u32),
+        navigation_active_for_visible_retry: bool,
+    ) -> bool {
+        let draw_rect = if !gallery_mode || tex_w == 0 || tex_h == 0 {
+            image_rect
+        } else {
+            let fitted = Self::fit_size_preserving_aspect(
+                egui::vec2(tex_w as f32, tex_h as f32),
+                image_rect.size(),
+            );
+            egui::Rect::from_center_size(image_rect.center(), fitted)
+        };
+
+        let ctx = ui.ctx().clone();
+        let viewport_top = 0.0f32;
+        let viewport_bottom = ctx.content_rect().height().max(1.0);
+
+        let strict_visible = visible_tile_range(
+            draw_rect.top(),
+            draw_rect.height(),
+            viewport_top,
+            viewport_bottom,
+            tex_h,
+            tile_height,
+            0,
+        );
+        let upload_range = visible_tile_range(
+            draw_rect.top(),
+            draw_rect.height(),
+            viewport_top,
+            viewport_bottom,
+            tex_h,
+            tile_height,
+            Self::MANGA_TILE_PREFETCH_MARGIN,
+        );
+        let keep_range = eviction_keep_tile_range(
+            draw_rect.top(),
+            draw_rect.height(),
+            viewport_top,
+            viewport_bottom,
+            tex_h,
+            tile_height,
+            Self::MANGA_TILE_EVICT_VIEWPORT_PADDING,
+            Self::MANGA_TILE_PREFETCH_MARGIN,
+        );
+
+        let policy = self.manga_upload_policy(idx, retry_media_type, (tex_w, tile_height));
+        let tile_filter = self.config.texture_filter_static;
+        let wgpu_render_state = &self.wgpu_render_state;
+        let mut uploads_left = self.manga_tile_uploads_left;
+        let mut any_pending = false;
+
+        if self
+            .manga_texture_cache
+            .peek_tiled_for_path(idx, path)
+            .is_some()
+        {
+            self.manga_texture_cache
+                .evict_tiled_gpu_handles_except(idx, keep_range.clone());
+
+            {
+                let cache = &mut self.manga_texture_cache;
+                let mut upload_slot = |tile_idx: usize| {
+                    let Some(slot) = cache
+                        .peek_tiled_for_path(idx, path)
+                        .and_then(|tiled| tiled.slots.get(tile_idx))
+                    else {
+                        return;
+                    };
+                    if slot.gpu.is_some() {
+                        return;
+                    }
+                    let slot_w = slot.source.size[0] as u32;
+                    let slot_h = slot.source.size[1] as u32;
+                    if slot_w == 0 || slot_h == 0 {
+                        return;
+                    }
+                    if uploads_left == 0 {
+                        any_pending = true;
+                        return;
+                    }
+                    let uploaded = crate::texture_upload::upload(
+                        &ctx,
+                        &format!("manga_{idx}_tile_{tile_idx}"),
+                        None,
+                        crate::texture_upload::PixelSource::ColorImage(&slot.source),
+                        (slot_w, slot_h),
+                        &policy,
+                    );
+                    cache.set_tiled_slot_gpu(idx, path, tile_idx, uploaded.handle);
+                    uploads_left -= 1;
+                };
+
+                // Prioritize visible tiles before +1 prefetch margin tiles.
+                if let Some(ref visible_range) = strict_visible {
+                    for tile_idx in visible_range.clone() {
+                        upload_slot(tile_idx);
+                    }
+                }
+                if let Some(ref prefetch_range) = upload_range {
+                    for tile_idx in prefetch_range.clone() {
+                        if strict_visible
+                            .as_ref()
+                            .is_some_and(|visible_range| visible_range.contains(&tile_idx))
+                        {
+                            continue;
+                        }
+                        upload_slot(tile_idx);
+                    }
+                }
+            }
+
+            if let (Some(visible_range), Some(tiled)) = (
+                strict_visible.as_ref(),
+                self.manga_texture_cache.peek_tiled_for_path(idx, path),
+            ) {
+                let total_h_f = tex_h.max(1) as f64;
+                let rect_top_f = draw_rect.top() as f64;
+                let rect_h_f = draw_rect.height() as f64;
+                let painter = ui.painter();
+                let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+                for tile_idx in visible_range.clone() {
+                    let Some(slot) = tiled.slots.get(tile_idx) else {
+                        continue;
+                    };
+                    let tile_y0 =
+                        (rect_top_f + rect_h_f * (slot.y_start as f64 / total_h_f)) as f32;
+                    let tile_y1 = (rect_top_f
+                        + rect_h_f * ((slot.y_start + slot.height) as f64 / total_h_f))
+                        as f32;
+                    let tile_rect = egui::Rect::from_min_max(
+                        egui::pos2(draw_rect.left(), tile_y0),
+                        egui::pos2(draw_rect.right(), tile_y1),
+                    );
+                    if let Some(tex) = slot.gpu.as_ref() {
+                        if !crate::wgpu_shaders::scaling::paint_scaled_image(
+                            &ctx,
+                            painter,
+                            wgpu_render_state.as_ref(),
+                            tex.id(),
+                            Some(tex.size()),
+                            false,
+                            tile_rect,
+                            0,
+                            false,
+                            false,
+                            tile_filter,
+                            egui::Color32::WHITE,
+                        ) {
+                            painter.image(tex.id(), tile_rect, full_uv, egui::Color32::WHITE);
+                        }
+                    } else {
+                        painter.rect_filled(tile_rect, 0.0, egui::Color32::from_gray(30));
+                    }
+                }
+            }
+        }
+
+        self.manga_tile_uploads_left = uploads_left;
+        if any_pending {
+            self.manga_tile_uploads_pending_repaint = true;
+            ctx.request_repaint();
+        }
+
+        if self.manga_texture_upgrade_needed(
+            tex_w,
+            tex_h,
+            final_retry_dims.0,
+            final_retry_dims.1,
+            retry_media_type,
+        ) {
+            self.manga_request_retry_for_visible_item(
+                idx,
+                final_retry_target_side,
+                true,
+                retry_media_type,
+                navigation_active_for_visible_retry,
+            )
+        } else {
+            false
+        }
     }
 }

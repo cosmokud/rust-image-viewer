@@ -17,18 +17,18 @@ impl ImageViewer {
         let mut chosen: Option<StashAction> = None;
         let close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
 
-        let area = egui::Area::new(egui::Id::new("stash_context_menu"))
+        let area = egui::Area::new(egui::Id::unique("stash_context_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(menu_pos)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 246))
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
                     ))
-                    .rounding(10.0)
-                    .inner_margin(egui::Margin::same(8.0))
+                    .corner_radius(10.0)
+                    .inner_margin(8)
                     .show(ui, |ui| {
                         // The rows paint from `available_width`; without this the Area hands
                         // them the whole screen.

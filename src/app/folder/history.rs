@@ -332,7 +332,7 @@ impl ImageViewer {
             return None;
         };
 
-        if self.pointer_over_shortcut_blocking_ui(Some(pos), ctx.screen_rect()) {
+        if self.pointer_over_shortcut_blocking_ui(Some(pos), ctx.content_rect()) {
             return None;
         }
 

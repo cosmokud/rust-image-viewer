@@ -27,6 +27,11 @@ impl ImageViewer {
         }
 
         if self.manga_video_texture_matches(index) {
+            if let Some(&(_, w, h)) = self.manga_video_gpu_surfaces.get(&index) {
+                if w > 0 && h > 0 {
+                    return Some((w as f32, h as f32));
+                }
+            }
             if let Some((_, w, h)) = self.manga_video_textures.get(&index) {
                 if *w > 0 && *h > 0 {
                     return Some((*w as f32, *h as f32));
@@ -194,6 +199,42 @@ impl ImageViewer {
         false
     }
 
+    fn manga_record_oversized_upload_skip(
+        &mut self,
+        index: usize,
+        path: &Path,
+        width: u32,
+        height: u32,
+        rgba_byte_len: usize,
+        media_type: MangaMediaType,
+        reason: &str,
+    ) {
+        crate::diag::trace_file("upload-skip", || {
+            format!(
+                "idx={} file={} {}x{} rgba={}B {}",
+                index,
+                Self::diag_file_label(path),
+                width,
+                height,
+                rgba_byte_len,
+                reason
+            )
+        });
+        let exhausted = self
+            .manga_loader
+            .as_mut()
+            .map(|loader| {
+                loader.register_upload_failure(index, path);
+                loader.retry_blocked(index)
+            })
+            .unwrap_or(false);
+        if exhausted {
+            // Same rule as the empty-payload path: only an image settles into the X card.
+            self.manga_mark_unloadable_if_image(index, media_type);
+        }
+        self.manga_ttv_pending.remove(&index);
+    }
+
     /// Process decoded images from the parallel loader and upload them as GPU textures.
     /// This is called every frame and uploads a limited batch to prevent stutters.
     pub(crate) fn manga_process_pending_loads(&mut self, ctx: &egui::Context) -> bool {
@@ -339,16 +380,9 @@ impl ImageViewer {
         let upload_count = upload_batch_limit.min(eligible_uploads);
 
         crate::diag::note_stage("cache_evict");
-        let vram_budget = if navigation_active {
-            crate::manga_loader::MANGA_CACHE_BUDGET_BYTES_NAV
-        } else {
-            crate::manga_loader::MANGA_CACHE_BUDGET_BYTES_IDLE
-        };
-        let mut evicted_to_mark_unloaded = self.manga_texture_cache.set_limits_and_maybe_evict(
-            self.manga_cache_target_capacity,
-            vram_budget,
-            navigation_active,
-        );
+        // Inserts evict on their own and return what they dropped; nothing is released while the
+        // cache fits its byte budget.
+        let mut evicted_to_mark_unloaded = Vec::new();
         let byte_budget = self.manga_upload_byte_budget(navigation_active);
         let mut uploaded_textures = 0u64;
         let mut processed_items = 0usize;
@@ -478,9 +512,9 @@ impl ImageViewer {
             // Keep current texture unless the decoded payload is a meaningful quality or
             // deferred-mipmap upgrade.
             let mut is_mipmap_only_upgrade = false;
-            if let Some((_, existing_w, existing_h)) = self
+            if let Some((existing_w, existing_h, _)) = self
                 .manga_texture_cache
-                .get_texture_info_for_path(decoded.index, decoded.path.as_path())
+                .get_entry_dimensions_for_path(decoded.index, decoded.path.as_path())
             {
                 let dim_upgrade = self.manga_texture_upgrade_needed(
                     existing_w,
@@ -506,11 +540,70 @@ impl ImageViewer {
                 is_mipmap_only_upgrade = mipmap_upgrade;
             }
 
+            let rgba_byte_len = decoded.memory_bytes();
+
+            if let Some(tiles) = decoded.tiles {
+                if let Some(reason) = crate::texture_upload::oversized_tiled_payload_reason(
+                    &tiles,
+                    rgba_byte_len,
+                    self.max_texture_side,
+                ) {
+                    self.manga_record_oversized_upload_skip(
+                        decoded.index,
+                        decoded.path.as_path(),
+                        decoded.width,
+                        decoded.height,
+                        rgba_byte_len,
+                        decoded.media_type,
+                        &reason,
+                    );
+                    continue;
+                }
+
+                // Store tiled slots with `gpu: None`; draw_item lazily uploads visible tiles.
+                let tile_height = tiles
+                    .first()
+                    .map(|tile| tile.height)
+                    .filter(|&h| h > 0)
+                    .unwrap_or(MANGA_TILE_HEIGHT);
+                let slots = tiles
+                    .into_iter()
+                    .map(|tile| MangaTileSlot {
+                        y_start: tile.y_start,
+                        height: tile.height,
+                        source: tile.color_image,
+                        gpu: None,
+                    })
+                    .collect();
+                let tiled = TiledMangaTexture { tile_height, slots };
+
+                crate::diag::note_stage("cache_insert");
+                let evicted = self.manga_texture_cache.insert_tiled(
+                    decoded.index,
+                    decoded.path.clone(),
+                    tiled,
+                    decoded.width,
+                    decoded.height,
+                    decoded.media_type,
+                );
+                uploaded_textures = uploaded_textures.saturating_add(1);
+
+                if let Some(started_at) = self.manga_ttv_pending.remove(&decoded.index) {
+                    self.manga_record_ttv_sample(started_at.elapsed());
+                }
+                if let Some(loader) = self.manga_loader.as_mut() {
+                    loader.note_probe_succeeded(decoded.index);
+                }
+
+                evicted_to_mark_unloaded.extend(evicted);
+                continue;
+            }
+
             // Skip if no pixel data (failed to extract frame or empty placeholder).
             // Bookkeeping first: the loader already set `loaded_levels` for this decode, and a
             // level left set without a texture makes every re-request path treat the tile as
             // satisfied forever. `register_upload_failure` also keeps the retry backoff bounded.
-            if !decoded.has_pixels() {
+            let Some(color_image) = decoded.color_image.as_ref() else {
                 // The loader already accounted for this empty payload in `publish_one`: a
                 // genuine decode failure spent one attempt there, and a gated-probe miss spent
                 // none. Counting it again here halved the budget towards a permanent
@@ -540,44 +633,25 @@ impl ImageViewer {
                 }
                 self.manga_ttv_pending.remove(&decoded.index);
                 continue;
-            }
+            };
 
             // Never hand an oversized payload to the GPU: `color_image` would copy it whole and
             // texture creation would fail anyway. Treat it as an upload failure so the tile falls
             // back to the placeholder instead of pinning another full-size RGBA copy.
-            let decoded_pixel_bytes = decoded.pixel_bytes();
             if let Some(reason) = crate::texture_upload::oversized_payload_reason(
                 (decoded.width, decoded.height),
-                decoded_pixel_bytes,
+                rgba_byte_len,
                 self.max_texture_side,
             ) {
-                crate::diag::trace_file("upload-skip", || {
-                    format!(
-                        "idx={} file={} {}x{} rgba={}B {}",
-                        decoded.index,
-                        Self::diag_file_label(&decoded.path),
-                        decoded.width,
-                        decoded.height,
-                        decoded_pixel_bytes,
-                        reason
-                    )
-                });
-                let exhausted = self
-                    .manga_loader
-                    .as_mut()
-                    .map(|loader| {
-                        loader.register_upload_failure(decoded.index, decoded.path.as_path());
-                        loader.retry_blocked(decoded.index)
-                    })
-                    .unwrap_or(false);
-                if exhausted {
-                    // Same rule as the empty-payload path: only an image settles into the X card.
-                    self.manga_mark_unloadable_if_image(decoded.index, decoded.media_type);
-                    self.manga_texture_cache
-                        .clear_mipmap_deferred_for_path(decoded.index, decoded.path.as_path());
-                }
-                self.manga_ttv_pending.remove(&decoded.index);
-                crate::manga_loader::drop_color_image_off_thread(decoded.color_image);
+                self.manga_record_oversized_upload_skip(
+                    decoded.index,
+                    decoded.path.as_path(),
+                    decoded.width,
+                    decoded.height,
+                    rgba_byte_len,
+                    decoded.media_type,
+                    &reason,
+                );
                 continue;
             }
 
@@ -595,7 +669,7 @@ impl ImageViewer {
                 ctx,
                 &format!("manga_{}", decoded.index),
                 None,
-                crate::texture_upload::PixelSource::ColorImage(decoded.color_image),
+                crate::texture_upload::PixelSource::ColorImage(color_image),
                 (decoded.width, decoded.height),
                 &policy,
             );
@@ -617,7 +691,7 @@ impl ImageViewer {
                         decoded.original_height,
                         decoded.width,
                         decoded.height,
-                        decoded_pixel_bytes,
+                        rgba_byte_len,
                         upload_ms.as_millis()
                     )
                 });
@@ -627,7 +701,7 @@ impl ImageViewer {
             crate::diag::note_stage("cache_insert");
             let evicted = self
                 .manga_texture_cache
-                .insert_with_type_and_eviction_policy(
+                .insert_with_type_with_mipmap_deferred(
                     decoded.index,
                     decoded.path.clone(),
                     texture,
@@ -635,11 +709,10 @@ impl ImageViewer {
                     decoded.height,
                     decoded.media_type,
                     mipmap_deferred,
-                    navigation_active,
                 );
             uploaded_textures = uploaded_textures.saturating_add(1);
-            queued_upload_bytes = queued_upload_bytes.saturating_add(decoded_pixel_bytes);
-            if decoded_pixel_bytes > Self::MANGA_LARGE_TEXTURE_BYTES {
+            queued_upload_bytes = queued_upload_bytes.saturating_add(rgba_byte_len);
+            if rgba_byte_len > Self::MANGA_LARGE_TEXTURE_BYTES {
                 had_large_upload = true;
                 if uploaded.mipmap_enabled {
                     large_mipmapped_uploads_this_pass =

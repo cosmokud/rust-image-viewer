@@ -9,6 +9,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod cache_state;
 pub(crate) mod core_state;
 pub(crate) mod decode;
+pub(crate) mod device_loss;
 pub(crate) mod diagnostics;
 pub(crate) mod dialogs;
 pub(crate) mod exit;
@@ -41,6 +42,7 @@ pub(crate) mod workers;
 pub(crate) use cache_state::*;
 pub(crate) use core_state::*;
 pub(crate) use decode::*;
+pub(crate) use device_loss::*;
 pub(crate) use diagnostics::*;
 pub(crate) use dialogs::*;
 pub(crate) use exit::*;
@@ -270,9 +272,12 @@ pub(crate) struct ImageViewer {
     /// pinned to the file shape that failed. Kept apart from any retry backoff: an entry here
     /// means "do not decode this again until the file changes".
     pub(crate) unloadable_files: HashMap<PathBuf, Option<FileStamp>>,
-    /// Request channel for queued folder-placeholder thumbnail decode work.
-    pub(crate) folder_placeholder_thumbnail_request_tx:
-        crossbeam_channel::Sender<FolderPlaceholderThumbnailLoadRequest>,
+    /// Screen-prioritized folder-placeholder thumbnail queue, shared with its workers.
+    ///
+    /// The draw path re-keys every card it paints to the top band, so a card that is on screen
+    /// never waits behind thumbnails the viewport scrolled past.
+    pub(crate) folder_placeholder_thumbnail_scheduler:
+        Arc<crate::work_queue::WorkQueue<PathBuf, FolderPlaceholderThumbnailLoadRequest>>,
     /// Worker-thread completion channel for folder-placeholder thumbnails.
     pub(crate) folder_placeholder_thumbnail_result_rx:
         crossbeam_channel::Receiver<FolderPlaceholderThumbnailLoadResult>,
@@ -281,8 +286,6 @@ pub(crate) struct ImageViewer {
         HashMap<PathBuf, FolderPlaceholderThumbnailSelection>,
     /// Monotonic priority seed for folder-preview scan request ordering.
     pub(crate) folder_placeholder_preview_request_priority_seed: i64,
-    /// Monotonic priority seed for folder-thumbnail decode request ordering.
-    pub(crate) folder_placeholder_thumbnail_request_priority_seed: i64,
     /// Short-lived stamp cache to avoid per-frame metadata syscalls while drawing folder previews.
     pub(crate) folder_placeholder_stamp_cache: HashMap<PathBuf, CachedPathStamp>,
     /// Rate limit for rescanning the current folder after external file moves/deletes.
@@ -396,6 +399,12 @@ pub(crate) struct ImageViewer {
     /// Maximum supported texture side for the active GPU backend.
     /// Used to prevent crashes when attempting to upload oversized images.
     pub(crate) max_texture_side: u32,
+    /// Shared egui-wgpu render state for custom WGSL scaling/video shaders (`None` in headless tests).
+    pub(crate) wgpu_render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// True during the frame in which `self.texture` was created or updated in-place via `.set()`.
+    pub(crate) solo_texture_updated_this_frame: bool,
+    /// Manga item indices whose animated texture was updated in-place via `.set()` this frame.
+    pub(crate) manga_anim_updated_this_frame: HashSet<usize>,
 
     /// Apply startup window mode (floating/fullscreen) exactly once.
     pub(crate) startup_window_mode_applied: bool,
@@ -424,6 +433,10 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_viewer_rect: Option<crate::window_geometry::Rect>,
     /// The frame the app painted last, kept to stand over a resize that covers a display.
     pub(crate) transition_cover: Option<(usize, usize, Vec<u32>)>,
+    /// Screenshot delivered asynchronously by `egui::Context::request_screenshot` for `transition_cover`.
+    #[cfg(target_os = "windows")]
+    pub(crate) pending_transition_screenshot:
+        std::sync::Arc<parking_lot::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
     /// Frames spent waiting for that frame to arrive before the resize goes ahead without it.
     pub(crate) transition_cover_waits: u8,
     /// The next placement shows another mode, and is covered even if it stays inside the window's
@@ -459,9 +472,11 @@ pub(crate) struct ImageViewer {
     /// Video loads don't have a `LoadedImage`, so this is the authoritative
     /// solo-video identity during fullscreen/floating -> strip returns.
     pub(crate) current_video_path: Option<PathBuf>,
-    /// Video texture for rendering video frames
+    /// Video texture for rendering RGBA / placeholder video frames
     pub(crate) video_texture: Option<egui::TextureHandle>,
-    /// Path that produced `video_texture`; prevents stale cross-video reuse.
+    /// Active GPU video shader backend and dimensions (`VideoSurfaceKey::Solo`).
+    pub(crate) solo_video_gpu_surface: Option<(crate::wgpu_shaders::GpuVideoSurfaceKind, u32, u32)>,
+    /// Path that produced `video_texture` / `solo_video_gpu_surface`; prevents stale cross-video reuse.
     pub(crate) video_texture_source_path: Option<PathBuf>,
     /// Dimensions corresponding to the current `video_texture`.
     /// Used to keep showing the last frame while a new video is loading.
@@ -762,11 +777,6 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_visible_indices_draw_scratch: Vec<usize>,
     pub(crate) manga_visible_set_scratch: HashSet<usize>,
     pub(crate) manga_mailbox_budget_scratch: Vec<(usize, usize)>,
-    pub(crate) manga_repair_exhausted_scratch: Vec<usize>,
-    pub(crate) manga_repair_missing_scratch: Vec<usize>,
-    pub(crate) manga_preload_visible_scratch: Vec<usize>,
-    pub(crate) manga_cached_indices_scratch: Vec<usize>,
-    pub(crate) manga_cached_entry_bytes_scratch: Vec<(usize, usize)>,
     /// True when the previous frame's update ran under VSync immediate pacing (used for upload
     /// SwapBuffers stall backoff without falsely counting 16ms/66ms intentional sleep timers).
     pub(crate) manga_last_upload_vsync_paced: bool,
@@ -834,6 +844,10 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_texture_missing_since: HashMap<usize, Instant>,
     /// Placeholder-spinner budget left in the current frame.
     pub(crate) manga_placeholder_spinners_left: usize,
+    /// Per-frame GPU upload budget left for lazy vertical tiles.
+    pub(crate) manga_tile_uploads_left: usize,
+    /// Set when visible/prefetch tiles remained un-uploaded after exhausting the per-frame budget.
+    pub(crate) manga_tile_uploads_pending_repaint: bool,
     /// Textures uploaded by the last `manga_process_pending_loads` pass (diag trace).
     pub(crate) manga_uploads_last_pass: usize,
     /// Items drained by that pass and its wall time, always reported in the frame line.
@@ -849,6 +863,9 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_stale_scan_at: Instant,
     /// Adaptive decoded-upload batch size used by manga texture uploads.
     pub(crate) manga_upload_batch_limit: usize,
+    /// Visible-set signature the decode queue was last re-keyed from, so the frame-path screen
+    /// sync only runs when the viewport actually changed.
+    pub(crate) manga_screen_priority_signature: (usize, usize, usize, bool, bool),
     /// Last sampled number of visible media tiles in manga mode.
     pub(crate) manga_visible_indices_last: usize,
     /// Last sampled long-strip viewport coverage expressed as visible-page equivalents.
@@ -893,8 +910,11 @@ pub(crate) struct ImageViewer {
     /// switching between strip/masonry previews and solo video playback.
     pub(crate) manga_video_preview_resume_by_path: HashMap<PathBuf, f64>,
     /// Video textures for manga mode, keyed by image list index.
-    /// Stores the latest frame texture for each video.
+    /// Stores the latest frame texture for RGBA / fallback videos.
     pub(crate) manga_video_textures: HashMap<usize, (egui::TextureHandle, u32, u32)>,
+    /// Active GPU video shader backend and dimensions (`VideoSurfaceKey::Manga(idx)`) keyed by list index.
+    pub(crate) manga_video_gpu_surfaces:
+        HashMap<usize, (crate::wgpu_shaders::GpuVideoSurfaceKind, u32, u32)>,
     /// Path paired with each live manga video texture. Index-only ownership is
     /// unsafe during strip/fullscreen/strip churn because list slots can be reused.
     pub(crate) manga_video_texture_paths: HashMap<usize, PathBuf>,
@@ -906,9 +926,9 @@ pub(crate) struct ImageViewer {
     /// Only one video plays at a time; all others are paused.
     pub(crate) manga_focused_video_index: Option<usize>,
     /// Hovered media index in masonry mode, updated from pointer position.
-    /// Used for hover-driven video autoplay selection.
+    /// Drives hover autoplay (videos and animated images) and masonry hover zoom/LOD.
     pub(crate) manga_hovered_media_index: Option<usize>,
-    /// Earliest time when masonry hover-autoplay is allowed to resume.
+    /// Earliest time when masonry hover autoplay is allowed to resume.
     /// Extended while user is actively scrolling/panning/zooming/autoscrolling.
     pub(crate) manga_hover_autoplay_resume_at: Instant,
     /// Maximum number of video players to keep alive in manga mode.
@@ -1012,22 +1032,18 @@ pub(crate) fn apply_decoder_preferences_from_config(config: &Config) {
     crate::image_loader::set_memory_guard_enabled(config.decode_memory_guard);
     let hardware_available = detect_video_acceleration_capabilities().hardware_decode_available;
     if !config.use_hardware_acceleration || !hardware_available {
-        crate::video_player::apply_decoder_preference_windows(false, true, false, false);
+        crate::video_player::apply_decoder_preference_windows(false, true, false);
         return;
     }
 
     let disable_hardware_decode = config.video_disable_hardware_decode;
     let prefer_hardware_decode = config.video_prefer_hardware_decode;
-    let enable_cuda_decode = !disable_hardware_decode
-        && config.enable_cuda
-        && detect_video_acceleration_capabilities().cuda_available;
     let enable_d3d12_decode = !disable_hardware_decode
         && config.enable_d3d12
         && detect_video_acceleration_capabilities().d3d12_available;
     crate::video_player::apply_decoder_preference_windows(
         prefer_hardware_decode,
         disable_hardware_decode,
-        enable_cuda_decode,
         enable_d3d12_decode,
     );
 }
@@ -1052,8 +1068,8 @@ impl Default for ImageViewer {
         ) = crossbeam_channel::bounded::<FolderPlaceholderPreviewScanRequest>(256);
         let (folder_placeholder_preview_scan_result_tx, folder_placeholder_preview_scan_result_rx) =
             crossbeam_channel::bounded::<FolderPlaceholderPreviewScanResult>(128);
-        let (folder_placeholder_thumbnail_request_tx, folder_placeholder_thumbnail_request_rx) =
-            crossbeam_channel::bounded::<FolderPlaceholderThumbnailLoadRequest>(256);
+        let (folder_placeholder_thumbnail_scheduler, folder_placeholder_thumbnail_wake_rx) =
+            crate::work_queue::WorkQueue::new();
         let folder_placeholder_thumbnail_worker_count = std::thread::available_parallelism()
             .map_or(1usize, |count| if count.get() >= 8 { 2 } else { 1 });
         let (folder_placeholder_thumbnail_result_tx, folder_placeholder_thumbnail_result_rx) =
@@ -1070,20 +1086,25 @@ impl Default for ImageViewer {
         );
 
         for worker_idx in 0..folder_placeholder_thumbnail_worker_count {
-            let request_rx = folder_placeholder_thumbnail_request_rx.clone();
+            let scheduler = Arc::downgrade(&folder_placeholder_thumbnail_scheduler);
+            let wake_rx = folder_placeholder_thumbnail_wake_rx.clone();
             let result_tx = folder_placeholder_thumbnail_result_tx.clone();
             crate::async_runtime::spawn_blocking_or_thread(
                 &format!("folder-placeholder-thumbnail-worker-{}", worker_idx),
                 move || {
-                    run_folder_placeholder_thumbnail_load_worker(request_rx, result_tx);
+                    run_folder_placeholder_thumbnail_load_worker(scheduler, wake_rx, result_tx);
                 },
             );
         }
 
-        let masonry_items_per_row = config.masonry_items_per_row.clamp(2, 10);
+        let masonry_items_per_row = config
+            .masonry_items_per_row
+            .clamp(2, config.masonry_items_per_row_max.clamp(2, 100));
         let masonry_metadata_ram_cache_max_bytes = config
             .masonry_metadata_ram_cache_limit_mb
             .saturating_mul(1024 * 1024);
+        let texture_cache_budget_bytes =
+            crate::manga_loader::texture_cache_budget_bytes(config.texture_cache_vram_limit_mb);
 
         let mut viewer = Self {
             image: None,
@@ -1097,7 +1118,8 @@ impl Default for ImageViewer {
             decoded_image_cache: moka::sync::Cache::builder()
                 .max_capacity(DECODED_IMAGE_CACHE_MAX_BYTES)
                 .weigher(|_, value: &Arc<CachedDecodedImage>| {
-                    let frame_bytes = value.first_frame.pixels.len().min(u32::MAX as usize) as u32;
+                    let frame_bytes =
+                        value.first_frame.memory_bytes().min(u32::MAX as usize) as u32;
                     frame_bytes.saturating_add(256)
                 })
                 .build(),
@@ -1152,11 +1174,10 @@ impl Default for ImageViewer {
             folder_placeholder_thumbnail_pending: HashSet::new(),
             folder_placeholder_thumbnail_failures: HashMap::new(),
             unloadable_files: HashMap::new(),
-            folder_placeholder_thumbnail_request_tx,
+            folder_placeholder_thumbnail_scheduler,
             folder_placeholder_thumbnail_result_rx,
             folder_placeholder_thumbnail_cache: HashMap::new(),
             folder_placeholder_preview_request_priority_seed: 0,
-            folder_placeholder_thumbnail_request_priority_seed: 0,
             folder_placeholder_stamp_cache: HashMap::new(),
             last_missing_media_refresh_check: Instant::now(),
             zoom: 1.0,
@@ -1207,6 +1228,9 @@ impl Default for ImageViewer {
             maximize_restore_anchor: None,
             scale_restore_in_flight: false,
             max_texture_side: 8192,
+            wgpu_render_state: None,
+            solo_texture_updated_this_frame: false,
+            manga_anim_updated_this_frame: HashSet::new(),
             startup_window_mode_applied: false,
             pending_window_title: None,
             resize_direction: ResizeDirection::None,
@@ -1219,6 +1243,8 @@ impl Default for ImageViewer {
             #[cfg(target_os = "windows")]
             pending_viewer_rect: None,
             transition_cover: None,
+            #[cfg(target_os = "windows")]
+            pending_transition_screenshot: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             transition_cover_waits: 0,
             cover_next_placement: false,
             floating_size_cap: None,
@@ -1231,6 +1257,7 @@ impl Default for ImageViewer {
             video_player: None,
             current_video_path: None,
             video_texture: None,
+            solo_video_gpu_surface: None,
             video_texture_source_path: None,
             video_texture_dims: None,
             current_media_type: None,
@@ -1340,7 +1367,7 @@ impl Default for ImageViewer {
             ),
             masonry_authoritative_dimension_signature: 0,
             masonry_authoritative_dimension_folder: None,
-            manga_texture_cache: MangaTextureCache::default(),
+            manga_texture_cache: MangaTextureCache::with_byte_budget(texture_cache_budget_bytes),
             manga_decoded_mailbox: VecDeque::new(),
             manga_scrollbar_dragging: false,
             masonry_scrollbar_last_motion_at: None,
@@ -1376,11 +1403,6 @@ impl Default for ImageViewer {
             manga_visible_indices_draw_scratch: Vec::new(),
             manga_visible_set_scratch: HashSet::new(),
             manga_mailbox_budget_scratch: Vec::new(),
-            manga_repair_exhausted_scratch: Vec::new(),
-            manga_repair_missing_scratch: Vec::new(),
-            manga_preload_visible_scratch: Vec::new(),
-            manga_cached_indices_scratch: Vec::new(),
-            manga_cached_entry_bytes_scratch: Vec::new(),
             manga_last_upload_vsync_paced: false,
             last_manga_nav_active_at: None,
             manga_deferred_mipmap_wake_at: None,
@@ -1418,6 +1440,8 @@ impl Default for ImageViewer {
             manga_demand_pump_at: Instant::now(),
             manga_texture_missing_since: HashMap::new(),
             manga_placeholder_spinners_left: Self::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME,
+            manga_tile_uploads_left: Self::MANGA_TILE_UPLOAD_MAX_PER_FRAME,
+            manga_tile_uploads_pending_repaint: false,
             manga_uploads_last_pass: 0,
             manga_upload_items_last_pass: 0,
             manga_upload_ms_last_pass: 0.0,
@@ -1426,6 +1450,7 @@ impl Default for ImageViewer {
             manga_pending_probe_since: HashMap::new(),
             manga_stale_scan_at: Instant::now(),
             manga_upload_batch_limit: 4,
+            manga_screen_priority_signature: (usize::MAX, usize::MAX, 0, false, false),
             manga_visible_indices_last: 0,
             manga_visible_strip_equivalent_last: 0.0,
             manga_visible_indices_peak: 0,
@@ -1448,6 +1473,7 @@ impl Default for ImageViewer {
             manga_video_preview_resume_secs: HashMap::new(),
             manga_video_preview_resume_by_path: HashMap::new(),
             manga_video_textures: HashMap::new(),
+            manga_video_gpu_surfaces: HashMap::new(),
             manga_video_texture_paths: HashMap::new(),
             manga_video_failed: HashMap::new(),
             last_video_play_refused_log: None,
@@ -1610,6 +1636,11 @@ impl ImageViewer {
 
     pub(crate) const MANGA_STRIP_PLAYBACK_PRELOAD_INTERVAL_MS: u64 = 120;
 
+    /// Preload-pass pacing while the viewport is moving. The pass is what discovers tiles the
+    /// previous window did not contain, so during a fling it runs per frame; the screen-priority
+    /// queue keeps the order, the pass only has to keep the window populated.
+    pub(crate) const MANGA_NAV_PRELOAD_INTERVAL: Duration = Duration::from_millis(16);
+
     /// Pump pacing when nothing is in flight but visible items are still unsatisfied.
     pub(crate) const MANGA_DEMAND_PUMP_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -1621,6 +1652,15 @@ impl ImageViewer {
 
     /// Animated spinners allowed per frame: a screen of them must not cost the frame rate.
     pub(crate) const MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME: usize = 64;
+
+    /// Maximum lazy vertical tile GPU uploads permitted per frame.
+    pub(crate) const MANGA_TILE_UPLOAD_MAX_PER_FRAME: usize = 4;
+
+    /// Extra vertical tiles to prefetch above and below the visible viewport.
+    pub(crate) const MANGA_TILE_PREFETCH_MARGIN: usize = 1;
+
+    /// Viewport-height multiplier beyond which tiled GPU handles are evicted (`slot.gpu = None`).
+    pub(crate) const MANGA_TILE_EVICT_VIEWPORT_PADDING: f32 = 2.0;
 
     pub(crate) const MANGA_PLACEHOLDER_SPINNER_REPAINT: Duration = Duration::from_millis(16);
 
@@ -1672,6 +1712,16 @@ impl ImageViewer {
     pub(crate) const FOLDER_PLACEHOLDER_PREVIEW_SCAN_PENDING_SOFT_LIMIT_NAV: usize = 16;
 
     pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_SOFT_LIMIT_NAV: usize = 24;
+
+    /// A painted card re-touches its thumbnail every frame; this much idle means it scrolled off.
+    pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_VISIBLE_TTL: Duration =
+        Duration::from_millis(200);
+
+    /// Off screen for this long is far enough away to drop the pending decode. The card is
+    /// re-requested the moment it is painted again, so the cost is one decode later, not a
+    /// thumbnail that never appears.
+    pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_DROP_AFTER: Duration =
+        Duration::from_millis(1500);
 
     pub(crate) const FOLDER_NAVIGATION_HISTORY_MAX_ENTRIES: usize = 256;
 

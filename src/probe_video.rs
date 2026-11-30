@@ -99,10 +99,8 @@ fn probe(path: &Path) -> bool {
 
     let capabilities = video_player::detect_video_acceleration_capabilities();
     say(&format!(
-        "acceleration: gstreamer={} d3d12={} cuda={}",
-        capabilities.hardware_decode_available,
-        capabilities.d3d12_available,
-        capabilities.cuda_available
+        "acceleration: gstreamer={} d3d12={}",
+        capabilities.hardware_decode_available, capabilities.d3d12_available,
     ));
 
     // The app's playback pipeline, including its demote-and-retry fallback. The closure runs once
@@ -113,8 +111,8 @@ fn probe(path: &Path) -> bool {
         0.0,
         capabilities.hardware_decode_available,
         false,
-        capabilities.cuda_available,
         capabilities.d3d12_available,
+        false,
         None,
         None,
         |player| attempt_states(player),

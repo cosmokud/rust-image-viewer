@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 145);
+        assert_eq!(SETTINGS.len(), 146);
         for (tab, expected) in [
             (SettingsTab::General, 5),
             (SettingsTab::Appearance, 2),
@@ -87,7 +87,7 @@ mod tests {
             (SettingsTab::Motion, 7),
             (SettingsTab::Autoscroll, 12),
             (SettingsTab::Window, 11),
-            (SettingsTab::Files, 6),
+            (SettingsTab::Files, 7),
             (SettingsTab::Video, 11),
             (SettingsTab::Performance, 18),
             (SettingsTab::Shortcuts, 65),
@@ -321,11 +321,13 @@ mod tests {
         for setting in SETTINGS {
             let expected = match setting.key {
                 "masonry_items_per_row" => Some(AppConsequence::MasonryItemsPerRow),
+                "masonry_items_per_row_max" => Some(AppConsequence::MasonryItemsPerRowMax),
                 "video_alpha_opaque_fallback" => Some(AppConsequence::AlphaOpaqueFallback),
                 "max_decode_megapixels" => Some(AppConsequence::DecodeMegapixels),
                 "large_decode_threshold_megapixels" => Some(AppConsequence::LargeDecodeThreshold),
                 "parallel_large_decodes" => Some(AppConsequence::ParallelLargeDecodes),
                 "decode_memory_guard" => Some(AppConsequence::DecodeMemoryGuard),
+                "texture_cache_vram_limit_mb" => Some(AppConsequence::TextureCacheBudget),
                 _ => None,
             };
             assert_eq!(app_consequence(setting.id), expected, "{}", setting.key);

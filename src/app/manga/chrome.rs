@@ -30,7 +30,7 @@ impl ImageViewer {
             return;
         }
 
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let scrollbar_padding = Self::BOTTOM_RIGHT_OVERLAY_SCROLLBAR_PADDING; // Padding to avoid scrollbar
         let margin = Self::BOTTOM_RIGHT_OVERLAY_MARGIN;
 
@@ -125,7 +125,7 @@ impl ImageViewer {
         if self.mode().is_masonry() {
             let rows_bar_pos =
                 egui::pos2(bar_pos.x, bar_pos.y - Self::MANGA_HUD_PANEL_VERTICAL_STEP);
-            egui::Area::new(egui::Id::new("masonry_rows_bar"))
+            egui::Area::new(egui::Id::unique("masonry_rows_bar"))
                 .fixed_pos(rows_bar_pos)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -140,7 +140,7 @@ impl ImageViewer {
                         (Self::MANGA_HUD_PANEL_WIDTH - Self::MANGA_HUD_PANEL_INNER_WIDTH) * 0.5,
                         (Self::MANGA_HUD_PANEL_HEIGHT - Self::MANGA_HUD_PANEL_INNER_HEIGHT) * 0.5,
                     ));
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.spacing_mut().slider_width = 80.0;
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -180,10 +180,12 @@ impl ImageViewer {
                                 self.touch_bottom_overlays();
                             }
 
+                            let slider_rows_max = self.masonry_items_per_row_cap() as i32;
                             let mut slider_rows = self.masonry_items_per_row as i32;
-                            let rows_slider = egui::Slider::new(&mut slider_rows, 2..=10)
-                                .show_value(false)
-                                .clamping(egui::SliderClamping::Always);
+                            let rows_slider =
+                                egui::Slider::new(&mut slider_rows, 2..=slider_rows_max)
+                                    .show_value(false)
+                                    .clamping(egui::SliderClamping::Always);
                             let rows_resp = ui.add_sized([80.0, 24.0], rows_slider);
 
                             if rows_resp.changed() {
@@ -239,7 +241,7 @@ impl ImageViewer {
                 });
         }
 
-        egui::Area::new(egui::Id::new("manga_zoom_bar"))
+        egui::Area::new(egui::Id::unique("manga_zoom_bar"))
             .fixed_pos(bar_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -254,7 +256,7 @@ impl ImageViewer {
                     (Self::MANGA_HUD_PANEL_WIDTH - Self::MANGA_HUD_PANEL_INNER_WIDTH) * 0.5,
                     (Self::MANGA_HUD_PANEL_HEIGHT - Self::MANGA_HUD_PANEL_INNER_HEIGHT) * 0.5,
                 ));
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                     let display_zoom = self.zoom;
                     let max_zoom = self.max_zoom_factor();
 

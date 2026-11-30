@@ -82,21 +82,24 @@ pub(crate) const TEXT_FIELD_PADDING_X: f32 = 8.0;
 /// word instead of the word under the pointer. A single row as tall as the field, with the
 /// glyphs centred inside it, makes every pixel of the box map to its own column.
 ///
-/// Use it with `egui::Margin::symmetric(TEXT_FIELD_PADDING_X, 0.0)` and a `min_size` height
+/// Use it with `egui::vec2(TEXT_FIELD_PADDING_X, 0.0)` and a `min_size` height
 /// equal to `height`, so the row covers the whole clickable box.
 pub(crate) fn text_field_layouter(
     font_id: egui::FontId,
     height: f32,
-) -> impl FnMut(&egui::Ui, &str, f32) -> std::sync::Arc<egui::Galley> {
-    move |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley> {
+    move |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap_width: f32| {
         let color = ui.visuals().text_color();
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(text.to_owned(), font_id.clone(), color);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            text.as_str().to_owned(),
+            font_id.clone(),
+            color,
+        );
         job.first_row_min_height = height;
         if let Some(section) = job.sections.first_mut() {
             section.format.valign = egui::Align::Center;
         }
-        ui.fonts(|fonts| fonts.layout_job(job))
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
     }
 }
 
@@ -146,7 +149,7 @@ pub(crate) fn tame_triple_click(
     let cursor = output
         .galley
         .cursor_from_pos(pos - output.response.rect.min);
-    let (start, end) = word_range_at(output.galley.text(), cursor.ccursor.index);
+    let (start, end) = word_range_at(output.galley.text(), cursor.index.0);
     let range = egui::text_selection::CCursorRange::two(
         egui::text::CCursor::new(start),
         egui::text::CCursor::new(end),
@@ -186,8 +189,8 @@ pub(crate) fn settings_visuals() -> egui::Visuals {
     visuals.panel_fill = UI_CONTENT;
     visuals.window_fill = UI_CHROME;
     visuals.window_stroke = egui::Stroke::NONE;
-    visuals.window_rounding = egui::Rounding::same(10.0);
-    visuals.menu_rounding = egui::Rounding::same(8.0);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
     visuals.extreme_bg_color = UI_WINDOW;
     visuals.faint_bg_color = UI_SURFACE;
     visuals.code_bg_color = UI_SURFACE;
@@ -200,38 +203,38 @@ pub(crate) fn settings_visuals() -> egui::Visuals {
     visuals.selection.bg_fill = UI_SURFACE_ACTIVE;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
 
-    let rounding = egui::Rounding::same(8.0);
+    let rounding = egui::CornerRadius::same(8);
     let widgets = &mut visuals.widgets;
     widgets.noninteractive.bg_fill = UI_SURFACE;
     widgets.noninteractive.weak_bg_fill = UI_SURFACE;
     widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
     widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT);
-    widgets.noninteractive.rounding = rounding;
+    widgets.noninteractive.corner_radius = rounding;
 
     // Inputs use `bg_fill`, buttons use `weak_bg_fill`: inputs sink into the card, buttons rise.
     widgets.inactive.bg_fill = UI_WINDOW;
     widgets.inactive.weak_bg_fill = UI_SURFACE;
     widgets.inactive.bg_stroke = egui::Stroke::NONE;
     widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT);
-    widgets.inactive.rounding = rounding;
+    widgets.inactive.corner_radius = rounding;
 
     widgets.hovered.bg_fill = UI_WINDOW;
     widgets.hovered.weak_bg_fill = UI_SURFACE_HOVER;
     widgets.hovered.bg_stroke = egui::Stroke::NONE;
     widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
-    widgets.hovered.rounding = rounding;
+    widgets.hovered.corner_radius = rounding;
 
     widgets.active.bg_fill = UI_WINDOW;
     widgets.active.weak_bg_fill = UI_SURFACE_ACTIVE;
     widgets.active.bg_stroke = egui::Stroke::NONE;
     widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
-    widgets.active.rounding = rounding;
+    widgets.active.corner_radius = rounding;
 
     widgets.open.bg_fill = UI_WINDOW;
     widgets.open.weak_bg_fill = UI_SURFACE_HOVER;
     widgets.open.bg_stroke = egui::Stroke::NONE;
     widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
-    widgets.open.rounding = rounding;
+    widgets.open.corner_radius = rounding;
 
     visuals
 }
@@ -300,7 +303,7 @@ pub(crate) fn settings_button(
 
 /// Width a [`settings_button`] needs to hold `label` with breathing room on both sides.
 pub(crate) fn settings_button_width(ui: &egui::Ui, label: &str) -> f32 {
-    ui.fonts(|fonts| {
+    ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
                 label.to_owned(),

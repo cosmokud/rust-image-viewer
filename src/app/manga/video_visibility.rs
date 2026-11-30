@@ -88,15 +88,19 @@ impl ImageViewer {
             return;
         }
 
+        if self.mode().is_masonry() {
+            self.prune_manga_video_failed(None);
+        }
+
         let visible_indices_for_preview = self.manga_prune_hidden_video_preview_state();
         self.prune_manga_video_failed(visible_indices_for_preview.as_ref());
 
+        // Masonry hover autoplay follows the cursor; strip follows the focused tile.
         let focused_idx = if self.mode().is_masonry() {
             if let Some(hovered_idx) = self.manga_hovered_media_index {
                 hovered_idx
             } else {
-                // In masonry mode, autoplay follows hover only.
-                // If nothing is hovered, pause any active video.
+                // Nothing hovered: pause whatever was playing and wait for the next hover.
                 if self.manga_focused_video_index.is_some() {
                     for player in self.manga_video_players.values_mut() {
                         if player.is_playing() {
@@ -141,6 +145,23 @@ impl ImageViewer {
 
         if focused_is_video {
             if self.manga_video_failed.contains_key(&focused_idx) {
+                self.manga_focused_video_index = None;
+                self.clear_pending_manga_video_load();
+                return;
+            }
+
+            // Hover autoplay is gated: a tile the safety gate blocks starts no pipeline and
+            // shows the X card instead. Tiles that already own a player are never gated, so a
+            // running preview is not torn down mid-hover.
+            if self.mode().is_masonry()
+                && !self.manga_video_players.contains_key(&focused_idx)
+                && self.masonry_video_playback_block(focused_idx).is_some()
+            {
+                for player in self.manga_video_players.values_mut() {
+                    if player.is_playing() {
+                        player.pause_async();
+                    }
+                }
                 self.manga_focused_video_index = None;
                 self.clear_pending_manga_video_load();
                 return;

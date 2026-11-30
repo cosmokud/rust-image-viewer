@@ -662,3 +662,35 @@ pub(crate) fn real_oversized_sample_loads() {
         (frame.width * frame.height * 4) as usize
     );
 }
+
+#[test]
+pub(crate) fn rotate_updates_both_pixels_and_color_image() {
+    let pixels = vec![
+        200, 10, 10, 128, // (0, 0) semi-transparent red
+        10, 200, 10, 255, // (1, 0) green
+        10, 10, 200, 255, // (0, 1) blue
+        240, 240, 240, 255, // (1, 1) white
+    ];
+    let frame = ImageFrame::from_rgba(pixels, 2, 2, 0);
+    let mut img = LoadedImage::from_single_frame(PathBuf::from("rot.png"), frame, 2, 2);
+
+    img.rotate_clockwise();
+    let cw = img.current_frame_data();
+    assert_eq!((cw.width, cw.height), (2, 2));
+    // Old (0, 0) moves to (1, 0) on 90 deg CW rotation.
+    assert_eq!(&cw.pixels[4..8], &[200, 10, 10, 128]);
+    let cw_color = cw.color_image.as_ref().expect("rotated color image");
+    assert_eq!(
+        cw_color.pixels[1],
+        egui::Color32::from_rgba_unmultiplied(200, 10, 10, 128)
+    );
+
+    img.rotate_counter_clockwise();
+    let ccw = img.current_frame_data();
+    assert_eq!(&ccw.pixels[0..4], &[200, 10, 10, 128]);
+    let ccw_color = ccw.color_image.as_ref().expect("restored color image");
+    assert_eq!(
+        ccw_color.pixels[0],
+        egui::Color32::from_rgba_unmultiplied(200, 10, 10, 128)
+    );
+}
