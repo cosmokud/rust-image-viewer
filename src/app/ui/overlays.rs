@@ -135,8 +135,16 @@ impl ImageViewer {
         let button_size_x = Self::TITLE_BAR_BUTTON_SIZE.x;
         let gap = ctx.global_style().spacing.item_spacing.x;
         let cluster_w = (button_size_x * BUTTON_COUNT) + (gap * (BUTTON_COUNT - 1.0));
-        let width =
-            (cluster_w + Self::TITLE_BAR_BUTTON_TRAILING_GAP + 1.0).min(screen_rect.width());
+        // An update chip lives just left of the buttons; it is part of the zone
+        // so a press on it never starts a window drag.
+        let update_chip_w = self.update_chip_width();
+        let update_chip_extra = if update_chip_w > 0.0 {
+            update_chip_w + gap
+        } else {
+            0.0
+        };
+        let width = (cluster_w + update_chip_extra + Self::TITLE_BAR_BUTTON_TRAILING_GAP + 1.0)
+            .min(screen_rect.width());
         egui::Rect::from_min_max(
             egui::pos2(screen_rect.max.x - width, screen_rect.min.y),
             egui::pos2(

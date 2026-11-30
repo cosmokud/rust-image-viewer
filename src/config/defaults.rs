@@ -86,6 +86,7 @@ impl Config {
             video_priority_play_pause_binding: Some(InputBinding::Key(egui::Key::Space)),
             startup_window_mode: StartupWindowMode::Floating,
             single_instance: true,
+            check_for_updates: true,
             window_title_show_full_path: WindowTitlePathMode::Auto,
             vsync: true,
             use_hardware_acceleration: true,

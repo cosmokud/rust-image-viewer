@@ -50,6 +50,8 @@ mod single_instance;
 
 mod texture_upload;
 
+mod updater;
+
 mod video_player;
 
 mod video_thumbnail;

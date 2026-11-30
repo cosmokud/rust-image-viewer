@@ -100,9 +100,19 @@ impl ImageViewer {
                     // button cluster so top-edge drag and top-right resize remain reachable.
                     // In fullscreen, disable the gap so top-edge clicks still hit window buttons.
                     let button_size = Self::TITLE_BAR_BUTTON_SIZE;
+                    // The update chip sits to the left of the command buttons, so the
+                    // reserved cluster grows with it instead of pushing it off the bar.
+                    let update_chip_w = self.update_chip_width();
+                    let update_chip_gap = if update_chip_w > 0.0 {
+                        ui.spacing().item_spacing.x
+                    } else {
+                        0.0
+                    };
                     let buttons_area_w = Self::TITLE_BAR_BUTTON_LEAD_PADDING
                         + (button_size.x * 4.0)
                         + (ui.spacing().item_spacing.x * 3.0)
+                        + update_chip_w
+                        + update_chip_gap
                         + 6.0;
                     let button_edge_gap = if self.mode().is_fullscreen() {
                         0.0
@@ -628,6 +638,11 @@ impl ImageViewer {
                                 self.controls_show_time = Instant::now();
                             }
                             self.title_bar_menu_active = title_bar_menu_active;
+
+                            // Update chip: immediately left of the command buttons.
+                            if update_chip_w > 0.0 {
+                                self.draw_update_chip(ui);
+                            }
 
                             // Add padding on the LEFT of the button cluster (not on the right),
                             // so the close button remains clickable at the very top-right pixel.

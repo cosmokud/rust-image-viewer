@@ -93,6 +93,18 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
+      # The version a running app reads. `releases/latest/download/version.txt` is
+      # GitHub's stable address for an asset of the newest release, so the check in the
+      # app is one fixed address instead of a query against the releases API: nothing to
+      # parse, and no rate limit to spend.
+      - name: Prepare update assets
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          Set-Content -Path target/packager/version.txt -NoNewline -Value $version
+
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -104,6 +116,7 @@ jobs:
             target/packager/*-setup-no-gstreamer-legacy.exe
             target/packager/rust-image-viewer.exe
             target/packager/rust-image-viewer-legacy.exe
+            target/packager/version.txt
           if-no-files-found: error
 
       - name: Extract Changelog
@@ -142,3 +155,4 @@ jobs:
             target/packager/*-setup-no-gstreamer-legacy.exe
             target/packager/rust-image-viewer.exe
             target/packager/rust-image-viewer-legacy.exe
+            target/packager/version.txt

@@ -35,6 +35,7 @@ pub(crate) mod state;
 pub(crate) mod tests;
 pub(crate) mod theme;
 pub(crate) mod ui;
+pub(crate) mod update;
 pub(crate) mod video;
 pub(crate) mod window;
 pub(crate) mod workers;
@@ -66,6 +67,7 @@ pub(crate) use stash::*;
 pub(crate) use state::*;
 pub(crate) use theme::*;
 pub(crate) use ui::*;
+pub(crate) use update::*;
 pub(crate) use video::*;
 pub(crate) use window::*;
 pub(crate) use workers::*;
@@ -622,6 +624,11 @@ pub(crate) struct ImageViewer {
     pub(crate) last_monitor_refresh_hz_check_at: Instant,
     /// Last HWND used for monitor refresh-rate lookup.
     pub(crate) last_monitor_refresh_hz_hwnd: isize,
+
+    /// Last time this run asked GitHub whether a newer release exists.
+    pub(crate) last_update_check_at: Option<Instant>,
+    /// Whether the update chip's dialog is on screen.
+    pub(crate) update_dialog_open: bool,
 
     /// Whether we've installed extra Windows fonts for CJK filename rendering.
     /// These font files can be quite large, so we install them lazily only when needed.
@@ -1324,6 +1331,8 @@ impl Default for ImageViewer {
             last_monitor_refresh_hz_check_at: Instant::now(),
             last_monitor_refresh_hz_hwnd: 0,
 
+            last_update_check_at: None,
+            update_dialog_open: false,
             windows_cjk_fonts_installed: false,
             pending_windows_cjk_font_load: None,
             pending_file_size_probe: None,

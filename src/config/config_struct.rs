@@ -175,6 +175,8 @@ pub struct Config {
     /// Single instance mode: when true, opening a file reuses the existing window
     /// instead of creating a new one
     pub single_instance: bool,
+    /// Check the release channel for a newer version on startup and every six hours.
+    pub check_for_updates: bool,
     /// Native window title path mode: auto, full path, or filename only.
     pub window_title_show_full_path: WindowTitlePathMode,
 

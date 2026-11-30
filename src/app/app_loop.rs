@@ -125,6 +125,7 @@ impl eframe::App for ImageViewer {
             self.poll_pending_manga_video_load(ctx);
         }
         self.poll_pending_audio_track_switches(ctx);
+        self.poll_updates(ctx);
         self.poll_pending_file_size_probe(ctx);
         self.ensure_current_file_size_label();
         self.refresh_last_known_monitor_size(ctx);
@@ -674,6 +675,7 @@ impl eframe::App for ImageViewer {
             self.draw_delete_confirmation_modal(ctx);
             self.draw_history_confirmation_modal(ctx);
             self.draw_rename_modal(ctx);
+            self.draw_update_dialog(ctx);
         }
         // Keep detached immediate viewports (Settings / Stash) alive even while `main_hwnd` is
         // cloaked during `Travelling` (skipping a frame would close an open immediate viewport).

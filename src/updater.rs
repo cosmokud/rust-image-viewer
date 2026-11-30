@@ -1,0 +1,616 @@
+//! Auto-update: the version a release is published under, read from the release's
+//! own `version.txt`, and the installer for that version, fetched only when the
+//! user asks for it from the update chip.
+//!
+//! The version is read at `releases/latest/download/version.txt` — GitHub's stable
+//! address for an asset of the newest release — so a check is one fixed address
+//! and a line of text: nothing to parse out of a response format, and no API rate
+//! limit to spend. The installer is asked for in the release its version names,
+//! under the name the packager gave that file there.
+//!
+//! There are four installers per release, and the one a running copy may put on
+//! is the one it was installed from: the AVX2 build or the x86-64-v2 (legacy)
+//! one, each with or without the bundled GStreamer runtime. Which one is running
+//! is read from the build itself (`riv_legacy_build`, set by `build.rs` from the
+//! `target-cpu` the binary was compiled for) and from the `gstreamer` folder that
+//! the bundled installer puts beside the executable.
+
+use parking_lot::Mutex;
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Where this app's releases are published, and the two files a check asks for.
+const RELEASE_HOST: &str = "github.com";
+const LATEST_PATH: &str = "/cosmokud/rust-image-viewer/releases/latest/download";
+const RELEASE_PATH: &str = "/cosmokud/rust-image-viewer/releases/download";
+const VERSION_ASSET: &str = "version.txt";
+
+/// The release page a manual update opens in the user's own browser.
+const LATEST_PAGE: &str = "/cosmokud/rust-image-viewer/releases/latest";
+
+/// What this app calls itself on the wire.
+const USER_AGENT: &str = concat!("RustImageViewer/", env!("CARGO_PKG_VERSION"));
+
+/// What the installer is called where it is fetched to. Nothing outside this app
+/// reads that name.
+const INSTALLER_FILE: &str = "rust-image-viewer-setup.exe";
+
+/// Nothing smaller than this is this app's installer, so a truncated download is
+/// refused rather than run.
+const MIN_INSTALLER_BYTES: u64 = 256 * 1024;
+
+const READ_CHUNK_BYTES: u32 = 64 * 1024;
+
+/// How long between two automatic checks. The setting only turns them on and off.
+pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The version of the newest release, where it is newer than the one running.
+static OFFER: Mutex<Option<String>> = Mutex::new(None);
+
+/// What a download that failed is reported with, for the dialog to show.
+static ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// The installer a download left ready to be run. The UI thread takes it and
+/// starts it, so no process is spawned from a worker.
+static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+static CHECKING: AtomicBool = AtomicBool::new(false);
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+static DOWNLOADED: AtomicU64 = AtomicU64::new(0);
+/// Zero while the server has not said how large the installer is.
+static DOWNLOAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The four installers a release carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallVariant {
+    ModernBundled,
+    ModernSeparate,
+    LegacyBundled,
+    LegacySeparate,
+}
+
+impl InstallVariant {
+    /// The suffix the packager's own file name carries for this variant.
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::ModernBundled => "",
+            Self::ModernSeparate => "-no-gstreamer",
+            Self::LegacyBundled => "-legacy",
+            Self::LegacySeparate => "-no-gstreamer-legacy",
+        }
+    }
+
+    /// What the dialog says this running copy is.
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::ModernBundled => "AVX2 build with bundled GStreamer",
+            Self::ModernSeparate => "AVX2 build without bundled GStreamer",
+            Self::LegacyBundled => "Legacy build (x86-64-v2) with bundled GStreamer",
+            Self::LegacySeparate => "Legacy build (x86-64-v2) without bundled GStreamer",
+        }
+    }
+}
+
+/// The version of the update on offer, where one is.
+pub(crate) fn available() -> Option<String> {
+    OFFER.lock().clone()
+}
+
+pub(crate) fn is_checking() -> bool {
+    CHECKING.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_downloading() -> bool {
+    DOWNLOADING.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_installing() -> bool {
+    INSTALLING.load(Ordering::Acquire)
+}
+
+/// Bytes downloaded and the total the server promised, where it did.
+pub(crate) fn download_progress() -> Option<(u64, Option<u64>)> {
+    if !is_downloading() {
+        return None;
+    }
+    let total = DOWNLOAD_TOTAL.load(Ordering::Relaxed);
+    Some((
+        DOWNLOADED.load(Ordering::Relaxed),
+        (total > 0).then_some(total),
+    ))
+}
+
+pub(crate) fn error() -> Option<String> {
+    ERROR.lock().clone()
+}
+
+pub(crate) fn clear_error() {
+    *ERROR.lock() = None;
+}
+
+pub(crate) fn set_error(message: &str) {
+    *ERROR.lock() = Some(message.to_string());
+}
+
+/// Ask for a check, without waiting for one. Nothing is asked where one is
+/// already running.
+pub(crate) fn request_check() {
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    std::thread::spawn(|| {
+        if let Some(version) = newer_release() {
+            *OFFER.lock() = Some(version);
+        }
+        CHECKING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Fetch the installer for `version` on a thread of its own. The UI thread takes
+/// the finished file and starts it (see `take_ready_installer`).
+pub(crate) fn download_and_install(version: &str) {
+    if is_installing() || DOWNLOADING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    clear_error();
+    DOWNLOADED.store(0, Ordering::Relaxed);
+    DOWNLOAD_TOTAL.store(0, Ordering::Relaxed);
+
+    let version = version.to_owned();
+    std::thread::spawn(move || {
+        let result = fetch_installer(&version);
+        DOWNLOADING.store(false, Ordering::SeqCst);
+        match result {
+            Some(path) => *READY.lock() = Some(path),
+            None => {
+                *ERROR.lock() = Some(
+                    "The update could not be downloaded. Check your connection and try again."
+                        .to_string(),
+                )
+            }
+        }
+    });
+}
+
+/// Take the installer a download finished with, if one did.
+pub(crate) fn take_ready_installer() -> Option<PathBuf> {
+    READY.lock().take()
+}
+
+/// Start an installer silently, and ask it to start the app again once the new
+/// version is in place. `false` is answered where the program could not be
+/// started.
+pub(crate) fn run_installer(installer: &Path) -> bool {
+    INSTALLING.store(true, Ordering::SeqCst);
+    let started = std::process::Command::new(installer)
+        .args(["/S", "/R"])
+        .spawn()
+        .is_ok();
+    if !started {
+        INSTALLING.store(false, Ordering::SeqCst);
+    }
+    started
+}
+
+/// The other way to take the update: the release page, in the user's browser.
+pub(crate) fn open_release_page() {
+    let url = format!("https://{RELEASE_HOST}{LATEST_PAGE}");
+    let _ = crate::app::platform::open_path_in_default_app(Path::new(&url));
+}
+
+/// Which installer this running copy should be updated with.
+pub(crate) fn current_install_variant() -> InstallVariant {
+    let legacy = cfg!(riv_legacy_build);
+    let bundled = bundled_gstreamer_beside_exe();
+    match (legacy, bundled) {
+        (false, true) => InstallVariant::ModernBundled,
+        (false, false) => InstallVariant::ModernSeparate,
+        (true, true) => InstallVariant::LegacyBundled,
+        (true, false) => InstallVariant::LegacySeparate,
+    }
+}
+
+/// Whether the installer that put this copy in place also put a GStreamer runtime
+/// beside it. The bundled installers target the `gstreamer` folder in the install
+/// directory, and the app finds it there at startup.
+fn bundled_gstreamer_beside_exe() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(directory) = exe.parent() else {
+        return false;
+    };
+    let runtime = directory.join("gstreamer");
+    runtime.join("lib").join("gstreamer-1.0").is_dir()
+        || runtime.join("bin").join("gstreamer-1.0-0.dll").is_file()
+}
+
+/// The installer a release publishes for `version` and `variant`.
+fn installer_name(version: &str, variant: InstallVariant) -> String {
+    format!(
+        "rust-image-viewer_{version}_x64-setup{}.exe",
+        variant.suffix()
+    )
+}
+
+/// The address of one release's installer, which is the release the version
+/// names rather than the newest one.
+fn installer_path(version: &str, variant: InstallVariant) -> String {
+    format!(
+        "{RELEASE_PATH}/v{version}/{}",
+        installer_name(version, variant)
+    )
+}
+
+/// Fetch the installer for a release, answering with the file it is in, ready to
+/// be run.
+fn fetch_installer(version: &str) -> Option<PathBuf> {
+    let directory = installer_dir();
+    fs::create_dir_all(&directory).ok()?;
+
+    let installer = directory.join(INSTALLER_FILE);
+    if fetch_installer_body(&installer, version).is_none() {
+        let _ = fs::remove_file(&installer);
+        return None;
+    }
+
+    Some(installer)
+}
+
+/// Write the installer's body to `path`, answering only where what arrived is a
+/// whole file: the length the response promised, a size this app's installer
+/// has, and the two bytes a Windows executable opens with.
+fn fetch_installer_body(path: &Path, version: &str) -> Option<u64> {
+    let variant = current_install_variant();
+    let reply = http::request(RELEASE_HOST, &installer_path(version, variant))?;
+
+    let total = reply.length.unwrap_or(0);
+    DOWNLOAD_TOTAL.store(total, Ordering::Relaxed);
+
+    let mut file = File::create(path).ok()?;
+    let mut written = 0u64;
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES as usize];
+
+    loop {
+        let read = reply.read_chunk(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&chunk[..read]).ok()?;
+        written += read as u64;
+        DOWNLOADED.store(written, Ordering::Relaxed);
+    }
+
+    file.flush().ok()?;
+
+    if let Some(length) = reply.length {
+        if length != written {
+            return None;
+        }
+    }
+
+    (written >= MIN_INSTALLER_BYTES && starts_with_mz(path)).then_some(written)
+}
+
+/// Where the installer is written: this app's own folder under the temp folder.
+fn installer_dir() -> PathBuf {
+    std::env::temp_dir().join("rust-image-viewer")
+}
+
+/// The version the newest release is published under, where it is newer than
+/// this build.
+fn newer_release() -> Option<String> {
+    let body = http::request(RELEASE_HOST, &format!("{LATEST_PATH}/{VERSION_ASSET}"))?
+        .read_all(4 * 1024)?;
+    let text = String::from_utf8(body).ok()?;
+    let version = text.trim();
+
+    is_newer(version, env!("CARGO_PKG_VERSION")).then(|| version.to_owned())
+}
+
+/// Whether a release is one to offer: a version this app reads, newer than the
+/// one running. A build made from a pre-release tag is the release its version
+/// names before it, so the stable release that ends the cycle is offered while
+/// the release before it is not a step backwards.
+fn is_newer(published: &str, running: &str) -> bool {
+    let Some(published) = parse_version(published) else {
+        return false;
+    };
+
+    let (release, pre_release) = match running.split_once('-') {
+        Some((release, _)) => (parse_version(release).unwrap_or((0, 0, 0)), true),
+        None => (parse_version(running).unwrap_or((0, 0, 0)), false),
+    };
+
+    published > release || (published == release && pre_release)
+}
+
+/// A version as the three numbers it is made of.
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let text = text.trim();
+    let text = text.strip_prefix('v').unwrap_or(text);
+
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+/// Whether a file opens with the two bytes every Windows executable does. It is
+/// not a signature — what makes the download trustworthy is the HTTPS connection
+/// — but it does catch a download that is a page rather than a program.
+fn starts_with_mz(path: &Path) -> bool {
+    let mut signature = [0u8; 2];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut signature))
+        .is_ok()
+        && &signature == b"MZ"
+}
+
+#[cfg(target_os = "windows")]
+mod http {
+    use super::*;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    /// One WinHTTP handle, closed when it goes out of scope.
+    struct Handle(*mut c_void);
+
+    impl Handle {
+        fn new(raw: *mut c_void) -> Option<Self> {
+            (!raw.is_null()).then_some(Handle(raw))
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+
+    /// A response ready to be read: the request, the handles it hangs off, and
+    /// the length the server said the body would be.
+    pub(super) struct Reply {
+        request: Handle,
+        _connect: Handle,
+        _session: Handle,
+        pub(super) length: Option<u64>,
+    }
+
+    /// Ask one host for one path. A redirect is followed by WinHTTP itself, and a
+    /// non-200 response is answered with nothing.
+    pub(super) fn request(host: &str, path: &str) -> Option<Reply> {
+        let agent = wide(USER_AGENT);
+        let host = wide(host);
+        let target = wide(path);
+
+        unsafe {
+            let session = Handle::new(WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            ))?;
+
+            let _ = WinHttpSetTimeouts(session.0, 5_000, 5_000, 5_000, 10_000);
+
+            let connect = Handle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), 443, 0))?;
+
+            let request = Handle::new(WinHttpOpenRequest(
+                connect.0,
+                w!("GET"),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            ))?;
+
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).ok()?;
+
+            let mut status = 0u32;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut index = 0u32;
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut c_void),
+                &mut size,
+                &mut index,
+            )
+            .ok()?;
+
+            if status != 200 {
+                return None;
+            }
+
+            let mut length = 0u64;
+            let mut size = std::mem::size_of::<u64>() as u32;
+            let mut index = 0u32;
+            let length = WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+                PCWSTR::null(),
+                Some(&mut length as *mut u64 as *mut c_void),
+                &mut size,
+                &mut index,
+            )
+            .is_ok()
+            .then_some(length);
+
+            Some(Reply {
+                request,
+                _connect: connect,
+                _session: session,
+                length,
+            })
+        }
+    }
+
+    impl Reply {
+        /// The whole body, where it is no longer than the caller allows.
+        pub(super) fn read_all(&self, cap: usize) -> Option<Vec<u8>> {
+            let mut body = Vec::new();
+            let mut chunk = vec![0u8; 4 * 1024];
+
+            loop {
+                let read = self.read_chunk(&mut chunk)?;
+                if read == 0 {
+                    return Some(body);
+                }
+                if body.len() + read > cap {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+        }
+
+        /// One read of whatever the connection has, waiting for it when it has
+        /// nothing yet.
+        pub(super) fn read_chunk(&self, chunk: &mut [u8]) -> Option<usize> {
+            let mut available = 0u32;
+
+            unsafe {
+                WinHttpQueryDataAvailable(self.request.0, &mut available).ok()?;
+
+                if available == 0 {
+                    return Some(0);
+                }
+
+                let mut read = 0u32;
+                let wanted = available.min(chunk.len() as u32);
+
+                WinHttpReadData(
+                    self.request.0,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    wanted,
+                    &mut read,
+                )
+                .ok()?;
+
+                Some(read as usize)
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod http {
+    use super::*;
+
+    pub(super) struct Reply {
+        pub(super) length: Option<u64>,
+    }
+
+    pub(super) fn request(_host: &str, _path: &str) -> Option<Reply> {
+        None
+    }
+
+    impl Reply {
+        pub(super) fn read_all(&self, _cap: usize) -> Option<Vec<u8>> {
+            None
+        }
+
+        pub(super) fn read_chunk(&self, _chunk: &mut [u8]) -> Option<usize> {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_is_the_three_numbers_it_is_made_of() {
+        assert_eq!(parse_version("0.4.8"), Some((0, 4, 8)));
+        assert_eq!(parse_version("v0.5.0"), Some((0, 5, 0)));
+        assert_eq!(parse_version(" 1.10.2\n"), Some((1, 10, 2)));
+        assert!(parse_version(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn anything_else_is_not_a_version() {
+        assert_eq!(parse_version("0.4"), None);
+        assert_eq!(parse_version("0.4.8-beta"), None);
+        assert_eq!(parse_version("main"), None);
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("v"), None);
+    }
+
+    /// The host answers, and a redirect is followed to the release it names. Run
+    /// it by hand: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "asks the network"]
+    fn a_release_page_answers() {
+        assert!(http::request(RELEASE_HOST, LATEST_PAGE).is_some());
+    }
+
+    #[test]
+    fn a_release_is_newer_only_when_it_is() {
+        let newer = |published: &str| is_newer(published, "0.4.8");
+
+        assert!(newer("0.4.9"));
+        assert!(newer("0.5.0"));
+        assert!(newer("1.0.0"));
+        assert!(!newer("0.4.8"));
+        assert!(!newer("0.4.7"));
+    }
+
+    #[test]
+    fn a_pre_release_build_is_brought_back_onto_the_release_it_names() {
+        assert!(is_newer("0.5.0", "0.5.0-rc.1"));
+        assert!(is_newer("0.5.1", "0.5.0-rc.1"));
+        assert!(!is_newer("0.4.9", "0.5.0-rc.1"));
+        assert!(!is_newer("0.5.0", "0.5.0"));
+    }
+
+    /// The installer is asked for in the release its version names, under the
+    /// name the packager gave that file there, and the variant decides which of
+    /// the four names it is.
+    #[test]
+    fn every_variant_is_addressed_by_its_own_release_name() {
+        assert_eq!(
+            installer_path("0.5.0", InstallVariant::ModernBundled),
+            "/cosmokud/rust-image-viewer/releases/download/v0.5.0/\
+             rust-image-viewer_0.5.0_x64-setup.exe"
+        );
+        assert_eq!(
+            installer_name("0.5.0", InstallVariant::ModernSeparate),
+            "rust-image-viewer_0.5.0_x64-setup-no-gstreamer.exe"
+        );
+        assert_eq!(
+            installer_name("0.5.0", InstallVariant::LegacyBundled),
+            "rust-image-viewer_0.5.0_x64-setup-legacy.exe"
+        );
+        assert_eq!(
+            installer_name("0.5.0", InstallVariant::LegacySeparate),
+            "rust-image-viewer_0.5.0_x64-setup-no-gstreamer-legacy.exe"
+        );
+    }
+}

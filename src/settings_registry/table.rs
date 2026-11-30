@@ -1830,4 +1830,16 @@ pub const SETTINGS: &[Setting] = &[
         unused: false,
         action: None,
     },
+    Setting {
+        id: 146,
+        key: "check_for_updates",
+        tab: SettingsTab::General,
+        label: "Check for updates automatically",
+        group: "Updates",
+        help: "Check GitHub for a newer release on startup and every six hours. An update found this way only adds a chip beside the title-bar buttons; nothing is downloaded or installed until the chip is clicked. Turning this off does not take away an update that was already found.",
+        kind: SettingKind::Bool,
+        applies: Applies::Live,
+        unused: false,
+        action: None,
+    },
 ];

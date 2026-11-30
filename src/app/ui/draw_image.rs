@@ -674,6 +674,7 @@ impl ImageViewer {
             // swallows the button click, which made Close unreachable in floating mode).
             if primary_pressed
                 && !split_double_click_triggered
+                && !self.any_modal_dialog_open()
                 && hover_resize_direction != ResizeDirection::None
                 && !self.mouse_over_window_buttons
                 && !self.is_resizing
@@ -720,6 +721,7 @@ impl ImageViewer {
                 // A new drag still needs the cursor inside the window: pressing something and
                 // then yanking the cursor out of it must not start moving the window.
                 let drag_can_start = pan_down_action
+                    && !self.any_modal_dialog_open()
                     && !split_double_click_triggered
                     && pointer_pos.is_some()
                     && hover_resize_direction == ResizeDirection::None

@@ -13,6 +13,7 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `resize_border_size`                            | `6`        | Floating-window resize hit area in pixels.                                                         |
 | `startup_window_mode`                           | `floating` | `floating` or `fullscreen`.                                                                        |
 | `single_instance`                               | `true`     | Reuse the existing window for new file-open requests.                                              |
+| `check_for_updates`                             | `true`     | Check GitHub for a newer release on startup and every six hours. An update found this way only adds a chip beside the title-bar buttons until it is clicked. |
 | `window_title_show_full_path`                   | `auto`     | `auto` = filename in floating, full path in fullscreen. `true` = always full path. `false` = filename only. |
 | `vsync`                                         | `true`     | Enable vsync to reduce tearing.                                                                    |
 | `metadata_cache_max_size_mb`                    | `1024`     | Max on-disk size of the metadata cache in MiB. `0` disables the cap.                              |

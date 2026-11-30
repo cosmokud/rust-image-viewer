@@ -1,0 +1,425 @@
+//! Auto-update UI: the title-bar chip and the themed update dialog.
+//!
+//! The network half lives in [`crate::updater`]; this module only asks it what it
+//! found, schedules the periodic check, and draws the chip and dialog in the
+//! same monochrome palette as the rest of the app.
+//!
+//! Nothing is downloaded before the user clicks the chip and then **Download &
+//! Install**: a check costs one small `version.txt` request, and a chip nobody
+//! clicks costs nothing more. The installer is the variant this copy was
+//! installed from, so an AVX2 build stays on the AVX2 line, a legacy build stays
+//! on the legacy line, and the bundled GStreamer runtime is kept or not kept the
+//! way it already is.
+
+use crate::app::*;
+use crate::prelude::*;
+
+impl ImageViewer {
+    /// The chip is a fixed-width pill so the title-bar cluster can reserve room
+    /// for it before the layout is built.
+    pub(crate) const UPDATE_CHIP_WIDTH: f32 = 136.0;
+
+    /// Whether a release newer than this build is on offer.
+    pub(crate) fn update_chip_visible(&self) -> bool {
+        crate::updater::available().is_some()
+    }
+
+    /// Room the chip takes in the title-bar button cluster, or zero without one.
+    pub(crate) fn update_chip_width(&self) -> f32 {
+        if self.update_chip_visible() {
+            Self::UPDATE_CHIP_WIDTH
+        } else {
+            0.0
+        }
+    }
+
+    /// The periodic check and the hand-off to a finished download.
+    ///
+    /// A ready installer is started here, on the UI thread, and the app leaves so
+    /// the installer can replace it. Nothing of the user's is closed by a check:
+    /// the chip is the whole of what a check does.
+    pub(crate) fn poll_updates(&mut self, ctx: &egui::Context) {
+        if let Some(installer) = crate::updater::take_ready_installer() {
+            if crate::updater::run_installer(&installer) {
+                self.begin_fast_app_exit();
+                return;
+            }
+            crate::updater::set_error(
+                "The installer could not be started. Download the update from the release page instead.",
+            );
+        }
+
+        let now = Instant::now();
+        let due = self.last_update_check_at.map_or(true, |last| {
+            now.duration_since(last) >= crate::updater::CHECK_INTERVAL
+        });
+
+        if self.config.check_for_updates && due {
+            self.last_update_check_at = Some(now);
+            crate::updater::request_check();
+        }
+
+        if crate::updater::is_checking() || crate::updater::is_downloading() {
+            // A check and a download both finish on their own thread; polling is
+            // what brings the result to the chip.
+            ctx.request_repaint_after(Duration::from_millis(200));
+        } else if self.config.check_for_updates {
+            if let Some(last) = self.last_update_check_at {
+                let elapsed = last.elapsed();
+                if elapsed < crate::updater::CHECK_INTERVAL {
+                    ctx.request_repaint_after(crate::updater::CHECK_INTERVAL - elapsed);
+                }
+            }
+        }
+    }
+
+    /// The update chip, drawn to the left of the title-bar command buttons.
+    pub(crate) fn draw_update_chip(&mut self, ui: &mut egui::Ui) {
+        let Some(version) = crate::updater::available() else {
+            return;
+        };
+
+        let downloading = crate::updater::is_downloading();
+        let label = if downloading {
+            match crate::updater::download_progress() {
+                Some((done, Some(total))) if total > 0 => {
+                    format!("Updating {}%", ((done * 100) / total).min(100))
+                }
+                _ => "Updating...".to_string(),
+            }
+        } else {
+            format!("Update {version}")
+        };
+
+        let size = egui::vec2(Self::UPDATE_CHIP_WIDTH, 22.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+        let fill = if downloading {
+            if response.is_pointer_button_down_on() {
+                UI_SURFACE_ACTIVE
+            } else if response.hovered() {
+                UI_SURFACE_HOVER
+            } else {
+                UI_SURFACE_ACTIVE
+            }
+        } else if response.is_pointer_button_down_on() || response.hovered() {
+            UI_TEXT_STRONG
+        } else {
+            UI_ACCENT
+        };
+        let text_color = if downloading {
+            TITLEBAR_CONTROL_ICON_COLOR
+        } else {
+            UI_ACCENT_TEXT
+        };
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            painter.rect_filled(rect, 11.0, fill);
+
+            let dot = egui::pos2(rect.left() + 11.0, rect.center().y);
+            painter.circle_filled(dot, 3.0, text_color);
+
+            let galley =
+                painter.layout_no_wrap(label, egui::FontId::proportional(11.5), text_color);
+            let text_pos = egui::pos2(dot.x + 8.0, rect.center().y - galley.size().y * 0.5);
+            painter.galley(text_pos, galley, text_color);
+        }
+
+        let response = response.on_hover_text(if downloading {
+            "Downloading the update..."
+        } else {
+            "Update available - click to review"
+        });
+
+        if response.clicked() {
+            self.update_dialog_open = true;
+            crate::updater::clear_error();
+        }
+    }
+
+    /// The dialog the chip opens, drawn over the viewer in the app's own palette.
+    pub(crate) fn draw_update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.update_dialog_open {
+            return;
+        }
+        let Some(version) = crate::updater::available() else {
+            self.update_dialog_open = false;
+            return;
+        };
+
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.update_dialog_open = false;
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        let mut action = UpdateDialogAction::None;
+        let downloading = crate::updater::is_downloading();
+
+        // Backdrop: opaque enough to read as a modal, and clickable so a click
+        // outside the panel dismisses it (unless a download is running).
+        egui::Area::new(egui::Id::unique("update_dialog_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+                if response.clicked() && !downloading {
+                    action = UpdateDialogAction::Close;
+                }
+            });
+
+        let panel_width = 468.0_f32.min((screen.width() - 40.0).max(300.0));
+        egui::Area::new(egui::Id::unique("update_dialog_panel"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.allocate_ui(egui::vec2(panel_width, 0.0), |ui| {
+                    // Two fills instead of a stroke: the same border trick the
+                    // settings cards and the confirmation dialog use.
+                    egui::Frame::NONE
+                        .fill(UI_BORDER)
+                        .corner_radius(16.0)
+                        .inner_margin(1)
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .fill(UI_WINDOW)
+                                .corner_radius(15.0)
+                                .inner_margin(egui::Margin::symmetric(24, 20))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(panel_width - 50.0);
+
+                                    ui.label(
+                                        egui::RichText::new("SOFTWARE UPDATE")
+                                            .size(10.5)
+                                            .color(UI_TEXT_FAINT),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Version {version} is available"
+                                        ))
+                                        .size(18.0)
+                                        .color(UI_TEXT_STRONG),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "You are running {}.",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(12.0)
+                                        .color(UI_TEXT_DIM),
+                                    );
+
+                                    ui.add_space(16.0);
+                                    egui::Frame::NONE
+                                        .fill(UI_SURFACE)
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.label(
+                                                egui::RichText::new("YOUR BUILD")
+                                                    .size(10.0)
+                                                    .color(UI_TEXT_FAINT),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    crate::updater::current_install_variant()
+                                                        .description(),
+                                                )
+                                                .size(12.0)
+                                                .color(UI_TEXT),
+                                            );
+                                        });
+
+                                    ui.add_space(16.0);
+
+                                    if downloading {
+                                        let (done, total) =
+                                            crate::updater::download_progress().unwrap_or((0, None));
+                                        let fraction = total
+                                            .filter(|total| *total > 0)
+                                            .map_or(0.0, |total| {
+                                                (done as f32 / total as f32).clamp(0.0, 1.0)
+                                            });
+                                        let percent = (fraction * 100.0).round() as u32;
+
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Downloading the update...",
+                                            )
+                                            .size(12.5)
+                                            .color(UI_TEXT_STRONG),
+                                        );
+                                        ui.add_space(8.0);
+                                        paint_update_progress(ui, fraction);
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(if total.is_some() {
+                                                format!("{percent}% - the app restarts itself when the installer finishes.")
+                                            } else {
+                                                "The app restarts itself when the installer finishes."
+                                                    .to_string()
+                                            })
+                                            .size(11.5)
+                                            .color(UI_TEXT_DIM),
+                                        );
+                                        ui.add_space(16.0);
+                                        if settings_button(
+                                            ui,
+                                            "Hide",
+                                            egui::vec2(ui.available_width(), 32.0),
+                                            true,
+                                            SettingsButtonKind::Secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            action = UpdateDialogAction::Close;
+                                        }
+                                    } else if let Some(error) = crate::updater::error() {
+                                        ui.label(
+                                            egui::RichText::new(error)
+                                                .size(12.0)
+                                                .color(UI_TEXT_STRONG),
+                                        );
+                                        ui.add_space(16.0);
+                                        if settings_button(
+                                            ui,
+                                            "Try Again",
+                                            egui::vec2(ui.available_width(), 34.0),
+                                            true,
+                                            SettingsButtonKind::Primary,
+                                        )
+                                        .clicked()
+                                        {
+                                            action = UpdateDialogAction::Install;
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            let gap = ui.spacing().item_spacing.x;
+                                            let half = egui::vec2(
+                                                (ui.available_width() - gap) * 0.5,
+                                                32.0,
+                                            );
+                                            if settings_button(
+                                                ui,
+                                                "Release Page",
+                                                half,
+                                                true,
+                                                SettingsButtonKind::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                action = UpdateDialogAction::Release;
+                                            }
+                                            if settings_button(
+                                                ui,
+                                                "Later",
+                                                half,
+                                                true,
+                                                SettingsButtonKind::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                action = UpdateDialogAction::Close;
+                                            }
+                                        });
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Download and install it now, or open the release page and pick the installer yourself.",
+                                            )
+                                            .size(12.0)
+                                            .color(UI_TEXT_DIM),
+                                        );
+                                        ui.add_space(16.0);
+                                        if settings_button(
+                                            ui,
+                                            "Download & Install",
+                                            egui::vec2(ui.available_width(), 34.0),
+                                            true,
+                                            SettingsButtonKind::Primary,
+                                        )
+                                        .clicked()
+                                        {
+                                            action = UpdateDialogAction::Install;
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            let gap = ui.spacing().item_spacing.x;
+                                            let half = egui::vec2(
+                                                (ui.available_width() - gap) * 0.5,
+                                                32.0,
+                                            );
+                                            if settings_button(
+                                                ui,
+                                                "Release Page",
+                                                half,
+                                                true,
+                                                SettingsButtonKind::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                action = UpdateDialogAction::Release;
+                                            }
+                                            if settings_button(
+                                                ui,
+                                                "Later",
+                                                half,
+                                                true,
+                                                SettingsButtonKind::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                action = UpdateDialogAction::Close;
+                                            }
+                                        });
+                                    }
+                                });
+                        });
+                });
+            });
+
+        match action {
+            UpdateDialogAction::None => {}
+            UpdateDialogAction::Close => self.update_dialog_open = false,
+            UpdateDialogAction::Install => {
+                crate::updater::clear_error();
+                crate::updater::download_and_install(&version);
+                ctx.request_repaint();
+            }
+            UpdateDialogAction::Release => {
+                crate::updater::open_release_page();
+                self.update_dialog_open = false;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateDialogAction {
+    None,
+    Close,
+    Install,
+    Release,
+}
+
+/// A flat progress bar in the same monochrome palette as the sliders.
+fn paint_update_progress(ui: &mut egui::Ui, fraction: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, UI_SURFACE_ACTIVE);
+    if 0.0 < fraction {
+        let filled = egui::Rect::from_min_size(
+            rect.min,
+            egui::vec2(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
+        );
+        painter.rect_filled(filled, 3.0, UI_ACCENT);
+    }
+}

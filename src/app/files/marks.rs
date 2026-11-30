@@ -109,6 +109,7 @@ impl ImageViewer {
             || self.pending_single_delete_target.is_some()
             || !self.pending_marked_delete_targets.is_empty()
             || self.history_confirm.is_some()
+            || self.update_dialog_open
     }
 
     /// Marks and the stash survive an exit, so nothing here asks the user to confirm.

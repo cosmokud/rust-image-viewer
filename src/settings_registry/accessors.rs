@@ -196,6 +196,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         142 => SettingValue::Text(config.action_bindings_csv(Action::VideoMute)),
         143 => SettingValue::Bool(config.video_alpha_opaque_fallback),
         144 => SettingValue::Bool(config.floating_mode_remember_position),
+        146 => SettingValue::Bool(config.check_for_updates),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -224,6 +225,7 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         143 => config.video_alpha_opaque_fallback = value,
         69 => config.decode_memory_guard = value,
         144 => config.floating_mode_remember_position = value,
+        146 => config.check_for_updates = value,
         _ => {}
     }
 }

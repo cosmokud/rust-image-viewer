@@ -60,7 +60,7 @@ src/
   wgpu_shaders/           WGSL GPU scaling, NV12 YUV->RGB shader, D3D12/D3D11 zero-copy renderer
   app_dirs.rs  async_runtime.rs  cache_key.rs  diag.rs  first_frame.rs
   folder_travel_cache.rs  image_resize.rs  manga_spatial.rs  media_index.rs  perf_metrics.rs
-  probe_video.rs  single_instance.rs  texture_upload.rs  video_thumbnail.rs
+  probe_video.rs  single_instance.rs  texture_upload.rs  updater.rs  video_thumbnail.rs
   viewer_mode.rs  window_geometry.rs  windows_env.rs  windows_zoom_stage.rs
 ```
 
@@ -174,6 +174,7 @@ Quick index of the hot entry points:
 | Where is what-to-load-next decided? | `src/manga_loader/demand.rs` + `src/app/manga/demand.rs` |
 | Where are keyboard shortcuts mapped? | `src/app/input/bindings.rs`, `src/app/input/actions.rs`, `src/app/input/shortcuts.rs` |
 | Where is the settings window drawn? | `src/app/settings/tabs.rs` (`draw_settings_modal`) |
+| Where is a new release found and installed? | `src/updater.rs` (version check, installer download/run), `src/app/update.rs` (chip + dialog) |
 | Where is the Stash dialog drawn? | `src/app/stash/draw.rs` (`draw_stash_modal`) |
 | Where is a setting declared? | `src/settings_registry/table.rs` (one entry in `SETTINGS`) |
 | Where is the video pipeline built? | `src/video_player/player_init.rs` + `src/video_player/create.rs` |
