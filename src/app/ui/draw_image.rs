@@ -931,6 +931,10 @@ impl ImageViewer {
             }
         }
 
+        // Ensure any post-`update_texture` LOD cache hit (zoom spring, fallback wheel, etc.)
+        // has a live GPU texture before `CentralPanel` renders, preventing a 1-frame black flash.
+        self.ensure_current_solo_image_texture_uploaded(ctx);
+
         // Draw the image or video
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.background_color32()))

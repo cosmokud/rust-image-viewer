@@ -16,8 +16,13 @@ pub(crate) enum FloatingZoomPhase {
     Settling {
         target_rect: PhysicalRect,
         resized_main: bool,
-        matched_frames: u8,
         started_at: Instant,
+        painted_frames: u8,
+        uncloaked_under_stage: bool,
+        uncloaked_frames_presented: u8,
+        first_uncloaked_c_refresh: Option<u64>,
+        uncloaked_paint_armed_this_frame: bool,
+        key_interrupt_pending_paint: bool,
     },
 }
 
@@ -89,14 +94,53 @@ impl ImageViewer {
         }
     }
 
+    pub(crate) fn floating_zoom_key_interrupt_pending(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.floating_zoom_session.as_ref().is_some_and(|s| {
+                matches!(
+                    s.phase,
+                    FloatingZoomPhase::Settling {
+                        key_interrupt_pending_paint: true,
+                        ..
+                    }
+                )
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn has_renderable_solo_media(&self) -> bool {
+        self.texture.is_some()
+            || self.solo_video_gpu_surface.is_some()
+            || self.video_texture.is_some()
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn note_floating_zoom_update_exit(&mut self) {
         if let Some(session) = self.floating_zoom_session.as_mut() {
-            if let FloatingZoomPhase::Travelling {
-                last_update_exit, ..
-            } = &mut session.phase
-            {
-                *last_update_exit = Some(Instant::now());
+            match &mut session.phase {
+                FloatingZoomPhase::Travelling {
+                    last_update_exit, ..
+                } => {
+                    *last_update_exit = Some(Instant::now());
+                }
+                FloatingZoomPhase::Settling {
+                    painted_frames,
+                    uncloaked_frames_presented,
+                    uncloaked_paint_armed_this_frame,
+                    ..
+                } => {
+                    *painted_frames = painted_frames.saturating_add(1);
+                    if *uncloaked_paint_armed_this_frame {
+                        *uncloaked_paint_armed_this_frame = false;
+                        *uncloaked_frames_presented = uncloaked_frames_presented.saturating_add(1);
+                    }
+                }
             }
         }
     }
@@ -310,21 +354,29 @@ impl ImageViewer {
         if !notches.is_finite() || notches == 0.0 {
             return false;
         }
-        if let Some(session) = self.floating_zoom_session.as_mut() {
-            let cursor = explicit_cursor.or_else(crate::windows_zoom_stage::cursor_screen_point);
-            session.state.add_notches_at(notches, cursor);
-            session.allow_ctrl_wheel = allow_ctrl_wheel;
-            match &mut session.phase {
-                FloatingZoomPhase::Settling { .. } => {
-                    session.phase = FloatingZoomPhase::Travelling {
-                        last_tick: Instant::now(),
-                        last_committed_c_refresh: None,
-                        last_update_exit: None,
-                        settled_since: None,
-                    };
-                }
-                FloatingZoomPhase::Travelling { settled_since, .. } => {
-                    *settled_since = None;
+        if self.floating_zoom_session.is_some() {
+            let main_hwnd = self.resolved_main_hwnd();
+            if let Some(session) = self.floating_zoom_session.as_mut() {
+                let cursor =
+                    explicit_cursor.or_else(crate::windows_zoom_stage::cursor_screen_point);
+                session.state.add_notches_at(notches, cursor);
+                session.allow_ctrl_wheel = allow_ctrl_wheel;
+                match &mut session.phase {
+                    FloatingZoomPhase::Settling { .. } => {
+                        if !session.main_cloaked && !main_hwnd.is_null() {
+                            crate::windows_env::set_window_cloaked(main_hwnd, true);
+                            session.main_cloaked = true;
+                        }
+                        session.phase = FloatingZoomPhase::Travelling {
+                            last_tick: Instant::now(),
+                            last_committed_c_refresh: None,
+                            last_update_exit: None,
+                            settled_since: None,
+                        };
+                    }
+                    FloatingZoomPhase::Travelling { settled_since, .. } => {
+                        *settled_since = None;
+                    }
                 }
             }
             ctx.request_repaint();
@@ -518,31 +570,67 @@ impl ImageViewer {
         };
 
         // If a keyboard action (`ResetZoom`, `ZoomIn`, `ZoomOut`, etc.) mutated `(zoom_target, offset)`
-        // after `prepare_floating_zoom_stage_for_input` synced the frozen zoom state, immediately
-        // reveal `main_hwnd` without overwriting the keyboard action's new view state!
-        if let Some((synced_zoom_target, synced_offset)) = session.key_interrupt_synced_view {
-            if key_interrupt_mutated_view(
-                synced_zoom_target,
-                (synced_offset.x, synced_offset.y),
-                self.zoom_target,
-                (self.offset.x, self.offset.y),
-            ) {
-                self.floating_zoom_settled_zoom = None;
-                crate::windows_env::set_window_cloaked(main_hwnd, false);
-                crate::windows_zoom_stage::dwm_flush();
-                if let Some(stage) = self.zoom_stage_window.as_mut() {
-                    stage.hide();
-                }
-                crate::windows_zoom_stage::set_zoom_session_active(false);
-                let (capture_allowed, allow_ctrl_wheel) = self.idle_wheel_capture_allowed(ctx);
-                crate::windows_zoom_stage::set_zoom_capture_armed_preserving_queues(
-                    capture_allowed,
-                    allow_ctrl_wheel,
-                );
-                crate::windows_env::sync_main_window_cursor_pos(main_hwnd);
+        // after `prepare_floating_zoom_stage_for_input` synced the frozen zoom state, keep `main_hwnd`
+        // cloaked for 1 painted non-`Travelling` frame so we never expose the blank `Travelling`
+        // swapchain or a mismatched-rect `main_hwnd` behind `zoom_hwnd`, then reveal cleanly.
+        let key_interrupt_active = matches!(
+            session.phase,
+            FloatingZoomPhase::Settling {
+                key_interrupt_pending_paint: true,
+                ..
+            }
+        ) || session.key_interrupt_synced_view.is_some_and(
+            |(synced_zoom_target, synced_offset)| {
+                key_interrupt_mutated_view(
+                    synced_zoom_target,
+                    (synced_offset.x, synced_offset.y),
+                    self.zoom_target,
+                    (self.offset.x, self.offset.y),
+                )
+            },
+        );
+        if key_interrupt_active {
+            let painted_frames = match session.phase {
+                FloatingZoomPhase::Settling { painted_frames, .. } => painted_frames,
+                FloatingZoomPhase::Travelling { .. } => 0,
+            };
+            if !key_interrupt_ready_to_reveal(painted_frames) {
+                let target_rect = match session.phase {
+                    FloatingZoomPhase::Settling { target_rect, .. } => target_rect,
+                    FloatingZoomPhase::Travelling { .. } => session.state.last_window_rect,
+                };
+                session.phase = FloatingZoomPhase::Settling {
+                    target_rect,
+                    resized_main: true,
+                    started_at: Instant::now(),
+                    painted_frames,
+                    uncloaked_under_stage: !session.main_cloaked,
+                    uncloaked_frames_presented: 0,
+                    first_uncloaked_c_refresh: None,
+                    uncloaked_paint_armed_this_frame: false,
+                    key_interrupt_pending_paint: true,
+                };
+                self.floating_zoom_session = Some(session);
                 ctx.request_repaint();
                 return;
             }
+            self.floating_zoom_settled_zoom = None;
+            if session.main_cloaked {
+                crate::windows_env::set_window_cloaked(main_hwnd, false);
+                crate::windows_zoom_stage::dwm_flush();
+            }
+            if let Some(stage) = self.zoom_stage_window.as_mut() {
+                stage.hide();
+            }
+            crate::windows_zoom_stage::set_zoom_session_active(false);
+            let (capture_allowed, allow_ctrl_wheel) = self.idle_wheel_capture_allowed(ctx);
+            crate::windows_zoom_stage::set_zoom_capture_armed_preserving_queues(
+                capture_allowed,
+                allow_ctrl_wheel,
+            );
+            crate::windows_env::sync_main_window_cursor_pos(main_hwnd);
+            ctx.request_repaint();
+            return;
         }
 
         let focus_lost = should_abort_for_focus_loss(session.started_focused, is_focused);
@@ -573,6 +661,10 @@ impl ImageViewer {
             && matches!(session.phase, FloatingZoomPhase::Settling { .. })
             && crate::windows_zoom_stage::peek_wheel_delta() != 0
         {
+            if !session.main_cloaked {
+                crate::windows_env::set_window_cloaked(main_hwnd, true);
+                session.main_cloaked = true;
+            }
             session.phase = FloatingZoomPhase::Travelling {
                 last_tick: Instant::now(),
                 last_committed_c_refresh: None,
@@ -693,8 +785,13 @@ impl ImageViewer {
             FloatingZoomPhase::Settling {
                 target_rect,
                 resized_main,
-                mut matched_frames,
                 started_at,
+                painted_frames,
+                mut uncloaked_under_stage,
+                uncloaked_frames_presented,
+                mut first_uncloaked_c_refresh,
+                uncloaked_paint_armed_this_frame: _,
+                key_interrupt_pending_paint,
             } => {
                 let ppp = ctx.pixels_per_point().max(0.01);
                 if !resized_main {
@@ -715,78 +812,178 @@ impl ImageViewer {
                                 && (screen_px.x - cw as f32).abs() <= 2.0
                                 && (screen_px.y - ch as f32).abs() <= 2.0
                         });
-                    if client_matches {
-                        matched_frames = matched_frames.saturating_add(1);
+                    let has_renderable_media = self.has_renderable_solo_media();
+                    let current_c_refresh =
+                        crate::windows_zoom_stage::dwm_composition_refresh_count();
+                    // Sample `first_uncloaked_c_refresh` strictly AFTER uncloaked Frame 1's wgpu
+                    // render pass & `Present()` have completed (start of Frame 2), so a VBlank
+                    // between `App::ui()` exit and `Present()` can never falsely skip `dwm_flush()`.
+                    if uncloaked_under_stage
+                        && uncloaked_frames_presented >= 1
+                        && first_uncloaked_c_refresh.is_none()
+                    {
+                        first_uncloaked_c_refresh = current_c_refresh;
                     }
+                    let action = evaluate_floating_zoom_settle(
+                        client_matches,
+                        has_renderable_media,
+                        painted_frames,
+                        uncloaked_under_stage,
+                        uncloaked_frames_presented,
+                        first_uncloaked_c_refresh,
+                        current_c_refresh,
+                        started_at.elapsed(),
+                    );
 
-                    if matched_frames >= 2 || started_at.elapsed() >= Duration::from_millis(150) {
-                        self.floating_zoom_settled_zoom = Some(self.zoom);
-                        // 1) Uncloak main_hwnd
-                        crate::windows_env::set_window_cloaked(main_hwnd, false);
-                        // 2) Wait for DWM composition so main_hwnd is visible on screen
-                        crate::windows_zoom_stage::dwm_flush();
-                        // 3) Hide zoom_hwnd so no further mouse messages can land on it
-                        if let Some(stage) = self.zoom_stage_window.as_mut() {
-                            stage.hide();
+                    match action {
+                        FloatingZoomSettleAction::WaitCloaked => {
+                            session.phase = FloatingZoomPhase::Settling {
+                                target_rect,
+                                resized_main,
+                                started_at,
+                                painted_frames,
+                                uncloaked_under_stage,
+                                uncloaked_frames_presented,
+                                first_uncloaked_c_refresh,
+                                uncloaked_paint_armed_this_frame: false,
+                                key_interrupt_pending_paint,
+                            };
+                            self.floating_zoom_session = Some(session);
+                            ctx.request_repaint();
                         }
-                        // 4) Mark session inactive and keep wheel capture armed if still eligible
-                        //    WITHOUT discarding queued mouse events or `ZOOM_WHEEL_DELTA`.
-                        crate::windows_zoom_stage::set_zoom_session_active(false);
-                        let _ = crate::windows_zoom_stage::take_interrupt();
-                        let (capture_allowed, allow_ctrl_wheel) =
-                            self.idle_wheel_capture_allowed(ctx);
-                        crate::windows_zoom_stage::set_zoom_capture_armed_preserving_queues(
-                            capture_allowed,
-                            allow_ctrl_wheel,
-                        );
-                        // 5) Drain all pre-flush and during-flush mouse events
-                        let reveal_now = Instant::now();
-                        for event in crate::windows_zoom_stage::drain_mouse_events() {
-                            session.pending_inputs.record_event(
-                                event,
-                                reveal_now,
-                                click_tol,
-                                dbl_interval,
-                                dbl_tol,
-                            );
+                        FloatingZoomSettleAction::UncloakUnderStage => {
+                            // Re-assert z-order so `zoom_hwnd` stays directly above `main_hwnd`
+                            // at the exact same `target_rect`, then uncloak `main_hwnd` underneath
+                            // so DWM actively composites its post-resize swapchain before hide.
+                            if let Some(stage) = self.zoom_stage_window.as_ref() {
+                                stage.place_above(main_hwnd);
+                            }
+                            if session.main_cloaked {
+                                crate::windows_env::set_window_cloaked(main_hwnd, false);
+                                session.main_cloaked = false;
+                            }
+                            uncloaked_under_stage = true;
+                            session.phase = FloatingZoomPhase::Settling {
+                                target_rect,
+                                resized_main,
+                                started_at,
+                                painted_frames,
+                                uncloaked_under_stage,
+                                uncloaked_frames_presented,
+                                first_uncloaked_c_refresh,
+                                uncloaked_paint_armed_this_frame: true,
+                                key_interrupt_pending_paint,
+                            };
+                            self.floating_zoom_session = Some(session);
+                            ctx.request_repaint();
                         }
-                        // 6) Resync main_hwnd cursor pos so stationary clicks never see PointerGone
-                        crate::windows_env::sync_main_window_cursor_pos(main_hwnd);
-                        // 7) Hand off all drained mouse events cleanly
-                        let had_mouse_inputs = session.pending_inputs.has_any();
-                        self.handoff_zoom_stage_inputs(
-                            ctx,
-                            main_hwnd,
-                            target_rect,
-                            session.pending_inputs,
-                        );
-                        // 8) Drain any wheel ticks that arrived during `dwm_flush()` and
-                        //    immediately start a fresh `Travelling` step so ZERO ticks are dropped.
-                        if !had_mouse_inputs
-                            && capture_allowed
-                            && crate::windows_zoom_stage::peek_wheel_delta() != 0
-                        {
-                            let (raw_delta, wheel_cursor) =
-                                crate::windows_zoom_stage::take_wheel_delta_and_cursor();
-                            if raw_delta != 0 {
-                                self.handle_floating_wheel_zoom_stage_with_cursor(
-                                    ctx,
-                                    raw_delta as f32 / 120.0,
-                                    allow_ctrl_wheel,
-                                    wheel_cursor,
+                        FloatingZoomSettleAction::WaitUncloakedPaint => {
+                            let armed = client_matches && has_renderable_media;
+                            session.phase = FloatingZoomPhase::Settling {
+                                target_rect,
+                                resized_main,
+                                started_at,
+                                painted_frames,
+                                uncloaked_under_stage,
+                                uncloaked_frames_presented,
+                                first_uncloaked_c_refresh,
+                                uncloaked_paint_armed_this_frame: armed,
+                                key_interrupt_pending_paint,
+                            };
+                            self.floating_zoom_session = Some(session);
+                            ctx.request_repaint();
+                        }
+                        FloatingZoomSettleAction::Reveal { needs_dwm_flush } => {
+                            // 1) Ensure `main_hwnd` is uncloaked and DWM has composited it.
+                            if session.main_cloaked {
+                                crate::windows_env::set_window_cloaked(main_hwnd, false);
+                                session.main_cloaked = false;
+                                crate::windows_zoom_stage::dwm_flush();
+                            } else if needs_dwm_flush {
+                                crate::windows_zoom_stage::dwm_flush();
+                            }
+                            // 2) Drain any mouse events that arrived before/during flush.
+                            let reveal_now = Instant::now();
+                            for event in crate::windows_zoom_stage::drain_mouse_events() {
+                                session.pending_inputs.record_event(
+                                    event,
+                                    reveal_now,
+                                    click_tol,
+                                    dbl_interval,
+                                    dbl_tol,
                                 );
                             }
+                            let had_mouse_inputs = session.pending_inputs.has_any();
+                            let (capture_allowed, allow_ctrl_wheel) =
+                                self.idle_wheel_capture_allowed(ctx);
+                            // 3) Zero-flicker wheel re-entry BEFORE hiding `zoom_hwnd`: if more
+                            //    wheel ticks arrived, re-cloak `main_hwnd` and jump straight back
+                            //    to `Travelling` without ever hiding/re-showing `zoom_hwnd`.
+                            if should_reenter_travelling_before_hide(
+                                had_mouse_inputs,
+                                soft_interrupt,
+                                capture_allowed,
+                                crate::windows_zoom_stage::peek_wheel_delta(),
+                            ) {
+                                let (raw_delta, wheel_cursor) =
+                                    crate::windows_zoom_stage::take_wheel_delta_and_cursor();
+                                if raw_delta != 0 {
+                                    if !session.main_cloaked {
+                                        crate::windows_env::set_window_cloaked(main_hwnd, true);
+                                        session.main_cloaked = true;
+                                    }
+                                    let cursor = wheel_cursor
+                                        .or_else(crate::windows_zoom_stage::cursor_screen_point);
+                                    session
+                                        .state
+                                        .add_notches_at(raw_delta as f32 / 120.0, cursor);
+                                    session.allow_ctrl_wheel = allow_ctrl_wheel;
+                                    session.phase = FloatingZoomPhase::Travelling {
+                                        last_tick: Instant::now(),
+                                        last_committed_c_refresh: None,
+                                        last_update_exit: None,
+                                        settled_since: None,
+                                    };
+                                    self.floating_zoom_session = Some(session);
+                                    ctx.request_repaint();
+                                    return;
+                                }
+                            }
+                            // 4) Hide `zoom_hwnd` now that `main_hwnd` is composited underneath.
+                            self.floating_zoom_settled_zoom = Some(self.zoom);
+                            if let Some(stage) = self.zoom_stage_window.as_mut() {
+                                stage.hide();
+                            }
+                            // 5) Mark session inactive and keep wheel capture armed if still eligible
+                            //    WITHOUT discarding queued mouse events or `ZOOM_WHEEL_DELTA`.
+                            crate::windows_zoom_stage::set_zoom_session_active(false);
+                            let _ = crate::windows_zoom_stage::take_interrupt();
+                            crate::windows_zoom_stage::set_zoom_capture_armed_preserving_queues(
+                                capture_allowed,
+                                allow_ctrl_wheel,
+                            );
+                            // 6) Drain any mouse events that arrived during `hide()`.
+                            let post_hide_now = Instant::now();
+                            for event in crate::windows_zoom_stage::drain_mouse_events() {
+                                session.pending_inputs.record_event(
+                                    event,
+                                    post_hide_now,
+                                    click_tol,
+                                    dbl_interval,
+                                    dbl_tol,
+                                );
+                            }
+                            // 7) Resync `main_hwnd` cursor pos so stationary clicks never see PointerGone.
+                            crate::windows_env::sync_main_window_cursor_pos(main_hwnd);
+                            // 8) Hand off all drained mouse events cleanly.
+                            self.handoff_zoom_stage_inputs(
+                                ctx,
+                                main_hwnd,
+                                target_rect,
+                                session.pending_inputs,
+                            );
+                            ctx.request_repaint();
                         }
-                        ctx.request_repaint();
-                    } else {
-                        session.phase = FloatingZoomPhase::Settling {
-                            target_rect,
-                            resized_main,
-                            matched_frames,
-                            started_at,
-                        };
-                        self.floating_zoom_session = Some(session);
-                        ctx.request_repaint();
                     }
                 }
             }
@@ -813,6 +1010,7 @@ impl ImageViewer {
         self.transition_cover_waits = 0;
         crate::windows_env::clear_posted_window_rect();
         self.maybe_refresh_current_solo_image_lod();
+        self.ensure_current_solo_image_texture_uploaded(ctx);
 
         let rect_already_matches = crate::windows_env::window_rect(main_hwnd).is_some_and(|r| {
             r.left == target_rect.left
@@ -820,14 +1018,6 @@ impl ImageViewer {
                 && r.right == target_rect.right
                 && r.bottom == target_rect.bottom
         });
-        let screen_px = ctx.content_rect().size() * ppp;
-        let client_already_matches = rect_already_matches
-            && crate::windows_zoom_stage::client_size(main_hwnd).is_some_and(|(cw, ch)| {
-                (cw - target_rect.width()).abs() <= 1
-                    && (ch - target_rect.height()).abs() <= 1
-                    && (screen_px.x - cw as f32).abs() <= 2.0
-                    && (screen_px.y - ch as f32).abs() <= 2.0
-            });
 
         if !rect_already_matches {
             let zoom_hwnd = self
@@ -844,15 +1034,16 @@ impl ImageViewer {
             );
         }
 
-        // `drive_floating_zoom_stage` runs before `draw_image` in the same frame: if `main_hwnd`
-        // already has the exact target size (e.g., Phase 2 static window), this frame's `draw_image`
-        // paints the updated `(zoom, offset)` and swaps, so the very next frame can reveal immediately.
-        let matched_frames = if client_already_matches { 1 } else { 0 };
         FloatingZoomPhase::Settling {
             target_rect,
             resized_main: true,
-            matched_frames,
             started_at: Instant::now(),
+            painted_frames: 0,
+            uncloaked_under_stage: false,
+            uncloaked_frames_presented: 0,
+            first_uncloaked_c_refresh: None,
+            uncloaked_paint_armed_this_frame: false,
+            key_interrupt_pending_paint: false,
         }
     }
 

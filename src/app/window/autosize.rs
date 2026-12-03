@@ -372,4 +372,48 @@ impl ImageViewer {
 
         needs_repaint
     }
+
+    /// Side-effect-free upload guard: if a post-`update_texture` LOD cache hit cleared
+    /// `self.texture` while `self.image` is present, upload the current frame immediately so
+    /// the current frame never renders a blank background in `CentralPanel`.
+    pub(crate) fn ensure_current_solo_image_texture_uploaded(&mut self, ctx: &egui::Context) {
+        if self.mode().is_manga() || self.texture.is_some() {
+            return;
+        }
+        let solo_current_display_min_side = self.solo_current_display_min_side();
+        let mut solo_static_inputs = base_upload_policy_inputs(self);
+        solo_static_inputs.display_min_side = solo_current_display_min_side;
+
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        let frame = img.current_frame_data();
+        let downscale_filter = if img.is_animated() {
+            self.config.gif_resize_filter.to_image_filter()
+        } else {
+            self.config.downscale_filter.to_image_filter()
+        };
+        let kind = if img.is_animated() {
+            crate::texture_upload::UploadKind::AnimatedFrame
+        } else {
+            crate::texture_upload::UploadKind::StaticImage
+        };
+        let policy = solo_static_inputs.policy(kind);
+        let (uploaded, (w, h)) = crate::texture_upload::upload_frame_with_limit(
+            ctx,
+            "image",
+            self.texture.as_mut(),
+            frame.color_image.as_ref(),
+            &frame.pixels,
+            (frame.width, frame.height),
+            self.max_texture_side,
+            downscale_filter,
+            &policy,
+        );
+        self.image_texture_mipmap_enabled = uploaded.mipmap_enabled;
+        self.texture = Some(uploaded.handle);
+        self.image_texture_dims = Some((w, h));
+        self.texture_frame = img.current_frame_index();
+        self.solo_texture_updated_this_frame = true;
+    }
 }

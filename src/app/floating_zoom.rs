@@ -17,6 +17,15 @@ pub(crate) const FLOATING_ZOOM_SETTLED_VEL_PX_PER_SEC: f32 = 2.0;
 /// Any click, drag, key press, or genuine focus loss bypasses this grace immediately (0ms).
 pub(crate) const FLOATING_ZOOM_SETTLE_GRACE: std::time::Duration =
     std::time::Duration::from_millis(60);
+/// Soft fallback timeout for `Settling` (requires at least 1 painted non-`Travelling` frame).
+pub(crate) const FLOATING_ZOOM_SETTLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(150);
+/// Hard safety ceiling for `Settling` so reveal can never wedge indefinitely.
+pub(crate) const FLOATING_ZOOM_SETTLE_HARD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(500);
+/// Number of matched uncloaked frames presented behind opaque `zoom_hwnd` before hiding it.
+/// With `SurfaceConfig::LOW_LATENCY`, presenting frame 2 guarantees frame 1's GPU work retired.
+pub(crate) const FLOATING_ZOOM_UNCLOAKED_REVEAL_FRAMES: u8 = 2;
 /// Natural angular frequency (rad/s) for the critically damped (`zeta = 1.0`) log-space spring:
 /// smooth velocity ramp on frame 1 (< 10% at 60Hz), ~180-250ms glide matching fullscreen smooth
 /// scroll responsiveness, zero overshoot, zero bounce.
@@ -1055,6 +1064,97 @@ pub(crate) fn needs_dwm_flush_before_commit(
     }
     last_update_exit
         .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_millis(2))
+}
+
+/// Decision for one `Settling` frame of the layered floating-zoom driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatingZoomSettleAction {
+    /// Keep `main_hwnd` cloaked while waiting for its client rect and GPU media texture to match.
+    WaitCloaked,
+    /// Re-assert `zoom_hwnd` above `main_hwnd` and uncloak `main_hwnd` underneath opaque `zoom_hwnd`.
+    UncloakUnderStage,
+    /// `main_hwnd` is already uncloaked underneath opaque `zoom_hwnd`; wait for presented frames.
+    WaitUncloakedPaint,
+    /// `main_hwnd` has a composited live frame (or timeout fired): finish reveal / hide `zoom_hwnd`.
+    Reveal { needs_dwm_flush: bool },
+}
+
+/// True when `Settling` must call `DwmFlush()` before hiding `zoom_hwnd` so DWM is guaranteed
+/// to have composited the first uncloaked `main_hwnd` frame.
+pub(crate) fn settling_reveal_needs_dwm_flush(
+    current_c_refresh: Option<u64>,
+    first_uncloaked_c_refresh: Option<u64>,
+) -> bool {
+    match (current_c_refresh, first_uncloaked_c_refresh) {
+        (Some(curr), Some(first)) => curr <= first,
+        _ => true,
+    }
+}
+
+/// Pure state-machine step for two-phase `Settling` reveal behind opaque `zoom_hwnd`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_floating_zoom_settle(
+    client_matches: bool,
+    has_renderable_media: bool,
+    painted_frames: u8,
+    uncloaked_under_stage: bool,
+    uncloaked_frames_presented: u8,
+    first_uncloaked_c_refresh: Option<u64>,
+    current_c_refresh: Option<u64>,
+    elapsed: std::time::Duration,
+) -> FloatingZoomSettleAction {
+    if elapsed >= FLOATING_ZOOM_SETTLE_HARD_TIMEOUT {
+        return FloatingZoomSettleAction::Reveal {
+            needs_dwm_flush: true,
+        };
+    }
+
+    if uncloaked_under_stage {
+        if uncloaked_frames_presented >= FLOATING_ZOOM_UNCLOAKED_REVEAL_FRAMES {
+            return FloatingZoomSettleAction::Reveal {
+                needs_dwm_flush: settling_reveal_needs_dwm_flush(
+                    current_c_refresh,
+                    first_uncloaked_c_refresh,
+                ),
+            };
+        }
+        if elapsed >= FLOATING_ZOOM_SETTLE_TIMEOUT && painted_frames >= 1 {
+            return FloatingZoomSettleAction::Reveal {
+                needs_dwm_flush: true,
+            };
+        }
+        return FloatingZoomSettleAction::WaitUncloakedPaint;
+    }
+
+    if client_matches && has_renderable_media {
+        return FloatingZoomSettleAction::UncloakUnderStage;
+    }
+
+    if elapsed >= FLOATING_ZOOM_SETTLE_TIMEOUT && painted_frames >= 1 {
+        return FloatingZoomSettleAction::Reveal {
+            needs_dwm_flush: true,
+        };
+    }
+
+    FloatingZoomSettleAction::WaitCloaked
+}
+
+/// True when wheel ticks arrived during `Settling` reveal and we should re-cloak `main_hwnd`
+/// and resume `Travelling` without hiding `zoom_hwnd`.
+pub(crate) fn should_reenter_travelling_before_hide(
+    had_mouse_inputs: bool,
+    soft_interrupt: bool,
+    capture_allowed: bool,
+    pending_wheel_delta: i32,
+) -> bool {
+    !had_mouse_inputs && !soft_interrupt && capture_allowed && pending_wheel_delta != 0
+}
+
+/// True when a keyboard-interrupted zoom session has painted at least two non-`Travelling`
+/// frames on `main_hwnd` (so Frame 1's GPU work has retired on Frame 2's swapchain acquire)
+/// and may safely uncloak and hide `zoom_hwnd`.
+pub(crate) fn key_interrupt_ready_to_reveal(painted_frames: u8) -> bool {
+    painted_frames >= 2
 }
 
 /// Multithreaded 32.32 fixed-point bilinear resampler: straight RGBA8 -> opaque premultiplied BGRA8.
@@ -3344,5 +3444,109 @@ mod tests {
             state.floor_w,
             state.drawn_w
         );
+    }
+
+    #[test]
+    fn settle_gates_uncloak_on_renderable_media_and_client_match() {
+        let short = std::time::Duration::from_millis(10);
+        // Client matches, but LOD cache hit hasn't uploaded GPU texture yet -> stay cloaked.
+        assert_eq!(
+            evaluate_floating_zoom_settle(true, false, 1, false, 0, None, Some(10), short),
+            FloatingZoomSettleAction::WaitCloaked
+        );
+        // Texture ready, but client rect still resizing -> stay cloaked.
+        assert_eq!(
+            evaluate_floating_zoom_settle(false, true, 1, false, 0, None, Some(10), short),
+            FloatingZoomSettleAction::WaitCloaked
+        );
+        // Both match -> uncloak underneath opaque zoom_hwnd.
+        assert_eq!(
+            evaluate_floating_zoom_settle(true, true, 1, false, 0, None, Some(10), short),
+            FloatingZoomSettleAction::UncloakUnderStage
+        );
+    }
+
+    #[test]
+    fn settle_two_step_reveal_waits_for_two_uncloaked_frames_and_dwm_refresh() {
+        let short = std::time::Duration::from_millis(20);
+        // 0 and 1 uncloaked presented frames -> keep waiting behind opaque stage.
+        assert_eq!(
+            evaluate_floating_zoom_settle(true, true, 1, true, 0, None, Some(100), short),
+            FloatingZoomSettleAction::WaitUncloakedPaint
+        );
+        assert_eq!(
+            evaluate_floating_zoom_settle(true, true, 2, true, 1, Some(100), Some(100), short),
+            FloatingZoomSettleAction::WaitUncloakedPaint
+        );
+        // 2 uncloaked frames presented, same DWM cRefresh -> reveal WITH dwm_flush.
+        assert_eq!(
+            evaluate_floating_zoom_settle(true, true, 3, true, 2, Some(100), Some(100), short),
+            FloatingZoomSettleAction::Reveal {
+                needs_dwm_flush: true
+            }
+        );
+        // 2 uncloaked frames presented, DWM timing unavailable -> reveal WITH dwm_flush.
+        assert_eq!(
+            evaluate_floating_zoom_settle(true, true, 3, true, 2, None, None, short),
+            FloatingZoomSettleAction::Reveal {
+                needs_dwm_flush: true
+            }
+        );
+        // 2 uncloaked frames presented, DWM cRefresh already advanced -> reveal without extra flush.
+        assert_eq!(
+            evaluate_floating_zoom_settle(true, true, 3, true, 2, Some(100), Some(101), short),
+            FloatingZoomSettleAction::Reveal {
+                needs_dwm_flush: false
+            }
+        );
+    }
+
+    #[test]
+    fn settle_timeout_requires_painted_frame_until_hard_ceiling() {
+        let soft = FLOATING_ZOOM_SETTLE_TIMEOUT;
+        let hard = FLOATING_ZOOM_SETTLE_HARD_TIMEOUT;
+        // At 150ms with 0 painted non-Travelling frames, do NOT expose the black Travelling buffer.
+        assert_eq!(
+            evaluate_floating_zoom_settle(false, true, 0, false, 0, None, Some(10), soft),
+            FloatingZoomSettleAction::WaitCloaked
+        );
+        // At 150ms with >=1 painted frame, allow fallback reveal with dwm_flush.
+        assert_eq!(
+            evaluate_floating_zoom_settle(false, true, 1, false, 0, None, Some(10), soft),
+            FloatingZoomSettleAction::Reveal {
+                needs_dwm_flush: true
+            }
+        );
+        // At 500ms hard safety ceiling, always reveal so session cannot wedge.
+        assert_eq!(
+            evaluate_floating_zoom_settle(false, false, 0, false, 0, None, None, hard),
+            FloatingZoomSettleAction::Reveal {
+                needs_dwm_flush: true
+            }
+        );
+    }
+
+    #[test]
+    fn wheel_reentry_before_hide_and_key_interrupt_paint_gate() {
+        assert!(should_reenter_travelling_before_hide(
+            false, false, true, 120
+        ));
+        assert!(!should_reenter_travelling_before_hide(
+            true, false, true, 120
+        ));
+        assert!(!should_reenter_travelling_before_hide(
+            false, true, true, 120
+        ));
+        assert!(!should_reenter_travelling_before_hide(
+            false, false, false, 120
+        ));
+        assert!(!should_reenter_travelling_before_hide(
+            false, false, true, 0
+        ));
+
+        assert!(!key_interrupt_ready_to_reveal(0));
+        assert!(!key_interrupt_ready_to_reveal(1));
+        assert!(key_interrupt_ready_to_reveal(2));
+        assert!(key_interrupt_ready_to_reveal(3));
     }
 }
