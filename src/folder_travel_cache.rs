@@ -376,16 +376,16 @@ mod tests {
     #[test]
     fn travel_key_and_record_path_spelling_are_stable_on_disk() {
         // Absolute on purpose: canonicalize would prepend `\\?\` and change the persisted bytes.
-        let directory = Path::new("D:/Images/Cats/Angora");
+        let directory = Path::new("D:/Images/Samples/Album");
 
         let key = folder_travel_key(directory, FolderTravelLayoutMode::LongStrip).unwrap();
         #[cfg(target_os = "windows")]
-        assert_eq!(key, "d:/images/cats/angora#long_strip");
+        assert_eq!(key, "d:/images/samples/album#long_strip");
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(key, "D:/Images/Cats/Angora#long_strip");
+        assert_eq!(key, "D:/Images/Samples/Album#long_strip");
 
         let position = FolderTravelPosition {
-            current_path: directory.join("2121.jpg"),
+            current_path: directory.join("sample_01.jpg"),
             current_index: 3,
             scroll_offset: 120.0,
         };

@@ -281,7 +281,10 @@ pub(crate) fn old_dimension_schema_deletes_database_on_open() {
         {
             let mut table = write_txn.open_table(METADATA_TABLE).unwrap();
             table
-                .insert("D:/Images/Cats/Angora/2121.jpg", "1,2,3,320,240,1,123")
+                .insert(
+                    "D:/Images/Samples/Album/sample_01.jpg",
+                    "1,2,3,320,240,1,123",
+                )
                 .unwrap();
         }
         write_txn.commit().unwrap();
@@ -330,16 +333,16 @@ pub(crate) fn old_thumbnail_table_deletes_database_on_open() {
 pub(crate) fn bare_key_spelling_is_stable_on_disk() {
     // Absolute on purpose: canonicalize would prepend `\\?\` and change the persisted bytes.
     let key = crate::cache_key::key(
-        Path::new("D:/Images/Cats/Angora/2121.jpg"),
+        Path::new("D:/Images/Samples/Album/sample_01.jpg"),
         crate::cache_key::KeyScope::Bare,
     )
     .unwrap();
 
     #[cfg(target_os = "windows")]
-    assert_eq!(key, "d:/images/cats/angora/2121.jpg");
+    assert_eq!(key, "d:/images/samples/album/sample_01.jpg");
 
     #[cfg(not(target_os = "windows"))]
-    assert_eq!(key, "D:/Images/Cats/Angora/2121.jpg");
+    assert_eq!(key, "D:/Images/Samples/Album/sample_01.jpg");
 }
 
 pub(crate) fn temp_cache_path(test_name: &str) -> PathBuf {
