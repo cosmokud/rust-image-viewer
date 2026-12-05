@@ -36,22 +36,16 @@ pub(crate) enum DialogChoice {
 
 #[cfg(target_os = "windows")]
 fn sync_dialog_dark_titlebar(title: &str, dark_mode: bool) {
-    static LAST_APPLIED: std::sync::Mutex<Option<(isize, bool)>> = std::sync::Mutex::new(None);
-
+    // Re-sent on every frame the dialog draws, not latched on `(hwnd, dark_mode)`: a latch
+    // skipped the sync when a *reused* window came back with a caption bar the OS had reset
+    // behind the app (a DPI change, a system theme change, or an activation repaint). The
+    // native calls are cheap, and the whole point is that the caption bar agrees with the
+    // dialog on the frame the dialog is on screen.
     let hwnd = side_window_hwnd(title);
     if hwnd == 0 {
         return;
     }
-    let mut guard = LAST_APPLIED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *guard != Some((hwnd, dark_mode)) {
-        crate::windows_env::set_window_dark_titlebar(
-            hwnd as winapi::shared::windef::HWND,
-            dark_mode,
-        );
-        *guard = Some((hwnd, dark_mode));
-    }
+    crate::windows_env::set_window_dark_titlebar(hwnd as winapi::shared::windef::HWND, dark_mode);
 }
 
 /// Runs one frame of a detached confirmation window.

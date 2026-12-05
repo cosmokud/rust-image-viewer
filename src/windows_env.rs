@@ -500,17 +500,339 @@ pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> bool {
     }
 }
 
-/// Syncs a native window's DWM title bar dark/light mode (`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`).
+/// `SetWindowTheme` from `uxtheme.dll` (the winapi `uxtheme` feature is not enabled).
+type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+
+#[cfg(target_os = "windows")]
+fn set_window_theme(hwnd: HWND, dark: bool) {
+    use std::sync::OnceLock;
+    use winapi::um::libloaderapi::{GetModuleHandleA, GetProcAddress};
+
+    static SET_WINDOW_THEME: OnceLock<Option<SetWindowThemeFn>> = OnceLock::new();
+
+    let set_window_theme = *SET_WINDOW_THEME.get_or_init(|| unsafe {
+        let module = GetModuleHandleA(c"uxtheme.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        let address = GetProcAddress(module, c"SetWindowTheme".as_ptr().cast());
+        if address.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<
+                *mut winapi::shared::minwindef::__some_function,
+                SetWindowThemeFn,
+            >(address))
+        }
+    });
+
+    let Some(set_window_theme) = set_window_theme else {
+        return;
+    };
+
+    // Windows' own measure of "this window is dark". Passing `NULL` restores the class default;
+    // passing `L""` instead *strips* visual styles (`SetWindowTheme` docs: an empty string
+    // "does not match any section entries"), which leaves the caption buttons unthemed and is
+    // not the same thing at all. `NULL` is what winit itself uses for the light theme.
+    let dark_name: Vec<u16> = "DarkMode_Explorer\0".encode_utf16().collect();
+    let name = if dark {
+        dark_name.as_ptr()
+    } else {
+        std::ptr::null()
+    };
+    unsafe {
+        set_window_theme(hwnd, name, std::ptr::null());
+    }
+}
+
+/// Whether this build has the Windows 11 caption-colour attributes (Windows 11 build 22000+).
+///
+/// The attributes are gated even on Windows 11 — an older build rejects them — so the first
+/// write decides and the answer is cached for the process. Writing
+/// `DWMWA_COLOR_DEFAULT` leaves the window exactly as it was, so the probe is inert.
+#[cfg(target_os = "windows")]
+fn supports_caption_colors(hwnd: HWND) -> bool {
+    use std::sync::OnceLock;
+    use winapi::um::dwmapi::DwmSetWindowAttribute;
+
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+    *SUPPORTED.get_or_init(|| unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &DWMWA_COLOR_DEFAULT as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        ) >= 0
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_window_theme(_hwnd: HWND, _dark: bool) {}
+
+/// Whether Windows draws a frame for this window (`WS_CAPTION`), i.e. whether there is a
+/// non-client area whose colours a theme change could affect.
+fn has_non_client_area(hwnd: HWND) -> bool {
+    use winapi::um::winuser::{GetWindowLongW, GWL_STYLE, WS_CAPTION};
+
+    unsafe { 0 != (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION) }
+}
+
+/// `SetWindowCompositionAttribute(hwnd, WCA_USEDARKMODECOLORS)` — the undocumented switch
+/// winit's own dark-mode support flips, and the one that actually recolours the caption bar
+/// fill and its caption buttons.
+///
+/// This attributes family is *not* the same thing as `DWMWA_USE_IMMERSIVE_DARK_MODE`:
+/// `DwmGetWindowAttribute` reports the DWM attribute, which can read back as the wanted value
+/// while the window's dark-mode colours are still set the other way by this switch. Writing
+/// only the DWM half is why the bar could stay light on a dark theme (and the reverse) no
+/// matter how often the attribute was re-asserted.
+#[cfg(target_os = "windows")]
+fn set_composition_dark_mode(hwnd: HWND, dark: bool) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use winapi::shared::minwindef::BOOL;
+    use winapi::um::libloaderapi::{GetModuleHandleA, GetProcAddress};
+
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(HWND, *mut WINDOWCOMPOSITIONATTRIBDATA) -> BOOL;
+
+    // Layout is the same `WINDOWCOMPOSITIONATTRIBDATA` winit declares for this call.
+    #[repr(C)]
+    #[allow(non_snake_case, clippy::upper_case_acronyms)]
+    struct WINDOWCOMPOSITIONATTRIBDATA {
+        Attrib: u32,
+        pvData: *mut c_void,
+        cbData: usize,
+    }
+
+    const WCA_USEDARKMODECOLORS: u32 = 26;
+
+    static SET_WINDOW_COMPOSITION_ATTRIBUTE: OnceLock<Option<SetWindowCompositionAttributeFn>> =
+        OnceLock::new();
+
+    let function = *SET_WINDOW_COMPOSITION_ATTRIBUTE.get_or_init(|| unsafe {
+        let module = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        let address = GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast());
+        if address.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<
+                *mut winapi::shared::minwindef::__some_function,
+                SetWindowCompositionAttributeFn,
+            >(address))
+        }
+    });
+
+    let Some(function) = function else {
+        return;
+    };
+
+    unsafe {
+        // A `BOOL` (i32), not a Rust `bool`: the API reads four bytes.
+        let mut value: BOOL = if dark { 1 } else { 0 };
+        let mut data = WINDOWCOMPOSITIONATTRIBDATA {
+            Attrib: WCA_USEDARKMODECOLORS,
+            pvData: &mut value as *mut BOOL as *mut c_void,
+            cbData: std::mem::size_of::<BOOL>(),
+        };
+        function(hwnd, &mut data);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_composition_dark_mode(_hwnd: HWND, _dark: bool) {}
+
+/// Gives the caption bar an explicit colour and caption text colour (Windows 11 build 22000+).
+///
+/// Unlike the theme hints, these are not re-derived from the system setting, so the native
+/// caption bar keeps matching the app's own theme while Windows itself is in the other mode.
+/// The values are the app's own window and text tones from the dialog palettes, so the bar reads
+/// as part of the window rather than as an OS control that happens to sit on top of it.
+#[cfg(target_os = "windows")]
+fn set_caption_colors(hwnd: HWND, dark: bool) {
+    use winapi::um::dwmapi::DwmSetWindowAttribute;
+
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    // Same tones the Settings and Stash windows paint their chrome with, as COLORREF (0x00BBGGRR).
+    let (caption, text, border) = if dark {
+        (rgb(29, 30, 34), rgb(233, 234, 237), rgb(54, 55, 61))
+    } else {
+        (rgb(249, 250, 251), rgb(20, 22, 26), rgb(196, 201, 210))
+    };
+
+    let size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        for (attribute, color) in [
+            (DWMWA_CAPTION_COLOR, caption),
+            (DWMWA_TEXT_COLOR, text),
+            (DWMWA_BORDER_COLOR, border),
+        ] {
+            let _ = DwmSetWindowAttribute(hwnd, attribute, &color as *const u32 as *const _, size);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_caption_colors(_hwnd: HWND, _dark: bool) {}
+
+/// Windows `COLORREF` (0x00BBGGRR) from separate channels.
+#[cfg(target_os = "windows")]
+fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+/// Forces the non-client area of a window to repaint in its current (in)active state.
+///
+/// `DwmSetWindowAttribute` on the immersive dark-mode attribute recolours the caption bar but
+/// leaves it reading the state it was painted with: the bar keeps the previous colours until
+/// the activation state actually changes, which is why a themed window could show a light
+/// caption bar in dark mode. This is the same pair of `WM_NCACTIVATE` messages egui-winit sends
+/// after `ViewportCommand::SetTheme`.
+fn refresh_non_client_activation(hwnd: HWND) {
+    use winapi::um::winuser::{
+        GetActiveWindow, GetWindowLongW, IsWindow, SendMessageW, GWL_EXSTYLE, WM_NCACTIVATE,
+        WS_EX_NOACTIVATE,
+    };
+
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        // Tool windows and `WS_EX_NOACTIVATE` windows never become active, so they are kept in
+        // their inactive look instead of being activated to force the repaint.
+        let no_activate = 0 != (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE);
+        if !no_activate && GetActiveWindow() == hwnd {
+            // Active already: inactive -> active makes Windows recompute the caption bar.
+            SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+            SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+        } else {
+            // Keep the inactive look: do not activate a window that does not have the focus.
+            SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+        }
+    }
+}
+
+/// Set when a message the processes sees says the system's visual settings may have changed.
+///
+/// This is the only thing that can invalidate a window's frame theme behind the app's back, and
+/// it is exactly why the repair is event-driven rather than polled: `WM_SETTINGCHANGE` is
+/// broadcast to every top-level window, so the viewer's own wndproc sees it and nothing has to be
+/// probed per frame. Consumed once per frame by the app loop.
+static FRAME_THEME_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Takes the "the OS may have re-themed our windows" flag, clearing it.
+pub fn take_frame_theme_dirty() -> bool {
+    FRAME_THEME_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+fn note_frame_theme_may_have_changed() {
+    FRAME_THEME_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Per-window record of the frame theme this module last wrote.
+///
+/// Only used to skip redundant writes: the native calls are cheap, but `WM_NCACTIVATE` is a
+/// message and re-sending it every frame would be work for the UI thread for no reason. The
+/// record is invalidated by [`forget_window_frame_theme`] / [`forget_all_window_frame_themes`]
+/// when the OS or the app changes something behind it.
+#[cfg(target_os = "windows")]
+static SYNCED_FRAME_THEME: std::sync::Mutex<Vec<(isize, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records `(hwnd, dark)`; returns `true` when it was already the recorded state, meaning the
+/// caller has nothing to write.
+#[cfg(target_os = "windows")]
+fn frame_theme_already_written(hwnd: HWND, dark: bool) -> bool {
+    let mut synced = SYNCED_FRAME_THEME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (hwnd as isize, dark);
+    if synced.contains(&key) {
+        return true;
+    }
+    synced.retain(|(synced_hwnd, _)| *synced_hwnd != key.0);
+    synced.push(key);
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn forget_synced_frame_theme(hwnd: HWND) {
+    let mut synced = SYNCED_FRAME_THEME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    synced.retain(|(synced_hwnd, _)| *synced_hwnd != hwnd as isize);
+}
+
+/// Drops a closed window's frame-theme record, so its handle cannot answer for the next window
+/// the OS creates on a recycled handle.
+pub fn forget_window_frame_theme(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    forget_synced_frame_theme(hwnd);
+}
+
+/// Drops every window's record, so the next sync writes all three switches.
+///
+/// Used when the OS re-themes the windows behind the app: winit answers a system app-theme
+/// change (`WM_SETTINGCHANGE`) by re-theming every window in the system theme, which leaves the
+/// record claiming a state the window is no longer in.
+pub fn forget_all_window_frame_themes() {
+    #[cfg(target_os = "windows")]
+    {
+        let mut synced = SYNCED_FRAME_THEME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        synced.clear();
+    }
+}
+
+/// Syncs a native window's non-client frame (caption bar, window menu and scrollbars) to
+/// `dark`.
+///
+/// Three switches decide how that frame is drawn, and they are not interchangeable — Windows
+/// honours whichever ran last:
+///
+/// * `SetWindowCompositionAttribute(WCA_USEDARKMODECOLORS)` sets the window's dark-mode colours,
+///   which is what actually recolours the caption bar fill and its caption buttons. This is the
+///   switch winit's own dark-mode support flips.
+/// * `SetWindowTheme(hwnd, "DarkMode_Explorer" | "")` themes the *controls* the window draws
+///   itself: the caption buttons' glyphs, the window menu and any scrollbar.
+/// * `DWMWA_USE_IMMERSIVE_DARK_MODE` (20, or 19 before the 20H1 build) is the compositor's own
+///   copy of the same intent.
+///
+/// This function is the whole reason a detached window (Stash, Settings, a confirmation dialog)
+/// could sit there with a black caption bar in light mode, and then flip: every caller used to
+/// set only the DWM third, so the other two kept whatever winit had picked when the window was
+/// created — the *system* theme. All three are written on every sync now, in the order winit
+/// writes them (theme, then the composition attribute).
+///
+/// Cheap to call every frame, and deliberately so: the record check comes first, so a window
+/// already carrying the app's theme costs one uncontended mutex lock and a two-element scan, and
+/// no syscall at all. Only the first call for a `(window, theme)` pair — and the one after the OS
+/// has changed the theme behind the app — reaches the three native calls and the `WM_NCACTIVATE`.
+/// `forget_window_frame_theme` / `forget_all_window_frame_themes` drop the record, which is how
+/// the repair is scheduled: from the `WM_SETTINGCHANGE` the app's own wndproc already receives,
+/// never from a timer or a poll. Returns `false` only when the window is not there to theme.
 pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
     use winapi::shared::minwindef::BOOL;
-    use winapi::um::dwmapi::DwmSetWindowAttribute;
-    use winapi::um::winuser::{
-        IsWindow, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER,
-    };
+    use winapi::um::dwmapi::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+    use winapi::um::winuser::IsWindow;
 
     if hwnd.is_null() {
         return false;
+    }
+    // Record first: this is the branch every frame takes once the window is themed.
+    if frame_theme_already_written(hwnd, dark) {
+        return true;
     }
     unsafe {
         if IsWindow(hwnd) == 0 {
@@ -519,34 +841,62 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
         let value: BOOL = if dark { 1 } else { 0 };
-        let hr = DwmSetWindowAttribute(
+
+        // Which attribute this build understands. Windows 10 before 20H1 only has 19.
+        let attribute_20_works = DwmGetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &mut 0 as *mut BOOL as *mut _,
+            std::mem::size_of::<BOOL>() as u32,
+        ) >= 0;
+        let attribute = if attribute_20_works {
+            DWMWA_USE_IMMERSIVE_DARK_MODE
+        } else {
+            DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1
+        };
+
+        // Winit's order: the theme name first, then the window's dark-mode colours. Only the
+        // composition attribute recolours the caption bar itself, and only the DWM attribute
+        // recolours it on the compositor side, so all three are required.
+        set_window_theme(hwnd, dark);
+        set_composition_dark_mode(hwnd, dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attribute,
             &value as *const BOOL as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
-        let ok = if hr >= 0 {
-            true
-        } else {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
-                &value as *const BOOL as *const _,
-                std::mem::size_of::<BOOL>() as u32,
-            ) >= 0
-        };
-        if ok {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+
+        // Windows 11 lets the caption be coloured explicitly, which takes the OS mode out of the
+        // picture completely. That is what VS Code, Terminal and Explorer's own dark mode do, and
+        // it removes the whole class of "the bar followed Windows instead of the app" bug: the
+        // three switches above are all *hints* that Windows may re-derive from the system theme,
+        // while an explicit caption colour is not. The colours are the same ones the app paints
+        // its own chrome with, so the native bar matches the window it belongs to in either mode.
+        if supports_caption_colors(hwnd) {
+            set_caption_colors(hwnd, dark);
         }
-        ok
+        // One line per real theme change, not per frame: this is the evidence needed if a
+        // caption bar ever disagrees with the app again, and it says which switches this build
+        // actually accepted.
+        crate::diag::trace(
+            "frame-theme",
+            &format!(
+                "hwnd={hwnd:p} dark={dark} caption_colors={} decorated={}",
+                supports_caption_colors(hwnd),
+                has_non_client_area(hwnd),
+            ),
+        );
+
+        // The non-client area is only *redrawn* when it is told to repaint its activation
+        // state: the change is otherwise picked up at the next activation change, which can be
+        // minutes away. Skipped for a window whose frame Windows does not draw — the main viewer
+        // is undecorated and has no non-client area to repaint, so the message would be pure
+        // overhead.
+        if has_non_client_area(hwnd) {
+            refresh_non_client_activation(hwnd);
+        }
+        true
     }
 }
 
@@ -2390,7 +2740,7 @@ unsafe extern "system" fn scale_change_wndproc(
         WM_ACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
         WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
         WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_RBUTTONDOWN,
-        WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
+        WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
         WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
     };
 
@@ -2557,6 +2907,20 @@ unsafe extern "system" fn scale_change_wndproc(
             crate::diag::trace("chord", "refused the chord's maximise");
             return 0;
         }
+        return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_SETTINGCHANGE {
+        // The system's visual settings changed. winit answers this by calling `try_theme` with
+        // its stored per-window preference — which is always `None`, because `WindowState::new`
+        // is the only place that field is ever written and `Window::set_theme` does not record
+        // anything — so the window is silently re-themed to the **OS** theme, not to the theme
+        // the app is showing. That is the whole bug: an app on `light` with Windows on `dark`
+        // had its caption bar repainted black, and nothing told egui. The flag makes the app
+        // loop drop every window's frame-theme record so the next sync writes the app's theme
+        // back. No polling and no forced repaint: this fires only when Windows says something
+        // changed.
+        note_frame_theme_may_have_changed();
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
 
@@ -3308,5 +3672,20 @@ pub fn refresh_process_path_from_registry() {
 
     if merged != current {
         std::env::set_var("PATH", merged);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod frame_theme_tests {
+    use super::*;
+
+    /// `COLORREF` is `0x00BBGGRR`, and getting the channel order backwards here would swap the
+    /// app's light caption to a bluish tone and its dark one to a reddish tone, which reads as
+    /// "the wrong theme" all over again.
+    #[test]
+    fn caption_colorrefs_use_windows_channel_order() {
+        assert_eq!(rgb(0x12, 0x34, 0x56), 0x0056_3412);
+        assert_eq!(rgb(255, 0, 0), 0x0000_00FF);
+        assert_eq!(rgb(0, 0, 255), 0x00FF_0000);
     }
 }

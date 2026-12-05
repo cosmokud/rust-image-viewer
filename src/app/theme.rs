@@ -58,6 +58,11 @@ pub(crate) struct ChromePalette {
     pub(crate) page_pill_bg: egui::Color32,
     pub(crate) page_pill_border: egui::Color32,
     pub(crate) page_pill_text: egui::Color32,
+    /// Layout-mode stack (Gallery / Masonry / Long Strip), idle fill.
+    pub(crate) layout_button_bg: egui::Color32,
+    pub(crate) layout_button_hover: egui::Color32,
+    pub(crate) layout_button_border: egui::Color32,
+    pub(crate) layout_button_text: egui::Color32,
     pub(crate) preload_scrim: egui::Color32,
     pub(crate) preload_bg: egui::Color32,
     pub(crate) preload_border: egui::Color32,
@@ -111,6 +116,10 @@ pub(crate) const DARK_CHROME_PALETTE: ChromePalette = ChromePalette {
     page_pill_bg: egui::Color32::from_rgba_unmultiplied_const(0, 0, 0, 160),
     page_pill_border: egui::Color32::TRANSPARENT,
     page_pill_text: egui::Color32::WHITE,
+    layout_button_bg: egui::Color32::from_rgba_unmultiplied_const(40, 40, 40, 180),
+    layout_button_hover: egui::Color32::from_rgba_unmultiplied_const(60, 60, 60, 200),
+    layout_button_border: egui::Color32::TRANSPARENT,
+    layout_button_text: egui::Color32::WHITE,
     preload_scrim: egui::Color32::from_rgba_unmultiplied_const(5, 8, 12, 150),
     preload_bg: egui::Color32::from_rgba_unmultiplied_const(18, 22, 28, 240),
     preload_border: egui::Color32::from_rgba_unmultiplied_const(130, 188, 255, 72),
@@ -164,6 +173,10 @@ pub(crate) const LIGHT_CHROME_PALETTE: ChromePalette = ChromePalette {
     page_pill_bg: egui::Color32::from_rgba_unmultiplied_const(246, 247, 249, 228),
     page_pill_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 36),
     page_pill_text: egui::Color32::from_rgb(20, 22, 26),
+    layout_button_bg: egui::Color32::from_rgba_unmultiplied_const(246, 247, 249, 232),
+    layout_button_hover: egui::Color32::from_rgba_unmultiplied_const(222, 226, 233, 240),
+    layout_button_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 40),
+    layout_button_text: egui::Color32::from_rgb(20, 22, 26),
     preload_scrim: egui::Color32::from_rgba_unmultiplied_const(15, 20, 28, 96),
     preload_bg: egui::Color32::from_rgba_unmultiplied_const(250, 251, 253, 246),
     preload_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 44),
@@ -1052,6 +1065,17 @@ mod tests {
         );
         assert_eq!(d.page_pill_border, egui::Color32::TRANSPARENT);
         assert_eq!(d.page_pill_text, egui::Color32::WHITE);
+        // The layout stack keeps the exact colours the buttons were hardcoded with.
+        assert_eq!(
+            d.layout_button_bg,
+            egui::Color32::from_rgba_unmultiplied(40, 40, 40, 180)
+        );
+        assert_eq!(
+            d.layout_button_hover,
+            egui::Color32::from_rgba_unmultiplied(60, 60, 60, 200)
+        );
+        assert_eq!(d.layout_button_border, egui::Color32::TRANSPARENT);
+        assert_eq!(d.layout_button_text, egui::Color32::WHITE);
         assert_eq!(
             d.preload_scrim,
             egui::Color32::from_rgba_unmultiplied(5, 8, 12, 150)
@@ -1157,6 +1181,21 @@ mod tests {
                 "page_pill_text contrast too low over {name}: {:.2}",
                 contrast_ratio(c.page_pill_text, pill)
             );
+
+            // The layout stack: the buttons are translucent, so the text is measured against
+            // the button composited over whatever is behind it. The hover fill is checked too,
+            // since a hovered button is the one the pointer is about to click.
+            for (state_name, fill) in [
+                ("idle", c.layout_button_bg),
+                ("hover", c.layout_button_hover),
+            ] {
+                let button = composite_over(fill, backdrop);
+                assert!(
+                    contrast_ratio(c.layout_button_text, button) >= 10.0,
+                    "layout_button_text contrast too low over {name} ({state_name}): {:.2}",
+                    contrast_ratio(c.layout_button_text, button)
+                );
+            }
 
             let preload = composite_over(c.preload_bg, backdrop);
             assert!(

@@ -194,16 +194,14 @@ impl ImageViewer {
                 if self.settings.native_hwnd == 0 {
                     self.settings.native_hwnd = side_window_hwnd(SETTINGS_WINDOW_TITLE);
                 }
-                if self.settings.native_hwnd != 0
-                    && self.settings.titlebar_dark_applied
-                        != Some((self.settings.native_hwnd, dark_mode))
-                {
+                if self.settings.native_hwnd != 0 {
+                    // Re-asserted every frame the dialog draws: a latch on `(hwnd, dark_mode)`
+                    // skipped the sync whenever the OS repainted the caption bar back to its
+                    // system theme behind the app.
                     crate::windows_env::set_window_dark_titlebar(
                         self.settings.native_hwnd as winapi::shared::windef::HWND,
                         dark_mode,
                     );
-                    self.settings.titlebar_dark_applied =
-                        Some((self.settings.native_hwnd, dark_mode));
                 }
             }
 
@@ -602,9 +600,15 @@ impl ImageViewer {
             // dialog on screen until the next pass.
             ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Close);
             self.settings.open = false;
-            // The native window is gone: its handle must not be read for the next one.
+            // The native window is gone: its handle must not be read for the next one, and the
+            // frame-theme cache must not answer for a handle the OS may hand to another window.
+            #[cfg(target_os = "windows")]
+            if self.settings.native_hwnd != 0 {
+                crate::windows_env::forget_window_frame_theme(
+                    self.settings.native_hwnd as winapi::shared::windef::HWND,
+                );
+            }
             self.settings.native_hwnd = 0;
-            self.settings.titlebar_dark_applied = None;
             self.settings.requested_rect = None;
             self.settings.rename = None;
             self.settings.pending_confirm = None;

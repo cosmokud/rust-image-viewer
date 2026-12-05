@@ -203,6 +203,16 @@ impl eframe::App for ImageViewer {
         // Window title might have changed due to file drops.
         self.apply_pending_window_title(ctx);
 
+        // Windows re-themes every window to the *OS* theme when it handles `WM_SETTINGCHANGE`,
+        // and it never knows the app's own choice, so the app's caption bars can be repainted
+        // behind its back. The wndproc raises this flag when that message arrives; the frame it
+        // is seen on drops the per-window records so each window's sync writes the app's theme
+        // back. Event-driven: nothing here polls, and no frame is forced to repaint.
+        if crate::windows_env::take_frame_theme_dirty() {
+            self.forget_all_window_frame_themes();
+        }
+        self.sync_main_window_frame_theme(ctx);
+
         // External delete/move operations can invalidate the current folder contents.
         // Refresh periodically so cut-then-paste and out-of-process deletes do not leave ghosts.
         self.refresh_media_list_if_entries_disappeared();

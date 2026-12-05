@@ -183,9 +183,15 @@ impl ImageViewer {
 
     pub(crate) fn close_stash(&mut self) {
         self.stash.open = false;
-        // The native window is gone: its handle must not be read for the next one.
+        // The native window is gone: its handle must not be read for the next one, and the
+        // frame-theme cache must not answer for a handle the OS may hand to another window.
+        #[cfg(target_os = "windows")]
+        if self.stash.native_hwnd != 0 {
+            crate::windows_env::forget_window_frame_theme(
+                self.stash.native_hwnd as winapi::shared::windef::HWND,
+            );
+        }
         self.stash.native_hwnd = 0;
-        self.stash.titlebar_dark_applied = None;
         self.stash.requested_rect = None;
         self.stash.hovered = None;
         self.clear_stash_video_preview();

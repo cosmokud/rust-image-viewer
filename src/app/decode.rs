@@ -265,6 +265,18 @@ impl ImageViewer {
         cc.egui_ctx
             .set_theme(viewer.config.theme.to_egui_theme_preference());
 
+        // egui keeps the *native* window theme in sync with its theme preference by snapping
+        // the window with `ViewportCommand::SetTheme`, which lands in winit's
+        // `SetWindowCompositionAttribute(WCA_USEDARKMODECOLORS)` — a different switch from the
+        // DWM attribute this app sets for its detached windows. Both are honoured, whichever
+        // ran last wins, and egui re-sends one per viewport on every pass, so a themed caption
+        // bar flips back to the OS theme continuously. The app owns the native frame theme
+        // itself (`windows_env::set_window_dark_titlebar`, per frame, per detached window),
+        // so the automatic sync is turned off here.
+        cc.egui_ctx.options_mut(|opt| {
+            opt.sync_window_theme = false;
+        });
+
         // Give users a Windows-grade forgiving double-click detection window and click radius.
         cc.egui_ctx.options_mut(|opt| {
             opt.input_options.max_double_click_delay = viewer.config.double_click_grace_period;

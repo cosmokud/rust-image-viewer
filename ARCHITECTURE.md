@@ -1095,9 +1095,15 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
   because the decoders run on threads without `&Config`, so `src/app/mod.rs` republishes those
   values into the atomics in `image_loader/budget.rs`, `large_decode.rs`, `memory_budget.rs`.
   `texture_cache_vram_limit_mb` and `theme` need one too: the cache budget is applied through
-  `MangaTextureCache::set_max_bytes`, and the theme through `ctx.set_theme` plus the native title
-  bar's `DWMWA_USE_IMMERSIVE_DARK_MODE` (`windows_env::set_window_dark_titlebar`), which the
-  dialogs, Settings viewport and Stash each re-sync when their own theme changes.
+  `MangaTextureCache::set_max_bytes`, and the theme through `ctx.set_theme` plus
+  `windows_env::set_window_dark_titlebar`, which the dialogs, Settings viewport and Stash each
+  re-sync on every frame they draw. That function writes both halves of the native frame theme —
+  `DWMWA_USE_IMMERSIVE_DARK_MODE` for the compositor and `SetWindowTheme("DarkMode_Explorer"|"")`
+  for the caption buttons, window menu and scrollbar — then re-sends `WM_NCACTIVATE` so the
+  non-client area repaints instead of waiting for the next focus change. Setting only the DWM
+  half left the caption bar on the OS theme whenever the app theme differed from it, and setting
+  it once left a reused window with a stale bar; both are why the sync is per-frame and why the
+  DWM attribute is read back first to skip a `WM_NCACTIVATE` storm when nothing changed.
 - `text.rs`: value formatting, section names, and cross-setting guards (e.g. autoscroll min ≤
   max).
 - `presets.rs`: render/parse/rewrite of a preset file and the `default.ini` + user preset

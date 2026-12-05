@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The native caption bar no longer follows the OS theme instead of the app's. Windows draws that frame from *hints* — `SetWindowCompositionAttribute(WCA_USEDARKMODECOLORS)`, `SetWindowTheme`, and `DWMWA_USE_IMMERSIVE_DARK_MODE` — and every one of them is re-derived from the system setting, so none of them could outrank Windows while the app theme differed from it (and `winit` remembers no per-window preference, so it re-themes windows to the OS theme on `WM_SETTINGCHANGE` and tells egui nothing). Windows 11 build 22000 adds `DWMWA_CAPTION_COLOR`, `DWMWA_TEXT_COLOR` and `DWMWA_BORDER_COLOR`, which are explicit colours and are not re-derived; the app now writes them from its own window and text tones, the same approach VS Code, Terminal and Explorer's dark mode use. `SetWindowTheme` for the light theme now passes `NULL` rather than `""` — per Microsoft's docs an empty string *strips* visual styles rather than restoring the default — and `WM_NCACTIVATE` forces the caption bar to repaint immediately instead of waiting for a resize or a focus change. egui's own automatic window-theme sync is off, since it drove one of those hints per pass and kept overriding the app.
+- The light theme now reaches a detached window's native caption bar. Settings, Stash and the confirmation dialogs only ever set the compositor's dark-mode attribute, so the caption buttons, window menu and scrollbar kept whatever theme `winit` picked when the window was created — the *system* theme — and the caption bar flipped between black and white whenever the app theme and the OS theme disagreed. Both theme switches are now applied together, the non-client area is told to repaint its activation state so the change is visible immediately instead of at the next focus change, and the sync is re-sent on every frame the window draws instead of being latched on the last `(hwnd, dark_mode)` pair it applied, which is what let a reused window keep a stale bar.
+- Gallery, Masonry and Long Strip in the layout-mode stack are readable in the light theme. The three buttons were painted from a fixed near-black fill with white text; they now take the chrome palette, so light mode gets a light fill, dark text and a hairline border, and dark mode keeps the exact colours it had.
+
 ## [0.5.0] - 2026-12-06
 
 ### Highlights
