@@ -23,6 +23,47 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDecoderPreference {
+    pub use_hardware_acceleration: bool,
+    pub prefer_hardware_decode: bool,
+    pub disable_hardware_decode: bool,
+    pub enable_d3d12: bool,
+}
+
+static PENDING_DECODER_PREFERENCE: Mutex<Option<PendingDecoderPreference>> = Mutex::new(None);
+
+/// Stores the user's video decoder preference so it can be applied lazily right before the first
+/// `gst::init()` call without loading GStreamer DLLs during still-image startup.
+pub(crate) fn set_pending_decoder_preference(pref: PendingDecoderPreference) {
+    *PENDING_DECODER_PREFERENCE.lock() = Some(pref);
+}
+
+#[cfg(test)]
+pub(crate) fn pending_decoder_preference() -> Option<PendingDecoderPreference> {
+    *PENDING_DECODER_PREFERENCE.lock()
+}
+
+/// Applies any stored decoder preference to `GST_PLUGIN_FEATURE_RANK` immediately before
+/// `gst::init()` runs. Safe to call from any thread (including probe workers).
+pub(crate) fn apply_pending_decoder_preference_before_gst_init() {
+    let Some(pref) = *PENDING_DECODER_PREFERENCE.lock() else {
+        return;
+    };
+    let caps = detect_video_acceleration_capabilities();
+    if !pref.use_hardware_acceleration || !caps.hardware_decode_available {
+        apply_decoder_preference_windows(false, true, false);
+        return;
+    }
+    let enable_d3d12_decode =
+        !pref.disable_hardware_decode && pref.enable_d3d12 && caps.d3d12_available;
+    apply_decoder_preference_windows(
+        pref.prefer_hardware_decode,
+        pref.disable_hardware_decode,
+        enable_d3d12_decode,
+    );
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn apply_decoder_preference_windows(
     prefer_hardware_decode: bool,

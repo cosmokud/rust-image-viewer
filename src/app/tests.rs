@@ -3421,3 +3421,143 @@ pub(crate) fn solo_media_error_text_reports_real_video_error_when_gstreamer_avai
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+pub(crate) fn solo_error_view_right_click_toggles_fullscreen_and_preserves_card_left_click_guard() {
+    let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 600.0));
+    let error_card_rect =
+        egui::Rect::from_center_size(egui::pos2(450.0, 340.0), egui::vec2(420.0, 160.0));
+    let outside_card_center = egui::pos2(450.0, 180.0); // background / X icon in center 7/9
+    let inside_card_center = error_card_rect.center();
+
+    // 1. Solo Fullscreen with an active media error (no loaded media rect)
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.image_list = vec![
+        PathBuf::from("item_1.mp4"),
+        PathBuf::from("item_2.mp4"),
+        PathBuf::from("item_3.mp4"),
+    ];
+    viewer.current_index = 1;
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.video_playback_unavailable_reason = Some("Failed to load video.".to_string());
+    viewer.solo_error_panel_rect = Some(error_card_rect);
+
+    assert!(viewer.current_media_rect(screen_rect).is_none());
+    assert!(viewer.point_over_current_media(outside_card_center, screen_rect));
+    assert!(viewer.point_over_current_media(inside_card_center, screen_rect));
+
+    // Left-click / drag / wheel / Ctrl+click shortcuts stay guarded inside the error card.
+    assert!(viewer.pointer_over_shortcut_blocking_ui(Some(inside_card_center), screen_rect));
+    assert!(!viewer.pointer_over_shortcut_blocking_ui(Some(outside_card_center), screen_rect));
+    // Secondary (right) clicks are allowed through the error card.
+    assert!(!viewer.pointer_over_secondary_click_blocking_ui(Some(inside_card_center), screen_rect));
+
+    // Unmodified right-click on background / X icon triggers fullscreen toggle.
+    viewer.toggle_fullscreen = false;
+    assert!(viewer.handle_solo_secondary_click(outside_card_center, screen_rect, false));
+    assert!(
+        viewer.toggle_fullscreen,
+        "right-click outside error card in center 7/9 should toggle fullscreen"
+    );
+
+    // Unmodified right-click inside the error card also triggers fullscreen toggle.
+    viewer.toggle_fullscreen = false;
+    assert!(viewer.handle_solo_secondary_click(inside_card_center, screen_rect, false));
+    assert!(
+        viewer.toggle_fullscreen,
+        "right-click inside error card in center 7/9 should toggle fullscreen"
+    );
+
+    // Ctrl+Right-click inside the error card opens the file action menu.
+    assert!(viewer.file_action_menu.is_none());
+    assert!(viewer.handle_solo_secondary_click(inside_card_center, screen_rect, true));
+    assert!(
+        viewer.file_action_menu.is_some(),
+        "Ctrl+Right-click on solo error card should open file action menu"
+    );
+    viewer.file_action_menu = None;
+
+    // 2. Floating Solo with an image decode error: right-click inside card also toggles fullscreen.
+    let mut floating = ImageViewer::default();
+    floating.image_list = vec![PathBuf::from("broken.png")];
+    floating.current_index = 0;
+    floating.error_message = Some("Failed to decode image".to_string());
+    floating.solo_error_panel_rect = Some(error_card_rect);
+    assert!(!floating.mode().is_fullscreen());
+    assert!(floating.handle_solo_secondary_click(inside_card_center, screen_rect, false));
+    assert!(
+        floating.toggle_fullscreen,
+        "right-click on floating solo error card should toggle fullscreen"
+    );
+
+    // 3. Full handle_input() path with egui secondary click inside the error card.
+    let mut ctx_viewer = ImageViewer::default();
+    ctx_viewer.mode_transition(ModeEvent::EnterFullscreen);
+    ctx_viewer.image_list = vec![PathBuf::from("broken_video.mp4")];
+    ctx_viewer.current_index = 0;
+    ctx_viewer.error_message = Some("Failed to decode video".to_string());
+    ctx_viewer.solo_error_panel_rect = Some(error_card_rect);
+
+    let ctx = egui::Context::default();
+    let mut raw_down = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        ..Default::default()
+    };
+    raw_down
+        .events
+        .push(egui::Event::PointerMoved(inside_card_center));
+    raw_down.events.push(egui::Event::PointerButton {
+        pos: inside_card_center,
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut out_down = ctx.run_ui(raw_down, |_| {});
+    out_down.textures_delta.clear();
+
+    let mut raw_up = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        ..Default::default()
+    };
+    raw_up
+        .events
+        .push(egui::Event::PointerMoved(inside_card_center));
+    raw_up.events.push(egui::Event::PointerButton {
+        pos: inside_card_center,
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut out_up = ctx.run_ui(raw_up, |ui| {
+        ctx_viewer.handle_input(ui.ctx());
+    });
+    out_up.textures_delta.clear();
+    assert!(
+        ctx_viewer.toggle_fullscreen,
+        "egui secondary click inside solo error card must trigger fullscreen/back toggle"
+    );
+}
+
+#[test]
+pub(crate) fn apply_decoder_preferences_records_pending_preference_without_eager_gst_probe() {
+    let cfg = Config {
+        use_hardware_acceleration: true,
+        video_prefer_hardware_decode: true,
+        video_disable_hardware_decode: false,
+        enable_d3d12: false,
+        ..Config::default()
+    };
+
+    let viewer = ImageViewer::with_config(cfg);
+    assert!(!viewer.config.enable_d3d12);
+    assert_eq!(
+        crate::video_player::pending_decoder_preference(),
+        Some(crate::video_player::PendingDecoderPreference {
+            use_hardware_acceleration: true,
+            prefer_hardware_decode: true,
+            disable_hardware_decode: false,
+            enable_d3d12: false,
+        })
+    );
+}

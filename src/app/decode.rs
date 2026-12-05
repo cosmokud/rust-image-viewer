@@ -175,11 +175,12 @@ impl ImageViewer {
     #[cfg(target_os = "windows")]
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
+        config: Config,
         path: Option<PathBuf>,
         start_visible: bool,
         file_receiver: Option<FileReceiver>,
     ) -> Self {
-        let mut viewer = Self::default();
+        let mut viewer = Self::with_config(config);
 
         // Store the file receiver for single-instance mode
         viewer.file_receiver = file_receiver;
@@ -191,10 +192,11 @@ impl ImageViewer {
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
+        config: Config,
         path: Option<PathBuf>,
         start_visible: bool,
     ) -> Self {
-        let mut viewer = Self::default();
+        let mut viewer = Self::with_config(config);
         Self::init_viewer(&mut viewer, cc, path, start_visible);
         viewer
     }
@@ -236,8 +238,9 @@ impl ImageViewer {
                 dx12,
                 render_state.device.limits().max_texture_dimension_2d
             ));
-            crate::wgpu_shaders::scaling::register_scaling_resources(render_state);
-            crate::wgpu_shaders::register_video_shader_resources(render_state);
+            // Custom scaling, NV12, and D3D zero-copy video pipelines all initialize lazily on
+            // first use inside their respective upload/prepare paths so startup does not block
+            // Frame 1 compiling unused WGSL shaders.
             crate::app::device_loss::install(render_state);
         }
 

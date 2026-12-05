@@ -1042,27 +1042,26 @@ pub(crate) fn apply_decoder_preferences_from_config(config: &Config) {
     );
     crate::image_loader::set_parallel_large_decodes(config.parallel_large_decodes);
     crate::image_loader::set_memory_guard_enabled(config.decode_memory_guard);
-    let hardware_available = detect_video_acceleration_capabilities().hardware_decode_available;
-    if !config.use_hardware_acceleration || !hardware_available {
-        crate::video_player::apply_decoder_preference_windows(false, true, false);
-        return;
-    }
-
-    let disable_hardware_decode = config.video_disable_hardware_decode;
-    let prefer_hardware_decode = config.video_prefer_hardware_decode;
-    let enable_d3d12_decode = !disable_hardware_decode
-        && config.enable_d3d12
-        && detect_video_acceleration_capabilities().d3d12_available;
-    crate::video_player::apply_decoder_preference_windows(
-        prefer_hardware_decode,
-        disable_hardware_decode,
-        enable_d3d12_decode,
+    // Store the GStreamer decoder preference without probing GStreamer DLLs on image startup;
+    // `apply_pending_decoder_preference_before_gst_init()` applies it right before `gst::init()`.
+    crate::video_player::set_pending_decoder_preference(
+        crate::video_player::PendingDecoderPreference {
+            use_hardware_acceleration: config.use_hardware_acceleration,
+            prefer_hardware_decode: config.video_prefer_hardware_decode,
+            disable_hardware_decode: config.video_disable_hardware_decode,
+            enable_d3d12: config.enable_d3d12,
+        },
     );
 }
 
 impl Default for ImageViewer {
     fn default() -> Self {
-        let config = Config::load();
+        Self::with_config(Config::load())
+    }
+}
+
+impl ImageViewer {
+    pub(crate) fn with_config(config: Config) -> Self {
         // Built-ins are regenerated whenever their bytes drift from the embedded template.
         let _ = crate::settings_registry::ensure_builtin_presets();
 

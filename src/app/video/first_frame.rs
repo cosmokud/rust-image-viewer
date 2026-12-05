@@ -26,6 +26,7 @@ pub(crate) fn extract_video_first_frame_thumbnail(
 
     pub(crate) static GST_INIT: OnceLock<Result<(), ()>> = OnceLock::new();
     let init_result = GST_INIT.get_or_init(|| {
+        crate::video_player::apply_pending_decoder_preference_before_gst_init();
         let result = gst::init().map_err(|_| ());
         if result.is_ok() {
             crate::video_player::apply_av1_decoder_stability_ranks();
