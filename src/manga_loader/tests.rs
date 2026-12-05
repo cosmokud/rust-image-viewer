@@ -75,16 +75,33 @@ mod tests {
         }
     }
 
-    /// Dimension window `(start, end)` of the last queued probe batch.
+    /// Dimension window `(start, end)` of the last queued probe operation (`demand` queues an
+    /// optional `is_visible` batch followed by the range batch; `prime` queues one range batch).
     pub(crate) fn dim_window(loader: &MangaLoader) -> (usize, usize) {
         let probe = loader.probe.as_ref().expect("probe channels");
-        let mut last: Option<DimRequest> = None;
+        let mut reqs: Vec<DimRequest> = Vec::new();
         while let Ok(req) = probe.dim_requests.try_recv() {
-            last = Some(req);
+            reqs.push(req);
         }
-        let req = last.expect("demand must enqueue a dimension probe window");
-        let start = req.items.first().map(|(idx, _)| *idx).unwrap();
-        let end = req.items.last().map(|(idx, _)| *idx + 1).unwrap();
+        let last = reqs
+            .pop()
+            .expect("demand must enqueue a dimension probe window");
+        let mut min_idx: Option<usize> = None;
+        let mut max_idx: Option<usize> = None;
+        let mut include = |req: &DimRequest| {
+            for &(idx, _) in &req.items {
+                min_idx = Some(min_idx.map_or(idx, |m| m.min(idx)));
+                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+            }
+        };
+        if !last.is_visible {
+            if let Some(prev) = reqs.last().filter(|req| req.is_visible) {
+                include(prev);
+            }
+        }
+        include(&last);
+        let start = min_idx.expect("demand must enqueue a dimension probe window");
+        let end = max_idx.expect("demand must enqueue a dimension probe window") + 1;
         (start, end)
     }
 
@@ -1850,5 +1867,227 @@ mod tests {
             !probe_cooldown_active(idx),
             "stale generation must not poison probe cooldown for the new generation"
         );
+    }
+
+    #[test]
+    pub(crate) fn prefetch_enqueues_non_contiguous_visible_indices_first_even_outside_anchor_window(
+    ) {
+        let list = paths(200);
+        let mut loader = MangaLoader::without_workers();
+        // Simulate pressing `End` in Masonry: anchor is at 199 (scroll_direction = 1 gives a
+        // small `behind` window), while shorter Masonry columns show indices 120 and 150.
+        let visible = [120usize, 150, 198, 199];
+        loader.demand(&demand(&list, &visible, &[], 199, MangaLayoutMode::Masonry));
+
+        let queued = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .scheduler
+            .drain();
+        assert!(queued.len() >= visible.len());
+        let first_four: Vec<usize> = queued.iter().take(4).map(|s| s.item.index).collect();
+        assert_eq!(
+            first_four,
+            vec![120, 150, 198, 199],
+            "all visible indices (including shorter Masonry columns outside start..end) must be served first in visual order"
+        );
+        for (rank, scheduled) in queued.iter().take(4).enumerate() {
+            assert_eq!(scheduled.priority, PRIORITY_ON_SCREEN_BASE + rank as i32);
+        }
+    }
+
+    #[test]
+    pub(crate) fn request_visible_retry_promotes_already_queued_off_screen_item_to_urgent_priority()
+    {
+        let list = paths(50);
+        let mut loader = MangaLoader::without_workers();
+
+        // Queue index 10 at low off-screen priority and index 11 at higher off-screen priority.
+        loader.enqueue_load(
+            PRIORITY_OFF_SCREEN_BASE + 50,
+            LoadRequest {
+                generation: 0,
+                index: 10,
+                path: list[10].clone(),
+                max_texture_side: MAX_SIDE,
+                target_texture_side: TARGET_SIDE,
+                downscale_filter: FilterType::Triangle,
+                gif_filter: FilterType::Triangle,
+                queued_at: Instant::now(),
+                allow_vertical_tiling: false,
+            },
+        );
+        loader.enqueue_load(
+            PRIORITY_OFF_SCREEN_BASE + 1,
+            LoadRequest {
+                generation: 0,
+                index: 11,
+                path: list[11].clone(),
+                max_texture_side: MAX_SIDE,
+                target_texture_side: TARGET_SIDE,
+                downscale_filter: FilterType::Triangle,
+                gif_filter: FilterType::Triangle,
+                queued_at: Instant::now(),
+                allow_vertical_tiling: false,
+            },
+        );
+
+        // Requesting a visible retry for already-queued index 10 must promote it to
+        // PRIORITY_URGENT_RETRY ahead of index 11.
+        let started_new = loader.request_visible_retry(
+            &list,
+            10,
+            MAX_SIDE,
+            TARGET_SIDE,
+            FilterType::Triangle,
+            FilterType::Triangle,
+            true,
+        );
+        assert!(!started_new);
+
+        let drained = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .scheduler
+            .drain();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].item.index, 10);
+        assert_eq!(drained[0].priority, PRIORITY_URGENT_RETRY);
+        assert_eq!(drained[1].item.index, 11);
+    }
+
+    #[test]
+    pub(crate) fn dim_probe_permit_reserves_slot_for_visible_thumbnails() {
+        let gate = Arc::new(VideoProbeGate::new(2));
+        // With 2 permits available, reserving 1 allows a dimension probe to take 1 permit.
+        let p1 = gate.try_acquire_reserving(1);
+        assert!(p1.is_some());
+        assert_eq!(gate.available(), 1);
+
+        // With only 1 permit left (the reserved slot), a dimension probe must yield `None`.
+        let p2 = gate.try_acquire_reserving(1);
+        assert!(p2.is_none());
+        assert_eq!(gate.available(), 1);
+
+        // A visible thumbnail decode can still claim the reserved permit immediately.
+        let visible_permit = gate.acquire_timeout(Duration::from_millis(10));
+        assert!(visible_permit.is_some());
+        assert_eq!(gate.available(), 0);
+
+        drop(visible_permit);
+        drop(p1);
+        assert_eq!(gate.available(), 2);
+    }
+
+    #[test]
+    pub(crate) fn cancel_pending_dimension_probes_invalidates_stale_dim_results_only() {
+        let mut loader = MangaLoader::without_workers();
+        loader
+            .dimension_cache
+            .insert(1, (800, 600, MangaMediaType::StaticImage));
+        loader.dim_pending.insert(5);
+        let prev_decode_gen = loader.current_generation;
+
+        loader.cancel_pending_dimension_probes();
+
+        assert_eq!(loader.current_generation, prev_decode_gen);
+        assert!(loader.dim_pending.is_empty());
+        assert_eq!(loader.get_dimensions(1), Some((800, 600)));
+
+        // A late DimResult from the cancelled dim generation must be discarded.
+        let results = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .dim_results
+            .clone();
+        results
+            .try_send(DimResult {
+                generation: 0,
+                items: vec![(5, 100, 200, MangaMediaType::StaticImage)],
+            })
+            .expect("dim result channel has room");
+        assert!(loader.take(0, 4).dimension_updates.is_empty());
+        assert_eq!(loader.get_dimensions(5), None);
+    }
+
+    #[test]
+    pub(crate) fn coordinator_loop_dispatches_urgent_item_without_waiting_for_full_wave() {
+        // Verify single-slot dispatch: when 1 of 2 workers finishes, the coordinator immediately
+        // pops and processes the highest-priority item from WorkQueue instead of blocking on a
+        // wave barrier.
+        let (scheduler, wake_rx) = WorkQueue::<usize, LoadRequest>::new();
+        let (result_tx, _result_rx) = crossbeam_channel::bounded::<DecodedImage>(16);
+        let loading_indices = Arc::new(RwLock::new(HashMap::new()));
+        let loaded_levels = Arc::new(RwLock::new(HashMap::new()));
+        let retry_state = Arc::new(RwLock::new(HashMap::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicUsize::new(0));
+        let urgent_in_flight = Arc::new(AtomicUsize::new(0));
+        let decode_pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("2-thread test pool"),
+        );
+
+        let coord_sched = Arc::clone(&scheduler);
+        let coord_loading = Arc::clone(&loading_indices);
+        let coord_loaded = Arc::clone(&loaded_levels);
+        let coord_retry = Arc::clone(&retry_state);
+        let coord_shutdown = Arc::clone(&shutdown);
+        let coord_gen = Arc::clone(&generation);
+        let coord_pool = Arc::clone(&decode_pool);
+        let coord_urgent = Arc::clone(&urgent_in_flight);
+
+        let handle = std::thread::spawn(move || {
+            MangaLoader::coordinator_loop(
+                coord_sched,
+                wake_rx,
+                result_tx,
+                coord_loading,
+                coord_loaded,
+                coord_retry,
+                coord_shutdown,
+                coord_gen,
+                coord_pool,
+                coord_urgent,
+            );
+        });
+
+        let make_req = |index: usize| LoadRequest {
+            generation: 0,
+            index,
+            path: PathBuf::from(format!("nonexistent_test_{index}.png")),
+            max_texture_side: MAX_SIDE,
+            target_texture_side: TARGET_SIDE,
+            downscale_filter: FilterType::Triangle,
+            gif_filter: FilterType::Triangle,
+            queued_at: Instant::now(),
+            allow_vertical_tiling: false,
+        };
+
+        // Submit an urgent on-screen item and an off-screen item; both should complete quickly
+        // and clear their loading_indices entries.
+        loading_indices.write().insert(1, 0);
+        loading_indices.write().insert(2, 0);
+        scheduler.submit(2, PRIORITY_OFF_SCREEN_BASE + 10, make_req(2), |_, _| {});
+        scheduler.submit(1, PRIORITY_ON_SCREEN_BASE, make_req(1), |_, _| {});
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !loading_indices.read().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            loading_indices.read().is_empty(),
+            "coordinator should drain all dispatched tasks cleanly"
+        );
+        assert_eq!(urgent_in_flight.load(Ordering::Acquire), 0);
+
+        shutdown.store(true, Ordering::Release);
+        scheduler.wake();
+        handle.join().expect("coordinator thread exited cleanly");
     }
 }

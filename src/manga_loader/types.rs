@@ -193,6 +193,9 @@ pub struct LoadRequest {
 #[derive(Clone)]
 pub(crate) struct DimRequest {
     pub(crate) generation: usize,
+    /// True when this batch contains currently visible on-screen indices (never yields to
+    /// off-screen work; off-screen batches yield while visible thumbnail decodes are pending).
+    pub(crate) is_visible: bool,
     pub(crate) items: Vec<(usize, PathBuf)>,
 }
 

@@ -80,6 +80,11 @@ pub struct MangaLoader {
     pub(crate) generation: Arc<AtomicUsize>,
     /// Current generation for filtering results
     pub(crate) current_generation: usize,
+    /// Separate generation counter for dimension probes so large jumps (Home/End) can drop
+    /// stale off-screen dimension batches without cancelling already-decoded textures.
+    pub(crate) dim_generation: Arc<AtomicUsize>,
+    /// Current dimension-probe generation on the UI thread.
+    pub(crate) current_dim_generation: usize,
     /// Statistics for debugging
     pub stats: LoaderStats,
     /// Estimated number of visible items on screen (for adaptive preloading)

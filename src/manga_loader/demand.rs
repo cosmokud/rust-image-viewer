@@ -57,17 +57,8 @@ impl MangaLoader {
         // Cache-bounded visible count: capacity is derived from the raw count, then feeds back.
         self.visible_page_count = visible_indices_count.min(cache_capacity.max(1)).max(1);
 
-        let (behind, ahead) = Self::probe_window(demand);
-        let cache_start = demand.anchor_index.saturating_sub(behind);
-        let cache_end = (demand.anchor_index + ahead).min(image_list.len());
-        self.queue_dimension_range(image_list, cache_start, cache_end);
-        // Defer synchronous FileStamp::of_path probes while actively scrolling/navigating.
-        if !demand.navigation_active {
-            self.rearm_failed_in_window(image_list, cache_start, cache_end);
-        }
-
-        // The screen is the priority authority: every visible tile outranks every speculative
-        // one, and pending work beyond the keep window is dropped instead of decoded.
+        // The screen is the priority authority: enqueue visible thumbnail decodes FIRST before
+        // queueing off-screen dimension probes so visible tiles immediately claim worker slots.
         let screen = ScreenView {
             visible: demand.visible_indices,
             anchor: demand.anchor_index,
@@ -85,6 +76,17 @@ impl MangaLoader {
             demand.gif_filter,
             demand.force_triangle_filters,
         );
+
+        let (behind, ahead) = Self::probe_window(demand);
+        let cache_start = demand.anchor_index.saturating_sub(behind);
+        let cache_end = (demand.anchor_index + ahead).min(image_list.len());
+        // Queue dimension probes for currently visible indices ahead of off-screen range probes.
+        self.queue_visible_dimension_indices(image_list, demand.visible_indices);
+        self.queue_dimension_range(image_list, cache_start, cache_end);
+        // Defer synchronous FileStamp::of_path probes while actively scrolling/navigating.
+        if !demand.navigation_active {
+            self.rearm_failed_in_window(image_list, cache_start, cache_end);
+        }
 
         // Wanted texture-cache state; main.rs owns the cache (egui handles) and applies it.
         // Retention is not planned here: the cache evicts only when its byte budget is exceeded.

@@ -33,12 +33,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Coordinator loop that processes requests in parallel using Rayon.
+    /// Coordinator loop that dispatches requests one-at-a-time up to `max_workers` concurrent
+    /// tasks on `decode_pool`.
     ///
-    /// The shared queue hands out the lowest priority first, so the batch is already ordered by
-    /// the screen: the visible band, then the speculative runway. It is popped in waves of one
-    /// pool width, which keeps the work that has left the queue (and can no longer be retargeted)
-    /// to at most one wave.
+    /// Unlike full-wave `decode_pool.scope` barriers (where a single slow off-screen item stalled
+    /// every other worker thread until the entire wave finished), single-slot dispatch wakes the
+    /// coordinator the instant ANY worker finishes and immediately pops the single highest-priority
+    /// item currently at the head of `WorkQueue`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn coordinator_loop(
         scheduler: Arc<WorkQueue<usize, LoadRequest>>,
@@ -50,228 +51,225 @@ impl MangaLoader {
         shutdown: Arc<AtomicBool>,
         generation: Arc<AtomicUsize>,
         decode_pool: Arc<rayon::ThreadPool>,
+        urgent_in_flight: Arc<AtomicUsize>,
     ) {
         set_current_thread_below_normal();
-        // One wave is one full pool. A deeper batch would only make queued work staler before a
-        // worker starts it: after a wave finishes, the next pop sees the freshly re-keyed queue.
-        let wave = decode_pool.current_num_threads().max(2);
+        let max_workers = decode_pool.current_num_threads().max(2);
+        let (done_tx, done_rx) = crossbeam_channel::unbounded::<()>();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut in_flight: usize = 0;
+
+        struct SlotGuard {
+            done_tx: Sender<()>,
+            urgent_in_flight: Option<Arc<AtomicUsize>>,
+        }
+
+        impl Drop for SlotGuard {
+            fn drop(&mut self) {
+                if let Some(counter) = self.urgent_in_flight.take() {
+                    counter.fetch_sub(1, Ordering::AcqRel);
+                }
+                let _ = self.done_tx.send(());
+            }
+        }
+
+        enum DecodeOutcome {
+            Skipped,
+            /// Decode returned nothing; carries the file shape it failed at.
+            Failed(Option<FileStamp>),
+            Decoded(DecodedImage),
+        }
 
         loop {
-            if shutdown.load(Ordering::Relaxed) {
+            while done_rx.try_recv().is_ok() {
+                in_flight = in_flight.saturating_sub(1);
+            }
+
+            if shutdown.load(Ordering::Relaxed) || disconnected.load(Ordering::Acquire) {
                 break;
             }
 
-            if scheduler.is_empty() && !crate::work_queue::park_for_work(&wake_rx) {
-                break;
-            }
-            if shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let mut batch = scheduler.pop_batch(wave);
-            if batch.is_empty() {
-                continue;
-            }
-
-            // Get current generation for filtering stale requests
-            let current_gen = generation.load(Ordering::Acquire);
-
-            enum DecodeOutcome {
-                Skipped,
-                /// Decode returned nothing; carries the file shape it failed at.
-                Failed(Option<FileStamp>),
-                Decoded(DecodedImage),
-            }
-
-            let process_one = |req: &LoadRequest| -> (usize, usize, DecodeOutcome) {
-                let req_generation = req.generation;
-
-                // Skip if already loaded or if we've been shut down
-                if shutdown.load(Ordering::Relaxed) {
-                    return (req.index, req_generation, DecodeOutcome::Skipped);
+            while in_flight < max_workers {
+                if shutdown.load(Ordering::Relaxed) || disconnected.load(Ordering::Acquire) {
+                    return;
                 }
 
-                // Skip stale requests (e.g., after fast scrollbar jumps / cancel).
-                if req_generation != current_gen {
-                    return (req.index, req_generation, DecodeOutcome::Skipped);
-                }
-
-                // Check if already in loaded set
-                {
-                    let loaded = loaded_levels.read();
-                    if loaded
-                        .get(&req.index)
-                        .is_some_and(|side| *side >= req.target_texture_side)
-                    {
-                        return (req.index, req_generation, DecodeOutcome::Skipped);
-                    }
-                }
-
-                // Load the image
-                let queue_wait = req.queued_at.elapsed();
-                if queue_wait >= DECODE_QUEUE_WAIT_TRACE {
-                    crate::diag::trace(
-                        "decode-queue",
-                        &format!(
-                            "idx={} wait={}ms file={}",
-                            req.index,
-                            queue_wait.as_millis(),
-                            diag_file_label(&req.path)
-                        ),
-                    );
-                }
-                let decode_started = Instant::now();
-                let decoded = Self::load_single_image(req, &generation);
-                let decode_time = decode_started.elapsed();
-
-                let outcome = match decoded {
-                    Some(mut decoded) => {
-                        decoded.queue_wait = queue_wait;
-                        decoded.decode_time = decode_time;
-                        DecodeOutcome::Decoded(decoded)
-                    }
-                    None => DecodeOutcome::Failed(FileStamp::of_path(&req.path)),
+                let Some(scheduled) = scheduler.pop_one() else {
+                    break;
                 };
 
-                (req.index, req_generation, outcome)
-            };
-
-            let publish_one = |idx: usize, req_generation: usize, outcome: DecodeOutcome| {
-                // Request has finished one way or another; allow it to be re-requested if needed.
-                Self::clear_loading_if_generation(&loading_indices, idx, req_generation);
-
-                if generation.load(Ordering::SeqCst) != req_generation {
-                    return true;
+                let is_urgent = scheduled.priority < PRIORITY_OFF_SCREEN_BASE;
+                if is_urgent {
+                    urgent_in_flight.fetch_add(1, Ordering::AcqRel);
                 }
+                in_flight += 1;
 
-                match outcome {
-                    DecodeOutcome::Skipped => {}
-                    DecodeOutcome::Failed(stamp) => {
-                        let mut loaded = loaded_levels.write();
-                        let mut retry = retry_state.write();
-                        if generation.load(Ordering::SeqCst) != req_generation {
-                            return true;
-                        }
-                        Self::register_decode_failure_locked(&mut loaded, &mut retry, idx, stamp);
-                    }
-                    DecodeOutcome::Decoded(decoded) => {
-                        let stamp = FileStamp::of_path(decoded.path.as_path());
-                        // A decoded payload with empty pixels/dimensions is still useful for metadata
-                        // (e.g., video dimension fallback), but does not satisfy texture preloading.
-                        let has_usable_pixels =
-                            !decoded.is_empty() && decoded.width > 0 && decoded.height > 0;
-                        // A gated-probe miss is not a file failure: counting it spent the whole
-                        // video retry budget in one or two frame passes and the tile then never
-                        // re-requested itself for the session.
-                        let deferred = decoded.deferred;
+                let req = scheduled.item;
+                let done_tx = done_tx.clone();
+                let urgent_guard = is_urgent.then(|| Arc::clone(&urgent_in_flight));
+                let result_tx = result_tx.clone();
+                let loading_indices = Arc::clone(&loading_indices);
+                let loaded_levels = Arc::clone(&loaded_levels);
+                let retry_state = Arc::clone(&retry_state);
+                let shutdown = Arc::clone(&shutdown);
+                let generation = Arc::clone(&generation);
+                let disconnected = Arc::clone(&disconnected);
 
-                        let loaded_side = if decoded.tiles.is_some() {
-                            if decoded.width >= decoded.original_width && decoded.original_width > 0
-                            {
-                                decoded.width.max(decoded.height)
-                            } else {
-                                decoded.requested_side.max(decoded.width)
-                            }
+                decode_pool.spawn(move || {
+                    let _slot_guard = SlotGuard {
+                        done_tx,
+                        urgent_in_flight: urgent_guard,
+                    };
+
+                    let req_generation = req.generation;
+                    let current_gen = generation.load(Ordering::Acquire);
+
+                    let outcome =
+                        if shutdown.load(Ordering::Relaxed) || req_generation != current_gen {
+                            DecodeOutcome::Skipped
+                        } else if loaded_levels
+                            .read()
+                            .get(&req.index)
+                            .is_some_and(|side| *side >= req.target_texture_side)
+                        {
+                            DecodeOutcome::Skipped
                         } else {
-                            decoded.width.max(decoded.height)
+                            let queue_wait = req.queued_at.elapsed();
+                            if queue_wait >= DECODE_QUEUE_WAIT_TRACE {
+                                crate::diag::trace(
+                                    "decode-queue",
+                                    &format!(
+                                        "idx={} wait={}ms file={}",
+                                        req.index,
+                                        queue_wait.as_millis(),
+                                        diag_file_label(&req.path)
+                                    ),
+                                );
+                            }
+                            let decode_started = Instant::now();
+                            let decoded = Self::load_single_image(&req, &generation);
+                            let decode_time = decode_started.elapsed();
+
+                            match decoded {
+                                Some(mut decoded) => {
+                                    decoded.queue_wait = queue_wait;
+                                    decoded.decode_time = decode_time;
+                                    DecodeOutcome::Decoded(decoded)
+                                }
+                                None => DecodeOutcome::Failed(FileStamp::of_path(&req.path)),
+                            }
                         };
 
-                        match result_tx.try_send(decoded) {
-                            Ok(_) => {
-                                let mut loaded = loaded_levels.write();
-                                let mut retry = retry_state.write();
-                                // Re-check generation inside the lock so `cancel_all()` cannot
-                                // bump the generation and drain `result_rx` between `try_send`
-                                // and this bookkeeping update, leaving a stale `loaded_levels`
-                                // entry for a dropped payload.
-                                if generation.load(Ordering::SeqCst) != req_generation {
-                                    return true;
-                                }
-                                if has_usable_pixels {
-                                    loaded
-                                        .entry(idx)
-                                        .and_modify(|side| *side = (*side).max(loaded_side))
-                                        .or_insert(loaded_side);
-                                    retry.remove(&idx);
-                                } else if deferred {
-                                    // The probe cooldown already paces the next attempt.
-                                    loaded.remove(&idx);
+                    // Request has finished one way or another; allow it to be re-requested if needed.
+                    Self::clear_loading_if_generation(&loading_indices, req.index, req_generation);
+
+                    if generation.load(Ordering::SeqCst) != req_generation {
+                        return;
+                    }
+
+                    match outcome {
+                        DecodeOutcome::Skipped => {}
+                        DecodeOutcome::Failed(stamp) => {
+                            let mut loaded = loaded_levels.write();
+                            let mut retry = retry_state.write();
+                            if generation.load(Ordering::SeqCst) != req_generation {
+                                return;
+                            }
+                            Self::register_decode_failure_locked(
+                                &mut loaded,
+                                &mut retry,
+                                req.index,
+                                stamp,
+                            );
+                        }
+                        DecodeOutcome::Decoded(decoded) => {
+                            let stamp = FileStamp::of_path(decoded.path.as_path());
+                            let has_usable_pixels =
+                                !decoded.is_empty() && decoded.width > 0 && decoded.height > 0;
+                            let deferred = decoded.deferred;
+
+                            let loaded_side = if decoded.tiles.is_some() {
+                                if decoded.width >= decoded.original_width
+                                    && decoded.original_width > 0
+                                {
+                                    decoded.width.max(decoded.height)
                                 } else {
-                                    Self::register_decode_failure_locked(
-                                        &mut loaded,
-                                        &mut retry,
-                                        idx,
-                                        stamp,
-                                    );
+                                    decoded.requested_side.max(decoded.width)
                                 }
-                            }
-                            Err(TrySendError::Full(_decoded)) => {
-                                // Channel full: drop decoded result.
-                                // We intentionally do NOT mark as loaded so the main thread can re-request.
-                                let mut loaded = loaded_levels.write();
-                                if generation.load(Ordering::SeqCst) == req_generation {
-                                    loaded.remove(&idx);
+                            } else {
+                                decoded.width.max(decoded.height)
+                            };
+
+                            match result_tx.try_send(decoded) {
+                                Ok(_) => {
+                                    let mut loaded = loaded_levels.write();
+                                    let mut retry = retry_state.write();
+                                    // Re-check generation inside the lock so `cancel_all()` cannot
+                                    // bump the generation and drain `result_rx` between `try_send`
+                                    // and this bookkeeping update, leaving a stale `loaded_levels`
+                                    // entry for a dropped payload.
+                                    if generation.load(Ordering::SeqCst) != req_generation {
+                                        return;
+                                    }
+                                    if has_usable_pixels {
+                                        loaded
+                                            .entry(req.index)
+                                            .and_modify(|side| *side = (*side).max(loaded_side))
+                                            .or_insert(loaded_side);
+                                        retry.remove(&req.index);
+                                    } else if deferred {
+                                        // The probe backoff already paces the next attempt.
+                                        loaded.remove(&req.index);
+                                    } else {
+                                        Self::register_decode_failure_locked(
+                                            &mut loaded,
+                                            &mut retry,
+                                            req.index,
+                                            stamp,
+                                        );
+                                    }
                                 }
-                            }
-                            Err(TrySendError::Disconnected(_decoded)) => {
-                                return false; // Main thread gone, exit
+                                Err(TrySendError::Full(_decoded)) => {
+                                    // Channel full: drop decoded result.
+                                    // We intentionally do NOT mark as loaded so the main thread can re-request.
+                                    let mut loaded = loaded_levels.write();
+                                    if generation.load(Ordering::SeqCst) == req_generation {
+                                        loaded.remove(&req.index);
+                                    }
+                                }
+                                Err(TrySendError::Disconnected(_decoded)) => {
+                                    disconnected.store(true, Ordering::Release);
+                                }
                             }
                         }
                     }
+                });
+            }
+
+            if shutdown.load(Ordering::Relaxed) || disconnected.load(Ordering::Acquire) {
+                break;
+            }
+
+            if in_flight >= max_workers {
+                match done_rx.recv_timeout(crate::work_queue::WORK_QUEUE_PARK_POLL) {
+                    Ok(()) => in_flight = in_flight.saturating_sub(1),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
-
-                true
-            };
-
-            // The on-screen head is decoded here, on the coordinator thread, instead of on the
-            // pool: it then starts even while every pool thread is still busy with the previous
-            // wave. That is what makes a tile that just scrolled into view appear immediately
-            // rather than one wave late.
-            let head = if batch.len() > 1 && batch[0].priority < PRIORITY_OFF_SCREEN_BASE {
-                Some(batch.remove(0).item)
-            } else {
-                None
-            };
-
-            let parallel_len = batch.len();
-            let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded();
-            let mut disconnected = false;
-
-            decode_pool.scope(|scope| {
-                for scheduled in batch.iter() {
-                    let req = &scheduled.item;
-                    let outcome_tx = outcome_tx.clone();
-                    scope.spawn(move |_| {
-                        let outcome = process_one(req);
-                        let _ = outcome_tx.send(outcome);
-                    });
-                }
-
-                drop(outcome_tx);
-
-                if let Some(head) = head.as_ref() {
-                    let (idx, req_generation, outcome) = process_one(head);
-                    if !publish_one(idx, req_generation, outcome) {
-                        disconnected = true;
+            } else if scheduler.is_empty() {
+                crossbeam_channel::select! {
+                    recv(done_rx) -> msg => {
+                        if msg.is_ok() {
+                            in_flight = in_flight.saturating_sub(1);
+                        }
                     }
-                }
-
-                if !disconnected {
-                    for _ in 0..parallel_len {
-                        let Ok((idx, req_generation, outcome)) = outcome_rx.recv() else {
-                            break;
-                        };
-
-                        if !publish_one(idx, req_generation, outcome) {
-                            disconnected = true;
+                    recv(wake_rx) -> msg => {
+                        if msg.is_err() {
                             break;
                         }
                     }
+                    default(crate::work_queue::WORK_QUEUE_PARK_POLL) => {}
                 }
-            });
-
-            if disconnected {
-                return;
             }
         }
     }

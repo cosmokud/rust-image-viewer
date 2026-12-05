@@ -444,12 +444,10 @@ impl MangaLoader {
             return Some(Self::cheap_video_dimensions(path));
         }
 
-        let mut owned = None;
-        let permit = probe_permit(None, &mut owned);
-        if permit.is_none() {
-            start_probe_cooldown(index);
-        }
-        if let Some(permit) = permit {
+        // Non-blocking permit that reserves slots for visible thumbnail decodes: dimension probes
+        // MUST NEVER starve visible video thumbnails or poison `VIDEO_PROBE_COOLDOWN_UNTIL`.
+        let permit = acquire_dim_probe_permit();
+        if let Some(permit) = permit.as_ref() {
             if gstreamer_runtime_available() {
                 Self::note_gst_probe();
                 if let Some((w, h)) = probe_video_dimensions_with_gstreamer(path) {

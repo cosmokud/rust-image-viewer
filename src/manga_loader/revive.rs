@@ -126,6 +126,7 @@ impl MangaLoader {
     pub(crate) fn revive_spent_video_thumbnails(
         &mut self,
         image_list: &[PathBuf],
+        visible: &[usize],
         start: usize,
         end: usize,
     ) {
@@ -143,7 +144,12 @@ impl MangaLoader {
         let now = Instant::now();
         let due: Vec<usize> = {
             let retry = self.retry_state.read();
-            (start..end.min(image_list.len()))
+            let clamped_end = end.min(image_list.len());
+            let mut candidates: Vec<usize> = visible
+                .iter()
+                .copied()
+                .filter(|&idx| idx < image_list.len())
+                .chain(start..clamped_end)
                 .filter(|&idx| {
                     image_list
                         .get(idx)
@@ -155,7 +161,10 @@ impl MangaLoader {
                         .is_some_and(|state| state.attempts >= PRELOAD_RETRY_MAX_ATTEMPTS)
                 })
                 .filter(|&idx| self.video_revive_due(idx, now))
-                .collect()
+                .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            candidates
         };
 
         for index in due {

@@ -38,6 +38,9 @@ impl MangaLoader {
         self.current_generation += 1;
         self.generation
             .store(self.current_generation, Ordering::Release);
+        self.current_dim_generation += 1;
+        self.dim_generation
+            .store(self.current_dim_generation, Ordering::Release);
 
         // Clear indices. Queued work is dropped too: it belongs to the list that just went away.
         self.scheduler.clear();
@@ -153,10 +156,23 @@ impl MangaLoader {
         clear_all_probe_cooldowns();
 
         // Clear any queued dimension probes and drain stale results
+        self.current_dim_generation += 1;
+        self.dim_generation
+            .store(self.current_dim_generation, Ordering::Release);
         self.dim_pending.clear();
         while self.dim_result_rx.try_recv().is_ok() {}
 
         self.stats.images_pending = 0;
+    }
+
+    /// Drop stale queued dimension probes (e.g. on Home/End large jumps) without cancelling
+    /// already-decoded textures or discarding cached dimensions.
+    pub fn cancel_pending_dimension_probes(&mut self) {
+        self.current_dim_generation += 1;
+        self.dim_generation
+            .store(self.current_dim_generation, Ordering::Release);
+        self.dim_pending.clear();
+        while self.dim_result_rx.try_recv().is_ok() {}
     }
 
     /// Get cached dimensions for an index (width, height only).

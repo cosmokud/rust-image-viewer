@@ -93,6 +93,12 @@ impl MangaLoader {
         }
 
         if self.loading_indices.read().get(&index).copied() == Some(self.current_generation) {
+            // If the index is still waiting in the priority queue (e.g. queued earlier as
+            // off-screen speculative work), promote it immediately to urgent visible-retry
+            // priority so it jumps straight to the front of the queue.
+            if self.scheduler.touch(&index, PRIORITY_URGENT_RETRY) {
+                self.scheduler.wake();
+            }
             return false;
         }
 

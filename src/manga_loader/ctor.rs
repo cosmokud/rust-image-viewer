@@ -70,6 +70,8 @@ impl MangaLoader {
         let retry_state = Arc::new(RwLock::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicUsize::new(0));
+        let dim_generation = Arc::new(AtomicUsize::new(0));
+        let urgent_in_flight = Arc::new(AtomicUsize::new(0));
 
         // Dedicated decode pool: decode work must not compete with the global Rayon pool that
         // thumbnails and previews also use, and its threads run below normal priority.
@@ -96,6 +98,7 @@ impl MangaLoader {
         let shutdown_clone = Arc::clone(&shutdown);
         let generation_clone = Arc::clone(&generation);
         let decode_pool_clone = Arc::clone(&decode_pool);
+        let urgent_clone = Arc::clone(&urgent_in_flight);
 
         let scheduler_clone = Arc::clone(&scheduler);
         crate::async_runtime::spawn_blocking_or_thread("manga-loader-coordinator", move || {
@@ -109,20 +112,28 @@ impl MangaLoader {
                 shutdown_clone,
                 generation_clone,
                 decode_pool_clone,
+                urgent_clone,
             );
         });
 
-        // Spawn a lightweight dimension probe worker.
-        // Header-based size probes stay off the UI thread.
+        // Spawn a lightweight dimension probe worker on its own dedicated thread.
+        // Never borrows `decode_pool` (so off-screen header/video probes can never starve visible
+        // thumbnail decodes), and yields background/off-screen probes while urgent thumbnail work
+        // is queued or in-flight.
         let shutdown_clone = Arc::clone(&shutdown);
-        let generation_clone = Arc::clone(&generation);
-        let dim_decode_pool = decode_pool;
+        let dim_generation_clone = Arc::clone(&dim_generation);
+        let dim_scheduler = Arc::clone(&scheduler);
+        let dim_urgent_in_flight = Arc::clone(&urgent_in_flight);
         crate::async_runtime::spawn_blocking_or_thread("manga-dimension-worker", move || {
             set_current_thread_below_normal();
             // Chunks the result channel refused. Re-emitted on the next pass: dropping them made
             // the tile fall back to 16:9 and re-probe, which is what stalled the gallery.
             let mut parked: std::collections::VecDeque<DimResult> =
                 std::collections::VecDeque::new();
+            let urgent_decode_active = || {
+                dim_scheduler.has_priority_below(PRIORITY_OFF_SCREEN_BASE)
+                    || dim_urgent_in_flight.load(Ordering::Acquire) > 0
+            };
 
             while !shutdown_clone.load(Ordering::Acquire) {
                 // Parked results go out before new work, with a short poll instead of a 500ms
@@ -132,19 +143,22 @@ impl MangaLoader {
                         DimSend::Disconnected => return,
                         DimSend::Flushed => {}
                         DimSend::Parked => {
-                            if let Ok(request) = dim_request_rx
-                                .try_recv()
-                                .or_else(|_| dim_background_request_rx.try_recv())
-                            {
+                            if let Ok(request) = dim_request_rx.try_recv().or_else(|_| {
+                                if urgent_decode_active() {
+                                    Err(crossbeam_channel::TryRecvError::Empty)
+                                } else {
+                                    dim_background_request_rx.try_recv()
+                                }
+                            }) {
                                 if let Some(req) =
-                                    Self::dim_request_ready(request, &generation_clone)
+                                    Self::dim_request_ready(request, &dim_generation_clone)
                                 {
                                     Self::run_dim_request(
                                         req,
                                         &dim_result_tx,
-                                        &generation_clone,
+                                        &dim_generation_clone,
                                         &mut parked,
-                                        Some(dim_decode_pool.as_ref()),
+                                        &urgent_decode_active,
                                     );
                                 }
                                 continue;
@@ -163,24 +177,40 @@ impl MangaLoader {
                         break Some(request);
                     }
 
-                    if let Ok(request) = dim_background_request_rx.try_recv() {
-                        break Some(request);
+                    if !urgent_decode_active() {
+                        if let Ok(request) = dim_background_request_rx.try_recv() {
+                            break Some(request);
+                        }
                     }
 
-                    crossbeam_channel::select! {
-                        recv(dim_request_rx) -> request => {
-                            if let Ok(request) = request {
-                                break Some(request);
+                    if urgent_decode_active() {
+                        // While visible thumbnails are queued/decoding, only accept foreground
+                        // dimension requests; pause background warm-up until the screen settles.
+                        match dim_request_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(request) => break Some(request),
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                if shutdown_clone.load(Ordering::Acquire) {
+                                    break None;
+                                }
                             }
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break None,
                         }
-                        recv(dim_background_request_rx) -> request => {
-                            if let Ok(request) = request {
-                                break Some(request);
+                    } else {
+                        crossbeam_channel::select! {
+                            recv(dim_request_rx) -> request => {
+                                if let Ok(request) = request {
+                                    break Some(request);
+                                }
                             }
-                        }
-                        default(Duration::from_millis(500)) => {
-                            if shutdown_clone.load(Ordering::Acquire) {
-                                break None;
+                            recv(dim_background_request_rx) -> request => {
+                                if let Ok(request) = request {
+                                    break Some(request);
+                                }
+                            }
+                            default(Duration::from_millis(500)) => {
+                                if shutdown_clone.load(Ordering::Acquire) {
+                                    break None;
+                                }
                             }
                         }
                     }
@@ -190,13 +220,13 @@ impl MangaLoader {
                     break;
                 };
 
-                if let Some(req) = Self::dim_request_ready(req, &generation_clone) {
+                if let Some(req) = Self::dim_request_ready(req, &dim_generation_clone) {
                     Self::run_dim_request(
                         req,
                         &dim_result_tx,
-                        &generation_clone,
+                        &dim_generation_clone,
                         &mut parked,
-                        Some(dim_decode_pool.as_ref()),
+                        &urgent_decode_active,
                     );
                 }
             }
@@ -220,6 +250,8 @@ impl MangaLoader {
             last_visible_index: 0,
             generation,
             current_generation: 0,
+            dim_generation,
+            current_dim_generation: 0,
             stats: LoaderStats::default(),
             visible_page_count: 1,
             strip_visible_item_equivalent: None,

@@ -873,7 +873,7 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_upload_batch_limit: usize,
     /// Visible-set signature the decode queue was last re-keyed from, so the frame-path screen
     /// sync only runs when the viewport actually changed.
-    pub(crate) manga_screen_priority_signature: (usize, usize, usize, bool, bool),
+    pub(crate) manga_screen_priority_signature: (u64, usize, bool, bool),
     /// Last sampled number of visible media tiles in manga mode.
     pub(crate) manga_visible_indices_last: usize,
     /// Last sampled long-strip viewport coverage expressed as visible-page equivalents.
@@ -1460,7 +1460,7 @@ impl Default for ImageViewer {
             manga_pending_probe_since: HashMap::new(),
             manga_stale_scan_at: Instant::now(),
             manga_upload_batch_limit: 4,
-            manga_screen_priority_signature: (usize::MAX, usize::MAX, 0, false, false),
+            manga_screen_priority_signature: (0, 0, false, false),
             manga_visible_indices_last: 0,
             manga_visible_strip_equivalent_last: 0.0,
             manga_visible_indices_peak: 0,
