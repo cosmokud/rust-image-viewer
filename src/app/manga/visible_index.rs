@@ -66,10 +66,34 @@ impl ImageViewer {
             return None;
         }
         let now = Instant::now();
+        let recent_navigation_window = Duration::from_millis(90);
+        let scrollbar_wake = if self.manga_scrollbar_dragging {
+            self.masonry_scrollbar_last_motion_at.and_then(|at| {
+                let elapsed = now.saturating_duration_since(at);
+                (elapsed < recent_navigation_window)
+                    .then(|| recent_navigation_window.saturating_sub(elapsed))
+            })
+        } else {
+            None
+        };
+        let autoscroll_wake = if self.manga_autoscroll_active {
+            self.masonry_autoscroll_last_motion_at.and_then(|at| {
+                let elapsed = now.saturating_duration_since(at);
+                (elapsed < recent_navigation_window)
+                    .then(|| recent_navigation_window.saturating_sub(elapsed))
+            })
+        } else {
+            None
+        };
         let wheel_grace = Duration::from_millis(Self::MANGA_WHEEL_NAV_GRACE_MS);
         let wheel_wake = self.last_manga_wheel_input_at.and_then(|at| {
             let elapsed = now.saturating_duration_since(at);
             (elapsed < wheel_grace).then(|| wheel_grace.saturating_sub(elapsed))
+        });
+        let settle_debounce = Duration::from_millis(Self::MANGA_SETTLE_DEBOUNCE_MS);
+        let settle_debounce_wake = self.last_manga_nav_active_at.and_then(|at| {
+            let elapsed = now.saturating_duration_since(at);
+            (elapsed < settle_debounce).then(|| settle_debounce.saturating_sub(elapsed))
         });
         let masonry_wake = self
             .masonry_quality_refine_due_at
@@ -77,10 +101,17 @@ impl ImageViewer {
         let mipmap_wake = self
             .manga_deferred_mipmap_wake_at
             .map(|due| due.saturating_duration_since(now));
-        [wheel_wake, masonry_wake, mipmap_wake]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            scrollbar_wake,
+            autoscroll_wake,
+            wheel_wake,
+            settle_debounce_wake,
+            masonry_wake,
+            mipmap_wake,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub(crate) fn draw_fps_overlay(&self, ctx: &egui::Context) {
