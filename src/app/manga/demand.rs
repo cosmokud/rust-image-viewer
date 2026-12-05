@@ -382,9 +382,32 @@ impl ImageViewer {
             })
             .collect();
 
-        // Prune timers for tiles that have a texture again or scrolled out of view.
-        self.manga_texture_missing_since
-            .retain(|index, _| missing.contains(index));
+        // Prune timers for tiles that scrolled out of view, became unloadable/settled, or already
+        // reached full native resolution. Keep timers alive for visible tiles that still have a
+        // low-res preview pending Stage 2 quality upgrade (`draw_item` removes them immediately
+        // once full quality lands); heal budgets still only track tiles with NO texture (`missing`).
+        let image_list = &self.image_list;
+        let texture_cache = &self.manga_texture_cache;
+        let unloadable = &self.manga_unloadable_media;
+        let loader_ref = self.manga_loader.as_ref();
+        self.manga_texture_missing_since.retain(|&index, _| {
+            if missing.contains(&index) {
+                return true;
+            }
+            if !visible.contains(&index) || unloadable.contains_key(&index) {
+                return false;
+            }
+            let Some(path) = image_list.get(index) else {
+                return false;
+            };
+            let is_video = crate::image_loader::is_supported_video(path);
+            let retry_settled =
+                loader_ref.is_some_and(|loader| loader.is_retry_settled(index, is_video));
+            if retry_settled {
+                return false;
+            }
+            !texture_cache.is_full_resolution_for_path(index, path.as_path())
+        });
         self.manga_texture_heal_budget
             .retain(|index, (_, window_start)| {
                 missing.contains(index)

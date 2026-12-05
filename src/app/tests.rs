@@ -2978,3 +2978,167 @@ pub(crate) fn manga_paint_placeholder_spinner_records_missing_since_and_spins_af
         "grey placeholder past threshold must paint a loading spinner"
     );
 }
+
+#[test]
+pub(crate) fn masonry_warmup_completion_locks_authoritative_dimensions_against_late_shifts() {
+    let mut viewer = masonry_test_viewer(1920.0, 6);
+    viewer.masonry_metadata_preload_active = true;
+    viewer.masonry_metadata_preload_total = 6;
+    viewer.masonry_metadata_preload_loaded = 0;
+    viewer.masonry_metadata_preload_defer_first_tick = false;
+    viewer.clear_masonry_authoritative_dimension_lock();
+
+    viewer.tick_masonry_metadata_preload();
+    assert!(!viewer.masonry_metadata_preload_active);
+    assert!(
+        viewer.masonry_authoritative_dimension_lock_active(),
+        "completing masonry metadata warmup must activate the authoritative dimension lock"
+    );
+
+    let before_rects = masonry_rects(&viewer);
+
+    // Late dimension updates from thumbnail decodes must not invalidate or shift the locked layout.
+    viewer.masonry_queue_dimension_updates(std::iter::once(0));
+    assert!(viewer.masonry_pending_dimension_updates.is_empty());
+    assert!(!viewer.masonry_flush_pending_dimension_updates(true));
+    assert!(viewer.masonry_layout_valid);
+
+    let original_dim0 = viewer
+        .manga_loader
+        .as_ref()
+        .and_then(|l| l.dimension_cache.get(&0).copied())
+        .expect("dim 0 cached");
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        loader
+            .dimension_cache
+            .insert(0, (1920, 1080, MangaMediaType::Video));
+    }
+    let corrected = viewer.sync_masonry_authoritative_dimensions();
+    assert_eq!(corrected, 1);
+    assert_eq!(
+        viewer
+            .manga_loader
+            .as_ref()
+            .and_then(|l| l.dimension_cache.get(&0).copied()),
+        Some(original_dim0)
+    );
+    assert_eq!(masonry_rects(&viewer), before_rects);
+}
+
+#[test]
+pub(crate) fn manga_settle_upgrade_wake_includes_settle_debounce_remaining() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+
+    // Right after End/Home or scrollbar release, only `last_manga_nav_active_at` is set.
+    viewer.last_manga_nav_active_at = Some(Instant::now() - Duration::from_millis(50));
+    viewer.last_manga_wheel_input_at = None;
+    viewer.masonry_quality_refine_due_at = None;
+    viewer.manga_deferred_mipmap_wake_at = None;
+
+    assert!(viewer.manga_settle_debounce_remaining().is_some());
+    let wake = viewer
+        .manga_settle_upgrade_wake()
+        .expect("settle debounce must schedule a wake so low-res tiles upgrade after End/Home");
+    assert!(wake <= Duration::from_millis(ImageViewer::MANGA_SETTLE_DEBOUNCE_MS));
+
+    // Once debounce has elapsed, wake returns None so idle loop does not spin.
+    viewer.last_manga_nav_active_at =
+        Some(Instant::now() - Duration::from_millis(ImageViewer::MANGA_SETTLE_DEBOUNCE_MS + 10));
+    assert_eq!(viewer.manga_settle_debounce_remaining(), None);
+    assert_eq!(viewer.manga_settle_upgrade_wake(), None);
+}
+
+#[test]
+pub(crate) fn continuous_loading_spinner_persists_across_low_res_until_full_quality() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.config.show_loading_spinners = true;
+    viewer.max_texture_side = 4096;
+    viewer.manga_target_texture_side = 1024;
+    let path = PathBuf::from("tile_0.png");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    let mut loader = MangaLoader::without_workers();
+    loader
+        .dimension_cache
+        .insert(0, (1920, 1080, MangaMediaType::StaticImage));
+    viewer.manga_loader = Some(loader);
+
+    let ctx = egui::Context::default();
+    let low_res_tex = ctx.load_texture(
+        "test_low_res",
+        egui::ColorImage::filled([256, 144], egui::Color32::GRAY),
+        egui::TextureOptions::default(),
+    );
+    viewer.manga_texture_cache.insert_with_type(
+        0,
+        path.clone(),
+        low_res_tex,
+        256,
+        144,
+        MangaMediaType::StaticImage,
+    );
+
+    // Timer started while the tile was a grey placeholder (> 300ms ago).
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER - Duration::from_millis(50),
+    );
+
+    // `manga_repair_visible_textures` must keep the timer alive while low-res is awaiting upgrade,
+    // without triggering a placeholder-miss heal budget entry.
+    let _ = viewer.manga_repair_visible_textures(&[0]);
+    assert!(
+        viewer.manga_texture_missing_since.contains_key(&0),
+        "low-res tile awaiting full-quality upgrade must retain its continuous spinner timer"
+    );
+    assert!(
+        !viewer.manga_texture_heal_budget.contains_key(&0),
+        "low-res tile with a texture must not trigger placeholder-miss heal budgets"
+    );
+
+    // Drawing the low-res tile paints the spinner continuously.
+    let tile_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 338.0));
+    viewer.manga_placeholder_spinners_left = ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
+    let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = viewer.draw_manga_item(ui, 0, tile_rect, false);
+    });
+    out1.textures_delta.clear();
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME - 1,
+        "low-res tile awaiting full-quality upgrade must keep painting the loading spinner"
+    );
+
+    // Once the texture is marked full native resolution (e.g. natively small media inside a locked
+    // 1920x1080 Masonry slot), upgrade_needed becomes false, spinner stops, and timer is cleared.
+    viewer
+        .manga_texture_cache
+        .set_full_resolution_for_path(0, path.as_path(), true);
+    assert!(!viewer.manga_texture_upgrade_needed_for_index(
+        0,
+        256,
+        144,
+        1024,
+        576,
+        MangaMediaType::StaticImage
+    ));
+    viewer.manga_placeholder_spinners_left = ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = viewer.draw_manga_item(ui, 0, tile_rect, false);
+    });
+    out2.textures_delta.clear();
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME,
+        "full-resolution tile must immediately stop painting the loading spinner"
+    );
+    assert!(
+        !viewer.manga_texture_missing_since.contains_key(&0),
+        "full-resolution tile must clear its loading timer immediately"
+    );
+}
