@@ -111,6 +111,7 @@ impl ImageViewer {
             let layout = self.mode().layout();
             let same_visible_set = !force_recheck
                 && !self.manga_demand_outstanding
+                && self.manga_texture_missing_since.is_empty()
                 && self.manga_uploads_last_pass == 0
                 && self.manga_demand_last_target_side == self.manga_target_texture_side
                 && self.manga_demand_last_list_signature == self.image_list_signature

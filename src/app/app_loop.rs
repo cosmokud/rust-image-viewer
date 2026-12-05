@@ -1019,6 +1019,11 @@ impl eframe::App for ImageViewer {
                 if let Some(wake) = self.manga_placeholder_spinner_wake() {
                     schedule_min(wake);
                 }
+                // Wake once a spent heal-budget window expires so a visible blank tile is never
+                // permanently abandoned after transient contention.
+                if let Some(wake) = self.manga_heal_budget_wake() {
+                    schedule_min(wake);
+                }
             }
 
             // Watchdog: outstanding demand with zero in-flight work must keep waking the pump.

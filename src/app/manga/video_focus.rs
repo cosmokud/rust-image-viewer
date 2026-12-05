@@ -131,7 +131,46 @@ impl ImageViewer {
         }
 
         if let Some(path) = self.image_list.get(index).cloned() {
-            self.manga_video_texture_paths.insert(index, path);
+            self.manga_video_texture_paths.insert(index, path.clone());
+
+            // If this video has no static poster in `manga_texture_cache` yet and we already have
+            // CPU-readable frame pixels from live playback, seed the static thumbnail cache now so
+            // unhovering never drops the tile back to a grey placeholder.
+            if !self
+                .manga_texture_cache
+                .contains_for_path(index, path.as_path())
+                && !matches!(frame.pixel_format, VideoPixelFormat::SharedGpu(_))
+            {
+                let thumb_side = upload_side.min(512).max(1);
+                let thumb_policy = self.manga_upload_policy(
+                    index,
+                    MangaMediaType::Video,
+                    (frame.width, frame.height),
+                );
+                let (thumb_handle, thumb_w, thumb_h) = upload_video_frame_rgba_fallback(
+                    ctx,
+                    &format!("manga_{}", index),
+                    None,
+                    &frame,
+                    thumb_side,
+                    downscale_filter,
+                    &thumb_policy,
+                );
+                let evicted = self.manga_texture_cache.insert_with_type(
+                    index,
+                    path,
+                    thumb_handle,
+                    thumb_w,
+                    thumb_h,
+                    MangaMediaType::Video,
+                );
+                if let Some(loader) = self.manga_loader.as_mut() {
+                    loader.note_probe_succeeded(index);
+                    if !evicted.is_empty() {
+                        loader.forget_indices(evicted);
+                    }
+                }
+            }
         }
     }
 
