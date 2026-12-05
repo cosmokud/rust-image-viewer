@@ -480,6 +480,11 @@ impl ImageViewer {
                     ("Long Strip", long_strip_on, MangaLayoutMode::LongStrip),
                 ];
 
+                // The stack draws the HUD's own colours here rather than egui widgets, so it has
+                // to take the palette from the frame it is drawn into: these read as translucent
+                // near-black bars on a light theme otherwise.
+                let chrome = chrome_palette_for_ui(ui);
+
                 for (idx, (name, is_on, target_layout)) in buttons.iter().enumerate() {
                     let label = if *is_on {
                         format!("{}: ON", name)
@@ -490,18 +495,26 @@ impl ImageViewer {
                     let (rect, response) =
                         ui.allocate_exact_size(button_size, egui::Sense::click());
                     let bg_color = if response.hovered() {
-                        egui::Color32::from_rgba_unmultiplied(60, 60, 60, 200)
+                        chrome.layout_button_hover
                     } else {
-                        egui::Color32::from_rgba_unmultiplied(40, 40, 40, 180)
+                        chrome.layout_button_bg
                     };
 
                     ui.painter().rect_filled(rect, 6.0, bg_color);
+                    if chrome.layout_button_border.a() > 0 {
+                        ui.painter().rect_stroke(
+                            rect,
+                            6.0,
+                            egui::Stroke::new(1.0_f32, chrome.layout_button_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         label,
                         egui::FontId::proportional(13.0),
-                        egui::Color32::WHITE,
+                        chrome.layout_button_text,
                     );
 
                     if response.clicked() {

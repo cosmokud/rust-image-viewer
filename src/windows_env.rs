@@ -500,14 +500,109 @@ pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> bool {
     }
 }
 
-/// Syncs a native window's DWM title bar dark/light mode (`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`).
+/// `SetWindowTheme` from `uxtheme.dll` (the winapi `uxtheme` feature is not enabled).
+type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+
+#[cfg(target_os = "windows")]
+fn set_window_theme(hwnd: HWND, dark: bool) {
+    use std::sync::OnceLock;
+    use winapi::um::libloaderapi::{GetModuleHandleA, GetProcAddress};
+
+    static SET_WINDOW_THEME: OnceLock<Option<SetWindowThemeFn>> = OnceLock::new();
+
+    let set_window_theme = *SET_WINDOW_THEME.get_or_init(|| unsafe {
+        let module = GetModuleHandleA(c"uxtheme.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        let address = GetProcAddress(module, c"SetWindowTheme".as_ptr().cast());
+        if address.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<
+                *mut winapi::shared::minwindef::__some_function,
+                SetWindowThemeFn,
+            >(address))
+        }
+    });
+
+    let Some(set_window_theme) = set_window_theme else {
+        return;
+    };
+
+    // UTF-16, the names winit itself applies: `DarkMode_Explorer` for dark, and an empty
+    // string ("reset to the system default") for light.
+    let dark_name: Vec<u16> = "DarkMode_Explorer\0".encode_utf16().collect();
+    let light_name: Vec<u16> = "\0".encode_utf16().collect();
+    let name = if dark {
+        dark_name.as_ptr()
+    } else {
+        light_name.as_ptr()
+    };
+    unsafe {
+        set_window_theme(hwnd, name, std::ptr::null());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_window_theme(_hwnd: HWND, _dark: bool) {}
+
+/// Forces the non-client area of a window to repaint in its current (in)active state.
+///
+/// `DwmSetWindowAttribute` on the immersive dark-mode attribute recolours the caption bar but
+/// leaves it reading the state it was painted with: the bar keeps the previous colours until
+/// the activation state actually changes, which is why a themed window could show a light
+/// caption bar in dark mode. This is the same pair of `WM_NCACTIVATE` messages egui-winit sends
+/// after `ViewportCommand::SetTheme`.
+fn refresh_non_client_activation(hwnd: HWND) {
+    use winapi::um::winuser::{
+        GetActiveWindow, GetWindowLongW, IsWindow, SendMessageW, GWL_EXSTYLE, WM_NCACTIVATE,
+        WS_EX_NOACTIVATE,
+    };
+
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        // Tool windows and `WS_EX_NOACTIVATE` windows never become active, so they are kept in
+        // their inactive look instead of being activated to force the repaint.
+        let no_activate = 0 != (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE);
+        if !no_activate && GetActiveWindow() == hwnd {
+            // Active already: inactive -> active makes Windows recompute the caption bar.
+            SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+            SendMessageW(hwnd, WM_NCACTIVATE, 1, 0);
+        } else {
+            // Keep the inactive look: do not activate a window that does not have the focus.
+            SendMessageW(hwnd, WM_NCACTIVATE, 0, 0);
+        }
+    }
+}
+
+/// Syncs a native window's non-client frame (caption bar, window menu and scrollbars) to
+/// `dark`.
+///
+/// Both theme switches are applied, in the order winit applies them, because they are not the
+/// same thing and Windows honours whichever ran last:
+///
+/// * `SetWindowTheme(hwnd, "DarkMode_Explorer" | "")` themes the *controls* the window draws
+///   itself, i.e. the system caption buttons, the window menu and any scrollbar.
+/// * `DWMWA_USE_IMMERSIVE_DARK_MODE` (20, or 19 before the 20H1 build) asks the compositor to
+///   draw the caption bar dark.
+///
+/// This function is the whole reason a detached window (Stash, Settings, a confirmation dialog)
+/// could sit there with a black caption bar in light mode: every caller used to run only the
+/// DWM half, so `SetWindowTheme` kept whatever winit had picked when the window was created —
+/// the *system* theme — and the two halves disagreed whenever the app theme differed from the
+/// OS theme. Both are written on every sync instead of being latched per call.
+///
+/// Cheap to call every frame: `DwmGetWindowAttribute` reports the theme the caption bar is
+/// currently drawn with, so a window already in the wanted state costs one attribute read and
+/// is left alone (no `WM_NCACTIVATE` storm). Returns `false` only when the window is not there
+/// to theme.
 pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
     use winapi::shared::minwindef::BOOL;
-    use winapi::um::dwmapi::DwmSetWindowAttribute;
-    use winapi::um::winuser::{
-        IsWindow, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER,
-    };
+    use winapi::um::dwmapi::{DwmGetWindowAttribute, DwmSetWindowAttribute};
+    use winapi::um::winuser::IsWindow;
 
     if hwnd.is_null() {
         return false;
@@ -519,34 +614,48 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
         let value: BOOL = if dark { 1 } else { 0 };
-        let hr = DwmSetWindowAttribute(
+
+        // `SetWindowTheme` has no getter, so it is written on every sync; the DWM attribute
+        // does, and it is what decides when the expensive repaint below is worth sending.
+        set_window_theme(hwnd, dark);
+
+        // Which attribute this build understands. Windows 10 before 20H1 only has 19; the
+        // write and the read-back must agree on one attribute or the comparison is meaningless.
+        let attribute_20_works = DwmGetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &mut 0 as *mut BOOL as *mut _,
+            std::mem::size_of::<BOOL>() as u32,
+        ) >= 0;
+        let attribute = if attribute_20_works {
+            DWMWA_USE_IMMERSIVE_DARK_MODE
+        } else {
+            DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1
+        };
+
+        let mut current: BOOL = -1;
+        let read_back = DwmGetWindowAttribute(
+            hwnd,
+            attribute,
+            &mut current as *mut BOOL as *mut _,
+            std::mem::size_of::<BOOL>() as u32,
+        ) >= 0;
+        let already = read_back && current == value;
+
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attribute,
             &value as *const BOOL as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
-        let ok = if hr >= 0 {
-            true
-        } else {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
-                &value as *const BOOL as *const _,
-                std::mem::size_of::<BOOL>() as u32,
-            ) >= 0
-        };
-        if ok {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+
+        // The non-client area is only *redrawn* when it is told to repaint its activation
+        // state: the attribute is honoured on the next activation change otherwise, which can
+        // be minutes away. Sent only when the caption bar was not already in this state.
+        if !already {
+            refresh_non_client_activation(hwnd);
         }
-        ok
+        true
     }
 }
 

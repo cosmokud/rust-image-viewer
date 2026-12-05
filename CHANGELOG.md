@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The light theme now reaches a detached window's native caption bar. Settings, Stash and the confirmation dialogs only ever set the compositor's dark-mode attribute, so the caption buttons, window menu and scrollbar kept whatever theme `winit` picked when the window was created — the *system* theme — and the caption bar flipped between black and white whenever the app theme and the OS theme disagreed. Both theme switches are now applied together, the non-client area is told to repaint its activation state so the change is visible immediately instead of at the next focus change, and the sync is re-sent on every frame the window draws instead of being latched on the last `(hwnd, dark_mode)` pair it applied, which is what let a reused window keep a stale bar.
+- Gallery, Masonry and Long Strip in the layout-mode stack are readable in the light theme. The three buttons were painted from a fixed near-black fill with white text; they now take the chrome palette, so light mode gets a light fill, dark text and a hairline border, and dark mode keeps the exact colours it had.
+
 ## [0.5.0] - 2026-12-06
 
 ### Highlights

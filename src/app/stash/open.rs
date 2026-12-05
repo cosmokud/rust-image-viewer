@@ -185,7 +185,6 @@ impl ImageViewer {
         self.stash.open = false;
         // The native window is gone: its handle must not be read for the next one.
         self.stash.native_hwnd = 0;
-        self.stash.titlebar_dark_applied = None;
         self.stash.requested_rect = None;
         self.stash.hovered = None;
         self.clear_stash_video_preview();

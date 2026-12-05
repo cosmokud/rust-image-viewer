@@ -141,14 +141,15 @@ impl ImageViewer {
                 if self.stash.native_hwnd == 0 {
                     self.stash.native_hwnd = side_window_hwnd(STASH_WINDOW_TITLE);
                 }
-                if self.stash.native_hwnd != 0
-                    && self.stash.titlebar_dark_applied != Some((self.stash.native_hwnd, dark_mode))
-                {
+                if self.stash.native_hwnd != 0 {
+                    // Re-asserted every frame the stash draws. A latch on `(hwnd, dark_mode)`
+                    // skipped the sync whenever the OS repainted the caption bar back to its
+                    // system theme behind the app, which is what made the bar flip between
+                    // black and white in light mode.
                     crate::windows_env::set_window_dark_titlebar(
                         self.stash.native_hwnd as winapi::shared::windef::HWND,
                         dark_mode,
                     );
-                    self.stash.titlebar_dark_applied = Some((self.stash.native_hwnd, dark_mode));
                 }
             }
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
