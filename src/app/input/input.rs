@@ -567,7 +567,9 @@ impl ImageViewer {
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show(|ui| {
                                     title_bar_menu_active = true;
-                                    ui.set_min_width(236.0);
+                                    // Rows paint from `available_width`; sizing to the widest
+                                    // label keeps the pop-up snug like the pointer menu.
+                                    ui.set_width(self.title_bar_menu_content_width(ui.ctx()));
 
                                     let mut close_popup = false;
 
@@ -595,7 +597,7 @@ impl ImageViewer {
                                         if self
                                             .menu_action_row(
                                                 ui,
-                                                "Paste Marked File(s) Into This Folder",
+                                                PASTE_MARKED_INTO_FOLDER_LABEL,
                                                 MenuActionIcon::Paste,
                                             )
                                             .clicked()

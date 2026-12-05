@@ -3561,3 +3561,38 @@ pub(crate) fn apply_decoder_preferences_records_pending_preference_without_eager
         })
     );
 }
+
+#[test]
+pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
+    let ctx = egui::Context::default();
+    // Fonts only exist once a frame has run; the width maths measures with them.
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![std::path::PathBuf::from("sample.png")];
+    viewer.current_index = 0;
+
+    // Every row fits: the pop-up is not a fixed panel with labels running past its edge.
+    let width = viewer.title_bar_menu_content_width(&ctx);
+    let labels = viewer.title_bar_menu_labels();
+    for label in labels {
+        assert!(
+            width >= ImageViewer::menu_labels_content_width(&ctx, &[label]),
+            "{label} does not fit in {width}"
+        );
+    }
+
+    // Content drives the width, so a menu with only the short rows is narrower.
+    let bare = ImageViewer::default();
+    assert!(bare.title_bar_menu_content_width(&ctx) < width);
+
+    // Manga drops the file rows for the paste row, which is the widest label there is.
+    let mut manga = ImageViewer::default();
+    manga.image_list = vec![std::path::PathBuf::from("sample.png")];
+    set_test_mode(&mut manga, Mode::Strip(MangaLayoutMode::LongStrip));
+    assert!(
+        manga.title_bar_menu_content_width(&ctx)
+            >= ImageViewer::menu_labels_content_width(&ctx, &[PASTE_MARKED_INTO_FOLDER_LABEL]),
+        "the paste row must fit"
+    );
+}

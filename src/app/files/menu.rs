@@ -5,6 +5,130 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// One row of the single-file block. Rendering, the pointer menu's width and the title-bar
+/// pop-up's width all walk this one list, so a label is written once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SingleFileMenuAction {
+    Mark,
+    Cut,
+    Copy,
+    Delete,
+    Rename,
+    OpenLocation,
+    OpenDefaultApp,
+    OpenWith,
+}
+
+pub(crate) const SINGLE_FILE_MENU_ACTIONS: [SingleFileMenuAction; 8] = [
+    SingleFileMenuAction::Mark,
+    SingleFileMenuAction::Cut,
+    SingleFileMenuAction::Copy,
+    SingleFileMenuAction::Delete,
+    SingleFileMenuAction::Rename,
+    SingleFileMenuAction::OpenLocation,
+    SingleFileMenuAction::OpenDefaultApp,
+    SingleFileMenuAction::OpenWith,
+];
+
+impl SingleFileMenuAction {
+    /// `current_labels` is the title-bar pop-up wording ("Cut Current File"); the pointer
+    /// menu keeps the short form.
+    pub(crate) fn label(self, current_labels: bool, marked: bool) -> &'static str {
+        match (self, current_labels, marked) {
+            (Self::Mark, true, true) => "Unmark Current File",
+            (Self::Mark, true, false) => "Mark Current File",
+            (Self::Mark, false, true) => "Unmark",
+            (Self::Mark, false, false) => "Mark",
+            (Self::Cut, true, _) => "Cut Current File",
+            (Self::Cut, false, _) => "Cut",
+            (Self::Copy, true, _) => "Copy Current File",
+            (Self::Copy, false, _) => "Copy",
+            (Self::Delete, true, _) => "Delete Current File",
+            (Self::Delete, false, _) => "Delete",
+            (Self::Rename, true, _) => "Rename Current File",
+            (Self::Rename, false, _) => "Rename",
+            (Self::OpenLocation, true, _) => "Open Current File Location",
+            (Self::OpenLocation, false, _) => "Open File Location",
+            (Self::OpenDefaultApp, true, _) => "Open Current File in Default App",
+            (Self::OpenDefaultApp, false, _) => "Open in Default App",
+            (Self::OpenWith, true, _) => "Open Current File With...",
+            (Self::OpenWith, false, _) => "Open With...",
+        }
+    }
+
+    pub(crate) fn icon(self, marked: bool) -> MenuActionIcon {
+        match self {
+            Self::Mark if marked => MenuActionIcon::Unmark,
+            Self::Mark => MenuActionIcon::Mark,
+            Self::Cut => MenuActionIcon::Cut,
+            Self::Copy => MenuActionIcon::Copy,
+            Self::Delete => MenuActionIcon::Delete,
+            Self::Rename => MenuActionIcon::Rename,
+            Self::OpenLocation => MenuActionIcon::OpenLocation,
+            Self::OpenDefaultApp => MenuActionIcon::OpenDefaultApp,
+            Self::OpenWith => MenuActionIcon::OpenWith,
+        }
+    }
+
+    /// The open-with rows open their own group in the pointer menu.
+    pub(crate) fn starts_group(self) -> bool {
+        matches!(self, Self::OpenLocation)
+    }
+}
+
+/// One row of the marked-file block, shared the same way as [`SingleFileMenuAction`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkedFileMenuAction {
+    CutMarked,
+    CopyMarked,
+    DeleteMarked,
+    RenameMarked,
+    MarkAll,
+    UnmarkAll,
+}
+
+pub(crate) const MARKED_FILE_MENU_ACTIONS: [MarkedFileMenuAction; 6] = [
+    MarkedFileMenuAction::CutMarked,
+    MarkedFileMenuAction::CopyMarked,
+    MarkedFileMenuAction::DeleteMarked,
+    MarkedFileMenuAction::RenameMarked,
+    MarkedFileMenuAction::MarkAll,
+    MarkedFileMenuAction::UnmarkAll,
+];
+
+impl MarkedFileMenuAction {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::CutMarked => "Cut Marked Files",
+            Self::CopyMarked => "Copy Marked Files",
+            Self::DeleteMarked => "Delete Marked Files",
+            Self::RenameMarked => "Rename Marked Files",
+            Self::MarkAll => "Mark All",
+            Self::UnmarkAll => "Unmark All",
+        }
+    }
+
+    pub(crate) fn icon(self) -> MenuActionIcon {
+        match self {
+            Self::CutMarked => MenuActionIcon::Cut,
+            Self::CopyMarked => MenuActionIcon::Copy,
+            Self::DeleteMarked => MenuActionIcon::Delete,
+            Self::RenameMarked => MenuActionIcon::Rename,
+            Self::MarkAll => MenuActionIcon::MarkAll,
+            Self::UnmarkAll => MenuActionIcon::Unmark,
+        }
+    }
+
+    /// Only `Mark All` survives an empty mark set.
+    pub(crate) fn needs_marked(self) -> bool {
+        self != Self::MarkAll
+    }
+}
+
+/// The manga pop-up row is the widest label the title-bar menu can show, so its width maths
+/// reads this const rather than a copy of the string.
+pub(crate) const PASTE_MARKED_INTO_FOLDER_LABEL: &str = "Paste Marked File(s) Into This Folder";
+
 impl ImageViewer {
     pub(crate) fn open_file_action_menu(&mut self, screen_pos: egui::Pos2, target_index: usize) {
         if target_index >= self.image_list.len() {
@@ -19,47 +143,56 @@ impl ImageViewer {
         self.controls_show_time = Instant::now();
     }
 
+    pub(crate) fn single_file_menu_labels(
+        &self,
+        target_index: usize,
+        current_labels: bool,
+    ) -> Vec<&'static str> {
+        let marked = self.is_index_marked(target_index);
+        SINGLE_FILE_MENU_ACTIONS
+            .iter()
+            .map(|action| action.label(current_labels, marked))
+            .collect()
+    }
+
+    pub(crate) fn marked_file_menu_labels(&self) -> Vec<&'static str> {
+        let has_marked = !self.collect_marked_paths_in_current_order().is_empty();
+        MARKED_FILE_MENU_ACTIONS
+            .iter()
+            .filter(|action| !action.needs_marked() || has_marked)
+            .map(|action| action.label())
+            .collect()
+    }
+
     pub(crate) fn file_action_menu_labels(&self, target_index: usize) -> Vec<&'static str> {
-        let mut labels = Vec::with_capacity(12);
-        labels.push(if self.is_index_marked(target_index) {
-            "Unmark"
-        } else {
-            "Mark"
-        });
-        labels.extend([
-            "Cut",
-            "Copy",
-            "Delete",
-            "Rename",
-            "Open File Location",
-            "Open in Default App",
-            "Open With...",
-        ]);
-
-        let has_marked_paths = !self.collect_marked_paths_in_current_order().is_empty();
-        if has_marked_paths {
-            labels.extend([
-                "Cut Marked Files",
-                "Copy Marked Files",
-                "Delete Marked Files",
-                "Rename Marked Files",
-            ]);
-        }
-
-        labels.push("Mark All");
-        if has_marked_paths {
-            labels.push("Unmark All");
-        }
-
+        let mut labels = self.single_file_menu_labels(target_index, false);
+        labels.extend(self.marked_file_menu_labels());
         labels
     }
 
-    pub(crate) fn file_action_menu_content_width(
-        &self,
-        ctx: &egui::Context,
-        target_index: usize,
-    ) -> f32 {
-        let labels = self.file_action_menu_labels(target_index);
+    /// What the title-bar pop-up can show: the current-file rows, the marked-file rows, and
+    /// the folder/stash rows. Its width is set from this, not from a fixed number.
+    pub(crate) fn title_bar_menu_labels(&self) -> Vec<&'static str> {
+        let mut labels: Vec<&str> = Vec::with_capacity(24);
+        if let Some(target_index) = self.current_fab_single_action_index() {
+            labels.extend(self.single_file_menu_labels(target_index, true));
+            // Both mark states, so the width holds once the file gets marked.
+            labels
+                .push(SingleFileMenuAction::Mark.label(true, !self.is_index_marked(target_index)));
+        }
+        if !self.image_list.is_empty() {
+            labels.extend(self.marked_file_menu_labels());
+        }
+        if self.mode().is_manga() {
+            labels.push(PASTE_MARKED_INTO_FOLDER_LABEL);
+        }
+        labels.extend(["Stash", "Settings"]);
+        labels
+    }
+
+    /// Content width a menu needs for `labels`: icon column, label, right padding. Callers
+    /// clamp for their own menu.
+    pub(crate) fn menu_labels_content_width(ctx: &egui::Context, labels: &[&str]) -> f32 {
         let font_id = egui::TextStyle::Body.resolve(ctx.global_style().as_ref());
         let widest_label = ctx.fonts_mut(|fonts| {
             labels
@@ -73,7 +206,21 @@ impl ImageViewer {
                 .fold(0.0, f32::max)
         });
 
-        (widest_label + 46.0).clamp(128.0, 240.0)
+        widest_label + 46.0
+    }
+
+    pub(crate) fn file_action_menu_content_width(
+        &self,
+        ctx: &egui::Context,
+        target_index: usize,
+    ) -> f32 {
+        let labels = self.file_action_menu_labels(target_index);
+        Self::menu_labels_content_width(ctx, &labels).clamp(128.0, 240.0)
+    }
+
+    pub(crate) fn title_bar_menu_content_width(&self, ctx: &egui::Context) -> f32 {
+        let labels = self.title_bar_menu_labels();
+        Self::menu_labels_content_width(ctx, &labels).clamp(128.0, 360.0)
     }
 
     pub(crate) fn release_video_resources_for_paths(&mut self, paths: &[PathBuf]) {
