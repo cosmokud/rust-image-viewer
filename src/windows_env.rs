@@ -530,18 +530,43 @@ fn set_window_theme(hwnd: HWND, dark: bool) {
         return;
     };
 
-    // UTF-16, the names winit itself applies: `DarkMode_Explorer` for dark, and an empty
-    // string ("reset to the system default") for light.
+    // Windows' own measure of "this window is dark". Passing `NULL` restores the class default;
+    // passing `L""` instead *strips* visual styles (`SetWindowTheme` docs: an empty string
+    // "does not match any section entries"), which leaves the caption buttons unthemed and is
+    // not the same thing at all. `NULL` is what winit itself uses for the light theme.
     let dark_name: Vec<u16> = "DarkMode_Explorer\0".encode_utf16().collect();
-    let light_name: Vec<u16> = "\0".encode_utf16().collect();
     let name = if dark {
         dark_name.as_ptr()
     } else {
-        light_name.as_ptr()
+        std::ptr::null()
     };
     unsafe {
         set_window_theme(hwnd, name, std::ptr::null());
     }
+}
+
+/// Whether this build has the Windows 11 caption-colour attributes (Windows 11 build 22000+).
+///
+/// The attributes are gated even on Windows 11 — an older build rejects them — so the first
+/// write decides and the answer is cached for the process. Writing
+/// `DWMWA_COLOR_DEFAULT` leaves the window exactly as it was, so the probe is inert.
+#[cfg(target_os = "windows")]
+fn supports_caption_colors(hwnd: HWND) -> bool {
+    use std::sync::OnceLock;
+    use winapi::um::dwmapi::DwmSetWindowAttribute;
+
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+    *SUPPORTED.get_or_init(|| unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &DWMWA_COLOR_DEFAULT as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        ) >= 0
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -622,6 +647,48 @@ fn set_composition_dark_mode(hwnd: HWND, dark: bool) {
 
 #[cfg(not(target_os = "windows"))]
 fn set_composition_dark_mode(_hwnd: HWND, _dark: bool) {}
+
+/// Gives the caption bar an explicit colour and caption text colour (Windows 11 build 22000+).
+///
+/// Unlike the theme hints, these are not re-derived from the system setting, so the native
+/// caption bar keeps matching the app's own theme while Windows itself is in the other mode.
+/// The values are the app's own window and text tones from the dialog palettes, so the bar reads
+/// as part of the window rather than as an OS control that happens to sit on top of it.
+#[cfg(target_os = "windows")]
+fn set_caption_colors(hwnd: HWND, dark: bool) {
+    use winapi::um::dwmapi::DwmSetWindowAttribute;
+
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    // Same tones the Settings and Stash windows paint their chrome with, as COLORREF (0x00BBGGRR).
+    let (caption, text, border) = if dark {
+        (rgb(29, 30, 34), rgb(233, 234, 237), rgb(54, 55, 61))
+    } else {
+        (rgb(249, 250, 251), rgb(20, 22, 26), rgb(196, 201, 210))
+    };
+
+    let size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        for (attribute, color) in [
+            (DWMWA_CAPTION_COLOR, caption),
+            (DWMWA_TEXT_COLOR, text),
+            (DWMWA_BORDER_COLOR, border),
+        ] {
+            let _ = DwmSetWindowAttribute(hwnd, attribute, &color as *const u32 as *const _, size);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_caption_colors(_hwnd: HWND, _dark: bool) {}
+
+/// Windows `COLORREF` (0x00BBGGRR) from separate channels.
+#[cfg(target_os = "windows")]
+fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
 
 /// Forces the non-client area of a window to repaint in its current (in)active state.
 ///
@@ -798,6 +865,27 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
             attribute,
             &value as *const BOOL as *const _,
             std::mem::size_of::<BOOL>() as u32,
+        );
+
+        // Windows 11 lets the caption be coloured explicitly, which takes the OS mode out of the
+        // picture completely. That is what VS Code, Terminal and Explorer's own dark mode do, and
+        // it removes the whole class of "the bar followed Windows instead of the app" bug: the
+        // three switches above are all *hints* that Windows may re-derive from the system theme,
+        // while an explicit caption colour is not. The colours are the same ones the app paints
+        // its own chrome with, so the native bar matches the window it belongs to in either mode.
+        if supports_caption_colors(hwnd) {
+            set_caption_colors(hwnd, dark);
+        }
+        // One line per real theme change, not per frame: this is the evidence needed if a
+        // caption bar ever disagrees with the app again, and it says which switches this build
+        // actually accepted.
+        crate::diag::trace(
+            "frame-theme",
+            &format!(
+                "hwnd={hwnd:p} dark={dark} caption_colors={} decorated={}",
+                supports_caption_colors(hwnd),
+                has_non_client_area(hwnd),
+            ),
         );
 
         // The non-client area is only *redrawn* when it is told to repaint its activation
@@ -3584,5 +3672,20 @@ pub fn refresh_process_path_from_registry() {
 
     if merged != current {
         std::env::set_var("PATH", merged);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod frame_theme_tests {
+    use super::*;
+
+    /// `COLORREF` is `0x00BBGGRR`, and getting the channel order backwards here would swap the
+    /// app's light caption to a bluish tone and its dark one to a reddish tone, which reads as
+    /// "the wrong theme" all over again.
+    #[test]
+    fn caption_colorrefs_use_windows_channel_order() {
+        assert_eq!(rgb(0x12, 0x34, 0x56), 0x0056_3412);
+        assert_eq!(rgb(255, 0, 0), 0x0000_00FF);
+        assert_eq!(rgb(0, 0, 255), 0x00FF_0000);
     }
 }
