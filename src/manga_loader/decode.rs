@@ -454,10 +454,13 @@ impl MangaLoader {
             return Ok(Some((w, h)));
         }
 
-        // Cooling down after a gate timeout: keep the cheap size layout already has instead of
-        // re-probing (and re-laying-out) on every pass.
+        // Cooling down after a gate timeout: defer off-screen probes instead of poisoning
+        // `dimension_cache` with fake 16:9 fallback dims.
         if probe_cooldown_active(index) {
-            return Ok(Some(Self::cheap_video_dimensions(path)));
+            if defer_on_contention {
+                return Err(());
+            }
+            return Ok(None);
         }
 
         // Non-blocking permit that reserves slots for visible thumbnail decodes: dimension probes
@@ -489,9 +492,9 @@ impl MangaLoader {
             return Err(());
         }
 
-        // The filename heuristic is a guess, not a probe: caching it pinned a loadable video at
-        // the wrong size for the whole session.
-        Ok(Self::fallback_video_dimensions(path))
+        // Return `Ok(None)` so `run_dim_request` marks any fallback dimension entry as synthetic
+        // (never locked as authoritative or saved to folder snapshots).
+        Ok(None)
     }
 
     /// Probe video dimensions for stable layout sizing.

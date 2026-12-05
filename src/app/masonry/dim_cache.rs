@@ -44,6 +44,10 @@ impl ImageViewer {
                 continue;
             }
 
+            if loader.is_fallback_dimension(idx) {
+                continue;
+            }
+
             let Some((width, height, media_type)) = loader.dimension_cache.get(&idx).copied()
             else {
                 continue;
@@ -79,8 +83,19 @@ impl ImageViewer {
 
     /// Lock Masonry layout geometry to the currently warmed dimension set so late thumbnail
     /// decodes or video probes never shift tiles around after warmup completes.
+    ///
+    /// Never locks while any cached dimension is still a synthetic fallback (e.g. `1920x1080`
+    /// from a stall seed or failed probe), so real thumbnail decodes can replace fallback slots
+    /// with true aspect ratios.
     pub(crate) fn activate_masonry_authoritative_dimension_lock(&mut self) {
         if !self.mode().is_masonry() || self.image_list.is_empty() || self.image_list_signature == 0
+        {
+            return;
+        }
+        if self
+            .manga_loader
+            .as_ref()
+            .is_some_and(|loader| loader.has_fallback_dimensions())
         {
             return;
         }

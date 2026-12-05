@@ -166,6 +166,7 @@ mod tests {
             .try_send(DimResult {
                 generation: loader.current_generation,
                 items,
+                fallback: Vec::new(),
                 deferred: Vec::new(),
             })
             .expect("dimension result channel has room");
@@ -201,6 +202,7 @@ mod tests {
         let chunk = |index: usize| DimResult {
             generation: 0,
             items: vec![(index, 640, 480, MangaMediaType::StaticImage)],
+            fallback: Vec::new(),
             deferred: Vec::new(),
         };
 
@@ -1387,6 +1389,7 @@ mod tests {
             .try_send(DimResult {
                 generation: 0,
                 items: vec![(4, 100, 200, MangaMediaType::StaticImage)],
+                fallback: Vec::new(),
                 deferred: Vec::new(),
             })
             .expect("dimension result channel has room");
@@ -2010,6 +2013,7 @@ mod tests {
             .try_send(DimResult {
                 generation: 0,
                 items: vec![(5, 100, 200, MangaMediaType::StaticImage)],
+                fallback: Vec::new(),
                 deferred: Vec::new(),
             })
             .expect("dim result channel has room");
@@ -2190,5 +2194,92 @@ mod tests {
             None,
             "dimension_cache must not be poisoned with fake FALLBACK_VIDEO_DIMENSIONS while urgent decodes are active"
         );
+    }
+
+    #[test]
+    pub(crate) fn deferred_empty_video_decode_does_not_poison_dimension_cache() {
+        let (result_tx, result_rx) = crossbeam_channel::bounded::<DecodedImage>(4);
+        let mut loader = MangaLoader::without_workers();
+        loader.result_rx = result_rx;
+
+        result_tx
+            .try_send(DecodedImage {
+                index: 2,
+                path: PathBuf::from("sample_video_1.webm"),
+                color_image: None,
+                tiles: None,
+                width: 0,
+                height: 0,
+                original_width: 1920,
+                original_height: 1080,
+                media_type: MangaMediaType::Video,
+                requested_side: 256,
+                queue_wait: Duration::ZERO,
+                decode_time: Duration::ZERO,
+                resize_time: Duration::ZERO,
+                deferred: true,
+                generation: 0,
+            })
+            .expect("result channel has room");
+
+        let taken = loader.take(4, 0);
+        assert_eq!(taken.decoded.len(), 1);
+        assert!(
+            taken.dimension_updates.is_empty(),
+            "deferred empty video decode must not emit fake fallback dimension updates"
+        );
+        assert_eq!(
+            loader.get_dimensions(2),
+            None,
+            "deferred empty video decode must not write fake 1920x1080 into dimension_cache"
+        );
+    }
+
+    #[test]
+    pub(crate) fn fallback_dimension_entry_is_tracked_and_cleared_by_real_probe() {
+        let mut loader = MangaLoader::without_workers();
+        let files = vec![PathBuf::from("sample_video_2.mp4")];
+
+        let seeded = loader.seed_fallback_dimensions_for_range(&files, 0, 1, 1);
+        assert_eq!(seeded, 1);
+        assert_eq!(loader.get_dimensions(0), Some(FALLBACK_VIDEO_DIMENSIONS));
+        assert!(loader.is_fallback_dimension(0));
+        assert!(loader.has_fallback_dimensions());
+
+        // Real probe replaces fallback dimensions and clears the fallback flag.
+        let dim_tx = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .dim_results
+            .clone();
+        dim_tx
+            .try_send(DimResult {
+                generation: loader.current_dim_generation,
+                items: vec![(0, 1080, 1920, MangaMediaType::Video)],
+                fallback: Vec::new(),
+                deferred: Vec::new(),
+            })
+            .expect("dim result channel has room");
+
+        let taken = loader.take(0, 4);
+        assert_eq!(taken.dimension_updates, vec![0]);
+        assert_eq!(loader.get_dimensions(0), Some((1080, 1920)));
+        assert!(!loader.is_fallback_dimension(0));
+        assert!(!loader.has_fallback_dimensions());
+
+        // A later synthetic fallback result must never overwrite an already-probed real dimension.
+        dim_tx
+            .try_send(DimResult {
+                generation: loader.current_dim_generation,
+                items: vec![(0, 1920, 1080, MangaMediaType::Video)],
+                fallback: vec![0],
+                deferred: Vec::new(),
+            })
+            .expect("dim result channel has room");
+        let taken2 = loader.take(0, 4);
+        assert!(taken2.dimension_updates.is_empty());
+        assert_eq!(loader.get_dimensions(0), Some((1080, 1920)));
+        assert!(!loader.is_fallback_dimension(0));
     }
 }

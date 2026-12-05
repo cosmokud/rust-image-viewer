@@ -241,6 +241,7 @@ impl MangaLoader {
             probe_blocked: HashMap::new(),
             video_revive: HashMap::new(),
             dimension_cache: HashMap::new(),
+            fallback_dimension_indices: HashSet::new(),
             dim_request_tx,
             dim_background_request_tx,
             dim_result_rx,

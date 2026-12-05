@@ -3242,3 +3242,52 @@ pub(crate) fn capped_video_thumbnail_marks_full_resolution_and_stops_upgrade_loo
         "duplicate capped video thumbnail must also settle full-resolution flag"
     );
 }
+
+#[test]
+pub(crate) fn masonry_authoritative_lock_refuses_fallback_dimensions_until_real_dims_arrive() {
+    let mut viewer = masonry_test_viewer(1920.0, 2);
+    viewer.clear_masonry_authoritative_dimension_lock();
+
+    let files = vec![
+        PathBuf::from("sample_folder/sample_video_1.mp4"),
+        PathBuf::from("sample_folder/sample_video_2.webm"),
+    ];
+    viewer.set_image_list_raw(files.clone());
+
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        loader.dimension_cache.clear();
+        loader
+            .dimension_cache
+            .insert(0, (1080, 1920, MangaMediaType::Video));
+        // Seed index 1 with a synthetic fallback 1920x1080.
+        let seeded = loader.seed_fallback_dimensions_for_range(&files, 1, 2, 1);
+        assert_eq!(seeded, 1);
+    }
+
+    // Snapshot must exclude synthetic fallback index 1.
+    let (_, snapshot) = viewer
+        .collect_current_masonry_folder_metadata_snapshot()
+        .expect("real index 0 present");
+    assert!(snapshot.contains_key(&files[0]));
+    assert!(
+        !snapshot.contains_key(&files[1]),
+        "fallback 1920x1080 entry must never be persisted into masonry folder snapshot"
+    );
+
+    // Authoritative lock must refuse to activate while any fallback entry remains.
+    viewer.activate_masonry_authoritative_dimension_lock();
+    assert!(
+        !viewer.masonry_authoritative_dimension_lock_active(),
+        "must not lock authoritative dimensions while synthetic fallback entries remain"
+    );
+
+    // Once real dimensions arrive for index 1, the fallback flag clears and lock succeeds.
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        assert!(loader.update_video_dimensions(1, 1080, 1920));
+    }
+    viewer.activate_masonry_authoritative_dimension_lock();
+    assert!(
+        viewer.masonry_authoritative_dimension_lock_active(),
+        "once all entries have real dimensions, authoritative lock must activate"
+    );
+}

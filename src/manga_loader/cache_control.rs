@@ -53,6 +53,7 @@ impl MangaLoader {
         // Clear dimension cache
         if !preserve_dimensions {
             self.dimension_cache.clear();
+            self.fallback_dimension_indices.clear();
         }
 
         // Clear any queued dimension probes
@@ -186,11 +187,22 @@ impl MangaLoader {
         self.dimension_cache.get(&index).map(|(_, _, mt)| *mt)
     }
 
+    /// True when `index`'s cached dimension entry is a synthetic fallback rather than a real probe.
+    pub fn is_fallback_dimension(&self, index: usize) -> bool {
+        self.fallback_dimension_indices.contains(&index)
+    }
+
+    /// True when any cached dimension entry is still a synthetic fallback.
+    pub fn has_fallback_dimensions(&self) -> bool {
+        !self.fallback_dimension_indices.is_empty()
+    }
+
     /// Update dimensions for a video (called when actual dimensions are known from playback).
     pub fn update_video_dimensions(&mut self, index: usize, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 {
             return false;
         }
+        self.fallback_dimension_indices.remove(&index);
 
         if let Some(entry) = self.dimension_cache.get_mut(&index) {
             if entry.0 == width && entry.1 == height && entry.2 == MangaMediaType::Video {

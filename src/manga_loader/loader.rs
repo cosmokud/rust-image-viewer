@@ -61,6 +61,9 @@ pub struct MangaLoader {
     /// Cached original dimensions and media type (from file headers) for stable layout
     /// Maps index -> (width, height, media_type)
     pub dimension_cache: HashMap<usize, (u32, u32, MangaMediaType)>,
+    /// Indices whose `dimension_cache` entry is a synthetic fallback (not a real probe/decode).
+    /// Fallback entries must never be locked as authoritative or saved to folder snapshots.
+    pub(crate) fallback_dimension_indices: HashSet<usize>,
 
     /// Async dimension-probe request channel (main thread -> worker).
     pub(crate) dim_request_tx: Sender<DimRequest>,

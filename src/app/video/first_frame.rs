@@ -155,23 +155,68 @@ pub(crate) fn extract_first_frame_attempt(
                 if let Ok(sample) = sink.pull_preroll() {
                     if let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) {
                         if let Ok(video_info) = gst_video::VideoInfo::from_caps(caps) {
-                            let width = video_info.width();
-                            let height = video_info.height();
+                            let coded_width = video_info.width();
+                            let coded_height = video_info.height();
+                            let par = video_info.par();
+                            let (display_width, display_height) =
+                                crate::video_thumbnail::video_display_dimensions(
+                                    coded_width,
+                                    coded_height,
+                                    par.numer(),
+                                    par.denom(),
+                                    0,
+                                );
                             if let Ok(map) = buffer.map_readable() {
-                                let (final_width, final_height, final_pixels) =
-                                    downscale_rgba_if_needed(
-                                        width,
-                                        height,
+                                let (final_width, final_height, final_pixels) = if display_width
+                                    != coded_width
+                                    || display_height != coded_height
+                                {
+                                    // Anamorphic stream (PAR != 1:1): rescale the coded frame to
+                                    // square-pixel display dimensions capped to `max_texture_side`.
+                                    let max_side = max_texture_side.max(1) as f64;
+                                    let scale = (max_side / display_width.max(1) as f64)
+                                        .min(max_side / display_height.max(1) as f64)
+                                        .min(1.0);
+                                    let target_w =
+                                        ((display_width as f64) * scale).round().max(1.0) as u32;
+                                    let target_h =
+                                        ((display_height as f64) * scale).round().max(1.0) as u32;
+                                    match crate::image_resize::resize_rgba(
+                                        coded_width,
+                                        coded_height,
+                                        map.as_slice(),
+                                        target_w,
+                                        target_h,
+                                        FilterType::Triangle,
+                                    ) {
+                                        Ok(resized) => (target_w, target_h, resized),
+                                        Err(_) => {
+                                            let (w, h, px) = downscale_rgba_if_needed(
+                                                coded_width,
+                                                coded_height,
+                                                map.as_slice(),
+                                                max_texture_side,
+                                                FilterType::Triangle,
+                                            );
+                                            (w, h, px.into_owned())
+                                        }
+                                    }
+                                } else {
+                                    let (w, h, px) = downscale_rgba_if_needed(
+                                        coded_width,
+                                        coded_height,
                                         map.as_slice(),
                                         max_texture_side,
                                         FilterType::Triangle,
                                     );
+                                    (w, h, px.into_owned())
+                                };
                                 *frame_data_clone.lock() = Some((
-                                    final_pixels.into_owned(),
+                                    final_pixels,
                                     final_width,
                                     final_height,
-                                    width,
-                                    height,
+                                    display_width,
+                                    display_height,
                                 ));
                             }
                         }

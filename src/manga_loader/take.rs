@@ -62,13 +62,21 @@ impl MangaLoader {
                     if decoded.generation != 0 && decoded.generation != self.current_generation {
                         continue;
                     }
-                    // Cache dimensions and media type for stable layout. A corrupt header must not
-                    // land in `dimension_cache`; prefer the decoded texture size, else keep the
-                    // dimensions the layout already has.
-                    let new_dims =
-                        sanitize_probed_dimensions(decoded.original_width, decoded.original_height)
+                    // Cache dimensions and media type for stable layout. Only real decoded
+                    // payloads with pixels may update `dimension_cache`: deferred/failed video
+                    // payloads carry `cheap_video_dimensions` (which can be fake 16:9 fallback)
+                    // and must never poison `dimension_cache` or get locked as authoritative.
+                    let has_real_pixels = !decoded.deferred && !decoded.is_empty();
+                    let new_dims = has_real_pixels
+                        .then(|| {
+                            sanitize_probed_dimensions(
+                                decoded.original_width,
+                                decoded.original_height,
+                            )
                             .or_else(|| sanitize_probed_dimensions(decoded.width, decoded.height))
-                            .map(|(w, h)| (w, h, decoded.media_type));
+                            .map(|(w, h)| (w, h, decoded.media_type))
+                        })
+                        .flatten();
                     let changed = new_dims.is_some_and(|new_dims| {
                         self.dimension_cache.get(&decoded.index).map_or(
                             true,
@@ -101,6 +109,10 @@ impl MangaLoader {
                         )
                     });
 
+                    if new_dims.is_some() {
+                        self.fallback_dimension_indices.remove(&decoded.index);
+                    }
+
                     if let (true, Some(new_dims)) = (changed, new_dims) {
                         self.dimension_cache.insert(decoded.index, new_dims);
                         if !dimension_updates.contains(&decoded.index) {
@@ -128,6 +140,7 @@ impl MangaLoader {
 
         // Clear existing cache
         self.dimension_cache.clear();
+        self.fallback_dimension_indices.clear();
 
         if image_list.is_empty() {
             return 0;

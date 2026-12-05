@@ -202,6 +202,8 @@ pub(crate) struct DimRequest {
 pub(crate) struct DimResult {
     pub(crate) generation: usize,
     pub(crate) items: Vec<(usize, u32, u32, MangaMediaType)>,
+    /// Indices whose entry in `items` came from a synthetic fallback rather than a real probe.
+    pub(crate) fallback: Vec<usize>,
     /// Indices deferred (e.g. off-screen video while urgent visible decodes are active or
     /// probe slots are saturated) so `dim_pending` is released without poisoning
     /// `dimension_cache` with fake fallback dimensions.

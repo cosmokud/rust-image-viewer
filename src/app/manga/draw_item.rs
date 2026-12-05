@@ -20,8 +20,19 @@ impl ImageViewer {
         };
         let gallery_mode = self.mode().is_gallery();
         let gallery_fit_rect = |rect: egui::Rect, width: u32, height: u32| -> egui::Rect {
-            if !gallery_mode || width == 0 || height == 0 {
+            if width == 0 || height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
                 return rect;
+            }
+            if !gallery_mode {
+                let tex_aspect = width as f32 / height as f32;
+                let rect_aspect = rect.width() / rect.height();
+                let rel_diff = (tex_aspect - rect_aspect).abs() / tex_aspect.max(rect_aspect);
+                // Normal masonry tiles match their slot aspect ratio within rounding tolerance;
+                // only letterbox if a fallback/transient slot disagrees significantly so a
+                // thumbnail or live video is never visibly squished or stretched.
+                if rel_diff <= 0.05 {
+                    return rect;
+                }
             }
             let fitted = Self::fit_size_preserving_aspect(
                 egui::vec2(width as f32, height as f32),

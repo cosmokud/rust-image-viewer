@@ -36,6 +36,7 @@ pub struct VideoPlayer {
     pub(crate) volume: f64, // 0.0 to 1.0
     pub(crate) original_width: u32,
     pub(crate) original_height: u32,
+    pub(crate) has_output_dimensions: bool,
     pub(crate) last_frame_pts: Option<Duration>,
     // TTL cache for position queries: querying a GStreamer pipeline can block (wedged
     // decoder), so we run queries on a helper thread and reuse the last good value for

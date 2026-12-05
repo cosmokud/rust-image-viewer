@@ -267,7 +267,14 @@ impl ImageViewer {
         } else {
             let stall_since = self.masonry_metadata_preload_stall_since.get_or_insert(now);
             let stall_elapsed = now.saturating_duration_since(*stall_since);
-            if stall_elapsed >= Duration::from_millis(900) {
+            // Allow active video dimension probes enough time to complete instead of stamping
+            // fake 16:9 fallback dimensions after 900ms.
+            let stall_threshold = if pending_probe_count > 0 || pending_result_count > 0 {
+                Duration::from_millis(4000)
+            } else {
+                Duration::from_millis(2000)
+            };
+            if stall_elapsed >= stall_threshold {
                 allow_preload_step = true;
 
                 let (next_loaded, next_pending_probe, next_pending_result, fallback_seeded) = {

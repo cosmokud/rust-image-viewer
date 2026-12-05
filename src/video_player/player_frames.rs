@@ -36,13 +36,14 @@ impl VideoPlayer {
             if frame.pts.is_some() {
                 self.last_frame_pts = frame.pts;
             }
-            if self.original_width == 0
-                && self.original_height == 0
-                && frame.width > 0
-                && frame.height > 0
+            let (disp_w, disp_h) = frame.display_dimensions();
+            if (!self.has_output_dimensions
+                || (self.original_width == 0 && self.original_height == 0))
+                && disp_w > 0
+                && disp_h > 0
             {
-                self.original_width = frame.width;
-                self.original_height = frame.height;
+                self.original_width = disp_w;
+                self.original_height = disp_h;
             }
             return Some(frame);
         }
@@ -91,8 +92,15 @@ impl VideoPlayer {
         demote_av1_hardware_tiers();
     }
 
-    /// Get video dimensions
+    /// Get square-pixel video display dimensions.
     pub fn dimensions(&self) -> (u32, u32) {
+        if !self.has_output_dimensions {
+            let live_w = self.state.video_width.load(Ordering::Acquire);
+            let live_h = self.state.video_height.load(Ordering::Acquire);
+            if live_w > 0 && live_h > 0 {
+                return (live_w, live_h);
+            }
+        }
         if self.original_width > 0 && self.original_height > 0 {
             (self.original_width, self.original_height)
         } else {

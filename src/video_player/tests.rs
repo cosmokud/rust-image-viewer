@@ -333,6 +333,8 @@ mod tests {
             pixels: Bytes::from(pixels),
             width: 5,
             height: 3,
+            display_width: 5,
+            display_height: 3,
             pts: None,
             pixel_format: VideoPixelFormat::Nv12 {
                 y_stride: 8,
@@ -364,6 +366,8 @@ mod tests {
             pixels: Bytes::from_static(&[0u8; 10]),
             width: 5,
             height: 3,
+            display_width: 5,
+            display_height: 3,
             pts: None,
             pixel_format: frame.pixel_format,
         };
@@ -606,6 +610,8 @@ mod tests {
             pixels: Bytes::new(),
             width: 2,
             height: 1,
+            display_width: 2,
+            display_height: 1,
             pts: None,
             pixel_format: VideoPixelFormat::SharedGpu(Arc::clone(&valid_shared)),
         };
@@ -712,5 +718,54 @@ mod tests {
             assert_ne!(api.get_nt_handle as usize, 0);
             assert_eq!(unsafe { (api.is_d3d11_memory)(sys_mem_ptr) }, 0);
         }
+    }
+
+    #[test]
+    pub(crate) fn video_display_dimensions_applies_non_square_par_and_orientation() {
+        // Anamorphic portrait: 1080x1080 coded with PAR 9:16 -> 1080x1920 (9:16 DAR).
+        assert_eq!(
+            crate::video_thumbnail::video_display_dimensions(1080, 1080, 9, 16, 0),
+            (1080, 1920)
+        );
+        // Anamorphic landscape: 1440x1080 coded with PAR 4:3 -> 1920x1080 (16:9 DAR).
+        assert_eq!(
+            crate::video_thumbnail::video_display_dimensions(1440, 1080, 4, 3, 0),
+            (1920, 1080)
+        );
+        // Square pixels with 90/270-degree container rotation swaps display axes.
+        assert_eq!(
+            crate::video_thumbnail::video_display_dimensions(1920, 1080, 1, 1, 90),
+            (1080, 1920)
+        );
+        assert_eq!(
+            crate::video_thumbnail::video_display_dimensions(1920, 1080, 1, 1, 270),
+            (1080, 1920)
+        );
+        // Invalid/zero PAR falls back to coded dimensions.
+        assert_eq!(
+            crate::video_thumbnail::video_display_dimensions(1920, 1080, 0, 1, 0),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    pub(crate) fn video_frame_display_dimensions_prefers_par_adjusted_size() {
+        let frame = VideoFrame {
+            pixels: Bytes::new(),
+            width: 1080,
+            height: 1080,
+            display_width: 1080,
+            display_height: 1920,
+            pts: None,
+            pixel_format: VideoPixelFormat::Rgba,
+        };
+        assert_eq!(frame.display_dimensions(), (1080, 1920));
+
+        let legacy = VideoFrame {
+            display_width: 0,
+            display_height: 0,
+            ..frame
+        };
+        assert_eq!(legacy.display_dimensions(), (1080, 1080));
     }
 }

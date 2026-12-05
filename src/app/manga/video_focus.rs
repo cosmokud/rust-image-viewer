@@ -94,10 +94,11 @@ impl ImageViewer {
             })
             .flatten();
 
+        let (disp_w, disp_h) = frame.display_dimensions();
         if let Some(surface_kind) = uploaded_gpu {
             self.manga_video_textures.remove(&index);
             self.manga_video_gpu_surfaces
-                .insert(index, (surface_kind, frame.width, frame.height));
+                .insert(index, (surface_kind, disp_w, disp_h));
         } else {
             self.manga_video_gpu_surfaces.remove(&index);
             if let Some(ref rs) = self.wgpu_render_state {
@@ -122,11 +123,18 @@ impl ImageViewer {
                 downscale_filter,
                 &policy,
             );
-            if let Some((_, stored_w, stored_h)) = self.manga_video_textures.get_mut(&index) {
-                *stored_w = w;
-                *stored_h = h;
+            let (stored_disp_w, stored_disp_h) = if disp_w != frame.width || disp_h != frame.height
+            {
+                (disp_w, disp_h)
             } else {
-                self.manga_video_textures.insert(index, (handle, w, h));
+                (w, h)
+            };
+            if let Some((_, stored_w, stored_h)) = self.manga_video_textures.get_mut(&index) {
+                *stored_w = stored_disp_w;
+                *stored_h = stored_disp_h;
+            } else {
+                self.manga_video_textures
+                    .insert(index, (handle, stored_disp_w, stored_disp_h));
             }
         }
 
