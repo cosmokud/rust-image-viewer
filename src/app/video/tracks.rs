@@ -304,10 +304,15 @@ impl ImageViewer {
                 }
 
                 if !embedded_tracks.is_empty() {
+                    let header_color = if ui.visuals().dark_mode {
+                        egui::Color32::from_gray(150)
+                    } else {
+                        ui_palette_for_ui(ui).text_dim
+                    };
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("Embedded")
-                            .color(egui::Color32::from_gray(150))
+                            .color(header_color)
                             .size(11.0),
                     );
                     for track in embedded_tracks {
@@ -330,10 +335,15 @@ impl ImageViewer {
                 }
 
                 if !external_tracks.is_empty() {
+                    let header_color = if ui.visuals().dark_mode {
+                        egui::Color32::from_gray(150)
+                    } else {
+                        ui_palette_for_ui(ui).text_dim
+                    };
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("External")
-                            .color(egui::Color32::from_gray(150))
+                            .color(header_color)
                             .size(11.0),
                     );
                     for option in external_tracks {
@@ -356,11 +366,13 @@ impl ImageViewer {
                 }
 
                 if embedded_tracks.is_empty() && external_tracks.is_empty() {
+                    let empty_color = if ui.visuals().dark_mode {
+                        egui::Color32::from_gray(160)
+                    } else {
+                        ui_palette_for_ui(ui).text_dim
+                    };
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("No subtitles found")
-                            .color(egui::Color32::from_gray(160)),
-                    );
+                    ui.label(egui::RichText::new("No subtitles found").color(empty_color));
                 }
 
                 ui.rect_contains_pointer(ui.min_rect())

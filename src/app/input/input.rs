@@ -92,6 +92,9 @@ impl ImageViewer {
                 );
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                    // The titlebar is always a dark translucent chrome bar; keep its widgets on
+                    // dark visuals in OS Light mode while popups still inherit the OS theme.
+                    ui.style_mut().visuals = egui::Visuals::dark();
                     ui.set_min_height(bar_height);
 
                     // Reserve a fixed right-side region for window buttons so they never get pushed out.
@@ -670,6 +673,10 @@ impl ImageViewer {
                     );
 
                     ui.scope_builder(egui::UiBuilder::new().max_rect(breadcrumb_rect), |ui| {
+                        // Breadcrumb bar is always dark translucent chrome; keep nav buttons and
+                        // inline path editing on dark visuals in OS Light mode while popups still
+                        // follow the OS theme.
+                        ui.style_mut().visuals = egui::Visuals::dark();
                         ui.set_min_height(breadcrumb_height);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
@@ -778,9 +785,14 @@ impl ImageViewer {
 
                                         let mut close_popup = false;
                                         if back_history_items.is_empty() {
+                                            let empty_color = if ui.visuals().dark_mode {
+                                                egui::Color32::from_gray(150)
+                                            } else {
+                                                ui_palette_for_ui(ui).text_dim
+                                            };
                                             ui.label(
                                                 egui::RichText::new("No previous folders")
-                                                    .color(egui::Color32::from_gray(150)),
+                                                    .color(empty_color),
                                             );
                                         } else {
                                             for (history_index, folder_path) in
@@ -1053,9 +1065,14 @@ impl ImageViewer {
                                             let mut close_popup = false;
 
                                             if child_dirs.is_empty() {
+                                                let empty_color = if ui.visuals().dark_mode {
+                                                    egui::Color32::from_gray(150)
+                                                } else {
+                                                    ui_palette_for_ui(ui).text_dim
+                                                };
                                                 ui.label(
                                                     egui::RichText::new("No subfolders")
-                                                        .color(egui::Color32::from_gray(150)),
+                                                        .color(empty_color),
                                                 );
                                             } else {
                                                 let visible_rows = 10.0;

@@ -7,11 +7,12 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn draw_settings_group_header(ui: &mut egui::Ui, group: &str) {
+        let palette = ui_palette_for_ui(ui);
         ui.add_space(12.0);
         ui.label(
             egui::RichText::new(group.to_uppercase())
                 .size(11.0)
-                .color(UI_TEXT_FAINT),
+                .color(palette.text_faint),
         );
         ui.add_space(6.0);
     }
@@ -36,15 +37,16 @@ impl ImageViewer {
             Self::draw_settings_group_header(ui, group);
             let mut changed = false;
             let mut write_now = false;
+            let palette = ui_palette_for_ui(ui);
             // Two stacked fills give the card a 1px border without a stroke (see
             // `ui_paint_surface`): strokes are what made the old card edges look aliased.
             egui::Frame::NONE
-                .fill(UI_BORDER)
+                .fill(palette.border)
                 .corner_radius(12.0)
                 .inner_margin(1)
                 .show(ui, |ui| {
                     egui::Frame::NONE
-                        .fill(UI_SURFACE)
+                        .fill(palette.surface)
                         .corner_radius(11.0)
                         .inner_margin(egui::Margin::symmetric(16, 6))
                         .show(ui, |ui| {
@@ -82,13 +84,14 @@ impl ImageViewer {
     /// Width of the label column that fits the longest label in `ids`, so no row in the tab
     /// truncates its label while the dialog is wide enough to hold it.
     pub(crate) fn settings_label_column(ui: &egui::Ui, ids: &[usize]) -> f32 {
+        let palette = ui_palette_for_ui(ui);
         let font = egui::FontId::proportional(13.0);
         let mut widest = 0.0_f32;
         for id in ids {
             let setting = &crate::settings_registry::SETTINGS[*id];
             let needed = ui.fonts_mut(|fonts| {
                 fonts
-                    .layout_no_wrap(setting.label.to_owned(), font.clone(), UI_TEXT)
+                    .layout_no_wrap(setting.label.to_owned(), font.clone(), palette.text)
                     .size()
                     .x
             });
@@ -114,10 +117,11 @@ impl ImageViewer {
             if start > 0 {
                 ui.add_space(10.0);
             }
+            let palette = ui_palette_for_ui(ui);
             ui.label(
                 egui::RichText::new(SettingsTabSlot::Tab(tab).label())
                     .size(10.5)
-                    .color(UI_TEXT_DIM),
+                    .color(palette.text_dim),
             );
             ui.add_space(4.0);
             self.draw_settings_groups(ui, &ids[start..index], read_only);

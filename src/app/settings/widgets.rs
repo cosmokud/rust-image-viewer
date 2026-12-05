@@ -53,6 +53,7 @@ impl ImageViewer {
             }
         }
 
+        let palette = ui_palette_for_ui(ui);
         let t = normalized(*value) as f32;
         let y = rect.center().y;
         let knob = egui::pos2(track_left + (track_right - track_left) * t, y);
@@ -61,7 +62,7 @@ impl ImageViewer {
             egui::pos2(track_left, y - 2.0),
             egui::pos2(track_right, y + 2.0),
         );
-        painter.rect_filled(track, 2.0, UI_SURFACE_ACTIVE);
+        painter.rect_filled(track, 2.0, palette.surface_active);
         if knob.x > track_left {
             painter.rect_filled(
                 egui::Rect::from_min_max(
@@ -70,22 +71,30 @@ impl ImageViewer {
                 ),
                 2.0,
                 if enabled {
-                    UI_ACCENT
+                    palette.accent
                 } else {
-                    ui_alpha(UI_ACCENT, 70)
+                    ui_alpha(palette.accent, 70)
                 },
             );
         }
         let hovered = enabled && (response.hovered() || response.dragged());
         let knob_fill = if !enabled {
-            ui_alpha(UI_TEXT_FAINT, 110)
+            ui_alpha(palette.text_faint, 110)
         } else if hovered {
-            UI_TEXT_STRONG
+            palette.text_strong
         } else {
-            UI_ACCENT
+            palette.accent
         };
         painter.circle_filled(knob, if hovered { 8.0 } else { 7.0 }, knob_fill);
-        painter.circle_filled(knob, 2.5, if hovered { UI_ACCENT } else { UI_WINDOW });
+        painter.circle_filled(
+            knob,
+            2.5,
+            if hovered {
+                palette.accent
+            } else {
+                palette.window
+            },
+        );
         (response, changed)
     }
 
@@ -105,19 +114,20 @@ impl ImageViewer {
         let t = ui
             .ctx()
             .animate_value_with_time(response.id, if *on { 1.0 } else { 0.0 }, 0.12);
+        let palette = ui_palette_for_ui(ui);
         let hovered = enabled && response.hovered();
         let track = if !enabled {
-            UI_SURFACE_ACTIVE
+            palette.surface_active
         } else if *on {
             if hovered {
-                UI_TEXT_STRONG
+                palette.text_strong
             } else {
-                UI_ACCENT
+                palette.accent
             }
         } else if hovered {
-            UI_SURFACE_ACTIVE
+            palette.surface_active
         } else {
-            UI_SURFACE
+            palette.toggle_off_track
         };
         let painter = ui.painter();
         painter.rect_filled(rect, rect.height() * 0.5, track);
@@ -127,7 +137,11 @@ impl ImageViewer {
                 rect.center().y,
             ),
             8.0,
-            if *on { UI_ACCENT_TEXT } else { UI_TEXT_DIM },
+            if *on {
+                palette.accent_text
+            } else {
+                palette.text_dim
+            },
         );
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -213,16 +227,19 @@ impl ImageViewer {
         let mut changed = false;
         let mut write_now = false;
 
+        let palette = ui_palette_for_ui(ui);
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             // The label takes the row height so the row itself is tall enough to right-click.
             let label_response = ui.add_sized(
                 [(label_slot - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
-                egui::Label::new(
-                    egui::RichText::new(setting.label)
-                        .size(13.0)
-                        .color(if read_only { UI_TEXT_FAINT } else { UI_TEXT }),
-                )
+                egui::Label::new(egui::RichText::new(setting.label).size(13.0).color(
+                    if read_only {
+                        palette.text_faint
+                    } else {
+                        palette.text
+                    },
+                ))
                 .truncate()
                 // Selectable so the label can be highlighted and copied; the response rect is the
                 // galley, so it doubles as the tooltip hit region (text only, not the row).
@@ -271,7 +288,7 @@ impl ImageViewer {
                             egui::ComboBox::from_id_salt(("settings_enum", id))
                                 .width(180.0_f32.min(controls.max(90.0)))
                                 .selected_text(
-                                    egui::RichText::new(&current).size(12.0).color(UI_TEXT),
+                                    egui::RichText::new(&current).size(12.0).color(palette.text),
                                 )
                                 .show_ui(ui, |ui| {
                                     for entry in values {
@@ -328,7 +345,7 @@ impl ImageViewer {
                                 ))
                                 .monospace()
                                 .size(11.5)
-                                .color(UI_TEXT_DIM),
+                                .color(palette.text_dim),
                             );
                         }
                         crate::settings_registry::RowControl::KeyText

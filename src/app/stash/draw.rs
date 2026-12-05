@@ -86,13 +86,17 @@ impl ImageViewer {
         let viewport_builder = stash_viewport_builder(placement, placing);
 
         let mut close_window = false;
-        // The dialog is drawn in its own monochrome theme; egui keeps one style per context, so
-        // it is installed for the duration of this window's frame and handed back afterwards.
-        let viewer_style = ctx.global_style();
-        let mut stash_style = settings_style(viewer_style.as_ref());
+        // The dialog is drawn in its own monochrome theme; egui keeps one style per theme on the
+        // context, so it is installed for the duration of this window's frame and handed back
+        // afterwards.
+        let theme = ctx.theme();
+        let dark_mode = theme == egui::Theme::Dark;
+        let palette = ui_palette(dark_mode);
+        let viewer_style = ctx.style_of(theme);
+        let mut stash_style = settings_style(viewer_style.as_ref(), dark_mode);
         // Hover cards answer a third sooner than egui's default half-second delay.
         stash_style.interaction.tooltip_delay *= 2.0 / 3.0;
-        ctx.set_global_style(stash_style);
+        ctx.set_style_of(theme, stash_style);
         ctx.show_viewport_immediate(viewport_id, viewport_builder, |root_ui, _class| {
             let ctx_owned = root_ui.ctx().clone();
             let ctx = &ctx_owned;
@@ -154,7 +158,7 @@ impl ImageViewer {
             self.update_stash_video_preview(ctx);
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(UI_CONTENT))
+                .frame(egui::Frame::NONE.fill(palette.content))
                 .show(root_ui, |ui| {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(16, 12))
@@ -174,7 +178,7 @@ impl ImageViewer {
             // it without taking the keyboard focus back.
             self.stash_raise_window(ctx);
         });
-        ctx.set_global_style(viewer_style);
+        ctx.set_style_of(theme, viewer_style);
 
         if close_window {
             // Dropping the viewport closes the window in this frame instead of leaving an empty
@@ -211,12 +215,13 @@ impl ImageViewer {
                 if total == 1 { "file" } else { "files" }
             ),
         };
+        let palette = ui_palette_for_ui(ui);
         let count_width = ui.fonts_mut(|fonts| {
             fonts
                 .layout_no_wrap(
                     count_text.clone(),
                     egui::FontId::proportional(11.5),
-                    UI_TEXT_DIM,
+                    palette.text_dim,
                 )
                 .size()
                 .x
@@ -288,7 +293,7 @@ impl ImageViewer {
                 ui.label(
                     egui::RichText::new(count_text)
                         .size(11.5)
-                        .color(UI_TEXT_DIM),
+                        .color(palette.text_dim),
                 );
 
                 // Chips read left to right in action order; added right to left because of the
@@ -361,8 +366,13 @@ impl ImageViewer {
             } else {
                 "No stashed file matches this filter."
             };
+            let palette = ui_palette_for_ui(ui);
             ui.add_space(18.0);
-            ui.label(egui::RichText::new(message).size(12.0).color(UI_TEXT_DIM));
+            ui.label(
+                egui::RichText::new(message)
+                    .size(12.0)
+                    .color(palette.text_dim),
+            );
             return;
         }
 
@@ -524,16 +534,13 @@ impl ImageViewer {
 
         if let Some(band) = self.stash.selection_box {
             if band.is_drag() {
+                let palette = ui_palette_for_ui(ui);
                 let rect = band.rect();
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(214, 216, 220, 30),
-                );
+                ui.painter().rect_filled(rect, 0.0, palette.marquee_fill);
                 ui.painter().rect_stroke(
                     rect,
                     0.0,
-                    egui::Stroke::new(1.0_f32, UI_ACCENT),
+                    egui::Stroke::new(1.0_f32, palette.accent),
                     egui::StrokeKind::Middle,
                 );
                 ctx.request_repaint();
@@ -580,15 +587,16 @@ impl ImageViewer {
             return rect;
         }
 
+        let palette = ui_palette_for_ui(ui);
         let selected = self.stash.selection.contains(path);
         let border = if selected {
-            UI_ACCENT
+            palette.accent
         } else if response.hovered() {
-            UI_SURFACE_HOVER
+            palette.surface_hover
         } else {
-            UI_BORDER
+            palette.border
         };
-        ui_paint_surface(ui.painter(), rect, 10.0, UI_SURFACE, Some(border));
+        ui_paint_surface(ui.painter(), rect, 10.0, palette.surface, Some(border));
 
         let inner = rect.shrink(8.0);
         let is_hovered_playing = response.hovered()
@@ -638,7 +646,7 @@ impl ImageViewer {
             if let Some((texture_id, size)) = thumbnail {
                 Self::paint_stash_preview(ui, inner, texture_id, size);
             } else if self.modal_thumbnail_is_unloadable(path.as_path()) {
-                paint_unloadable_cross(ui.painter(), inner, egui::Color32::from_rgb(214, 90, 82));
+                paint_unloadable_cross(ui.painter(), inner, palette.error_cross);
             } else {
                 let extension = path
                     .extension()
@@ -650,7 +658,7 @@ impl ImageViewer {
                     egui::Align2::CENTER_CENTER,
                     extension,
                     egui::TextStyle::Body.resolve(ui.style()),
-                    UI_TEXT_FAINT,
+                    palette.text_faint,
                 );
             }
         }
@@ -665,6 +673,7 @@ impl ImageViewer {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
+        // Filename sits on a dark translucent scrim, so always use the light-on-dark text tone.
         ui.painter()
             .with_clip_rect(name_rect.shrink2(egui::vec2(4.0, 0.0)))
             .text(
@@ -672,7 +681,7 @@ impl ImageViewer {
                 egui::Align2::LEFT_CENTER,
                 name,
                 egui::FontId::proportional(11.0),
-                UI_TEXT,
+                DARK_PALETTE.text,
             );
 
         // A file already on the clipboard is outlined and chipped the way the viewer draws it,
@@ -698,12 +707,13 @@ impl ImageViewer {
         let info = self.stash_item_info(path);
 
         response.on_hover_ui(|ui| {
+            let palette = ui_palette_for_ui(ui);
             ui.set_max_width(360.0);
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(&info.display_name)
                         .size(13.0)
-                        .color(UI_TEXT_STRONG),
+                        .color(palette.text_strong),
                 );
                 ui.add_space(6.0);
                 Self::draw_modal_metadata_chips(ui, &info.file_size_label, &info.dimensions_label);
@@ -740,8 +750,9 @@ impl ImageViewer {
     }
 
     fn draw_stash_details(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = ui_palette_for_ui(ui);
         egui::Frame::NONE
-            .fill(UI_WINDOW)
+            .fill(palette.window)
             .corner_radius(10.0)
             .inner_margin(12)
             .show(ui, |ui| {
@@ -751,7 +762,7 @@ impl ImageViewer {
                     ui.label(
                         egui::RichText::new("Select a file to see its details.")
                             .size(12.0)
-                            .color(UI_TEXT_DIM),
+                            .color(palette.text_dim),
                     );
                     return;
                 };
@@ -782,7 +793,13 @@ impl ImageViewer {
                     egui::vec2(preview_width, preview_height),
                     egui::Sense::hover(),
                 );
-                ui_paint_surface(ui.painter(), preview_rect, 8.0, UI_CONTENT, Some(UI_BORDER));
+                ui_paint_surface(
+                    ui.painter(),
+                    preview_rect,
+                    8.0,
+                    palette.content,
+                    Some(palette.border),
+                );
                 // The tile thumbnail stretched over this rectangle is the blurry fallback; the
                 // sharp texture is decoded for this exact painted size and takes over once it
                 // is ready.
@@ -796,7 +813,7 @@ impl ImageViewer {
                 ui.label(
                     egui::RichText::new(&info.display_name)
                         .size(13.5)
-                        .color(UI_TEXT_STRONG),
+                        .color(palette.text_strong),
                 );
                 ui.add_space(7.0);
                 Self::draw_modal_metadata_chips(ui, &info.file_size_label, &info.dimensions_label);
@@ -813,7 +830,8 @@ impl ImageViewer {
 /// the same layout, a fraction of a point away. Only the directory is inked in that pass (the
 /// file name is transparent), and the characters are the same, so both passes wrap identically.
 fn stash_path_label(ui: &mut egui::Ui, path: &str, size: f32) {
-    let primary = path_layout_job(ui, path, size, UI_TEXT_DIM);
+    let palette = ui_palette_for_ui(ui);
+    let primary = path_layout_job(ui, path, size, palette.text_dim);
     let overlay = path_layout_job(ui, path, size, egui::Color32::TRANSPARENT);
     // Both jobs are built before the label allocates: the wrap width is the same for both.
     let response = ui.label(primary);
@@ -821,7 +839,7 @@ fn stash_path_label(ui: &mut egui::Ui, path: &str, size: f32) {
     ui.painter().galley(
         response.rect.min + egui::vec2(0.45, 0.35),
         galley,
-        UI_TEXT_STRONG,
+        palette.text_strong,
     );
 }
 
@@ -832,6 +850,7 @@ fn path_layout_job(
     size: f32,
     file_color: egui::Color32,
 ) -> egui::text::LayoutJob {
+    let palette = ui_palette_for_ui(ui);
     let wrap_width = (ui.available_width() - ui.spacing().item_spacing.x).max(24.0);
     let font = egui::FontId::proportional(size);
     // The separator belongs to the directory: `D:\Images\` rather than `D:\Images`.
@@ -844,7 +863,7 @@ fn path_layout_job(
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
-            color: UI_TEXT_STRONG,
+            color: palette.text_strong,
             ..Default::default()
         },
     );
@@ -902,11 +921,12 @@ fn metadata_chip_row_height(ui: &egui::Ui, file_size_label: &str, dimensions_lab
 
 /// Layout job matching an ordinary wrapped label, so the measured rect is what gets painted.
 fn label_layout_job(ui: &egui::Ui, text: &str, size: f32) -> egui::text::LayoutJob {
+    let palette = ui_palette_for_ui(ui);
     let wrap_width = (ui.available_width() - ui.spacing().item_spacing.x).max(24.0);
     egui::text::LayoutJob::simple(
         text.to_owned(),
         egui::FontId::proportional(size),
-        UI_TEXT,
+        palette.text,
         wrap_width,
     )
 }
@@ -927,22 +947,23 @@ fn wrapped_label_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
 /// Square icon chip for the command bar: the icon carries the action, the hover text explains
 /// it.
 fn stash_chip_button(ui: &mut egui::Ui, action: StashAction) -> egui::Response {
+    let palette = ui_palette_for_ui(ui);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(STASH_CHIP_WIDTH, 24.0), egui::Sense::click());
     let fill = if response.is_pointer_button_down_on() {
-        UI_SURFACE_ACTIVE
+        palette.surface_active
     } else if response.hovered() {
-        UI_SURFACE_HOVER
+        palette.surface_hover
     } else {
-        UI_SURFACE
+        palette.surface
     };
     if ui.is_rect_visible(rect) {
-        ui_paint_surface(ui.painter(), rect, 7.0, fill, Some(UI_BORDER));
+        ui_paint_surface(ui.painter(), rect, 7.0, fill, Some(palette.border));
         ImageViewer::paint_menu_action_icon(
             ui,
             egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
             stash_action_icon(action),
-            UI_TEXT_STRONG,
+            palette.text_strong,
         );
     }
 

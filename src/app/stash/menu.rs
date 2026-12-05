@@ -21,12 +21,15 @@ impl ImageViewer {
             .order(egui::Order::Foreground)
             .fixed_pos(menu_pos)
             .show(ctx, |ui| {
+                let palette = ui_palette_for_ui(ui);
+                let menu_fill = if ui.visuals().dark_mode {
+                    ui_alpha(palette.menu_bg, 246)
+                } else {
+                    palette.menu_bg
+                };
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 246))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                    ))
+                    .fill(menu_fill)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.menu_border))
                     .corner_radius(10.0)
                     .inner_margin(8)
                     .show(ui, |ui| {

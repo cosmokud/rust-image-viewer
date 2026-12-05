@@ -10,37 +10,127 @@ pub(crate) const GSTREAMER_MISSING_VIDEO_ERROR_TEXT: &str =
 
 pub(crate) const TITLEBAR_CONTROL_ICON_COLOR: egui::Color32 = egui::Color32::WHITE;
 
-/// Settings window palette. Deliberately monochrome gray: the viewer chrome is a gray tool
-/// window, so the dialog follows it instead of introducing a second accent hue.
-pub(crate) const UI_WINDOW: egui::Color32 = egui::Color32::from_rgb(24, 25, 28);
+/// Semantic colour palette shared by secondary windows, dialogs, menus, and popups.
+///
+/// Deliberately monochrome gray: the viewer chrome is a neutral tool window, so dialogs follow it
+/// instead of introducing a second accent hue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiPalette {
+    pub(crate) window: egui::Color32,
+    pub(crate) chrome: egui::Color32,
+    pub(crate) content: egui::Color32,
+    pub(crate) surface: egui::Color32,
+    pub(crate) surface_hover: egui::Color32,
+    pub(crate) surface_active: egui::Color32,
+    pub(crate) border: egui::Color32,
+    pub(crate) text_strong: egui::Color32,
+    pub(crate) text: egui::Color32,
+    pub(crate) text_dim: egui::Color32,
+    pub(crate) text_faint: egui::Color32,
+    /// Monochrome accent: on-state toggles, slider fill and primary buttons.
+    pub(crate) accent: egui::Color32,
+    /// Text and knobs drawn on top of `accent`.
+    pub(crate) accent_text: egui::Color32,
+    /// Off-state toggle track fill.
+    pub(crate) toggle_off_track: egui::Color32,
+    /// Custom context-menu container fill and outer border.
+    pub(crate) menu_bg: egui::Color32,
+    pub(crate) menu_border: egui::Color32,
+    /// Menu action row text, border, and hover/active fills.
+    pub(crate) menu_text: egui::Color32,
+    pub(crate) menu_item_border: egui::Color32,
+    pub(crate) menu_hover: egui::Color32,
+    pub(crate) menu_active: egui::Color32,
+    /// Destructive menu action row text, border, and hover/active fills.
+    pub(crate) danger_text: egui::Color32,
+    pub(crate) danger_border: egui::Color32,
+    pub(crate) danger_hover: egui::Color32,
+    pub(crate) danger_active: egui::Color32,
+    /// Marquee selection fill in the Stash gallery.
+    pub(crate) marquee_fill: egui::Color32,
+    /// Error cross for unloadable thumbnails in the Stash gallery.
+    pub(crate) error_cross: egui::Color32,
+    /// Backdrop scrim behind in-window modal overlays.
+    pub(crate) modal_scrim: egui::Color32,
+}
 
-pub(crate) const UI_CHROME: egui::Color32 = egui::Color32::from_rgb(29, 30, 34);
+pub(crate) const DARK_PALETTE: UiPalette = UiPalette {
+    window: egui::Color32::from_rgb(24, 25, 28),
+    chrome: egui::Color32::from_rgb(29, 30, 34),
+    content: egui::Color32::from_rgb(33, 34, 38),
+    surface: egui::Color32::from_rgb(41, 42, 47),
+    surface_hover: egui::Color32::from_rgb(51, 52, 58),
+    surface_active: egui::Color32::from_rgb(63, 64, 71),
+    border: egui::Color32::from_rgb(54, 55, 61),
+    text_strong: egui::Color32::from_rgb(233, 234, 237),
+    text: egui::Color32::from_rgb(197, 199, 204),
+    text_dim: egui::Color32::from_rgb(147, 150, 156),
+    text_faint: egui::Color32::from_rgb(112, 115, 121),
+    accent: egui::Color32::from_rgb(214, 216, 220),
+    accent_text: egui::Color32::from_rgb(22, 23, 26),
+    toggle_off_track: egui::Color32::from_rgb(41, 42, 47),
+    menu_bg: egui::Color32::from_rgba_unmultiplied_const(18, 22, 28, 244),
+    menu_border: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 36),
+    menu_text: egui::Color32::WHITE,
+    menu_item_border: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 36),
+    menu_hover: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 16),
+    menu_active: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 28),
+    danger_text: egui::Color32::from_rgb(255, 225, 225),
+    danger_border: egui::Color32::from_rgba_unmultiplied_const(255, 132, 132, 110),
+    danger_hover: egui::Color32::from_rgba_unmultiplied_const(160, 42, 42, 170),
+    danger_active: egui::Color32::from_rgba_unmultiplied_const(172, 44, 44, 210),
+    marquee_fill: egui::Color32::from_rgba_unmultiplied_const(214, 216, 220, 30),
+    error_cross: egui::Color32::from_rgb(214, 90, 82),
+    modal_scrim: egui::Color32::from_black_alpha(140),
+};
 
-pub(crate) const UI_CONTENT: egui::Color32 = egui::Color32::from_rgb(33, 34, 38);
+pub(crate) const LIGHT_PALETTE: UiPalette = UiPalette {
+    window: egui::Color32::from_rgb(255, 255, 255),
+    chrome: egui::Color32::from_rgb(249, 250, 251),
+    content: egui::Color32::from_rgb(243, 244, 246),
+    surface: egui::Color32::from_rgb(234, 236, 240),
+    surface_hover: egui::Color32::from_rgb(221, 225, 232),
+    surface_active: egui::Color32::from_rgb(206, 211, 220),
+    border: egui::Color32::from_rgb(196, 201, 210),
+    text_strong: egui::Color32::from_rgb(20, 22, 26),
+    text: egui::Color32::from_rgb(42, 46, 54),
+    text_dim: egui::Color32::from_rgb(80, 86, 98),
+    text_faint: egui::Color32::from_rgb(96, 102, 114),
+    accent: egui::Color32::from_rgb(34, 38, 46),
+    accent_text: egui::Color32::from_rgb(250, 251, 253),
+    toggle_off_track: egui::Color32::from_rgb(206, 211, 220),
+    menu_bg: egui::Color32::from_rgba_unmultiplied_const(250, 251, 252, 248),
+    menu_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 46),
+    menu_text: egui::Color32::from_rgb(20, 22, 26),
+    menu_item_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 32),
+    menu_hover: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 18),
+    menu_active: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 34),
+    danger_text: egui::Color32::from_rgb(176, 32, 32),
+    danger_border: egui::Color32::from_rgba_unmultiplied_const(185, 36, 36, 95),
+    danger_hover: egui::Color32::from_rgba_unmultiplied_const(200, 38, 38, 24),
+    danger_active: egui::Color32::from_rgba_unmultiplied_const(200, 38, 38, 42),
+    marquee_fill: egui::Color32::from_rgba_unmultiplied_const(34, 38, 46, 28),
+    error_cross: egui::Color32::from_rgb(190, 48, 42),
+    modal_scrim: egui::Color32::from_black_alpha(110),
+};
 
-pub(crate) const UI_SURFACE: egui::Color32 = egui::Color32::from_rgb(41, 42, 47);
+pub(crate) fn ui_palette(dark_mode: bool) -> &'static UiPalette {
+    if dark_mode {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    }
+}
 
-pub(crate) const UI_SURFACE_HOVER: egui::Color32 = egui::Color32::from_rgb(51, 52, 58);
+pub(crate) fn ui_palette_for_ctx(ctx: &egui::Context) -> &'static UiPalette {
+    ui_palette(ctx.theme() == egui::Theme::Dark)
+}
 
-pub(crate) const UI_SURFACE_ACTIVE: egui::Color32 = egui::Color32::from_rgb(63, 64, 71);
+pub(crate) fn ui_palette_for_ui(ui: &egui::Ui) -> &'static UiPalette {
+    ui_palette(ui.visuals().dark_mode)
+}
 
-pub(crate) const UI_BORDER: egui::Color32 = egui::Color32::from_rgb(54, 55, 61);
-
-pub(crate) const UI_TEXT_STRONG: egui::Color32 = egui::Color32::from_rgb(233, 234, 237);
-
-pub(crate) const UI_TEXT: egui::Color32 = egui::Color32::from_rgb(197, 199, 204);
-
-pub(crate) const UI_TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(147, 150, 156);
-
-pub(crate) const UI_TEXT_FAINT: egui::Color32 = egui::Color32::from_rgb(112, 115, 121);
-
-/// Monochrome accent: on-state toggles, slider fill and primary buttons.
-pub(crate) const UI_ACCENT: egui::Color32 = egui::Color32::from_rgb(214, 216, 220);
-
-/// Text and knobs drawn on top of [`UI_ACCENT`].
-pub(crate) const UI_ACCENT_TEXT: egui::Color32 = egui::Color32::from_rgb(22, 23, 26);
-
-/// [`UI_TEXT_STRONG`] at a lower alpha, for hover and separator tints.
+/// Colour at a lower alpha, for hover and separator tints.
 pub(crate) fn ui_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
@@ -164,15 +254,16 @@ pub(crate) fn tame_triple_click(
 
 /// One device-pixel hairline that fills the available width, used as a section divider.
 pub(crate) fn ui_divider(ui: &mut egui::Ui) {
+    let palette = ui_palette_for_ui(ui);
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, UI_BORDER);
+    ui.painter().rect_filled(rect, 0.0, palette.border);
 }
 
 /// Dialog style: the viewer style with the monochrome palette and roomier spacing.
-pub(crate) fn settings_style(base: &egui::Style) -> egui::Style {
+pub(crate) fn settings_style(base: &egui::Style, dark_mode: bool) -> egui::Style {
     let mut style = base.clone();
-    style.visuals = settings_visuals();
+    style.visuals = settings_visuals(dark_mode);
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 5.0);
     style.spacing.interact_size.y = 28.0;
@@ -184,56 +275,81 @@ pub(crate) fn settings_style(base: &egui::Style) -> egui::Style {
 
 /// Every default widget in the dialog (search field, drag values, combo boxes, scroll bars,
 /// tooltips) is themed once here instead of per call site.
-pub(crate) fn settings_visuals() -> egui::Visuals {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = UI_CONTENT;
-    visuals.window_fill = UI_CHROME;
-    visuals.window_stroke = egui::Stroke::NONE;
+pub(crate) fn settings_visuals(dark_mode: bool) -> egui::Visuals {
+    let palette = ui_palette(dark_mode);
+    let mut visuals = if dark_mode {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let window_stroke = if dark_mode {
+        egui::Stroke::NONE
+    } else {
+        egui::Stroke::new(1.0_f32, palette.border)
+    };
+    let input_stroke = if dark_mode {
+        egui::Stroke::NONE
+    } else {
+        egui::Stroke::new(1.0_f32, palette.border)
+    };
+    let active_stroke = if dark_mode {
+        egui::Stroke::NONE
+    } else {
+        egui::Stroke::new(1.0_f32, palette.text_dim)
+    };
+
+    visuals.panel_fill = palette.content;
+    visuals.window_fill = palette.chrome;
+    visuals.window_stroke = window_stroke;
     visuals.window_corner_radius = egui::CornerRadius::same(10);
     visuals.menu_corner_radius = egui::CornerRadius::same(8);
-    visuals.extreme_bg_color = UI_WINDOW;
-    visuals.faint_bg_color = UI_SURFACE;
-    visuals.code_bg_color = UI_SURFACE;
-    visuals.warn_fg_color = UI_TEXT;
-    visuals.error_fg_color = UI_TEXT;
-    visuals.hyperlink_color = UI_TEXT;
+    visuals.extreme_bg_color = palette.window;
+    visuals.faint_bg_color = palette.surface;
+    visuals.code_bg_color = palette.surface;
+    visuals.warn_fg_color = palette.text;
+    visuals.error_fg_color = palette.text;
+    visuals.hyperlink_color = palette.text;
     visuals.slider_trailing_fill = true;
     visuals.striped = false;
-    visuals.text_cursor.stroke = egui::Stroke::new(1.4_f32, UI_TEXT_STRONG);
-    visuals.selection.bg_fill = UI_SURFACE_ACTIVE;
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
+    visuals.text_cursor.stroke = egui::Stroke::new(1.4_f32, palette.text_strong);
+    visuals.selection.bg_fill = palette.surface_active;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, palette.text_strong);
 
     let rounding = egui::CornerRadius::same(8);
     let widgets = &mut visuals.widgets;
-    widgets.noninteractive.bg_fill = UI_SURFACE;
-    widgets.noninteractive.weak_bg_fill = UI_SURFACE;
-    widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-    widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT);
+    widgets.noninteractive.bg_fill = palette.surface;
+    widgets.noninteractive.weak_bg_fill = palette.surface;
+    widgets.noninteractive.bg_stroke = if dark_mode {
+        egui::Stroke::NONE
+    } else {
+        egui::Stroke::new(1.0_f32, palette.border)
+    };
+    widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, palette.text);
     widgets.noninteractive.corner_radius = rounding;
 
     // Inputs use `bg_fill`, buttons use `weak_bg_fill`: inputs sink into the card, buttons rise.
-    widgets.inactive.bg_fill = UI_WINDOW;
-    widgets.inactive.weak_bg_fill = UI_SURFACE;
-    widgets.inactive.bg_stroke = egui::Stroke::NONE;
-    widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT);
+    widgets.inactive.bg_fill = palette.window;
+    widgets.inactive.weak_bg_fill = palette.surface;
+    widgets.inactive.bg_stroke = input_stroke;
+    widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, palette.text);
     widgets.inactive.corner_radius = rounding;
 
-    widgets.hovered.bg_fill = UI_WINDOW;
-    widgets.hovered.weak_bg_fill = UI_SURFACE_HOVER;
-    widgets.hovered.bg_stroke = egui::Stroke::NONE;
-    widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
+    widgets.hovered.bg_fill = palette.window;
+    widgets.hovered.weak_bg_fill = palette.surface_hover;
+    widgets.hovered.bg_stroke = active_stroke;
+    widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, palette.text_strong);
     widgets.hovered.corner_radius = rounding;
 
-    widgets.active.bg_fill = UI_WINDOW;
-    widgets.active.weak_bg_fill = UI_SURFACE_ACTIVE;
-    widgets.active.bg_stroke = egui::Stroke::NONE;
-    widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
+    widgets.active.bg_fill = palette.window;
+    widgets.active.weak_bg_fill = palette.surface_active;
+    widgets.active.bg_stroke = active_stroke;
+    widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, palette.text_strong);
     widgets.active.corner_radius = rounding;
 
-    widgets.open.bg_fill = UI_WINDOW;
-    widgets.open.weak_bg_fill = UI_SURFACE_HOVER;
-    widgets.open.bg_stroke = egui::Stroke::NONE;
-    widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, UI_TEXT_STRONG);
+    widgets.open.bg_fill = palette.window;
+    widgets.open.weak_bg_fill = palette.surface_hover;
+    widgets.open.bg_stroke = active_stroke;
+    widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, palette.text_strong);
     widgets.open.corner_radius = rounding;
 
     visuals
@@ -265,12 +381,17 @@ pub(crate) fn settings_button(
         egui::Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    let palette = ui_palette_for_ui(ui);
     let (base, hover, pressed) = match kind {
-        SettingsButtonKind::Primary => (UI_ACCENT, UI_TEXT_STRONG, UI_TEXT),
-        SettingsButtonKind::Secondary => (UI_SURFACE, UI_SURFACE_HOVER, UI_SURFACE_ACTIVE),
+        SettingsButtonKind::Primary => (palette.accent, palette.text_strong, palette.text),
+        SettingsButtonKind::Secondary => (
+            palette.surface,
+            palette.surface_hover,
+            palette.surface_active,
+        ),
     };
     let fill = if !enabled {
-        ui_alpha(UI_SURFACE, 140)
+        ui_alpha(palette.surface, 140)
     } else if response.is_pointer_button_down_on() {
         pressed
     } else if response.hovered() {
@@ -279,9 +400,9 @@ pub(crate) fn settings_button(
         base
     };
     let text_color = match (enabled, kind) {
-        (false, _) => UI_TEXT_FAINT,
-        (true, SettingsButtonKind::Primary) => UI_ACCENT_TEXT,
-        (true, SettingsButtonKind::Secondary) => UI_TEXT_STRONG,
+        (false, _) => palette.text_faint,
+        (true, SettingsButtonKind::Primary) => palette.accent_text,
+        (true, SettingsButtonKind::Secondary) => palette.text_strong,
     };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -303,12 +424,13 @@ pub(crate) fn settings_button(
 
 /// Width a [`settings_button`] needs to hold `label` with breathing room on both sides.
 pub(crate) fn settings_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let palette = ui_palette_for_ui(ui);
     ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
                 label.to_owned(),
                 egui::FontId::proportional(12.5),
-                UI_TEXT_STRONG,
+                palette.text_strong,
             )
             .size()
             .x
@@ -465,4 +587,175 @@ pub(crate) fn paint_rotated_texture(
         .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 
     painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn srgb_to_linear(channel: u8) -> f64 {
+        let c = channel as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: egui::Color32) -> f64 {
+        0.2126 * srgb_to_linear(color.r())
+            + 0.7152 * srgb_to_linear(color.g())
+            + 0.0722 * srgb_to_linear(color.b())
+    }
+
+    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// Alpha-blend a premultiplied `Color32` foreground over an opaque background.
+    fn composite_over(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+        let [fr, fg_c, fb, fa] = fg.to_srgba_unmultiplied();
+        let alpha = fa as f64 / 255.0;
+        let blend = |f: u8, b: u8| -> u8 {
+            ((f as f64 * alpha) + (b as f64 * (1.0 - alpha)))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        egui::Color32::from_rgb(blend(fr, bg.r()), blend(fg_c, bg.g()), blend(fb, bg.b()))
+    }
+
+    #[test]
+    fn dark_palette_preserves_exact_original_values() {
+        assert_eq!(DARK_PALETTE.window, egui::Color32::from_rgb(24, 25, 28));
+        assert_eq!(DARK_PALETTE.chrome, egui::Color32::from_rgb(29, 30, 34));
+        assert_eq!(DARK_PALETTE.content, egui::Color32::from_rgb(33, 34, 38));
+        assert_eq!(DARK_PALETTE.surface, egui::Color32::from_rgb(41, 42, 47));
+        assert_eq!(
+            DARK_PALETTE.surface_hover,
+            egui::Color32::from_rgb(51, 52, 58)
+        );
+        assert_eq!(
+            DARK_PALETTE.surface_active,
+            egui::Color32::from_rgb(63, 64, 71)
+        );
+        assert_eq!(DARK_PALETTE.border, egui::Color32::from_rgb(54, 55, 61));
+        assert_eq!(
+            DARK_PALETTE.text_strong,
+            egui::Color32::from_rgb(233, 234, 237)
+        );
+        assert_eq!(DARK_PALETTE.text, egui::Color32::from_rgb(197, 199, 204));
+        assert_eq!(
+            DARK_PALETTE.text_dim,
+            egui::Color32::from_rgb(147, 150, 156)
+        );
+        assert_eq!(
+            DARK_PALETTE.text_faint,
+            egui::Color32::from_rgb(112, 115, 121)
+        );
+        assert_eq!(DARK_PALETTE.accent, egui::Color32::from_rgb(214, 216, 220));
+        assert_eq!(
+            DARK_PALETTE.accent_text,
+            egui::Color32::from_rgb(22, 23, 26)
+        );
+        assert_eq!(DARK_PALETTE.menu_text, egui::Color32::WHITE);
+        assert_eq!(
+            DARK_PALETTE.danger_text,
+            egui::Color32::from_rgb(255, 225, 225)
+        );
+    }
+
+    #[test]
+    fn light_palette_meets_wcag_contrast_thresholds() {
+        let p = &LIGHT_PALETTE;
+        let surfaces = [p.window, p.chrome, p.content, p.surface];
+
+        for bg in surfaces {
+            assert!(
+                contrast_ratio(p.text_strong, bg) >= 12.0,
+                "text_strong contrast too low on {bg:?}: {:.2}",
+                contrast_ratio(p.text_strong, bg)
+            );
+            assert!(
+                contrast_ratio(p.text, bg) >= 9.0,
+                "text contrast too low on {bg:?}: {:.2}",
+                contrast_ratio(p.text, bg)
+            );
+            assert!(
+                contrast_ratio(p.text_dim, bg) >= 5.0,
+                "text_dim contrast too low on {bg:?}: {:.2}",
+                contrast_ratio(p.text_dim, bg)
+            );
+            assert!(
+                contrast_ratio(p.text_faint, bg) >= 4.5,
+                "text_faint contrast too low on {bg:?}: {:.2}",
+                contrast_ratio(p.text_faint, bg)
+            );
+        }
+
+        assert!(
+            contrast_ratio(p.accent_text, p.accent) >= 10.0,
+            "accent_text on accent contrast too low: {:.2}",
+            contrast_ratio(p.accent_text, p.accent)
+        );
+
+        let menu_bg = composite_over(p.menu_bg, p.window);
+        assert!(
+            contrast_ratio(p.menu_text, menu_bg) >= 12.0,
+            "menu_text on menu_bg contrast too low: {:.2}",
+            contrast_ratio(p.menu_text, menu_bg)
+        );
+        assert!(
+            contrast_ratio(p.danger_text, menu_bg) >= 5.5,
+            "danger_text on menu_bg contrast too low: {:.2}",
+            contrast_ratio(p.danger_text, menu_bg)
+        );
+
+        let danger_hover_bg = composite_over(p.danger_hover, menu_bg);
+        let danger_active_bg = composite_over(p.danger_active, menu_bg);
+        assert!(
+            contrast_ratio(p.danger_text, danger_hover_bg) >= 4.5,
+            "danger_text on danger_hover contrast too low: {:.2}",
+            contrast_ratio(p.danger_text, danger_hover_bg)
+        );
+        assert!(
+            contrast_ratio(p.danger_text, danger_active_bg) >= 4.5,
+            "danger_text on danger_active contrast too low: {:.2}",
+            contrast_ratio(p.danger_text, danger_active_bg)
+        );
+    }
+
+    #[test]
+    fn settings_visuals_follow_dark_and_light_modes() {
+        let dark = settings_visuals(true);
+        assert!(dark.dark_mode);
+        assert_eq!(dark.panel_fill, DARK_PALETTE.content);
+        assert_eq!(dark.window_fill, DARK_PALETTE.chrome);
+        assert_eq!(dark.window_stroke, egui::Stroke::NONE);
+
+        let light = settings_visuals(false);
+        assert!(!light.dark_mode);
+        assert_eq!(light.panel_fill, LIGHT_PALETTE.content);
+        assert_eq!(light.window_fill, LIGHT_PALETTE.chrome);
+        assert!(
+            contrast_ratio(light.widgets.inactive.fg_stroke.color, light.window_fill) >= 4.5,
+            "light popup text contrast too low"
+        );
+        assert!(
+            contrast_ratio(
+                light.widgets.inactive.fg_stroke.color,
+                light.widgets.inactive.weak_bg_fill
+            ) >= 4.5,
+            "light button text contrast too low"
+        );
+        assert!(
+            contrast_ratio(
+                light.widgets.hovered.fg_stroke.color,
+                light.widgets.hovered.weak_bg_fill
+            ) >= 4.5,
+            "light hovered button text contrast too low"
+        );
+    }
 }

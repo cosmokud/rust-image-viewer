@@ -78,6 +78,9 @@ impl ImageViewer {
                 );
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                    // Manga video/GIF control bar is always dark translucent chrome; keep its
+                    // buttons on dark visuals in OS Light mode while popups follow the OS theme.
+                    ui.style_mut().visuals = egui::Visuals::dark();
                     ui.set_min_height(inner_rect.height());
 
                     if has_video {

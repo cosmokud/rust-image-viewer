@@ -65,8 +65,13 @@ impl ImageViewer {
 
                 dialog_heading(ui, &title, &summary);
                 if let Some(error) = edited_state.error_message.as_ref() {
+                    let palette = ui_palette_for_ui(ui);
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(error).size(11.5).color(UI_TEXT_STRONG));
+                    ui.label(
+                        egui::RichText::new(error)
+                            .size(11.5)
+                            .color(palette.text_strong),
+                    );
                 }
                 ui.add_space(12.0);
 

@@ -12,6 +12,7 @@ impl ImageViewer {
         let pending = self.settings.pending_confirm.as_ref()?;
         let screen = ctx.content_rect();
 
+        let palette = ui_palette_for_ctx(ctx);
         // Backdrop: opaque enough to read as a modal, and clickable so the settings underneath
         // cannot be edited while the confirmation is open.
         egui::Area::new(egui::Id::unique("settings_confirm_backdrop"))
@@ -19,8 +20,7 @@ impl ImageViewer {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
+                ui.painter().rect_filled(rect, 0.0, palette.modal_scrim);
             });
 
         let mut choice = None;
@@ -32,12 +32,12 @@ impl ImageViewer {
                 ui.allocate_ui(egui::vec2(panel_width, 0.0), |ui| {
                     // Two fills instead of a stroke: the same border trick the settings cards use.
                     egui::Frame::NONE
-                        .fill(UI_BORDER)
+                        .fill(palette.border)
                         .corner_radius(14.0)
                         .inner_margin(1)
                         .show(ui, |ui| {
                             egui::Frame::NONE
-                                .fill(UI_WINDOW)
+                                .fill(palette.window)
                                 .corner_radius(13.0)
                                 .inner_margin(egui::Margin::symmetric(20, 18))
                                 .show(ui, |ui| {
@@ -45,13 +45,13 @@ impl ImageViewer {
                                     ui.label(
                                         egui::RichText::new(pending.title())
                                             .size(15.0)
-                                            .color(UI_TEXT_STRONG),
+                                            .color(palette.text_strong),
                                     );
                                     ui.add_space(8.0);
                                     ui.label(
                                         egui::RichText::new(pending.body())
                                             .size(12.0)
-                                            .color(UI_TEXT_DIM),
+                                            .color(palette.text_dim),
                                     );
                                     ui.add_space(18.0);
                                     ui.horizontal(|ui| {
@@ -154,12 +154,15 @@ impl ImageViewer {
                 .with_position(placement.outer_position);
         }
 
-        // egui keeps one style per context and the child viewport shares the viewer's context,
-        // so the monochrome dialog style is installed for the duration of the dialog's frame:
-        // combo popups and tooltips read the context style when they are created. It is handed
-        // back before the viewer draws again.
-        let viewer_style = ctx.global_style();
-        ctx.set_global_style(settings_style(viewer_style.as_ref()));
+        // egui keeps one style per theme on the context and the child viewport shares the
+        // viewer's context, so the monochrome dialog style is installed for the duration of the
+        // dialog's frame: combo popups and tooltips read the context style when they are created.
+        // It is handed back before the viewer draws again.
+        let theme = ctx.theme();
+        let dark_mode = theme == egui::Theme::Dark;
+        let palette = ui_palette(dark_mode);
+        let viewer_style = ctx.style_of(theme);
+        ctx.set_style_of(theme, settings_style(viewer_style.as_ref(), dark_mode));
         ctx.show_viewport_immediate(viewport_id, viewport_builder, |root_ui, _class| {
             let ctx_owned = root_ui.ctx().clone();
             let ctx = &ctx_owned;
@@ -203,7 +206,7 @@ impl ImageViewer {
 
             self.begin_settings_row_rects();
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(UI_CONTENT))
+                .frame(egui::Frame::NONE.fill(palette.content))
                 .show(root_ui, |ui| {
                     egui::Frame::NONE
                         .inner_margin(egui::vec2(SETTINGS_CONTENT_MARGIN_X, 16.0))
@@ -221,7 +224,7 @@ impl ImageViewer {
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new("Settings")
-                                                        .color(UI_TEXT_STRONG)
+                                                        .color(palette.text_strong)
                                                         .size(19.0),
                                                 )
                                                 .truncate(),
@@ -231,7 +234,7 @@ impl ImageViewer {
                                                 egui::Label::new(
                                                     egui::RichText::new(preset_path_label.clone())
                                                         .monospace()
-                                                        .color(UI_TEXT_FAINT)
+                                                        .color(palette.text_faint)
                                                         .size(10.5),
                                                 )
                                                 .truncate(),
@@ -241,23 +244,30 @@ impl ImageViewer {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            egui::Frame::NONE
-                                                .fill(UI_WINDOW)
+                                            let search_frame = egui::Frame::NONE
+                                                .fill(palette.window)
                                                 .corner_radius(9.0)
-                                                .inner_margin(egui::Margin::symmetric(11, 6))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        let (glyph_rect, _) = ui
-                                                            .allocate_exact_size(
-                                                                egui::vec2(13.0, 13.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                        let glass = glyph_rect.center()
-                                                            + egui::vec2(-0.5, -0.5);
-                                                        let glyph = egui::Stroke::new(
-                                                            1.4_f32,
-                                                            UI_TEXT_FAINT,
-                                                        );
+                                                .inner_margin(egui::Margin::symmetric(11, 6));
+                                            let search_frame = if dark_mode {
+                                                search_frame
+                                            } else {
+                                                search_frame.stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    palette.border,
+                                                ))
+                                            };
+                                            search_frame.show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let (glyph_rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(13.0, 13.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let glass = glyph_rect.center()
+                                                        + egui::vec2(-0.5, -0.5);
+                                                    let glyph = egui::Stroke::new(
+                                                        1.4_f32,
+                                                        palette.text_faint,
+                                                    );
                                                         ui.painter()
                                                             .circle_stroke(glass, 4.0, glyph);
                                                         ui.painter().line_segment(
@@ -334,7 +344,7 @@ impl ImageViewer {
                                         egui::vec2(1.0, body_height),
                                         egui::Sense::hover(),
                                     );
-                                    ui.painter().rect_filled(divider_rect, 0.0, UI_BORDER);
+                                    ui.painter().rect_filled(divider_rect, 0.0, palette.border);
                                     ui.add_space(18.0);
                                     let right_width = (ui.available_width() - 1.0).max(200.0);
                                     ui.allocate_ui_with_layout(
@@ -378,7 +388,7 @@ impl ImageViewer {
                                                                     "No settings match \"{query}\"."
                                                                 ))
                                                                 .size(12.5)
-                                                                .color(UI_TEXT_DIM),
+                                                                .color(palette.text_dim),
                                                             );
                                                         } else {
                                                             self.draw_settings_search_results(
@@ -416,9 +426,9 @@ impl ImageViewer {
                                             ui.label(
                                                 egui::RichText::new(message).size(11.5).color(
                                                     if status_is_error {
-                                                        UI_TEXT_STRONG
+                                                        palette.text_strong
                                                     } else {
-                                                        UI_TEXT_DIM
+                                                        palette.text_dim
                                                     },
                                                 ),
                                             );
@@ -495,7 +505,7 @@ impl ImageViewer {
                                                         "{visible_count} settings"
                                                     ))
                                                     .size(11.5)
-                                                    .color(UI_TEXT_FAINT),
+                                                    .color(palette.text_faint),
                                                 );
                                             },
                                         );
@@ -525,7 +535,7 @@ impl ImageViewer {
             self.draw_settings_row_menu(ctx);
         });
 
-        ctx.set_global_style(viewer_style);
+        ctx.set_style_of(theme, viewer_style);
 
         if let Some(action) = action {
             self.apply_settings_preset_action(action);

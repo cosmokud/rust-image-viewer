@@ -119,31 +119,32 @@ impl ImageViewer {
         let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
 
         if ui.is_rect_visible(rect) {
+            let palette = ui_palette_for_ui(ui);
             let destructive = icon == MenuActionIcon::Delete;
             let fill = if response.is_pointer_button_down_on() {
                 if destructive {
-                    egui::Color32::from_rgba_unmultiplied(172, 44, 44, 210)
+                    palette.danger_active
                 } else {
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                    palette.menu_active
                 }
             } else if response.hovered() {
                 if destructive {
-                    egui::Color32::from_rgba_unmultiplied(160, 42, 42, 170)
+                    palette.danger_hover
                 } else {
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                    palette.menu_hover
                 }
             } else {
                 egui::Color32::TRANSPARENT
             };
             let stroke_color = if destructive {
-                egui::Color32::from_rgba_unmultiplied(255, 132, 132, 110)
+                palette.danger_border
             } else {
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                palette.menu_item_border
             };
             let text_color = if destructive {
-                egui::Color32::from_rgb(255, 225, 225)
+                palette.danger_text
             } else {
-                egui::Color32::WHITE
+                palette.menu_text
             };
 
             ui.painter().rect_filled(rect, 8.0, fill);

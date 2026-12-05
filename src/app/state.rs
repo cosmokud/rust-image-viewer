@@ -165,13 +165,14 @@ pub(crate) fn settings_window_size(ctx: &egui::Context, screen: egui::Rect) -> e
 /// Width of the whole tab bar on one row, measured with the same font and padding the bar uses.
 pub(crate) fn settings_tab_strip_width(ctx: &egui::Context) -> f32 {
     let font = egui::FontId::proportional(SETTINGS_TAB_FONT_SIZE);
+    let palette = ui_palette_for_ctx(ctx);
     SettingsTabSlot::ALL
         .iter()
         .enumerate()
         .map(|(index, slot)| {
             let label = ctx.fonts_mut(|fonts| {
                 fonts
-                    .layout_no_wrap(slot.label().to_owned(), font.clone(), UI_TEXT)
+                    .layout_no_wrap(slot.label().to_owned(), font.clone(), palette.text)
                     .size()
                     .x
             });

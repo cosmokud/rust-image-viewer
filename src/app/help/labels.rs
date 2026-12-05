@@ -50,10 +50,19 @@ impl ImageViewer {
         title: &str,
         subtitle: &str,
     ) {
+        let palette = ui_palette_for_ui(ui);
         ui.add_space(12.0);
-        ui.label(egui::RichText::new(title).color(UI_TEXT_STRONG).size(15.0));
+        ui.label(
+            egui::RichText::new(title)
+                .color(palette.text_strong)
+                .size(15.0),
+        );
         ui.add_space(2.0);
-        ui.label(egui::RichText::new(subtitle).color(UI_TEXT_DIM).size(12.0));
+        ui.label(
+            egui::RichText::new(subtitle)
+                .color(palette.text_dim)
+                .size(12.0),
+        );
         ui.add_space(10.0);
     }
 
@@ -63,6 +72,7 @@ impl ImageViewer {
         title: &str,
         detail: &str,
     ) {
+        let palette = ui_palette_for_ui(ui);
         // Inside `ui.horizontal` labels never wrap on their own, and a long binding CSV used to
         // stretch the whole dialog. Bound both columns explicitly and wrap the text.
         let total_width = ui.available_width();
@@ -72,7 +82,7 @@ impl ImageViewer {
             // Filled chip, no stroke, and real padding: the old 1px stroke frame both aliased and
             // left the binding text almost touching its border.
             egui::Frame::NONE
-                .fill(UI_SURFACE)
+                .fill(palette.surface)
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(11, 7))
                 .show(ui, |ui| {
@@ -82,7 +92,7 @@ impl ImageViewer {
                         egui::Label::new(
                             egui::RichText::new(trigger)
                                 .monospace()
-                                .color(UI_TEXT)
+                                .color(palette.text)
                                 .size(12.0),
                         )
                         .wrap(),
@@ -98,14 +108,20 @@ impl ImageViewer {
                     ui.set_max_width(text_width);
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(title).color(UI_TEXT_STRONG).size(13.0),
+                            egui::RichText::new(title)
+                                .color(palette.text_strong)
+                                .size(13.0),
                         )
                         .wrap(),
                     );
                     ui.add_space(2.0);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(detail).color(UI_TEXT_DIM).size(12.0))
-                            .wrap(),
+                        egui::Label::new(
+                            egui::RichText::new(detail)
+                                .color(palette.text_dim)
+                                .size(12.0),
+                        )
+                        .wrap(),
                     );
                 },
             );

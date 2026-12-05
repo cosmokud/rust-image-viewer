@@ -18,10 +18,11 @@ impl ImageViewer {
             .max_height(body_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let palette = ui_palette_for_ui(ui);
                 ui.label(
                     egui::RichText::new("PRESETS")
                         .size(10.0)
-                        .color(UI_TEXT_FAINT),
+                        .color(palette.text_faint),
                 );
                 ui.add_space(8.0);
 
@@ -37,7 +38,7 @@ impl ImageViewer {
                             ui.label(
                                 egui::RichText::new("No presets found.")
                                     .size(12.0)
-                                    .color(UI_TEXT_DIM),
+                                    .color(palette.text_dim),
                             );
                         }
                         for entry in presets.iter() {
@@ -48,9 +49,9 @@ impl ImageViewer {
                             );
                             let painter = ui.painter();
                             if is_selected {
-                                painter.rect_filled(rect, 8.0, UI_SURFACE);
+                                painter.rect_filled(rect, 8.0, palette.surface);
                             } else if response.hovered() {
-                                painter.rect_filled(rect, 8.0, ui_alpha(UI_TEXT_STRONG, 10));
+                                painter.rect_filled(rect, 8.0, ui_alpha(palette.text_strong, 10));
                             }
                             let mut right = rect.right() - 12.0;
                             if entry.builtin {
@@ -58,8 +59,8 @@ impl ImageViewer {
                                     ui,
                                     egui::pos2(right, rect.center().y),
                                     "BUILT-IN",
-                                    ui_alpha(UI_TEXT_STRONG, 16),
-                                    UI_TEXT_DIM,
+                                    ui_alpha(palette.text_strong, 16),
+                                    palette.text_dim,
                                     9.0,
                                 ) + 6.0;
                             }
@@ -68,8 +69,8 @@ impl ImageViewer {
                                     ui,
                                     egui::pos2(right, rect.center().y),
                                     "modified",
-                                    UI_ACCENT,
-                                    UI_ACCENT_TEXT,
+                                    palette.accent,
+                                    palette.accent_text,
                                     9.0,
                                 ) + 6.0;
                             }
@@ -84,9 +85,9 @@ impl ImageViewer {
                                     &entry.name,
                                     egui::FontId::proportional(12.5),
                                     if is_selected {
-                                        UI_TEXT_STRONG
+                                        palette.text_strong
                                     } else {
-                                        UI_TEXT_DIM
+                                        palette.text_dim
                                     },
                                 );
                             if response.clicked() {
@@ -140,7 +141,7 @@ impl ImageViewer {
                     ui.label(
                         egui::RichText::new(format!("Rename '{old_name}'"))
                             .size(11.5)
-                            .color(UI_TEXT_DIM),
+                            .color(palette.text_dim),
                     );
                     ui.add_space(4.0);
                     let mut layouter = text_field_layouter(
@@ -183,7 +184,7 @@ impl ImageViewer {
                 ui.label(
                     egui::RichText::new("Save current as")
                         .size(11.5)
-                        .color(UI_TEXT_DIM),
+                        .color(palette.text_dim),
                 );
                 ui.add_space(4.0);
                 let mut layouter = text_field_layouter(
@@ -218,13 +219,14 @@ impl ImageViewer {
     /// Browser-style tab bar: monochrome pills. The window is sized to fit them on one row, the
     /// wrapping stays as a fallback for a dialog narrowed by the user.
     pub(crate) fn draw_settings_tab_strip(&mut self, ui: &mut egui::Ui) {
+        let palette = ui_palette_for_ui(ui);
         let font = egui::FontId::proportional(SETTINGS_TAB_FONT_SIZE);
         let widths: Vec<f32> = SettingsTabSlot::ALL
             .iter()
             .map(|slot| {
                 ui.fonts_mut(|fonts| {
                     fonts
-                        .layout_no_wrap(slot.label().to_owned(), font.clone(), UI_TEXT)
+                        .layout_no_wrap(slot.label().to_owned(), font.clone(), palette.text)
                         .size()
                         .x
                 }) + SETTINGS_TAB_PADDING * 2.0
@@ -281,9 +283,9 @@ impl ImageViewer {
             let is_active = self.settings.tab == *slot;
             let painter = ui.painter();
             if is_active {
-                ui_paint_surface(painter, rect, 8.0, UI_SURFACE, Some(UI_BORDER));
+                ui_paint_surface(painter, rect, 8.0, palette.surface, Some(palette.border));
             } else if response.hovered() {
-                painter.rect_filled(rect, 8.0, ui_alpha(UI_TEXT_STRONG, 10));
+                painter.rect_filled(rect, 8.0, ui_alpha(palette.text_strong, 10));
             }
             painter.text(
                 rect.center(),
@@ -291,11 +293,11 @@ impl ImageViewer {
                 slot.label(),
                 font.clone(),
                 if is_active {
-                    UI_TEXT_STRONG
+                    palette.text_strong
                 } else if response.hovered() {
-                    UI_TEXT
+                    palette.text
                 } else {
-                    UI_TEXT_DIM
+                    palette.text_dim
                 },
             );
             if response.clicked() && !is_active {

@@ -634,6 +634,31 @@ impl eframe::App for ImageViewer {
         let skip_cloaked_zoom_travelling = self.floating_zoom_stage_is_travelling();
         let skip_drawing = skip_startup_video_draw || skip_cloaked_zoom_travelling;
 
+        // Run detached `show_viewport_immediate` windows BEFORE the main window lays out or
+        // paints any text. Each immediate child viewport runs its own full pass and GPU upload
+        // nested inside this update; if a child viewport introduces new font sizes or glyphs and
+        // grows/repacks the shared `FontAtlas` *after* the main window already laid out galleys,
+        // the main window's titlebar/breadcrumb glyphs sample stale UVs from the resized atlas.
+        // Keep Settings and Stash alive even while `main_hwnd` is cloaked during `Travelling`
+        // (skipping a frame would close an open immediate viewport).
+        if !skip_startup_video_draw {
+            self.draw_settings_modal(ctx);
+            self.draw_stash_modal(ctx);
+        }
+        if !skip_drawing {
+            self.draw_delete_confirmation_modal(ctx);
+            self.draw_history_confirmation_modal(ctx);
+            self.draw_rename_modal(ctx);
+        }
+        let detached_modals_before = (
+            self.settings_modal_open(),
+            self.stash.open,
+            self.pending_single_delete_target.is_some()
+                || !self.pending_marked_delete_targets.is_empty(),
+            self.history_confirm.is_some(),
+            self.rename_overlay.is_some(),
+        );
+
         // Draw controls overlay (top bar for title/buttons) BEFORE the main view.
         // This ensures title-bar hover/selection state is available to suppress gestures
         // (drag/pan/double-click) in the same frame.
@@ -672,16 +697,18 @@ impl eframe::App for ImageViewer {
         if !skip_drawing {
             self.draw_fps_overlay(ctx);
             self.draw_file_action_context_menu(ctx);
-            self.draw_delete_confirmation_modal(ctx);
-            self.draw_history_confirmation_modal(ctx);
-            self.draw_rename_modal(ctx);
             self.draw_update_dialog(ctx);
         }
-        // Keep detached immediate viewports (Settings / Stash) alive even while `main_hwnd` is
-        // cloaked during `Travelling` (skipping a frame would close an open immediate viewport).
-        if !skip_startup_video_draw {
-            self.draw_settings_modal(ctx);
-            self.draw_stash_modal(ctx);
+        let detached_modals_after = (
+            self.settings_modal_open(),
+            self.stash.open,
+            self.pending_single_delete_target.is_some()
+                || !self.pending_marked_delete_targets.is_empty(),
+            self.history_confirm.is_some(),
+            self.rename_overlay.is_some(),
+        );
+        if detached_modals_after != detached_modals_before {
+            ctx.request_repaint();
         }
 
         let (hide_idle_cursor, cursor_idle_repaint_after) = if skip_drawing {

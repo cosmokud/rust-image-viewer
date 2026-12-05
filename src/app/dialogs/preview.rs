@@ -29,14 +29,21 @@ impl ImageViewer {
         ctx: &egui::Context,
         path: &PathBuf,
     ) {
+        let palette = ui_palette_for_ui(ui);
         let thumbnail_size = egui::vec2(84.0, 84.0);
         let (rect, _) = ui.allocate_exact_size(thumbnail_size, egui::Sense::hover());
-        ui_paint_surface(ui.painter(), rect, 10.0, UI_CONTENT, Some(UI_BORDER));
+        ui_paint_surface(
+            ui.painter(),
+            rect,
+            10.0,
+            palette.content,
+            Some(palette.border),
+        );
 
         let inner = rect.shrink(4.0);
         let unloadable = self.modal_thumbnail_is_unloadable(path.as_path());
         if unloadable {
-            paint_unloadable_cross(ui.painter(), inner, UI_TEXT_DIM);
+            paint_unloadable_cross(ui.painter(), inner, palette.text_dim);
         } else if let Some((texture_id, image_size)) =
             self.ensure_modal_thumbnail_texture(ctx, path)
         {
@@ -67,7 +74,7 @@ impl ImageViewer {
                 egui::Align2::CENTER_CENTER,
                 placeholder,
                 egui::TextStyle::Button.resolve(ui.style()),
-                UI_TEXT_DIM,
+                palette.text_dim,
             );
         }
     }
@@ -77,13 +84,14 @@ impl ImageViewer {
         file_size_label: &str,
         dimensions_label: &str,
     ) {
+        let palette = ui_palette_for_ui(ui);
         let render_chip = |ui: &mut egui::Ui, text: &str| {
             egui::Frame::NONE
-                .fill(UI_SURFACE)
+                .fill(palette.surface)
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(text).color(UI_TEXT).size(11.5));
+                    ui.label(egui::RichText::new(text).color(palette.text).size(11.5));
                 });
         };
 
@@ -101,16 +109,17 @@ impl ImageViewer {
         draft_name: Option<&mut String>,
         request_focus: bool,
     ) {
+        let palette = ui_palette_for_ui(ui);
         // Two fills instead of a stroke: the same border trick the Settings cards use.
         egui::Frame::NONE
-            .fill(UI_BORDER)
+            .fill(palette.border)
             .corner_radius(12.0)
             .inner_margin(1)
             .show(ui, |ui| {
                 // The card is a row, not a chip: it spans the dialog's full width.
                 ui.set_min_width(ui.available_width());
                 egui::Frame::NONE
-                    .fill(UI_WINDOW)
+                    .fill(palette.window)
                     .corner_radius(11.0)
                     .inner_margin(11)
                     .show(ui, |ui| {
@@ -142,7 +151,7 @@ impl ImageViewer {
                                     None => {
                                         ui.label(
                                             egui::RichText::new(&item.display_name)
-                                                .color(UI_TEXT_STRONG)
+                                                .color(palette.text_strong)
                                                 .size(13.5),
                                         );
                                     }
@@ -163,7 +172,7 @@ impl ImageViewer {
                                 ui.label(
                                     egui::RichText::new(parent_label)
                                         .monospace()
-                                        .color(UI_TEXT_FAINT)
+                                        .color(palette.text_faint)
                                         .size(10.5),
                                 );
                             });
@@ -243,6 +252,7 @@ impl ImageViewer {
                         }
                     });
 
+                let palette = ui_palette_for_ui(ui);
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(
@@ -250,7 +260,7 @@ impl ImageViewer {
                          this confirmation.",
                     )
                     .size(10.5)
-                    .color(UI_TEXT_FAINT),
+                    .color(palette.text_faint),
                 );
                 ui.add_space(12.0);
                 ui_divider(ui);

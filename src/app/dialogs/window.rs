@@ -73,8 +73,11 @@ pub(crate) fn dialog_window_frame(
     let mut choice = None;
     // The viewport callback is an `FnMut`; the body may run once, so it is taken out of its slot.
     let mut body = Some(body);
-    let viewer_style = ctx.global_style();
-    ctx.set_global_style(settings_style(viewer_style.as_ref()));
+    let theme = ctx.theme();
+    let dark_mode = theme == egui::Theme::Dark;
+    let palette = ui_palette(dark_mode);
+    let viewer_style = ctx.style_of(theme);
+    ctx.set_style_of(theme, settings_style(viewer_style.as_ref(), dark_mode));
     ctx.show_viewport_immediate(viewport_id, viewport_builder, |ui, _class| {
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
@@ -100,7 +103,7 @@ pub(crate) fn dialog_window_frame(
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(UI_CONTENT))
+            .frame(egui::Frame::NONE.fill(palette.content))
             .show(ui, |ui| {
                 egui::Frame::NONE
                     .inner_margin(DIALOG_WINDOW_MARGIN)
@@ -111,15 +114,24 @@ pub(crate) fn dialog_window_frame(
                     });
             });
     });
-    ctx.set_global_style(viewer_style);
+    ctx.set_style_of(theme, viewer_style);
     choice
 }
 
 /// Title + one-line summary both dialogs open with.
 pub(crate) fn dialog_heading(ui: &mut egui::Ui, title: &str, summary: &str) {
-    ui.label(egui::RichText::new(title).size(17.0).color(UI_TEXT_STRONG));
+    let palette = ui_palette_for_ui(ui);
+    ui.label(
+        egui::RichText::new(title)
+            .size(17.0)
+            .color(palette.text_strong),
+    );
     ui.add_space(6.0);
-    ui.label(egui::RichText::new(summary).size(12.5).color(UI_TEXT_DIM));
+    ui.label(
+        egui::RichText::new(summary)
+            .size(12.5)
+            .color(palette.text_dim),
+    );
 }
 
 /// The button row every dialog ends with: confirm and cancel as equal halves, painted with the

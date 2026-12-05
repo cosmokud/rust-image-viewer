@@ -206,12 +206,10 @@ impl ImageViewer {
             .fixed_pos(menu_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                let palette = ui_palette_for_ui(ui);
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 28, 244))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                    ))
+                    .fill(palette.menu_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.menu_border))
                     .corner_radius(14.0)
                     .inner_margin(10)
                     .show(ui, |ui| {

@@ -94,23 +94,26 @@ impl ImageViewer {
         let size = egui::vec2(Self::UPDATE_CHIP_WIDTH, 22.0);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
+        // The update chip sits on the always-dark custom titlebar, so it explicitly uses the dark
+        // palette regardless of the OS Light/Dark theme.
+        let palette = &DARK_PALETTE;
         let fill = if downloading {
             if response.is_pointer_button_down_on() {
-                UI_SURFACE_ACTIVE
+                palette.surface_active
             } else if response.hovered() {
-                UI_SURFACE_HOVER
+                palette.surface_hover
             } else {
-                UI_SURFACE_ACTIVE
+                palette.surface_active
             }
         } else if response.is_pointer_button_down_on() || response.hovered() {
-            UI_TEXT_STRONG
+            palette.text_strong
         } else {
-            UI_ACCENT
+            palette.accent
         };
         let text_color = if downloading {
             TITLEBAR_CONTROL_ICON_COLOR
         } else {
-            UI_ACCENT_TEXT
+            palette.accent_text
         };
 
         if ui.is_rect_visible(rect) {
@@ -157,6 +160,14 @@ impl ImageViewer {
         let mut action = UpdateDialogAction::None;
         let downloading = crate::updater::is_downloading();
 
+        let dark_mode = ctx.theme() == egui::Theme::Dark;
+        let palette = ui_palette(dark_mode);
+        let backdrop_scrim = if dark_mode {
+            egui::Color32::from_black_alpha(150)
+        } else {
+            palette.modal_scrim
+        };
+
         // Backdrop: opaque enough to read as a modal, and clickable so a click
         // outside the panel dismisses it (unless a download is running).
         egui::Area::new(egui::Id::unique("update_dialog_backdrop"))
@@ -164,8 +175,7 @@ impl ImageViewer {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+                ui.painter().rect_filled(rect, 0.0, backdrop_scrim);
                 if response.clicked() && !downloading {
                     action = UpdateDialogAction::Close;
                 }
@@ -180,12 +190,12 @@ impl ImageViewer {
                     // Two fills instead of a stroke: the same border trick the
                     // settings cards and the confirmation dialog use.
                     egui::Frame::NONE
-                        .fill(UI_BORDER)
+                        .fill(palette.border)
                         .corner_radius(16.0)
                         .inner_margin(1)
                         .show(ui, |ui| {
                             egui::Frame::NONE
-                                .fill(UI_WINDOW)
+                                .fill(palette.window)
                                 .corner_radius(15.0)
                                 .inner_margin(egui::Margin::symmetric(24, 20))
                                 .show(ui, |ui| {
@@ -194,7 +204,7 @@ impl ImageViewer {
                                     ui.label(
                                         egui::RichText::new("SOFTWARE UPDATE")
                                             .size(10.5)
-                                            .color(UI_TEXT_FAINT),
+                                            .color(palette.text_faint),
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
@@ -202,7 +212,7 @@ impl ImageViewer {
                                             "Version {version} is available"
                                         ))
                                         .size(18.0)
-                                        .color(UI_TEXT_STRONG),
+                                        .color(palette.text_strong),
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
@@ -211,12 +221,12 @@ impl ImageViewer {
                                             env!("CARGO_PKG_VERSION")
                                         ))
                                         .size(12.0)
-                                        .color(UI_TEXT_DIM),
+                                        .color(palette.text_dim),
                                     );
 
                                     ui.add_space(16.0);
                                     egui::Frame::NONE
-                                        .fill(UI_SURFACE)
+                                        .fill(palette.surface)
                                         .corner_radius(10.0)
                                         .inner_margin(egui::Margin::symmetric(12, 10))
                                         .show(ui, |ui| {
@@ -224,7 +234,7 @@ impl ImageViewer {
                                             ui.label(
                                                 egui::RichText::new("YOUR BUILD")
                                                     .size(10.0)
-                                                    .color(UI_TEXT_FAINT),
+                                                    .color(palette.text_faint),
                                             );
                                             ui.add_space(3.0);
                                             ui.label(
@@ -233,7 +243,7 @@ impl ImageViewer {
                                                         .description(),
                                                 )
                                                 .size(12.0)
-                                                .color(UI_TEXT),
+                                                .color(palette.text),
                                             );
                                         });
 
@@ -254,7 +264,7 @@ impl ImageViewer {
                                                 "Downloading the update...",
                                             )
                                             .size(12.5)
-                                            .color(UI_TEXT_STRONG),
+                                            .color(palette.text_strong),
                                         );
                                         ui.add_space(8.0);
                                         paint_update_progress(ui, fraction);
@@ -267,7 +277,7 @@ impl ImageViewer {
                                                     .to_string()
                                             })
                                             .size(11.5)
-                                            .color(UI_TEXT_DIM),
+                                            .color(palette.text_dim),
                                         );
                                         ui.add_space(16.0);
                                         if settings_button(
@@ -285,7 +295,7 @@ impl ImageViewer {
                                         ui.label(
                                             egui::RichText::new(error)
                                                 .size(12.0)
-                                                .color(UI_TEXT_STRONG),
+                                                .color(palette.text_strong),
                                         );
                                         ui.add_space(16.0);
                                         if settings_button(
@@ -335,7 +345,7 @@ impl ImageViewer {
                                                 "Download and install it now, or open the release page and pick the installer yourself.",
                                             )
                                             .size(12.0)
-                                            .color(UI_TEXT_DIM),
+                                            .color(palette.text_dim),
                                         );
                                         ui.add_space(16.0);
                                         if settings_button(
@@ -411,15 +421,16 @@ enum UpdateDialogAction {
 
 /// A flat progress bar in the same monochrome palette as the sliders.
 fn paint_update_progress(ui: &mut egui::Ui, fraction: f32) {
+    let palette = ui_palette_for_ui(ui);
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, UI_SURFACE_ACTIVE);
+    painter.rect_filled(rect, 3.0, palette.surface_active);
     if 0.0 < fraction {
         let filled = egui::Rect::from_min_size(
             rect.min,
             egui::vec2(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
         );
-        painter.rect_filled(filled, 3.0, UI_ACCENT);
+        painter.rect_filled(filled, 3.0, palette.accent);
     }
 }

@@ -64,12 +64,13 @@ impl ImageViewer {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let palette = ui_palette_for_ui(ui);
                     ui.label(
                         egui::RichText::new(format!(
                             "Not in the Recycle Bin any more, so these are skipped: {names}"
                         ))
                         .size(11.5)
-                        .color(UI_TEXT_STRONG),
+                        .color(palette.text_strong),
                     );
                 }
                 ui.add_space(12.0);
@@ -86,6 +87,7 @@ impl ImageViewer {
                         }
                     });
 
+                let palette = ui_palette_for_ui(ui);
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(
@@ -93,7 +95,7 @@ impl ImageViewer {
                          restored is reported and left out of the history.",
                     )
                     .size(10.5)
-                    .color(UI_TEXT_FAINT),
+                    .color(palette.text_faint),
                 );
                 ui.add_space(12.0);
                 ui_divider(ui);

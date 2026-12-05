@@ -104,15 +104,16 @@ impl ImageViewer {
             .fixed_pos(pos)
             .constrain_to(screen)
             .show(ctx, |ui| {
+                let palette = ui_palette_for_ui(ui);
                 ui.set_width(width);
                 // Same border trick as the settings cards: two fills, never a stroke.
                 egui::Frame::NONE
-                    .fill(UI_BORDER)
+                    .fill(palette.border)
                     .corner_radius(11.0)
                     .inner_margin(1)
                     .show(ui, |ui| {
                         egui::Frame::NONE
-                            .fill(UI_SURFACE)
+                            .fill(palette.surface)
                             .corner_radius(10.0)
                             .inner_margin(ROW_MENU_MARGIN)
                             .show(ui, |ui| {
@@ -193,13 +194,24 @@ pub(crate) fn settings_row_menu_item(
     inner_width: f32,
     enabled: bool,
 ) -> egui::Response {
+    let palette = ui_palette_for_ui(ui);
+    let text_color = if enabled {
+        palette.text_strong
+    } else {
+        palette.text_faint
+    };
+    let detail_color = if enabled {
+        palette.text_dim
+    } else {
+        palette.text_faint
+    };
     let font = egui::FontId::proportional(12.5);
     let detail_font = egui::FontId::monospace(11.0);
     let label_galley =
-        ui.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), font.clone(), UI_TEXT_STRONG));
+        ui.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), font.clone(), text_color));
     let detail_galley = (!detail.is_empty()).then(|| {
         ui.fonts_mut(|fonts| {
-            fonts.layout_no_wrap(detail.to_owned(), detail_font.clone(), UI_TEXT_DIM)
+            fonts.layout_no_wrap(detail.to_owned(), detail_font.clone(), detail_color)
         })
     });
     // One line when label + gap + value fit, otherwise the value takes a full second line and
@@ -217,7 +229,7 @@ pub(crate) fn settings_row_menu_item(
                 fonts.layout(
                     detail.to_owned(),
                     detail_font.clone(),
-                    UI_TEXT_DIM,
+                    detail_color,
                     inner_width - ROW_MENU_ENTRY_PAD * 2.0,
                 )
             })
@@ -240,9 +252,9 @@ pub(crate) fn settings_row_menu_item(
     let fill = if !enabled {
         egui::Color32::TRANSPARENT
     } else if response.is_pointer_button_down_on() {
-        UI_SURFACE_ACTIVE
+        palette.surface_active
     } else if response.hovered() {
-        UI_SURFACE_HOVER
+        palette.surface_hover
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -251,12 +263,6 @@ pub(crate) fn settings_row_menu_item(
         if fill != egui::Color32::TRANSPARENT {
             painter.rect_filled(rect, 7.0, fill);
         }
-        let text_color = if enabled {
-            UI_TEXT_STRONG
-        } else {
-            UI_TEXT_FAINT
-        };
-        let detail_color = if enabled { UI_TEXT_DIM } else { UI_TEXT_FAINT };
         match detail_galley.as_ref().filter(|_| !same_line) {
             Some(detail_galley) => {
                 // Stacked: label over value, the block centred vertically in the entry and both
