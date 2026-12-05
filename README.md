@@ -295,7 +295,7 @@ See **[TODO.md](TODO.md)** for planned features, known issues, and upcoming impr
 
 Released under the **MIT License**. See [LICENSE](LICENSE) for full terms.
 
-Rust Image Viewer builds on open-source Rust crates, GUI libraries, image decoders, and GStreamer bindings. Full dependency attributions and copyright notices are listed in [THIRD-PARTY.md](THIRD-PARTY.md), with complete license texts stored in [`LICENSES/`](LICENSES) (auto-generated via `generate-attribution.ps1`).
+Rust Image Viewer builds on open-source Rust crates, GUI libraries, image decoders, and GStreamer bindings. Everything third-party lives under [`LICENSES/`](LICENSES): [`LICENSES/THIRD-PARTY.md`](LICENSES/THIRD-PARTY.md) lists the attributions and copyright notices, the SPDX texts sit beside it, dependency NOTICE files in `LICENSES/notices/`, and the bundled GStreamer runtime's LGPL text in `LICENSES/extra/`. The texts and manifest are generated via `generate-attribution.ps1`.
 
 ---
 

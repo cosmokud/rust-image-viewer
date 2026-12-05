@@ -379,18 +379,16 @@ function Write-PackagerConfig {
         $resources += "{ src = ""$tomlGstResourcePath"", target = ""gstreamer"" }"
     }
 
-    # Notices installed beside the exe: THIRD-PARTY.md links into LICENSES/,
-    # licenses-extra/ and NOTICES/, so all of them travel together. NOTICES/ carries the
-    # NOTICE files dependencies ship (moka's Apache-2.0 files), which section 4(d) of that
-    # license requires a redistributor to pass on; without it the installed manifest holds
-    # a link that resolves to nothing. Skipped when absent, so packaging works on a
+    # Notices installed beside the exe: LICENSES/THIRD-PARTY.md links into LICENSES/ itself,
+    # so the folder travels whole -- texts, notices/ (the NOTICE files dependencies ship,
+    # moka's Apache-2.0 files, which section 4(d) of that license requires a redistributor
+    # to pass on) and extra/ (the LGPL text for the bundled GStreamer runtime) -- and no
+    # link in the installed manifest resolves to nothing. Our own LICENSE sits at the repo
+    # root and travels beside the folder. Skipped when absent, so packaging works on a
     # checkout that has not run generate-attribution.ps1.
     $noticeResources = @(
-        @{ Path = (Join-Path $repoRootAbs "THIRD-PARTY.md"); Target = "THIRD-PARTY.md" },
-        @{ Path = (Join-Path $repoRootAbs "LICENSE"); Target = "LICENSE" },
         @{ Path = (Join-Path $repoRootAbs "LICENSES"); Target = "LICENSES" },
-        @{ Path = (Join-Path $repoRootAbs "licenses-extra"); Target = "licenses-extra" },
-        @{ Path = (Join-Path $repoRootAbs "NOTICES"); Target = "NOTICES" }
+        @{ Path = (Join-Path $repoRootAbs "LICENSE"); Target = "LICENSE" }
     )
     foreach ($noticeResource in $noticeResources) {
         if (-not (Test-Path -LiteralPath $noticeResource.Path)) {

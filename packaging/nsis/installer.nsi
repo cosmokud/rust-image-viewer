@@ -900,8 +900,8 @@ Function CreateStartMenuShortcut
 FunctionEnd
 
 Function ShowThirdPartyNotices
-  ${If} ${FileExists} "$INSTDIR\THIRD-PARTY.md"
+  ${If} ${FileExists} "$INSTDIR\LICENSES\THIRD-PARTY.md"
     ; notepad, because a .md file has no default handler of its own on a clean Windows
-    ExecShell "open" "$SYSDIR\notepad.exe" '"$INSTDIR\THIRD-PARTY.md"'
+    ExecShell "open" "$SYSDIR\notepad.exe" '"$INSTDIR\LICENSES\THIRD-PARTY.md"'
   ${EndIf}
 FunctionEnd
