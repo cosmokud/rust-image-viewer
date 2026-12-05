@@ -600,7 +600,14 @@ impl ImageViewer {
             // dialog on screen until the next pass.
             ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Close);
             self.settings.open = false;
-            // The native window is gone: its handle must not be read for the next one.
+            // The native window is gone: its handle must not be read for the next one, and the
+            // frame-theme cache must not answer for a handle the OS may hand to another window.
+            #[cfg(target_os = "windows")]
+            if self.settings.native_hwnd != 0 {
+                crate::windows_env::forget_window_frame_theme(
+                    self.settings.native_hwnd as winapi::shared::windef::HWND,
+                );
+            }
             self.settings.native_hwnd = 0;
             self.settings.requested_rect = None;
             self.settings.rename = None;

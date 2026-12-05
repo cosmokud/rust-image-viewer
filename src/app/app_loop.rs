@@ -203,6 +203,18 @@ impl eframe::App for ImageViewer {
         // Window title might have changed due to file drops.
         self.apply_pending_window_title(ctx);
 
+        // Windows' own app theme changing behind the app is the one event that invalidates the
+        // native frame: winit answers `WM_SETTINGCHANGE` by re-theming every window in the
+        // *system* theme, without telling egui and without touching the DWM attribute. Every
+        // window's frame-theme record is dropped so the syncs that run this frame (the viewer
+        // here, and each detached window's own draw) write all three switches again.
+        let system_theme = ctx.input(|input| input.raw.system_theme);
+        if system_theme != self.last_system_theme {
+            self.last_system_theme = system_theme;
+            self.forget_all_window_frame_themes();
+        }
+        self.sync_main_window_frame_theme(ctx);
+
         // External delete/move operations can invalidate the current folder contents.
         // Refresh periodically so cut-then-paste and out-of-process deletes do not leave ghosts.
         self.refresh_media_list_if_entries_disappeared();

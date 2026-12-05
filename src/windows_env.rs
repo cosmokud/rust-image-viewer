@@ -547,6 +547,74 @@ fn set_window_theme(hwnd: HWND, dark: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_window_theme(_hwnd: HWND, _dark: bool) {}
 
+/// `SetWindowCompositionAttribute(hwnd, WCA_USEDARKMODECOLORS)` — the undocumented switch
+/// winit's own dark-mode support flips, and the one that actually recolours the caption bar
+/// fill and its caption buttons.
+///
+/// This attributes family is *not* the same thing as `DWMWA_USE_IMMERSIVE_DARK_MODE`:
+/// `DwmGetWindowAttribute` reports the DWM attribute, which can read back as the wanted value
+/// while the window's dark-mode colours are still set the other way by this switch. Writing
+/// only the DWM half is why the bar could stay light on a dark theme (and the reverse) no
+/// matter how often the attribute was re-asserted.
+#[cfg(target_os = "windows")]
+fn set_composition_dark_mode(hwnd: HWND, dark: bool) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use winapi::shared::minwindef::BOOL;
+    use winapi::um::libloaderapi::{GetModuleHandleA, GetProcAddress};
+
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(HWND, *mut WINDOWCOMPOSITIONATTRIBDATA) -> BOOL;
+
+    // Layout is the same `WINDOWCOMPOSITIONATTRIBDATA` winit declares for this call.
+    #[repr(C)]
+    #[allow(non_snake_case, clippy::upper_case_acronyms)]
+    struct WINDOWCOMPOSITIONATTRIBDATA {
+        Attrib: u32,
+        pvData: *mut c_void,
+        cbData: usize,
+    }
+
+    const WCA_USEDARKMODECOLORS: u32 = 26;
+
+    static SET_WINDOW_COMPOSITION_ATTRIBUTE: OnceLock<Option<SetWindowCompositionAttributeFn>> =
+        OnceLock::new();
+
+    let function = *SET_WINDOW_COMPOSITION_ATTRIBUTE.get_or_init(|| unsafe {
+        let module = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        let address = GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast());
+        if address.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<
+                *mut winapi::shared::minwindef::__some_function,
+                SetWindowCompositionAttributeFn,
+            >(address))
+        }
+    });
+
+    let Some(function) = function else {
+        return;
+    };
+
+    unsafe {
+        // A `BOOL` (i32), not a Rust `bool`: the API reads four bytes.
+        let mut value: BOOL = if dark { 1 } else { 0 };
+        let mut data = WINDOWCOMPOSITIONATTRIBDATA {
+            Attrib: WCA_USEDARKMODECOLORS,
+            pvData: &mut value as *mut BOOL as *mut c_void,
+            cbData: std::mem::size_of::<BOOL>(),
+        };
+        function(hwnd, &mut data);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_composition_dark_mode(_hwnd: HWND, _dark: bool) {}
+
 /// Forces the non-client area of a window to repaint in its current (in)active state.
 ///
 /// `DwmSetWindowAttribute` on the immersive dark-mode attribute recolours the caption bar but
@@ -578,27 +646,92 @@ fn refresh_non_client_activation(hwnd: HWND) {
     }
 }
 
+/// The last `(hwnd, dark)` this module wrote and has not seen changed behind it.
+///
+/// `DwmGetWindowAttribute` cannot stand in for this. It reports only the DWM copy of the intent,
+/// and winit writes *only* the composition attribute when it answers `WM_SETTINGCHANGE`: after a
+/// system theme switch the DWM attribute still reads back as whatever the app last wrote, while
+/// the caption bar has already been repainted in the system theme. Trusting that read-back is
+/// what made the bar flip back and forth. A record of what this module itself wrote is the only
+/// state that can be trusted, so the per-frame sync compares against it.
+///
+/// Bounded by the handful of windows the app opens, and dropped when a window closes so a
+/// recycled handle cannot answer for the next one.
+#[cfg(target_os = "windows")]
+static SYNCED_FRAME_THEME: std::sync::Mutex<Vec<(isize, bool)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "windows")]
+fn remember_synced_frame_theme(hwnd: HWND, dark: bool) -> bool {
+    // Returns true when `(hwnd, dark)` was already recorded.
+    let mut synced = SYNCED_FRAME_THEME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (hwnd as isize, dark);
+    if synced.contains(&key) {
+        return true;
+    }
+    synced.retain(|(synced_hwnd, _)| *synced_hwnd != key.0);
+    synced.push(key);
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn forget_synced_frame_theme(hwnd: HWND) {
+    let mut synced = SYNCED_FRAME_THEME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    synced.retain(|(synced_hwnd, _)| *synced_hwnd != hwnd as isize);
+}
+
+/// Drops a closed window's frame-theme record, so its handle cannot answer for the next window
+/// the OS creates on a recycled handle.
+pub fn forget_window_frame_theme(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    forget_synced_frame_theme(hwnd);
+}
+
+/// Drops every window's record, so the next sync writes all three switches.
+///
+/// Used when the OS re-themes the windows behind the app: winit answers a system app-theme
+/// change (`WM_SETTINGCHANGE`) by re-theming every window in the system theme, which leaves the
+/// record claiming a state the window is no longer in.
+pub fn forget_all_window_frame_themes() {
+    #[cfg(target_os = "windows")]
+    {
+        let mut synced = SYNCED_FRAME_THEME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        synced.clear();
+    }
+}
+
 /// Syncs a native window's non-client frame (caption bar, window menu and scrollbars) to
 /// `dark`.
 ///
-/// Both theme switches are applied, in the order winit applies them, because they are not the
-/// same thing and Windows honours whichever ran last:
+/// Three switches decide how that frame is drawn, and they are not interchangeable — Windows
+/// honours whichever ran last:
 ///
+/// * `SetWindowCompositionAttribute(WCA_USEDARKMODECOLORS)` sets the window's dark-mode colours,
+///   which is what actually recolours the caption bar fill and its caption buttons. This is the
+///   switch winit's own dark-mode support flips.
 /// * `SetWindowTheme(hwnd, "DarkMode_Explorer" | "")` themes the *controls* the window draws
-///   itself, i.e. the system caption buttons, the window menu and any scrollbar.
-/// * `DWMWA_USE_IMMERSIVE_DARK_MODE` (20, or 19 before the 20H1 build) asks the compositor to
-///   draw the caption bar dark.
+///   itself: the caption buttons' glyphs, the window menu and any scrollbar.
+/// * `DWMWA_USE_IMMERSIVE_DARK_MODE` (20, or 19 before the 20H1 build) is the compositor's own
+///   copy of the same intent.
 ///
 /// This function is the whole reason a detached window (Stash, Settings, a confirmation dialog)
-/// could sit there with a black caption bar in light mode: every caller used to run only the
-/// DWM half, so `SetWindowTheme` kept whatever winit had picked when the window was created —
-/// the *system* theme — and the two halves disagreed whenever the app theme differed from the
-/// OS theme. Both are written on every sync instead of being latched per call.
+/// could sit there with a black caption bar in light mode, and then flip: every caller used to
+/// set only the DWM third, so the other two kept whatever winit had picked when the window was
+/// created — the *system* theme. All three are written on every sync now, in the order winit
+/// writes them (theme, then the composition attribute).
 ///
-/// Cheap to call every frame: `DwmGetWindowAttribute` reports the theme the caption bar is
-/// currently drawn with, so a window already in the wanted state costs one attribute read and
-/// is left alone (no `WM_NCACTIVATE` storm). Returns `false` only when the window is not there
-/// to theme.
+/// Cheap to call every frame: the first call for a `(window, theme)` pair writes all three and
+/// re-sends `WM_NCACTIVATE`; every call after it returns immediately. `forget_window_frame_theme`
+/// and `forget_all_window_frame_themes` drop that record when the window or the OS has changed
+/// the frame behind the app, which makes the next sync write all three again. Returns `false`
+/// only when the window is not there to theme.
 pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
     use winapi::shared::minwindef::BOOL;
     use winapi::um::dwmapi::{DwmGetWindowAttribute, DwmSetWindowAttribute};
@@ -615,12 +748,14 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
         const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
         let value: BOOL = if dark { 1 } else { 0 };
 
-        // `SetWindowTheme` has no getter, so it is written on every sync; the DWM attribute
-        // does, and it is what decides when the expensive repaint below is worth sending.
-        set_window_theme(hwnd, dark);
+        // What this module last wrote is the only trustworthy state: the DWM attribute reads
+        // back as written even after winit has repainted the window in the system theme, so it
+        // cannot be used to decide whether a write is needed.
+        if remember_synced_frame_theme(hwnd, dark) {
+            return true;
+        }
 
-        // Which attribute this build understands. Windows 10 before 20H1 only has 19; the
-        // write and the read-back must agree on one attribute or the comparison is meaningless.
+        // Which attribute this build understands. Windows 10 before 20H1 only has 19.
         let attribute_20_works = DwmGetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -633,15 +768,11 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
             DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1
         };
 
-        let mut current: BOOL = -1;
-        let read_back = DwmGetWindowAttribute(
-            hwnd,
-            attribute,
-            &mut current as *mut BOOL as *mut _,
-            std::mem::size_of::<BOOL>() as u32,
-        ) >= 0;
-        let already = read_back && current == value;
-
+        // Winit's order: the theme name first, then the window's dark-mode colours. Only the
+        // composition attribute recolours the caption bar itself, and only the DWM attribute
+        // recolours it on the compositor side, so all three are required.
+        set_window_theme(hwnd, dark);
+        set_composition_dark_mode(hwnd, dark);
         let _ = DwmSetWindowAttribute(
             hwnd,
             attribute,
@@ -650,11 +781,9 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
         );
 
         // The non-client area is only *redrawn* when it is told to repaint its activation
-        // state: the attribute is honoured on the next activation change otherwise, which can
-        // be minutes away. Sent only when the caption bar was not already in this state.
-        if !already {
-            refresh_non_client_activation(hwnd);
-        }
+        // state: the change is otherwise picked up at the next activation change, which can be
+        // minutes away.
+        refresh_non_client_activation(hwnd);
         true
     }
 }
