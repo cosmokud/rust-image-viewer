@@ -655,12 +655,26 @@ pub(crate) fn settings_button_width(ui: &egui::Ui, label: &str) -> f32 {
 /// * `rect`    – bounding rectangle of the image being loaded.
 /// * `time`    – monotonic time in seconds (e.g. `ctx.input(|i| i.time)`).
 pub(crate) fn paint_loading_spinner(painter: &egui::Painter, rect: egui::Rect, time: f64) {
-    let margin = 16.0;
-    let radius = 10.0;
-    let center = egui::pos2(
-        rect.right() - margin - radius,
-        rect.bottom() - margin - radius,
-    );
+    // Clamp to the painter's clip rect so tall or partially scrolled tiles still show the spinner
+    // inside the visible portion of the tile instead of off-screen below the viewport.
+    let visible_rect = rect.intersect(painter.clip_rect());
+    let target_rect = if visible_rect.is_positive() {
+        visible_rect
+    } else {
+        rect
+    };
+
+    let min_side = target_rect.width().min(target_rect.height());
+    let radius = (min_side * 0.16).clamp(6.0, 10.0);
+    let margin = (min_side * 0.14).clamp(6.0, 16.0);
+    let center = if min_side < (radius + margin) * 2.4 {
+        target_rect.center()
+    } else {
+        egui::pos2(
+            target_rect.right() - margin - radius,
+            target_rect.bottom() - margin - radius,
+        )
+    };
 
     // Semi-transparent background disc so the spinner is visible on any image.
     painter.circle_filled(

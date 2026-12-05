@@ -163,6 +163,22 @@ impl ImageViewer {
                         Self::paint_tile_play_glyph(ui.painter(), image_rect);
                     }
                 }
+
+                // Ensure a static thumbnail is still cached in `manga_texture_cache` even while
+                // the live hover player is active, so moving the cursor away never drops the tile
+                // back to a grey placeholder.
+                let has_static_thumb = media_path
+                    .as_deref()
+                    .is_some_and(|path| self.manga_texture_cache.contains_for_path(idx, path));
+                if !has_static_thumb && video_thumbnail_retry_allowed {
+                    requested_retry |= self.manga_request_retry_for_visible_item(
+                        idx,
+                        fill_retry_target_side,
+                        false,
+                        retry_media_type,
+                        navigation_active_for_visible_retry,
+                    );
+                }
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-video fullscreen.
                 // Keeps only the strip-entry frame visible until manga cache catches up.
@@ -258,13 +274,8 @@ impl ImageViewer {
                         retry_media_type,
                     );
                 if thumbnail_upgrade_pending {
-                    // A low-resolution first frame is still loading: keep the spinner up until
-                    // the sharper texture lands, not just until the first frame appears.
-                    if self.config.show_loading_spinners {
-                        let time = ui.input(|i| i.time);
-                        paint_loading_spinner(ui.painter(), image_rect, time);
-                        ui.ctx().request_repaint_after(Duration::from_millis(16));
-                    }
+                    // Background LOD sharpness upgrades on already-displayed thumbnails are
+                    // silent (no spinner overlay after the thumbnail is already visible).
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -348,8 +359,8 @@ impl ImageViewer {
                     );
                 }
 
-                // The spinner stays up while the texture is still below its target side
-                // (a blurry low-LOD fill) as well as while a focused animation streams.
+                // Background LOD sharpness upgrades on already-displayed thumbnails are silent;
+                // only show the spinner here when a focused animated GIF/WebP is still streaming.
                 let texture_upgrade_pending = self.manga_texture_upgrade_needed(
                     tex_w,
                     tex_h,
@@ -364,8 +375,8 @@ impl ImageViewer {
                     .map_or(false, |&done| !done);
                 let has_active_stream = self.manga_anim_streams.contains_key(&idx);
                 if self.config.show_loading_spinners
-                    && (texture_upgrade_pending
-                        || (is_focused_anim && (still_streaming || has_active_stream)))
+                    && is_focused_anim
+                    && (still_streaming || has_active_stream)
                 {
                     let time = ui.input(|i| i.time);
                     paint_loading_spinner(ui.painter(), image_rect, time);

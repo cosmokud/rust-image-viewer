@@ -215,20 +215,15 @@ impl ImageViewer {
     }
 
     /// Indeterminate spinner on a placeholder tile still waiting for its texture.
+    ///
+    /// Records `manga_texture_missing_since` immediately on draw so placeholder spinner timing
+    /// and demand-repair never depend on `manga_repair_visible_textures()` running later.
     pub(crate) fn manga_paint_placeholder_spinner(
         &mut self,
         ui: &egui::Ui,
         index: usize,
         rect: egui::Rect,
     ) {
-        if !self.config.show_loading_spinners {
-            return;
-        }
-
-        let pending_for = self
-            .manga_texture_missing_since
-            .get(&index)
-            .map(|since| since.elapsed());
         let is_video = self
             .image_list
             .get(index)
@@ -238,7 +233,20 @@ impl ImageViewer {
                 .manga_loader
                 .as_ref()
                 .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+        if retry_blocked {
+            return;
+        }
 
+        let since = *self
+            .manga_texture_missing_since
+            .entry(index)
+            .or_insert_with(Instant::now);
+
+        if !self.config.show_loading_spinners {
+            return;
+        }
+
+        let pending_for = Some(since.elapsed());
         if !Self::manga_placeholder_spinner_due(
             pending_for,
             retry_blocked,
@@ -250,6 +258,23 @@ impl ImageViewer {
         // Must be the egui clock, not `Instant`: the spinner only turns when we repaint.
         paint_loading_spinner(ui.painter(), rect, ui.input(|input| input.time));
         self.manga_placeholder_spinners_left -= 1;
+    }
+
+    /// Soonest wake-up for a visible tile whose `MANGA_TEXTURE_HEAL_MAX` budget was spent in the
+    /// current `MANGA_TEXTURE_HEAL_WINDOW`, so it is never abandoned forever while visibly blank.
+    pub(crate) fn manga_heal_budget_wake(&self) -> Option<Duration> {
+        if self.mode().is_solo() || self.manga_texture_heal_budget.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        self.manga_texture_heal_budget
+            .values()
+            .filter(|(spent, _)| *spent >= Self::MANGA_TEXTURE_HEAL_MAX)
+            .map(|(_, window_start)| {
+                let elapsed = now.saturating_duration_since(*window_start);
+                Self::MANGA_TEXTURE_HEAL_WINDOW.saturating_sub(elapsed)
+            })
+            .min()
     }
 
     /// Soonest wake-up needed so a missing-texture placeholder tile starts or continues animating
@@ -658,18 +683,20 @@ impl ImageViewer {
     }
 
     /// Visible-set signature the decode queue was last re-keyed from.
-    fn manga_screen_priority_signature(
+    ///
+    /// Hashes ALL visible indices (not just first/last/len) so Masonry column subset changes
+    /// with the same endpoints always trigger `retarget_pending()`.
+    pub(crate) fn manga_screen_priority_signature(
         visible: &[usize],
         moving_up: bool,
         navigation_active: bool,
-    ) -> (usize, usize, usize, bool, bool) {
-        (
-            visible.first().copied().unwrap_or(usize::MAX),
-            visible.last().copied().unwrap_or(usize::MAX),
-            visible.len(),
-            moving_up,
-            navigation_active,
-        )
+    ) -> (u64, usize, bool, bool) {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &idx in visible {
+            hash ^= idx as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (hash, visible.len(), moving_up, navigation_active)
     }
 
     /// Frame-path screen sync for the decode queue.

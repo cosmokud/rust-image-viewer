@@ -2884,3 +2884,97 @@ pub(crate) fn solo_pending_load_spinner_appears_after_threshold_on_retained_plac
         (true, Some(repaint))
     );
 }
+
+#[test]
+pub(crate) fn manga_screen_priority_signature_distinguishes_masonry_middle_subsets() {
+    // Two Masonry visible sets with identical (first, last, len) must NOT collide.
+    let sig_a = ImageViewer::manga_screen_priority_signature(&[10, 20, 30, 50], false, false);
+    let sig_b = ImageViewer::manga_screen_priority_signature(&[10, 25, 30, 50], false, false);
+    assert_ne!(
+        sig_a, sig_b,
+        "Masonry visible subsets with same endpoints/len must produce distinct signatures"
+    );
+    assert_eq!(
+        sig_a,
+        ImageViewer::manga_screen_priority_signature(&[10, 20, 30, 50], false, false)
+    );
+}
+
+#[test]
+pub(crate) fn manga_heal_budget_wake_schedules_window_expiry_when_budget_exhausted() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    assert_eq!(viewer.manga_heal_budget_wake(), None);
+
+    // Below ceiling -> no wake needed.
+    viewer
+        .manga_texture_heal_budget
+        .insert(0, (ImageViewer::MANGA_TEXTURE_HEAL_MAX - 1, Instant::now()));
+    assert_eq!(viewer.manga_heal_budget_wake(), None);
+
+    // Exhausted ceiling -> schedules wake for remaining window duration.
+    viewer.manga_texture_heal_budget.insert(
+        1,
+        (
+            ImageViewer::MANGA_TEXTURE_HEAL_MAX,
+            Instant::now() - Duration::from_secs(5),
+        ),
+    );
+    let wake = viewer
+        .manga_heal_budget_wake()
+        .expect("exhausted heal budget must schedule wake at window expiry");
+    assert!(wake <= ImageViewer::MANGA_TEXTURE_HEAL_WINDOW);
+    assert!(wake >= ImageViewer::MANGA_TEXTURE_HEAL_WINDOW - Duration::from_secs(6));
+}
+
+#[test]
+pub(crate) fn manga_paint_placeholder_spinner_records_missing_since_and_spins_after_threshold() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.config.show_loading_spinners = true;
+    viewer.image_list = vec![PathBuf::from("tile_0.png")];
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+    viewer.manga_placeholder_spinners_left = ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
+
+    let ctx = egui::Context::default();
+    let tile_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+
+    // First draw: records `manga_texture_missing_since` immediately, but does NOT paint spinner
+    // before `MANGA_PLACEHOLDER_SPINNER_AFTER` (300ms).
+    let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        viewer.manga_paint_placeholder_spinner(ui, 0, tile_rect);
+    });
+    out1.textures_delta.clear();
+    assert!(
+        viewer.manga_texture_missing_since.contains_key(&0),
+        "drawing a grey placeholder must record missing-since immediately"
+    );
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME,
+        "spinner must stay hidden below MANGA_PLACEHOLDER_SPINNER_AFTER"
+    );
+    assert!(
+        viewer.manga_placeholder_spinner_wake().is_some(),
+        "placeholder below threshold must schedule a wake at 300ms"
+    );
+
+    // Advance elapsed time past threshold -> spinner paints and consumes 1 per-frame slot.
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER - Duration::from_millis(10),
+    );
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        viewer.manga_paint_placeholder_spinner(ui, 0, tile_rect);
+    });
+    out2.textures_delta.clear();
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME - 1,
+        "grey placeholder past threshold must paint a loading spinner"
+    );
+}

@@ -1410,8 +1410,11 @@ impl ImageViewer {
         }
 
         // Only a visible spinner needs this cadence: a placeholder screen otherwise repaints idle.
+        // When placeholders are waiting to cross the 300ms threshold, wake right at the deadline.
         if self.manga_placeholder_spinners_left < Self::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME {
             ctx.request_repaint_after(Self::MANGA_PLACEHOLDER_SPINNER_REPAINT);
+        } else if let Some(wake) = self.manga_placeholder_spinner_wake() {
+            ctx.request_repaint_after(wake);
         }
 
         // Pump while work is in flight OR demand is outstanding. In-flight-only pumping is
