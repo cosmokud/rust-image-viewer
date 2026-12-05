@@ -73,6 +73,32 @@ impl MangaLoader {
             }
         }
 
+        struct LoadingGuard {
+            loading_indices: Arc<RwLock<HashMap<usize, usize>>>,
+            index: usize,
+            generation: usize,
+            cleared: bool,
+        }
+
+        impl LoadingGuard {
+            fn clear_now(&mut self) {
+                if !self.cleared {
+                    self.cleared = true;
+                    MangaLoader::clear_loading_if_generation(
+                        &self.loading_indices,
+                        self.index,
+                        self.generation,
+                    );
+                }
+            }
+        }
+
+        impl Drop for LoadingGuard {
+            fn drop(&mut self) {
+                self.clear_now();
+            }
+        }
+
         enum DecodeOutcome {
             Skipped,
             /// Decode returned nothing; carries the file shape it failed at.
@@ -122,6 +148,12 @@ impl MangaLoader {
                     };
 
                     let req_generation = req.generation;
+                    let mut loading_guard = LoadingGuard {
+                        loading_indices,
+                        index: req.index,
+                        generation: req_generation,
+                        cleared: false,
+                    };
                     let current_gen = generation.load(Ordering::Acquire);
 
                     let outcome =
@@ -161,7 +193,8 @@ impl MangaLoader {
                         };
 
                     // Request has finished one way or another; allow it to be re-requested if needed.
-                    Self::clear_loading_if_generation(&loading_indices, req.index, req_generation);
+                    // The RAII guard also guarantees cleanup if `load_single_image` ever panics.
+                    loading_guard.clear_now();
 
                     if generation.load(Ordering::SeqCst) != req_generation {
                         return;

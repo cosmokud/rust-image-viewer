@@ -460,17 +460,22 @@ impl MangaLoader {
     /// Queue one decode. A re-request for an index that is already pending merges into the
     /// queued entry (keeping the sharper target) instead of queueing a second decode of the same
     /// file; only a genuinely new entry marks the index as loading.
+    ///
+    /// `loading_indices` is populated *before* `scheduler.submit()` wakes the coordinator so a
+    /// fast worker completion can never race ahead of the insert and leave `index` stranded in
+    /// `loading_indices` forever.
     pub(crate) fn enqueue_load(&self, priority: i32, request: LoadRequest) -> bool {
         let index = request.index;
-        let is_new = self
-            .scheduler
-            .submit(index, priority, request, Self::merge_load_request);
-        if is_new {
-            self.loading_indices
-                .write()
-                .insert(index, self.current_generation);
+        let req_generation = request.generation;
+        {
+            let mut loading = self.loading_indices.write();
+            if self.generation.load(Ordering::SeqCst) != req_generation {
+                return false;
+            }
+            loading.insert(index, req_generation);
         }
-        is_new
+        self.scheduler
+            .submit(index, priority, request, Self::merge_load_request)
     }
 
     /// Merge a re-request into the entry that is already queued for the same index.

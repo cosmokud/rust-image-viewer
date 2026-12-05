@@ -141,11 +141,9 @@ impl MangaLoader {
         };
 
         // The repair band sits above the viewport band: the loader thinks this tile is done,
-        // so it must be re-decoded before any fresh visible work.
+        // so it must be re-decoded before any fresh visible work. `enqueue_load` records
+        // `loading_indices` before submitting to the scheduler so fast workers cannot race it.
         self.enqueue_load(PRIORITY_URGENT_RETRY, req);
-        self.loading_indices
-            .write()
-            .insert(index, self.current_generation);
         self.retry_state.write().remove(&index);
         self.stats.images_pending = self.loading_indices.read().len();
         true
