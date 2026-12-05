@@ -172,3 +172,13 @@ impl WindowTitlePathMode {
         }
     }
 }
+
+impl UiTheme {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}

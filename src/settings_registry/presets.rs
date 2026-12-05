@@ -36,7 +36,7 @@ pub fn render_preset(name: &str, builtin: bool, values: &[(usize, SettingValue)]
         let Some((_, value)) = values.iter().find(|(id, _)| *id == setting.id) else {
             continue;
         };
-        let target = section_of(setting.tab);
+        let target = section_of(setting);
         if section != target {
             out.push_str(&format!("\n[{target}]\n"));
             section = target;
@@ -209,7 +209,7 @@ pub fn rewrite_preset(content: &str, values: &[(usize, SettingValue)]) -> (Strin
         if seen[setting.id] || wanted[setting.id].is_none() {
             continue;
         }
-        let target = section_of(setting.tab);
+        let target = section_of(setting);
         if section != target {
             out.push_str(&format!("\n[{target}]\n"));
             section = target;

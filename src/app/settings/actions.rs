@@ -59,7 +59,11 @@ impl ImageViewer {
     }
 
     /// The one place that turns a registry consequence into an app-side setter call.
-    pub(crate) fn apply_app_consequences(&mut self, ids: impl IntoIterator<Item = usize>) {
+    pub(crate) fn apply_app_consequences(
+        &mut self,
+        ctx: &egui::Context,
+        ids: impl IntoIterator<Item = usize>,
+    ) {
         for consequence in ids
             .into_iter()
             .filter_map(crate::settings_registry::app_consequence)
@@ -106,6 +110,10 @@ impl ImageViewer {
                         }
                     }
                 }
+                crate::settings_registry::AppConsequence::Theme => {
+                    ctx.set_theme(self.config.theme.to_egui_theme_preference());
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -120,7 +128,11 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn apply_settings_preset_action(&mut self, action: SettingsPresetAction) {
+    pub(crate) fn apply_settings_preset_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: SettingsPresetAction,
+    ) {
         match action {
             SettingsPresetAction::Load(name) => {
                 let Some(path) = self
@@ -148,7 +160,7 @@ impl ImageViewer {
                     &values,
                 ));
                 // A registry key may own an app-side setter (layout cache invalidation).
-                self.apply_app_consequences(values.iter().map(|(id, _)| *id));
+                self.apply_app_consequences(ctx, values.iter().map(|(id, _)| *id));
                 self.refresh_settings_mirrors();
                 self.settings.selected = Some(name.clone());
                 self.load_selected_preset_values();
@@ -241,7 +253,7 @@ impl ImageViewer {
                             let defaults = crate::settings_registry::capture(&Config::default());
                             let _ =
                                 crate::settings_registry::apply_values(&mut self.config, &defaults);
-                            self.apply_app_consequences(defaults.iter().map(|(id, _)| *id));
+                            self.apply_app_consequences(ctx, defaults.iter().map(|(id, _)| *id));
                             self.refresh_settings_mirrors();
                         }
                         self.refresh_settings_presets();
@@ -293,7 +305,7 @@ impl ImageViewer {
         setting: &'static crate::settings_registry::Setting,
         read_only: bool,
     ) -> String {
-        let mut tooltip = format!("{}\n\nkey: {}", setting.help, setting.key);
+        let mut tooltip = format!("{}\n\nKey: {}", setting.help, setting.key);
         let hint = setting.status_hint();
         if !hint.is_empty() {
             tooltip.push('\n');

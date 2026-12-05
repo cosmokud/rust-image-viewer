@@ -34,6 +34,26 @@ pub(crate) enum DialogChoice {
     Cancel,
 }
 
+#[cfg(target_os = "windows")]
+fn sync_dialog_dark_titlebar(title: &str, dark_mode: bool) {
+    static LAST_APPLIED: std::sync::Mutex<Option<(isize, bool)>> = std::sync::Mutex::new(None);
+
+    let hwnd = side_window_hwnd(title);
+    if hwnd == 0 {
+        return;
+    }
+    let mut guard = LAST_APPLIED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *guard != Some((hwnd, dark_mode)) {
+        crate::windows_env::set_window_dark_titlebar(
+            hwnd as winapi::shared::windef::HWND,
+            dark_mode,
+        );
+        *guard = Some((hwnd, dark_mode));
+    }
+}
+
 /// Runs one frame of a detached confirmation window.
 ///
 /// Returns `None` while the window is still open, and the user's choice on the frame the
@@ -101,6 +121,8 @@ pub(crate) fn dialog_window_frame(
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+        #[cfg(target_os = "windows")]
+        sync_dialog_dark_titlebar(title, dark_mode);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.content))

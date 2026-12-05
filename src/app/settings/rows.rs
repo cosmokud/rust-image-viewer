@@ -17,7 +17,7 @@ impl ImageViewer {
         ui.add_space(6.0);
     }
 
-    /// Draws `ids` (registry order) as uppercase group headers with one card per group.
+    /// Draws `ids` grouped by `setting.group` (preserving first-seen group order), with one card per group.
     pub(crate) fn draw_settings_groups(
         &mut self,
         ui: &mut egui::Ui,
@@ -25,15 +25,16 @@ impl ImageViewer {
         read_only: bool,
     ) {
         let label_column = Self::settings_label_column(ui, ids);
-        let mut index = 0;
-        while index < ids.len() {
-            let group = crate::settings_registry::SETTINGS[ids[index]].group;
-            let start = index;
-            while index < ids.len() && crate::settings_registry::SETTINGS[ids[index]].group == group
-            {
-                index += 1;
+        let mut grouped: Vec<(&'static str, Vec<usize>)> = Vec::new();
+        for &id in ids {
+            let group = crate::settings_registry::SETTINGS[id].group;
+            if let Some((_, list)) = grouped.iter_mut().find(|(name, _)| *name == group) {
+                list.push(id);
+            } else {
+                grouped.push((group, vec![id]));
             }
-            let card_ids = &ids[start..index];
+        }
+        for (group, card_ids) in grouped {
             Self::draw_settings_group_header(ui, group);
             let mut changed = false;
             let mut write_now = false;

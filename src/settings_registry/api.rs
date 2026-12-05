@@ -117,20 +117,33 @@ pub fn app_consequence(id: usize) -> Option<AppConsequence> {
         68 => Some(AppConsequence::ParallelLargeDecodes),
         69 => Some(AppConsequence::DecodeMemoryGuard),
         145 => Some(AppConsequence::TextureCacheBudget),
+        147 => Some(AppConsequence::Theme),
         _ => None,
     }
 }
 
-/// Search over registry data: case-folded substring over key/label/group/help; an empty
-/// query matches nothing so the dialog keeps its normal tabs.
+/// Search over registry data: case-folded substring over key/label/group/help and enum options;
+/// an empty query matches nothing so the dialog keeps its normal tabs.
 pub fn settings_matches(query: &str, setting: &Setting) -> bool {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return false;
     }
-    [setting.key, setting.label, setting.group, setting.help]
+    if [setting.key, setting.label, setting.group, setting.help]
         .iter()
         .any(|haystack| haystack.to_lowercase().contains(&needle))
+    {
+        return true;
+    }
+    if let SettingKind::Enum { values } = setting.kind {
+        return values.iter().any(|raw| {
+            raw.to_lowercase().contains(&needle)
+                || format_enum_option(setting.key, raw)
+                    .to_lowercase()
+                    .contains(&needle)
+        });
+    }
+    false
 }
 
 /// Matching ids in `SETTINGS` order.

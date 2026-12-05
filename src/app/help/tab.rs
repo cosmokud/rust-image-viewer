@@ -111,6 +111,16 @@ impl ImageViewer {
                 "Apply fine-grained counterclockwise rotation in fullscreen.",
             ),
             (
+                Action::FlipVertically,
+                "Flip vertically",
+                "Flip the current image or video vertically.",
+            ),
+            (
+                Action::FlipHorizontally,
+                "Flip horizontally",
+                "Flip the current image or video horizontally.",
+            ),
+            (
                 Action::ZoomIn,
                 "Zoom in",
                 "Zoom current media in floating/fullscreen mode.",
@@ -135,132 +145,136 @@ impl ImageViewer {
         let manga_rows: &[(Action, &'static str, &'static str)] = &[
             (
                 Action::MangaPan,
-                "Pan manga strip",
-                "Drag and pan in fullscreen strip mode.",
+                "Pan Long Strip",
+                "Drag and pan in Long Strip mode.",
             ),
             (
                 Action::MangaGotoFile,
-                "Open strip item in solo fullscreen",
-                "Open the hovered strip item directly in solo fullscreen.",
+                "Open Long Strip item in solo fullscreen",
+                "Open the hovered Long Strip item directly in solo fullscreen.",
             ),
             (
                 Action::MangaFreehandAutoscroll,
-                "Manga freehand autoscroll",
-                "Start manga autoscroll anchored to pointer direction.",
+                "Long Strip freehand autoscroll",
+                "Start Long Strip autoscroll anchored to pointer direction.",
             ),
-            (Action::MangaPanUp, "Pan up", "Move strip viewport upward."),
+            (
+                Action::MangaPanUp,
+                "Pan up",
+                "Move Long Strip viewport upward.",
+            ),
             (
                 Action::MangaPanDown,
                 "Pan down",
-                "Move strip viewport downward.",
+                "Move Long Strip viewport downward.",
             ),
             (
                 Action::MangaPreviousImageFit,
                 "Previous fit page",
-                "Smoothly move to previous fitted manga page.",
+                "Smoothly move to the previous fitted Long Strip page.",
             ),
             (
                 Action::MangaNextImageFit,
                 "Next fit page",
-                "Smoothly move to next fitted manga page.",
+                "Smoothly move to the next fitted Long Strip page.",
             ),
             (
                 Action::MangaPreviousImage,
-                "Previous strip file",
-                "Jump to previous file in strip mode.",
+                "Previous Long Strip file",
+                "Jump to the previous file in Long Strip mode.",
             ),
             (
                 Action::MangaNextImage,
-                "Next strip file",
-                "Jump to next file in strip mode.",
+                "Next Long Strip file",
+                "Jump to the next file in Long Strip mode.",
             ),
             (
                 Action::MangaScrollUp,
                 "Wheel scroll up",
-                "Scroll strip content upward.",
+                "Scroll Long Strip content upward.",
             ),
             (
                 Action::MangaScrollDown,
                 "Wheel scroll down",
-                "Scroll strip content downward.",
+                "Scroll Long Strip content downward.",
             ),
             (
                 Action::MangaZoomIn,
-                "Strip zoom in",
-                "Zoom manga strip thumbnails/layout in.",
+                "Long Strip zoom in",
+                "Zoom Long Strip layout in.",
             ),
             (
                 Action::MangaZoomOut,
-                "Strip zoom out",
-                "Zoom manga strip thumbnails/layout out.",
+                "Long Strip zoom out",
+                "Zoom Long Strip layout out.",
             ),
         ];
 
         let masonry_rows: &[(Action, &'static str, &'static str)] = &[
             (
                 Action::MasonryPan,
-                "Pan masonry layout",
-                "Drag/pan in masonry mode.",
+                "Pan Masonry layout",
+                "Drag and pan in Masonry mode.",
             ),
             (
                 Action::MasonryGotoFile,
-                "Open masonry item in solo fullscreen",
-                "Open hovered masonry item in solo fullscreen.",
+                "Open Masonry item in solo fullscreen",
+                "Open the hovered Masonry item in solo fullscreen.",
             ),
             (
                 Action::MasonryFreehandAutoscroll,
                 "Masonry freehand autoscroll",
-                "Start masonry autoscroll anchored to pointer direction.",
+                "Start Masonry autoscroll anchored to pointer direction.",
             ),
             (
                 Action::MasonryPanUp,
                 "Masonry pan up",
-                "Move masonry viewport upward.",
+                "Move Masonry viewport upward.",
             ),
             (
                 Action::MasonryPanDown,
                 "Masonry pan down",
-                "Move masonry viewport downward.",
+                "Move Masonry viewport downward.",
             ),
             (
                 Action::MasonryPanUp2,
                 "Masonry pan up (fast)",
-                "Move masonry viewport up with increased speed.",
+                "Move Masonry viewport upward at 1.5x speed.",
             ),
             (
                 Action::MasonryPanDown2,
                 "Masonry pan down (fast)",
-                "Move masonry viewport down with increased speed.",
+                "Move Masonry viewport downward at 1.5x speed.",
             ),
             (
                 Action::MasonryPanUp3,
                 "Masonry pan up (faster)",
-                "Move masonry viewport up with highest speed tier.",
+                "Move Masonry viewport upward at 2.0x speed.",
             ),
             (
                 Action::MasonryPanDown3,
                 "Masonry pan down (faster)",
-                "Move masonry viewport down with highest speed tier.",
+                "Move Masonry viewport downward at 2.0x speed.",
             ),
             (
                 Action::MasonryScrollUp,
                 "Masonry wheel up",
-                "Scroll masonry layout upward.",
+                "Scroll Masonry layout upward.",
             ),
             (
                 Action::MasonryScrollDown,
                 "Masonry wheel down",
-                "Scroll masonry layout downward.",
+                "Scroll Masonry layout downward.",
             ),
             (
                 Action::MasonryZoomIn,
                 "Masonry zoom in",
-                "Zoom masonry thumbnails/layout in.",
+                "Zoom Masonry thumbnails/layout in.",
             ),
             (
                 Action::MasonryZoomOut,
                 "Masonry zoom out",
-                "Zoom masonry thumbnails/layout out.",
+                "Zoom Masonry thumbnails/layout out.",
             ),
         ];
 
@@ -273,7 +287,7 @@ impl ImageViewer {
             ui,
             "Space",
             "Mark/unmark current target",
-            "Marks hovered strip/masonry item when available, otherwise the current solo file.",
+            "Marks hovered Long Strip or Masonry item when available, otherwise the current solo file.",
         );
         Self::draw_shortcuts_help_row(
             ui,
@@ -289,9 +303,9 @@ impl ImageViewer {
         );
         Self::draw_shortcuts_help_row(
             ui,
-            "Ctrl + Drag (strip/masonry)",
+            "Ctrl + Drag (Long Strip/Masonry)",
             "Marquee mark selection",
-            "Drag a selection box to mark or unmark multiple files in strip and masonry modes.",
+            "Drag a selection box to mark or unmark multiple files in Long Strip and Masonry modes.",
         );
         Self::draw_shortcuts_help_row(
             ui,
@@ -321,8 +335,8 @@ impl ImageViewer {
 
         Self::draw_shortcuts_help_section_header(
             ui,
-            "Manga Strip Actions",
-            "Bindings active in fullscreen strip reading mode.",
+            "Long Strip Actions",
+            "Bindings active in fullscreen Long Strip reading mode.",
         );
         self.draw_shortcuts_help_action_rows(ui, manga_rows);
 
@@ -332,7 +346,7 @@ impl ImageViewer {
         Self::draw_shortcuts_help_section_header(
             ui,
             "Masonry Actions",
-            "Bindings active in masonry grid mode.",
+            "Bindings active in Masonry grid mode.",
         );
         self.draw_shortcuts_help_action_rows(ui, masonry_rows);
 

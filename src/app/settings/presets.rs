@@ -58,7 +58,7 @@ impl ImageViewer {
                                 right -= Self::paint_settings_pill(
                                     ui,
                                     egui::pos2(right, rect.center().y),
-                                    "BUILT-IN",
+                                    "Built-in",
                                     ui_alpha(palette.text_strong, 16),
                                     palette.text_dim,
                                     9.0,
@@ -68,7 +68,7 @@ impl ImageViewer {
                                 right -= Self::paint_settings_pill(
                                     ui,
                                     egui::pos2(right, rect.center().y),
-                                    "modified",
+                                    "Modified",
                                     palette.accent,
                                     palette.accent_text,
                                     9.0,
@@ -152,7 +152,7 @@ impl ImageViewer {
                         .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                         .min_size(egui::vec2(0.0, SETTINGS_INPUT_HEIGHT))
                         .desired_width(full)
-                        .hint_text("preset name")
+                        .hint_text("Preset name")
                         .align(egui::Align2::LEFT_CENTER)
                         .layouter(&mut layouter)
                         .show(ui);
@@ -194,7 +194,7 @@ impl ImageViewer {
                 let mut output = egui::TextEdit::singleline(&mut self.settings.new_name)
                     .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                     .min_size(egui::vec2(0.0, SETTINGS_INPUT_HEIGHT))
-                    .hint_text("new preset name")
+                    .hint_text("New preset name")
                     .desired_width(full)
                     .align(egui::Align2::LEFT_CENTER)
                     .layouter(&mut layouter)

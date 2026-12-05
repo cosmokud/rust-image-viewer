@@ -30,6 +30,8 @@ pub struct Config {
     pub show_fps_update_interval_ms: u64,
     /// Size of the resize border in pixels
     pub resize_border_size: f32,
+    /// UI color theme: follow Windows (`System`), `Light`, or `Dark`.
+    pub theme: UiTheme,
     /// Background color as RGB (0-255)
     pub background_rgb: [u8; 3],
     /// Border color for marked items as RGB (0-255)

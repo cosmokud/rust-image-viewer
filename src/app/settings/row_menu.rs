@@ -120,7 +120,7 @@ impl ImageViewer {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                                 if settings_row_menu_item(
                                     ui,
-                                    "Reset to Default",
+                                    "Reset to default",
                                     &default_text,
                                     width - 14.0,
                                     editable,
@@ -137,7 +137,7 @@ impl ImageViewer {
         self.settings.row_menu_rect = Some(menu_rect);
         if reset {
             self.close_settings_row_menu();
-            self.reset_setting_to_default(menu.id);
+            self.reset_setting_to_default(ctx, menu.id);
             return;
         }
         // Any click outside the menu closes it. A click inside the menu lands on the entry, and a
@@ -161,7 +161,7 @@ impl ImageViewer {
     }
 
     /// Writes one key back to the value `default.ini` ships and persists the active preset.
-    pub(crate) fn reset_setting_to_default(&mut self, id: usize) {
+    pub(crate) fn reset_setting_to_default(&mut self, ctx: &egui::Context, id: usize) {
         let Some(default) = crate::settings_registry::default_value(id).cloned() else {
             return;
         };
@@ -169,7 +169,7 @@ impl ImageViewer {
         match crate::settings_registry::set(&mut self.config, id, &default) {
             Ok(()) => {
                 self.refresh_settings_mirrors();
-                self.apply_app_consequences(std::iter::once(id));
+                self.apply_app_consequences(ctx, std::iter::once(id));
                 // A row reset is one discrete edit: there is no drag to debounce.
                 self.finish_settings_edit(true);
                 self.load_selected_preset_values();

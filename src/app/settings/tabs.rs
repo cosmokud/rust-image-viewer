@@ -189,6 +189,23 @@ impl ImageViewer {
                 // including the display it was dragged to.
                 self.remember_settings_window_geometry(ctx);
             }
+            #[cfg(target_os = "windows")]
+            {
+                if self.settings.native_hwnd == 0 {
+                    self.settings.native_hwnd = side_window_hwnd(SETTINGS_WINDOW_TITLE);
+                }
+                if self.settings.native_hwnd != 0
+                    && self.settings.titlebar_dark_applied
+                        != Some((self.settings.native_hwnd, dark_mode))
+                {
+                    crate::windows_env::set_window_dark_titlebar(
+                        self.settings.native_hwnd as winapi::shared::windef::HWND,
+                        dark_mode,
+                    );
+                    self.settings.titlebar_dark_applied =
+                        Some((self.settings.native_hwnd, dark_mode));
+                }
+            }
 
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                 // Esc closes the reset confirmation first, then clears search, then the dialog.
@@ -366,7 +383,7 @@ impl ImageViewer {
                                                                 self.draw_help_tab(ui)
                                                             }
                                                             SettingsTabSlot::Tab(tab) => {
-                                                                let ids: Vec<usize> =
+                                                                let mut ids: Vec<usize> =
                                                                     crate::settings_registry::SETTINGS
                                                                         .iter()
                                                                         .filter(|setting| {
@@ -374,6 +391,21 @@ impl ImageViewer {
                                                                         })
                                                                         .map(|setting| setting.id)
                                                                         .collect();
+                                                                if tab
+                                                                    == crate::settings_registry::SettingsTab::Appearance
+                                                                {
+                                                                    ids.sort_by_key(|id| {
+                                                                        if crate::settings_registry::SETTINGS
+                                                                            [*id]
+                                                                            .group
+                                                                            == "Theme"
+                                                                        {
+                                                                            0
+                                                                        } else {
+                                                                            1
+                                                                        }
+                                                                    });
+                                                                }
                                                                 self.draw_settings_groups(
                                                                     ui, &ids, read_only,
                                                                 );
@@ -409,14 +441,16 @@ impl ImageViewer {
                                 let status_is_error = self.settings.status_is_error;
                                 let visible_count = if self.settings.search.trim().is_empty() {
                                     match self.settings.tab {
-                                        SettingsTabSlot::Help => crate::settings_registry::SETTINGS.len(),
-                                        SettingsTabSlot::Tab(tab) => crate::settings_registry::SETTINGS
-                                            .iter()
-                                            .filter(|setting| setting.tab == tab)
-                                            .count(),
+                                        SettingsTabSlot::Help => None,
+                                        SettingsTabSlot::Tab(tab) => Some(
+                                            crate::settings_registry::SETTINGS
+                                                .iter()
+                                                .filter(|setting| setting.tab == tab)
+                                                .count(),
+                                        ),
                                     }
                                 } else {
-                                    settings_search_results(&self.settings.search).len()
+                                    Some(settings_search_results(&self.settings.search).len())
                                 };
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(ui.available_width(), 30.0),
@@ -447,7 +481,7 @@ impl ImageViewer {
                                                     SettingsButtonKind::Secondary,
                                                 )
                                                 .on_hover_text(
-                                                    "Open the active preset .ini in the default editor",
+                                                    "Open the active preset .ini in the default editor.",
                                                 )
                                                 .clicked()
                                                 {
@@ -489,7 +523,7 @@ impl ImageViewer {
                                                     SettingsButtonKind::Secondary,
                                                 )
                                                 .on_hover_text(
-                                                    "Restore this preset to the default settings (default.ini)",
+                                                    "Restore this preset to the default settings (default.ini).",
                                                 )
                                                 .clicked()
                                                 {
@@ -499,14 +533,21 @@ impl ImageViewer {
                                                         .clone()
                                                         .map(SettingsConfirm::Reset);
                                                 }
-                                                ui.add_space(14.0);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{visible_count} settings"
-                                                    ))
-                                                    .size(11.5)
-                                                    .color(palette.text_faint),
-                                                );
+                                                if let Some(count) = visible_count {
+                                                    ui.add_space(14.0);
+                                                    let noun = if count == 1 {
+                                                        "setting"
+                                                    } else {
+                                                        "settings"
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{count} {noun}"
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(palette.text_faint),
+                                                    );
+                                                }
                                             },
                                         );
                                     },
@@ -538,7 +579,7 @@ impl ImageViewer {
         ctx.set_style_of(theme, viewer_style);
 
         if let Some(action) = action {
-            self.apply_settings_preset_action(action);
+            self.apply_settings_preset_action(ctx, action);
             ctx.request_repaint();
         }
 
@@ -563,9 +604,9 @@ impl ImageViewer {
             self.settings.open = false;
             // The native window is gone: its handle must not be read for the next one.
             self.settings.native_hwnd = 0;
+            self.settings.titlebar_dark_applied = None;
             self.settings.requested_rect = None;
             self.settings.rename = None;
-            self.settings.pending_confirm = None;
             self.settings.pending_confirm = None;
         }
     }

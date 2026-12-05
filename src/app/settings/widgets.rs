@@ -199,7 +199,7 @@ impl ImageViewer {
             Ok(()) => {
                 // Registry clamps and keeps paired keys ordered, so remirror every number.
                 self.settings.values = Self::settings_values_from_config(&self.config);
-                self.apply_app_consequences(std::iter::once(id));
+                self.apply_app_consequences(ui.ctx(), std::iter::once(id));
                 (true, write_now)
             }
             Err(err) => {
@@ -275,6 +275,7 @@ impl ImageViewer {
                                     Ok(()) => {
                                         self.settings.values =
                                             Self::settings_values_from_config(&self.config);
+                                        self.apply_app_consequences(ui.ctx(), std::iter::once(id));
                                         changed = true;
                                         write_now = true;
                                     }
@@ -285,17 +286,25 @@ impl ImageViewer {
                         crate::settings_registry::RowControl::Choice(values) => {
                             let current = Self::settings_text_value(&self.config, id);
                             let mut draft = current.clone();
+                            let current_label =
+                                crate::settings_registry::format_enum_option(setting.key, &current);
                             egui::ComboBox::from_id_salt(("settings_enum", id))
-                                .width(180.0_f32.min(controls.max(90.0)))
+                                .width(196.0_f32.min(controls.max(90.0)))
                                 .selected_text(
-                                    egui::RichText::new(&current).size(12.0).color(palette.text),
+                                    egui::RichText::new(current_label)
+                                        .size(12.0)
+                                        .color(palette.text),
                                 )
                                 .show_ui(ui, |ui| {
                                     for entry in values {
+                                        let label = crate::settings_registry::format_enum_option(
+                                            setting.key,
+                                            entry,
+                                        );
                                         ui.selectable_value(
                                             &mut draft,
                                             (*entry).to_string(),
-                                            *entry,
+                                            label,
                                         );
                                     }
                                 });
@@ -308,6 +317,7 @@ impl ImageViewer {
                                     Ok(()) => {
                                         self.settings.texts[id] =
                                             Self::settings_text_value(&self.config, id);
+                                        self.apply_app_consequences(ui.ctx(), std::iter::once(id));
                                         changed = true;
                                         write_now = true;
                                     }

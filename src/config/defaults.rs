@@ -22,6 +22,7 @@ impl Config {
             show_fps: false,
             show_fps_update_interval_ms: 500,
             resize_border_size: 6.0,
+            theme: UiTheme::System,
             background_rgb: [0, 0, 0],
             marked_file_border_rgb: [94, 214, 255],
             fullscreen_mode: FullscreenMode::Borderless,

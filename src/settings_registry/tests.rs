@@ -79,17 +79,17 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 147);
+        assert_eq!(SETTINGS.len(), 148);
         for (tab, expected) in [
-            (SettingsTab::General, 6),
-            (SettingsTab::Appearance, 2),
+            (SettingsTab::General, 5),
+            (SettingsTab::Appearance, 6),
             (SettingsTab::ZoomScroll, 8),
             (SettingsTab::Motion, 7),
             (SettingsTab::Autoscroll, 12),
             (SettingsTab::Window, 11),
-            (SettingsTab::Files, 7),
+            (SettingsTab::Files, 2),
             (SettingsTab::Video, 11),
-            (SettingsTab::Performance, 18),
+            (SettingsTab::Performance, 21),
             (SettingsTab::Shortcuts, 65),
         ] {
             assert_eq!(tab_count(tab), expected, "{tab:?}");
@@ -328,6 +328,7 @@ mod tests {
                 "parallel_large_decodes" => Some(AppConsequence::ParallelLargeDecodes),
                 "decode_memory_guard" => Some(AppConsequence::DecodeMemoryGuard),
                 "texture_cache_vram_limit_mb" => Some(AppConsequence::TextureCacheBudget),
+                "theme" => Some(AppConsequence::Theme),
                 _ => None,
             };
             assert_eq!(app_consequence(setting.id), expected, "{}", setting.key);
@@ -610,5 +611,63 @@ mod tests {
         let (again, warnings) = rewrite_preset(&rewritten, &capture(&config));
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(again, rewritten);
+    }
+
+    #[test]
+    pub(crate) fn tooltips_are_clean_and_shortcuts_have_no_split_marking_groups() {
+        for setting in SETTINGS {
+            assert!(
+                !setting.help.is_empty(),
+                "empty tooltip for {}",
+                setting.key
+            );
+            assert_eq!(
+                setting.help,
+                setting.help.trim(),
+                "leading/trailing whitespace in tooltip for {}",
+                setting.key
+            );
+            assert!(
+                !setting.help.contains("  "),
+                "double spaces in tooltip for {}",
+                setting.key
+            );
+            assert!(
+                setting.help.ends_with('.') || setting.help.ends_with('?'),
+                "tooltip must end with '.' or '?' for {}: {:?}",
+                setting.key,
+                setting.help
+            );
+            if setting.tab == SettingsTab::Shortcuts {
+                assert_ne!(
+                    setting.group, "Marking",
+                    "shortcut {} should belong to its owning mode group, not a split Marking group",
+                    setting.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    pub(crate) fn theme_setting_roundtrips_and_formats_enum_labels() {
+        use super::format_enum_option;
+
+        let id = setting_index_for_key("theme").unwrap();
+        assert_eq!(id, 147);
+        assert_eq!(SETTINGS[id].tab, SettingsTab::Appearance);
+        assert_eq!(SETTINGS[id].group, "Theme");
+
+        let mut config = Config::default();
+        assert_eq!(get(&config, id), SettingValue::Text("system".to_string()));
+
+        for (raw, expected_label) in [
+            ("system", "System (follow Windows)"),
+            ("light", "Light"),
+            ("dark", "Dark"),
+        ] {
+            assert_eq!(format_enum_option("theme", raw), expected_label);
+            set(&mut config, id, &SettingValue::Text(raw.to_string())).unwrap();
+            assert_eq!(get(&config, id), SettingValue::Text(raw.to_string()));
+        }
     }
 }

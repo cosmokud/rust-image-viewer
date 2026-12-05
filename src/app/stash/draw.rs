@@ -136,6 +136,21 @@ impl ImageViewer {
                 // an intermediate rectangle instead of the one the user left.
                 self.remember_stash_window_geometry(ctx);
             }
+            #[cfg(target_os = "windows")]
+            {
+                if self.stash.native_hwnd == 0 {
+                    self.stash.native_hwnd = side_window_hwnd(STASH_WINDOW_TITLE);
+                }
+                if self.stash.native_hwnd != 0
+                    && self.stash.titlebar_dark_applied != Some((self.stash.native_hwnd, dark_mode))
+                {
+                    crate::windows_env::set_window_dark_titlebar(
+                        self.stash.native_hwnd as winapi::shared::windef::HWND,
+                        dark_mode,
+                    );
+                    self.stash.titlebar_dark_applied = Some((self.stash.native_hwnd, dark_mode));
+                }
+            }
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                 // Esc backs out one step at a time: the right-click menu, then the selection, and
                 // only a window with nothing left to back out of closes.

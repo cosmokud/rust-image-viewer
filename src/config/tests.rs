@@ -253,3 +253,31 @@ pub(crate) fn retired_cuda_keys_in_ini_are_silently_ignored() {
         None
     );
 }
+
+#[test]
+pub(crate) fn theme_defaults_to_system_and_roundtrips_case_insensitively() {
+    let defaults = Config::default();
+    assert_eq!(defaults.theme, UiTheme::System);
+    assert_eq!(
+        defaults.theme.to_egui_theme_preference(),
+        egui::ThemePreference::System
+    );
+    assert!(default_config_ini().contains("theme = system"));
+
+    let light = Config::parse_ini("[Settings]\ntheme = LIGHT\n");
+    assert_eq!(light.theme, UiTheme::Light);
+    assert_eq!(
+        light.theme.to_egui_theme_preference(),
+        egui::ThemePreference::Light
+    );
+
+    let dark = Config::parse_ini("[Settings]\ntheme = Dark\n");
+    assert_eq!(dark.theme, UiTheme::Dark);
+    assert_eq!(
+        dark.theme.to_egui_theme_preference(),
+        egui::ThemePreference::Dark
+    );
+
+    let invalid = Config::parse_ini("[Settings]\ntheme = neon_purple\n");
+    assert_eq!(invalid.theme, UiTheme::System);
+}

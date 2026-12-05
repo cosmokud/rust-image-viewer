@@ -118,3 +118,26 @@ pub enum WindowTitlePathMode {
     /// Always show filename only.
     Filename,
 }
+
+/// UI color theme preference for chrome, popups, Settings, Stash, and dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTheme {
+    /// Follow the operating system's light/dark app mode.
+    #[default]
+    System,
+    /// Always use the light UI theme.
+    Light,
+    /// Always use the dark UI theme.
+    Dark,
+}
+
+impl UiTheme {
+    /// Convert to egui's theme preference.
+    pub fn to_egui_theme_preference(self) -> egui::ThemePreference {
+        match self {
+            Self::System => egui::ThemePreference::System,
+            Self::Light => egui::ThemePreference::Light,
+            Self::Dark => egui::ThemePreference::Dark,
+        }
+    }
+}

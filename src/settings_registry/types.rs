@@ -89,6 +89,7 @@ pub enum AppConsequence {
     LargeDecodeThreshold,
     DecodeMemoryGuard,
     TextureCacheBudget,
+    Theme,
 }
 
 /// `Text` carries the raw INI string for `Rgb`/`Key`/`Modifier`/`Binding`/`BindingList`
@@ -157,10 +158,10 @@ impl Setting {
     /// Empty for live keys; the modal appends this to the row tooltip.
     pub fn status_hint(&self) -> &'static str {
         if self.unused {
-            return "no reader: changing this has no effect";
+            return "No reader: changing this has no effect.";
         }
         match self.applies {
-            Applies::Restart => "restart required: takes effect on the next launch",
+            Applies::Restart => "Restart required: takes effect on the next launch.",
             Applies::Live => "",
         }
     }

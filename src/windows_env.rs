@@ -500,6 +500,56 @@ pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> bool {
     }
 }
 
+/// Syncs a native window's DWM title bar dark/light mode (`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`).
+pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
+    use winapi::shared::minwindef::BOOL;
+    use winapi::um::dwmapi::DwmSetWindowAttribute;
+    use winapi::um::winuser::{
+        IsWindow, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+        let value: BOOL = if dark { 1 } else { 0 };
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let ok = if hr >= 0 {
+            true
+        } else {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                &value as *const BOOL as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            ) >= 0
+        };
+        if ok {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        ok
+    }
+}
+
 /// True when DWM reports the window as cloaked (`DWMWA_CLOAKED = 14`).
 pub fn is_window_cloaked(hwnd: HWND) -> bool {
     use winapi::um::dwmapi::DwmGetWindowAttribute;

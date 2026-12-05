@@ -262,6 +262,8 @@ impl ImageViewer {
         cc.egui_ctx.set_visuals_of(egui::Theme::Dark, dark_visuals);
         cc.egui_ctx
             .set_visuals_of(egui::Theme::Light, settings_visuals(false));
+        cc.egui_ctx
+            .set_theme(viewer.config.theme.to_egui_theme_preference());
 
         // Give users a Windows-grade forgiving double-click detection window and click radius.
         cc.egui_ctx.options_mut(|opt| {

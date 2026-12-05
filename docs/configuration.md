@@ -17,6 +17,7 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `window_title_show_full_path`                   | `auto`     | `auto` = filename in floating, full path in fullscreen. `true` = always full path. `false` = filename only. |
 | `vsync`                                         | `true`     | Enable vsync to reduce tearing.                                                                    |
 | `metadata_cache_max_size_mb`                    | `1024`     | Max on-disk size of the metadata cache in MiB. `0` disables the cap.                              |
+| `theme`                                         | `system`   | UI color theme: `system` (follow Windows), `light`, or `dark`.                                     |
 | `background_rgb`                                | `0, 0, 0`  | Background color as an RGB triplet.                                                                |
 | `fullscreen_mode`                               | `borderless` | `borderless` = whole display, taskbar covered. `windowed` = whole display above the taskbar, so a non-auto-hide taskbar stays visible. |
 | `fullscreen_reset_fit_on_mode_switch`           | `true`     | Fit media when switching between floating and fullscreen.                                          |
@@ -76,10 +77,10 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `large_decode_threshold_megapixels` | `64` | Images above this size count as large: they take the limited slots below and are the ones checked against free RAM. Slider 8-256; typed or hand-edited values are honoured as they stand. |
 | `parallel_large_decodes`      | `1`     | How many images above the threshold may decode at once. 1 bounds the peak memory of a gallery sweep; raise it on a big-RAM machine. |
 | `decode_memory_guard`         | `true`  | Refuse a decode that needs more than half of the memory Windows reports as available, instead of thrashing the pagefile. |
-| `texture_cache_vram_limit_mb` | `1024`  | Budget in MB for textures the gallery/long-strip cache keeps resident. Nothing is evicted below it; least-recently-used off-screen tiles are released only when it is exceeded. Visible tiles are never evicted, and decoded tiled-page pixels count too. |
+| `texture_cache_vram_limit_mb` | `1024`  | Budget in MiB for textures the gallery/long-strip cache keeps resident. Nothing is evicted below it; least-recently-used off-screen tiles are released only when it is exceeded. Visible tiles are never evicted, and decoded tiled-page pixels count too. |
 
-The four decode rows form the **Decode Limits** card in Settings -> Performance; the cache
-budget is the **Texture cache** card. For the two megapixel
+The four decode rows form the **Decode limits** card in Settings -> Performance; the cache
+budgets form the **Caches** card. For the two megapixel
 rows the slider range is a convenience: typing a number into the box next to it, or writing the
 key in `config.ini`, is not limited to that range, and the value is used exactly as written.
 
@@ -98,6 +99,7 @@ key in `config.ini`, is not limited to that range, and the value is used exactly
 
 Supported values:
 
+- Themes: `system`, `light`, `dark`
 - Scaling filters: `nearest`, `triangle`, `catmullrom`, `gaussian`, `lanczos3`
 - Texture filters: `nearest`, `linear`
 - Startup window modes: `floating`, `fullscreen`

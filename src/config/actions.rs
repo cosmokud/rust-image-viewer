@@ -221,3 +221,14 @@ impl WindowTitlePathMode {
         }
     }
 }
+
+impl UiTheme {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "system" | "auto" | "default" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}

@@ -30,12 +30,63 @@ pub(crate) fn value_text(setting: &Setting, value: &SettingValue) -> String {
     }
 }
 
-pub(crate) fn section_of(tab: SettingsTab) -> &'static str {
-    match tab {
+pub(crate) fn section_of(setting: &Setting) -> &'static str {
+    // Keep existing INI sections stable when settings move between UI tabs.
+    match setting.key {
+        "show_loading_spinners" => return "Performance",
+        "vsync"
+        | "metadata_cache_max_size_mb"
+        | "masonry_metadata_ram_cache_limit_mb"
+        | "manga_virtualization_backend" => return "Settings",
+        _ => {}
+    }
+    match setting.tab {
         SettingsTab::Video => "Video",
         SettingsTab::Performance => "Performance",
         SettingsTab::Shortcuts => "Shortcuts",
         _ => "Settings",
+    }
+}
+
+/// Human-readable display label for an enum setting option in the Settings UI.
+/// Raw canonical INI values remain unchanged on disk and in `SettingKind::Enum`.
+pub fn format_enum_option<'a>(setting_key: &str, raw: &'a str) -> &'a str {
+    match (setting_key, raw) {
+        ("theme", "system") => "System (follow Windows)",
+        ("theme", "light") => "Light",
+        ("theme", "dark") => "Dark",
+        ("startup_window_mode", "floating") => "Floating",
+        ("startup_window_mode", "fullscreen") => "Fullscreen",
+        ("window_title_show_full_path", "auto") => "Auto",
+        ("window_title_show_full_path", "true") => "Always",
+        ("window_title_show_full_path", "false") => "Never",
+        ("fullscreen_mode", "borderless") => "Borderless",
+        ("fullscreen_mode", "windowed") => "Windowed",
+        ("manga_virtualization_backend", "auto") => "Auto",
+        ("manga_virtualization_backend", "linear") => "Linear",
+        ("manga_virtualization_backend", "rtree") => "R-tree",
+        ("muted_by_default", "true") => "Always",
+        ("muted_by_default", "false") => "Never",
+        ("muted_by_default", "remember") => "Remember",
+        ("default_volume", "remember") => "Remember",
+        ("default_volume", "number") => "Fixed level",
+        ("seek_policy", "adaptive") => "Adaptive",
+        ("seek_policy", "accurate") => "Accurate",
+        ("seek_policy", "keyframe") => "Keyframe",
+        ("downscale_filter" | "gif_resize_filter", "nearest") => "Nearest",
+        ("downscale_filter" | "gif_resize_filter", "triangle") => "Triangle",
+        ("downscale_filter" | "gif_resize_filter", "catmullrom") => "Catmull-Rom",
+        ("downscale_filter" | "gif_resize_filter", "gaussian") => "Gaussian",
+        ("downscale_filter" | "gif_resize_filter", "lanczos3") => "Lanczos3",
+        (
+            "texture_filter_static" | "texture_filter_animated" | "texture_filter_video",
+            "nearest",
+        ) => "Nearest",
+        (
+            "texture_filter_static" | "texture_filter_animated" | "texture_filter_video",
+            "linear",
+        ) => "Linear",
+        _ => raw,
     }
 }
 

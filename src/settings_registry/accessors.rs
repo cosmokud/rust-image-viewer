@@ -8,8 +8,8 @@ use crate::config::{
     optional_binding_to_string, optional_mark_key_to_string, optional_shortcut_modifier_to_string,
     parse_binding_list, parse_bool, parse_optional_binding, parse_optional_mark_key,
     parse_optional_shortcut_modifier, parse_rgb_triplet, Action, Config, FullscreenMode,
-    ImageFilter, MangaVirtualizationBackend, StartupWindowMode, TextureFilter, VideoSeekPolicy,
-    WindowTitlePathMode,
+    ImageFilter, MangaVirtualizationBackend, StartupWindowMode, TextureFilter, UiTheme,
+    VideoSeekPolicy, WindowTitlePathMode,
 };
 use std::fs;
 use std::io;
@@ -197,6 +197,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         143 => SettingValue::Bool(config.video_alpha_opaque_fallback),
         144 => SettingValue::Bool(config.floating_mode_remember_position),
         146 => SettingValue::Bool(config.check_for_updates),
+        147 => SettingValue::Text(config.theme.as_str().to_string()),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -342,6 +343,7 @@ pub(crate) fn set_text(config: &mut Config, setting: &Setting, text: &str) -> Re
             config.masonry_toggle_mark_file =
                 parse_or_err(text, parse_optional_shortcut_modifier(text))?
         }
+        147 => config.theme = parse_or_err(text, UiTheme::from_str(text))?,
         _ => return Err(format!("`{}` has no text form", setting.key)),
     }
     Ok(())
