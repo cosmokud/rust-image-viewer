@@ -1357,8 +1357,12 @@ parse and no rate limit to spend. `WinHTTP` does the request (`WINHTTP_ACCESS_TY
 `parse_version` (three decimal components, pre-release suffixes rejected).
 
 - `request_check` is guarded by `CHECKING`, and the UI only schedules it on
-  `CHECK_INTERVAL = 6 h` (and once at startup) with `check_for_updates` on. A found release is stored
-  in `OFFER`; nothing else happens until the chip is clicked.
+  `check_interval` (the user's `update_check_interval_hours`, default 6 h) with `check_for_updates`
+  on. The interval survives restarts: `note_check` stamps `state.ini` with `last_update_check_unix`
+  before the request, and `next_check_at` turns that stamp into the next deadline, so a relaunch
+  inside the interval asks GitHub nothing. The manual **Check now** in Settings → General → Updates
+  asks immediately and restarts the interval. A found release is stored in `OFFER`; nothing else
+  happens until the chip is clicked.
 - The installer is **variant-aware**. `InstallVariant::{ModernBundled, ModernSeparate,
   LegacyBundled, LegacySeparate}` maps onto the four names the packager produces, and the running
   variant is read from the build itself: `riv_legacy_build` (set by `build.rs` from the

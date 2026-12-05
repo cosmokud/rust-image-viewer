@@ -150,6 +150,9 @@ pub struct Config {
     pub state_volume: f64,
     /// Persisted breadcrumb address bar visibility from last session
     pub state_show_breadcrumb_bar: bool,
+    /// Unix seconds of the last update check, so a relaunch inside the interval does not ask
+    /// GitHub again.
+    pub state_last_update_check_unix: Option<u64>,
     /// Whether videos loop by default
     pub video_loop: bool,
     /// Seek policy for scrub interactions: adaptive, accurate, or keyframe.
@@ -177,8 +180,11 @@ pub struct Config {
     /// Single instance mode: when true, opening a file reuses the existing window
     /// instead of creating a new one
     pub single_instance: bool,
-    /// Check the release channel for a newer version on startup and every six hours.
+    /// Check the release channel for a newer version at launch and every
+    /// `update_check_interval_hours` hours.
     pub check_for_updates: bool,
+    /// Hours between automatic update checks (1-720, default 6).
+    pub update_check_interval_hours: u64,
     /// Native window title path mode: auto, full path, or filename only.
     pub window_title_show_full_path: WindowTitlePathMode,
 

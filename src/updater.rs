@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where this app's releases are published, and the two files a check asks for.
 const RELEASE_HOST: &str = "github.com";
@@ -45,8 +45,41 @@ const MIN_INSTALLER_BYTES: u64 = 256 * 1024;
 
 const READ_CHUNK_BYTES: u32 = 64 * 1024;
 
-/// How long between two automatic checks. The setting only turns them on and off.
-pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long between two automatic checks, from the user's hours setting.
+pub(crate) fn check_interval(config: &crate::config::Config) -> Duration {
+    Duration::from_secs(
+        config
+            .update_check_interval_hours
+            .max(1)
+            .saturating_mul(3600),
+    )
+}
+
+/// How long until the next automatic check: the interval minus the age of the
+/// stamp the last check left, so a relaunch inside the interval waits out the
+/// rest of it. Zero means due now.
+pub(crate) fn time_until_check(config: &crate::config::Config) -> Duration {
+    let interval = check_interval(config);
+    match config.state_last_update_check_unix {
+        Some(stamp) => {
+            interval.saturating_sub(Duration::from_secs(unix_now().saturating_sub(stamp)))
+        }
+        None => Duration::ZERO,
+    }
+}
+
+/// Remember that a check was asked for, so the next launch inside the interval
+/// skips it.
+pub(crate) fn note_check(config: &mut crate::config::Config) {
+    config.state_last_update_check_unix = Some(unix_now());
+    config.save_state();
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
 
 /// The version of the newest release, where it is newer than the one running.
 static OFFER: Mutex<Option<String>> = Mutex::new(None);
@@ -59,6 +92,7 @@ static ERROR: Mutex<Option<String>> = Mutex::new(None);
 static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static CHECK_FAILED: AtomicBool = AtomicBool::new(false);
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
@@ -138,6 +172,13 @@ pub(crate) fn set_error(message: &str) {
     *ERROR.lock() = Some(message.to_string());
 }
 
+/// Whether the last check could not reach GitHub. A check that answers "nothing
+/// newer" and one that never got an answer both leave no offer, so the manual
+/// check reports them differently.
+pub(crate) fn check_failed() -> bool {
+    CHECK_FAILED.load(Ordering::Acquire)
+}
+
 /// Ask for a check, without waiting for one. Nothing is asked where one is
 /// already running.
 pub(crate) fn request_check() {
@@ -146,8 +187,14 @@ pub(crate) fn request_check() {
     }
 
     std::thread::spawn(|| {
-        if let Some(version) = newer_release() {
-            *OFFER.lock() = Some(version);
+        match published_version() {
+            // A check that reached GitHub answers for the offer, so a version
+            // that is no longer newer drops it.
+            Some(published) => {
+                *OFFER.lock() = newer_release_from_text(&published, env!("CARGO_PKG_VERSION"));
+                CHECK_FAILED.store(false, Ordering::SeqCst);
+            }
+            None => CHECK_FAILED.store(true, Ordering::SeqCst),
         }
         CHECKING.store(false, Ordering::SeqCst);
     });
@@ -313,13 +360,11 @@ fn installer_dir() -> PathBuf {
     std::env::temp_dir().join("rust-image-viewer")
 }
 
-/// The version the newest release is published under, where it is newer than
-/// this build.
-fn newer_release() -> Option<String> {
+/// The version the newest release is published under, as `version.txt` reads it.
+fn published_version() -> Option<String> {
     let body = http::request(RELEASE_HOST, &format!("{LATEST_PATH}/{VERSION_ASSET}"))?
         .read_all(4 * 1024)?;
-    let text = String::from_utf8(body).ok()?;
-    newer_release_from_text(&text, env!("CARGO_PKG_VERSION"))
+    String::from_utf8(body).ok()
 }
 
 /// Parse and normalize `version.txt` content, stripping a single leading `v`/`V`
@@ -563,6 +608,36 @@ mod http {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate at launch: the stamp the last run left decides how long the next
+    /// check waits, so a relaunch inside the interval asks nothing.
+    #[test]
+    fn a_launch_inside_the_interval_waits_out_the_rest_of_it() {
+        // The shipped default is a six-hour interval.
+        let mut config = crate::config::Config::default();
+
+        // Never checked: due now.
+        assert!(time_until_check(&config).is_zero());
+
+        let now = unix_now();
+        config.state_last_update_check_unix = Some(now - 2 * 3600);
+        let left = time_until_check(&config).as_secs_f64();
+        assert!((left - 4.0 * 3600.0).abs() < 5.0, "{left}");
+
+        // Older than the interval: due now.
+        config.state_last_update_check_unix = Some(now - 7 * 3600);
+        assert!(time_until_check(&config).is_zero());
+
+        // A clock that moved backwards is not an excuse to check on every launch.
+        config.state_last_update_check_unix = Some(now + 3600);
+        let left = time_until_check(&config).as_secs_f64();
+        assert!((left - 6.0 * 3600.0).abs() < 5.0, "{left}");
+
+        // A shortened interval reaches the wait already running, not just the next one.
+        config.update_check_interval_hours = 1;
+        config.state_last_update_check_unix = Some(now - 2 * 3600);
+        assert!(time_until_check(&config).is_zero());
+    }
 
     #[test]
     fn a_version_is_the_three_numbers_it_is_made_of() {

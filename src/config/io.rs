@@ -138,6 +138,9 @@ impl Config {
         if let Some(show_breadcrumb_bar) = state.show_breadcrumb_bar {
             config.state_show_breadcrumb_bar = show_breadcrumb_bar;
         }
+        if let Some(unix) = state.last_update_check_unix {
+            config.state_last_update_check_unix = Some(unix);
+        }
         config.save_state();
         config
     }
@@ -192,6 +195,7 @@ impl Config {
             legacy.state_muted,
             legacy.state_volume,
             legacy.state_show_breadcrumb_bar,
+            legacy.state_last_update_check_unix,
         );
         let _ = fs::remove_file(&legacy_path);
     }
@@ -223,6 +227,9 @@ impl Config {
                 "muted_state" => state.muted = parse_bool(value),
                 "volume_state" => state.volume = value.parse::<f64>().ok(),
                 "show_breadcrumb_bar" => state.show_breadcrumb_bar = parse_bool(value),
+                "last_update_check_unix" => {
+                    state.last_update_check_unix = value.parse::<u64>().ok()
+                }
                 _ => {}
             }
         }
@@ -234,6 +241,7 @@ impl Config {
         muted: bool,
         volume: f64,
         show_breadcrumb_bar: bool,
+        last_update_check_unix: Option<u64>,
     ) -> std::io::Result<()> {
         let mut content = String::with_capacity(256);
         content.push_str("; rust-image-viewer runtime state (not a preset)\n");
@@ -250,6 +258,9 @@ impl Config {
             "show_breadcrumb_bar = {}\n",
             bool_to_ini(show_breadcrumb_bar)
         ));
+        if let Some(unix) = last_update_check_unix {
+            content.push_str(&format!("last_update_check_unix = {unix}\n"));
+        }
         fs::write(Self::state_path(), content)
     }
 
@@ -260,6 +271,7 @@ impl Config {
             self.state_muted,
             self.state_volume,
             self.state_show_breadcrumb_bar,
+            self.state_last_update_check_unix,
         );
     }
 

@@ -13,7 +13,8 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `resize_border_size`                            | `6`        | Floating-window resize hit area in pixels.                                                         |
 | `startup_window_mode`                           | `floating` | `floating` or `fullscreen`.                                                                        |
 | `single_instance`                               | `true`     | Reuse the existing window for new file-open requests.                                              |
-| `check_for_updates`                             | `true`     | Check GitHub for a newer release on startup and every six hours. An update found this way only adds a chip beside the title-bar buttons until it is clicked. |
+| `check_for_updates`                             | `true`     | Check GitHub for a newer release at launch and every `update_check_interval_hours` hours. An update found this way only adds a chip beside the title-bar buttons until it is clicked. |
+| `update_check_interval_hours`                   | `6`        | Hours between automatic update checks (`1`-`720`, i.e. up to 30 days). The stamp of the last check is kept in `state.ini`, so relaunching inside the interval asks GitHub nothing. |
 | `window_title_show_full_path`                   | `auto`     | `auto` = filename in floating, full path in fullscreen. `true` = always full path. `false` = filename only. |
 | `vsync`                                         | `true`     | Enable vsync to reduce tearing.                                                                    |
 | `metadata_cache_max_size_mb`                    | `1024`     | Max on-disk size of the metadata cache in MiB. `0` disables the cap.                              |
@@ -108,9 +109,10 @@ Supported values:
 
 ## Updates
 
-| Key                  | Default | Meaning                                                                                                        |
-| -------------------- | ------- | -------------------------------------------------------------------------------------------------------------- |
-| `check_for_updates`  | `true`  | Read the newest GitHub release's `version.txt` on startup and every six hours. Found updates only add a title-bar chip; nothing is downloaded until it is clicked. |
+| Key                            | Default | Meaning                                                                                                        |
+| ------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------- |
+| `check_for_updates`            | `true`  | Read the newest GitHub release's `version.txt` at launch and every `update_check_interval_hours` hours. Found updates only add a title-bar chip; nothing is downloaded until it is clicked. |
+| `update_check_interval_hours`  | `6`     | Hours between automatic checks (`1`-`720`). The last check's Unix time is stored in `state.ini` (`last_update_check_unix`), so a relaunch inside the interval does not check again. **Check now** in the **Updates** card asks immediately and restarts the interval. |
 
 ## Theme
 

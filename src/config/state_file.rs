@@ -18,4 +18,5 @@ pub(crate) struct StateFile {
     pub(crate) muted: Option<bool>,
     pub(crate) volume: Option<f64>,
     pub(crate) show_breadcrumb_bar: Option<bool>,
+    pub(crate) last_update_check_unix: Option<u64>,
 }

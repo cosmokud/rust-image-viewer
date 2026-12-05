@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `update_check_interval_hours` (**Updates** card in Settings → General, 1-720 hours, default **6**): how often the app asks GitHub for a newer release. 720 hours is 30 days.
+- **Check for updates now** in the **Updates** card: a manual check that ignores the interval, restarts it, and reports the result in the dialog's status line (a version number, "newest version", or a failed connection).
+
+### Changed
+
+- Update checks are no longer made on every launch. The time of the last check is kept in `state.ini` (`last_update_check_unix`), so relaunching inside the interval asks GitHub nothing; the check itself now also uses the user's interval instead of a fixed six hours.
+
 ## [0.5.1] - 2026-12-06
 
 ### Fixed

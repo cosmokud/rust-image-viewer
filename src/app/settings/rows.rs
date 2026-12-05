@@ -73,6 +73,14 @@ impl ImageViewer {
                                     }
                                 }
                             }
+                            // The Updates card also carries the manual check: an action, not a
+                            // preset value, so it is not a registry row.
+                            if card_ids.iter().any(|id| {
+                                crate::settings_registry::SETTINGS[*id].key == "check_for_updates"
+                            }) {
+                                ui.add_space(2.0);
+                                self.draw_update_check_now_row(ui, label_column);
+                            }
                         });
                 });
             if changed {

@@ -198,6 +198,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         144 => SettingValue::Bool(config.floating_mode_remember_position),
         146 => SettingValue::Bool(config.check_for_updates),
         147 => SettingValue::Text(config.theme.as_str().to_string()),
+        148 => SettingValue::Num(config.update_check_interval_hours as f64),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -267,6 +268,7 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         44 => config.metadata_cache_max_size_mb = value as u64,
         45 => config.masonry_metadata_ram_cache_limit_mb = value as u64,
         145 => config.texture_cache_vram_limit_mb = value.max(32.0) as u64,
+        148 => config.update_check_interval_hours = value.max(1.0) as u64,
         49 => config.masonry_items_per_row_max = value as usize,
         48 => config.masonry_items_per_row = value as usize,
         62 => config.show_fps_update_interval_ms = value as u64,

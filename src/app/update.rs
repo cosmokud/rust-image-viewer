@@ -49,14 +49,23 @@ impl ImageViewer {
             );
         }
 
-        let now = Instant::now();
-        let due = self.last_update_check_at.map_or(true, |last| {
-            now.duration_since(last) >= crate::updater::CHECK_INTERVAL
-        });
+        if self.config.check_for_updates && crate::updater::time_until_check(&self.config).is_zero()
+        {
+            self.start_update_check(ctx);
+        }
 
-        if self.config.check_for_updates && due {
-            self.last_update_check_at = Some(now);
-            crate::updater::request_check();
+        // A check the Settings button asked for answers on its own thread; report it
+        // in the dialog's status line even if the user has moved to another tab.
+        if self.pending_manual_update_check && !crate::updater::is_checking() {
+            self.pending_manual_update_check = false;
+            let (message, is_error) = if crate::updater::check_failed() {
+                ("Could not reach GitHub for updates.".to_string(), true)
+            } else if let Some(version) = crate::updater::available() {
+                (format!("Update {version} is available."), false)
+            } else {
+                ("This is the newest version.".to_string(), false)
+            };
+            self.set_settings_status(message, is_error);
         }
 
         if crate::updater::is_checking() || crate::updater::is_downloading() {
@@ -64,13 +73,61 @@ impl ImageViewer {
             // what brings the result to the chip.
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.config.check_for_updates {
-            if let Some(last) = self.last_update_check_at {
-                let elapsed = last.elapsed();
-                if elapsed < crate::updater::CHECK_INTERVAL {
-                    ctx.request_repaint_after(crate::updater::CHECK_INTERVAL - elapsed);
-                }
+            // Woken exactly at the deadline: the idle viewer runs no frames of its own.
+            let wait = crate::updater::time_until_check(&self.config);
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
             }
         }
+    }
+
+    /// Start a check and restart the interval. The stamp is written before the
+    /// request, so a launch that dies mid-check does not ask again next time.
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        crate::updater::note_check(&mut self.config);
+        crate::updater::request_check();
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    /// The manual check in Settings > General > Updates. It is an action, not a
+    /// preset value, so it is drawn beside the registry rows instead of through
+    /// them.
+    pub(crate) fn draw_update_check_now_row(&mut self, ui: &mut egui::Ui, label_column: f32) {
+        let palette = ui_palette_for_ui(ui);
+        let label_slot =
+            label_column.min((ui.available_width() - SETTINGS_CONTROLS_MIN_WIDTH).max(90.0));
+        let checking = crate::updater::is_checking();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.add_sized(
+                [(label_slot - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
+                egui::Label::new(
+                    egui::RichText::new("Check for updates now")
+                        .size(13.0)
+                        .color(palette.text),
+                )
+                .truncate(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if checking { "Checking..." } else { "Check now" };
+                let width = settings_button_width(ui, label);
+                if settings_button(
+                    ui,
+                    label,
+                    egui::vec2(width, 26.0),
+                    !checking,
+                    SettingsButtonKind::Secondary,
+                )
+                .on_hover_text(
+                    "Ask GitHub for the newest release now, without waiting for the automatic check.",
+                )
+                .clicked()
+                {
+                    self.pending_manual_update_check = true;
+                    self.start_update_check(ui.ctx());
+                }
+            });
+        });
     }
 
     /// The update chip, drawn to the left of the title-bar command buttons.

@@ -629,10 +629,10 @@ pub(crate) struct ImageViewer {
     /// Last HWND used for monitor refresh-rate lookup.
     pub(crate) last_monitor_refresh_hz_hwnd: isize,
 
-    /// Last time this run asked GitHub whether a newer release exists.
-    pub(crate) last_update_check_at: Option<Instant>,
     /// Whether the update chip's dialog is on screen.
     pub(crate) update_dialog_open: bool,
+    /// Whether the manual check in Settings is waiting for its result to be reported.
+    pub(crate) pending_manual_update_check: bool,
 
     /// Whether we've installed extra Windows fonts for CJK filename rendering.
     /// These font files can be quite large, so we install them lazily only when needed.
@@ -1340,8 +1340,8 @@ impl ImageViewer {
             last_monitor_refresh_hz_check_at: Instant::now(),
             last_monitor_refresh_hz_hwnd: 0,
 
-            last_update_check_at: None,
             update_dialog_open: false,
+            pending_manual_update_check: false,
             windows_cjk_fonts_installed: false,
             pending_windows_cjk_font_load: None,
             pending_file_size_probe: None,
