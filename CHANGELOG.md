@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fullscreen Masonry, Gallery, and Long Strip tiles no longer get stuck permanently unloaded until hovered (including after jumping to the end of a folder, opening Solo Fullscreen, and returning). Decoded mailbox payloads dropped on mode suspend now forget their loader bookkeeping, generation checks are synchronized under lock against `cancel_all()` so stale workers cannot leave ghost loaded entries or poison video probe cooldowns, video probe backoff aligns with the global cooldown without bouncing, mode transitions trigger preload immediately, and stuck video tiles are now tracked and self-healed automatically without hover.
+- Loading spinners now appear reliably across Masonry, Gallery, Long Strip, Solo Fullscreen, and Floating Solo. Missing-texture tiles (including videos waiting on probe backoff or revive) now wake the event loop right at the 300 ms spinner threshold, Solo Fullscreen and Floating Solo show the loading spinner once a retained-placeholder async load exceeds 300 ms, and all spinner sites consistently respect `show_loading_spinners` and schedule smooth repaints.
+
 ## [0.5.0] - 2026-12-06
 
 ### Highlights
