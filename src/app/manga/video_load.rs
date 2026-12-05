@@ -278,6 +278,13 @@ impl ImageViewer {
                         );
 
                         if autoplay && !player.is_playing() {
+                            // Keep the single-playing-video invariant before starting the newly
+                            // loaded focused player.
+                            for (&other_idx, other_player) in self.manga_video_players.iter_mut() {
+                                if other_idx != index && other_player.is_playing() {
+                                    other_player.pause_async();
+                                }
+                            }
                             // Enqueues only; a failure surfaces via `take_control_error` later.
                             player.play_async();
                         }

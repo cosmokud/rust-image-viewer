@@ -85,6 +85,102 @@ impl ImageViewer {
         Some((source_path, None, width, height))
     }
 
+    pub(crate) fn should_resume_handed_off_longstrip_video_in_solo(
+        was_playing: bool,
+        was_focused: bool,
+    ) -> bool {
+        was_playing || !was_focused
+    }
+
+    /// Extract a live long-strip video player for direct handoff into solo mode without
+    /// tearing down and cold-restarting the decoder pipeline.
+    ///
+    /// Grid modes (`Masonry` / `Gallery`) use tile-sized decode bounds and must NOT hand off
+    /// their players to solo mode.
+    pub(crate) fn prepare_solo_video_handoff_from_longstrip(
+        &mut self,
+        index: usize,
+        target_path: &Path,
+        layout_mode: MangaLayoutMode,
+    ) {
+        self.pending_solo_video_handoff = None;
+        if layout_mode != MangaLayoutMode::LongStrip {
+            return;
+        }
+        if !self.manga_video_player_matches(index)
+            || self
+                .image_list
+                .get(index)
+                .is_none_or(|path| path.as_path() != target_path)
+        {
+            return;
+        }
+
+        let was_focused = self.manga_focused_video_index == Some(index);
+        let Some(player) = self.remove_manga_video_player(index) else {
+            return;
+        };
+        let should_resume_playing = Self::should_resume_handed_off_longstrip_video_in_solo(
+            player.is_playing(),
+            was_focused,
+        );
+        self.pending_solo_video_handoff = Some(PendingSoloVideoHandoff {
+            path: target_path.to_path_buf(),
+            player,
+            should_resume_playing,
+        });
+    }
+
+    pub(crate) fn capture_solo_video_player_for_longstrip_entry(
+        &mut self,
+        entering_longstrip: bool,
+    ) -> Option<(PathBuf, VideoPlayer)> {
+        if !entering_longstrip || !matches!(self.current_media_type, Some(MediaType::Video)) {
+            return None;
+        }
+        let path = self
+            .current_video_path
+            .clone()
+            .or_else(|| self.current_media_path())?;
+        let player = self.video_player.take()?;
+        if self.video_texture_dims.is_none() {
+            let dims = player.dimensions();
+            if dims.0 > 0 && dims.1 > 0 {
+                self.video_texture_dims = Some(dims);
+            }
+        }
+        Some((path, player))
+    }
+
+    pub(crate) fn install_manga_video_player_for_path(
+        &mut self,
+        path: PathBuf,
+        player: VideoPlayer,
+    ) -> bool {
+        if !self.mode().is_manga() || self.mode().layout() != MangaLayoutMode::LongStrip {
+            return false;
+        }
+
+        let Some(target_idx) = self
+            .image_list
+            .iter()
+            .position(|candidate| candidate == &path)
+        else {
+            return false;
+        };
+
+        self.manga_video_player_paths.insert(target_idx, path);
+        self.manga_video_players.insert(target_idx, player);
+        self.manga_focused_video_index = Some(target_idx);
+        self.clear_pending_manga_video_load();
+        self.manga_video_failed.remove(&target_idx);
+        if self.strip_entry_placeholder_index == Some(target_idx) {
+            self.strip_entry_placeholder_index = None;
+            self.strip_entry_placeholder_path = None;
+        }
+        true
+    }
+
     pub(crate) fn install_manga_video_texture_for_path(
         &mut self,
         path: PathBuf,
@@ -113,23 +209,32 @@ impl ImageViewer {
             return;
         };
 
+        let mut installed = false;
         if let Some(texture) = texture {
             self.manga_video_textures
                 .insert(index, (texture, width, height));
             self.manga_video_texture_paths.insert(index, path);
-        } else if let Some(ref rs) = self.wgpu_render_state {
-            if let Some((surface_kind, _, _)) = self.solo_video_gpu_surface.take() {
-                if crate::wgpu_shaders::move_gpu_video_surface(
+            installed = true;
+        } else if let Some((surface_kind, _, _)) = self.solo_video_gpu_surface.take() {
+            let moved = self.wgpu_render_state.as_ref().is_none_or(|rs| {
+                crate::wgpu_shaders::move_gpu_video_surface(
                     rs,
                     surface_kind,
                     crate::wgpu_shaders::VideoSurfaceKey::Solo,
                     crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
-                ) {
-                    self.manga_video_gpu_surfaces
-                        .insert(index, (surface_kind, width, height));
-                    self.manga_video_texture_paths.insert(index, path);
-                }
+                )
+            });
+            if moved {
+                self.manga_video_gpu_surfaces
+                    .insert(index, (surface_kind, width, height));
+                self.manga_video_texture_paths.insert(index, path);
+                installed = true;
             }
+        }
+
+        if installed && self.strip_entry_placeholder_index == Some(index) {
+            self.strip_entry_placeholder_index = None;
+            self.strip_entry_placeholder_path = None;
         }
     }
 
@@ -276,6 +381,9 @@ impl ImageViewer {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return None;
         }
+        if self.screen_size.y <= 1.0 {
+            return None;
+        }
         if self.mode().is_masonry() && self.manga_navigation_active_for_heavy_work() {
             return None;
         }
@@ -286,6 +394,9 @@ impl ImageViewer {
             .copied()
             .collect();
         tracked_indices.extend(self.manga_video_players.keys().copied());
+        tracked_indices.extend(self.manga_video_textures.keys().copied());
+        tracked_indices.extend(self.manga_video_gpu_surfaces.keys().copied());
+        tracked_indices.extend(self.manga_video_texture_paths.keys().copied());
         if tracked_indices.is_empty() {
             return None;
         }
@@ -293,6 +404,9 @@ impl ImageViewer {
         // Use the spatial index visible-set query (R-tree) so tiny scroll deltas
         // or transient layout jitter do not incorrectly reset preview state.
         let visible_indices = self.manga_visible_indices_set_for_preview_tracking();
+        if visible_indices.is_empty() {
+            return None;
+        }
 
         let hidden_indices: Vec<usize> = tracked_indices
             .into_iter()

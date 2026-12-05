@@ -22,34 +22,6 @@ impl ImageViewer {
         (current_secs - target_secs).abs() > Self::VIDEO_RESUME_SEEK_EPSILON_SECONDS
     }
 
-    pub(crate) fn manga_strip_retain_only_focused_video(&mut self, focused_idx: usize) {
-        if self.mode().is_masonry() {
-            return;
-        }
-
-        let stale_indices: Vec<usize> = self
-            .manga_video_players
-            .keys()
-            .copied()
-            .filter(|&idx| idx != focused_idx)
-            .collect();
-
-        for idx in stale_indices {
-            let record_position = self.manga_video_player_matches(idx);
-            if let Some(mut player) = self.remove_manga_video_player(idx) {
-                if record_position {
-                    if let Some(position) = Self::latest_video_position_from_player(&mut player) {
-                        self.manga_record_video_preview_resume_secs(idx, position);
-                    }
-                }
-                if player.is_playing() {
-                    player.pause_async();
-                }
-            }
-            self.remove_manga_video_texture(idx);
-        }
-    }
-
     pub(crate) fn manga_strip_focused_video_playing(&self) -> bool {
         if self.mode().is_solo() || self.mode().is_masonry() {
             return false;
@@ -179,14 +151,30 @@ impl ImageViewer {
             }
 
             if focus_changed {
-                // Pause all other videos
-                for (&idx, player) in self.manga_video_players.iter_mut() {
-                    if idx != focused_idx && player.is_playing() {
-                        player.pause_async();
+                // Pause all other videos and record their exact resume positions while keeping
+                // their players and last-frame surfaces alive until they scroll out of view.
+                let other_indices: Vec<usize> = self
+                    .manga_video_players
+                    .keys()
+                    .copied()
+                    .filter(|&idx| idx != focused_idx)
+                    .collect();
+                for idx in other_indices {
+                    let record_position = self.manga_video_player_matches(idx);
+                    let mut position_to_record = None;
+                    if let Some(player) = self.manga_video_players.get_mut(&idx) {
+                        if record_position {
+                            position_to_record = Self::latest_video_position_from_player(player);
+                        }
+                        if player.is_playing() {
+                            player.pause_async();
+                        }
+                    }
+                    if let Some(position) = position_to_record {
+                        self.manga_record_video_preview_resume_secs(idx, position);
                     }
                 }
             }
-            self.manga_strip_retain_only_focused_video(focused_idx);
 
             let mut play_refused = false;
             if let Some(player) = self.manga_video_players.get_mut(&focused_idx) {
@@ -274,20 +262,26 @@ impl ImageViewer {
 
             return;
         } else {
-            // Focused item is not a video - pause all videos
-            if self.manga_focused_video_index.is_some() {
-                for player in self.manga_video_players.values_mut() {
+            // Focused item is not a video - pause all active videos and record their exact
+            // resume positions while keeping their players and last-frame surfaces alive until
+            // they scroll out of the viewport.
+            let active_indices: Vec<usize> = self.manga_video_players.keys().copied().collect();
+            for idx in active_indices {
+                let record_position = self.manga_video_player_matches(idx);
+                let mut position_to_record = None;
+                if let Some(player) = self.manga_video_players.get_mut(&idx) {
                     if player.is_playing() {
+                        if record_position {
+                            position_to_record = Self::latest_video_position_from_player(player);
+                        }
                         player.pause_async();
                     }
                 }
-                self.manga_focused_video_index = None;
+                if let Some(position) = position_to_record {
+                    self.manga_record_video_preview_resume_secs(idx, position);
+                }
             }
-
-            if !self.mode().is_masonry() {
-                self.clear_manga_video_players();
-                self.clear_manga_video_textures();
-            }
+            self.manga_focused_video_index = None;
 
             self.clear_pending_manga_video_load();
         }

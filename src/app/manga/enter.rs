@@ -18,6 +18,9 @@ impl ImageViewer {
         self.sync_current_index_to_visible_media();
         self.sync_solo_video_position_to_manga_resume();
         let return_video_texture = self.capture_solo_video_texture_for_manga_return();
+        let return_video_player = self.capture_solo_video_player_for_longstrip_entry(
+            layout_mode == MangaLayoutMode::LongStrip,
+        );
         self.reset_gif_seek_interaction_state();
         self.strip_open_force_fit_path = None;
 
@@ -130,6 +133,9 @@ impl ImageViewer {
 
         if let Some((path, texture, width, height)) = return_video_texture {
             self.install_manga_video_texture_for_path(path, texture, width, height);
+        }
+        if let Some((path, player)) = return_video_player {
+            self.install_manga_video_player_for_path(path, player);
         }
 
         self.clear_strip_return_context();

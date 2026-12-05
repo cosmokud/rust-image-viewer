@@ -57,16 +57,23 @@ impl ImageViewer {
         self.current_video_path =
             matches!(media_type, Some(MediaType::Video)).then(|| path.clone());
 
+        let pending_solo_video_handoff = self.pending_solo_video_handoff.take().filter(|handoff| {
+            matches!(media_type, Some(MediaType::Video)) && handoff.path == *path
+        });
+
         let mut used_mode_switch_placeholder = false;
         let transition_placeholder = self
             .pending_mode_switch_placeholder
             .take()
-            .filter(|placeholder| {
+            .and_then(|placeholder| {
                 let matches_target = Some(placeholder.media_type) == media_type;
                 if matches_target {
                     used_mode_switch_placeholder = true;
+                    Some(placeholder)
+                } else {
+                    self.cleanup_unused_mode_switch_placeholder(&placeholder);
+                    None
                 }
-                matches_target
             })
             .or_else(|| {
                 if retain_visible_media_until_ready
@@ -135,23 +142,29 @@ impl ImageViewer {
                     kind: surface_kind,
                     key: src_key,
                 } => {
-                    if src_key != crate::wgpu_shaders::VideoSurfaceKey::Solo {
-                        if let Some(ref rs) = self.wgpu_render_state {
-                            crate::wgpu_shaders::move_gpu_video_surface(
-                                rs,
-                                surface_kind,
-                                src_key,
-                                crate::wgpu_shaders::VideoSurfaceKey::Solo,
-                            );
-                        }
+                    let moved = if src_key == crate::wgpu_shaders::VideoSurfaceKey::Solo {
+                        true
+                    } else if let Some(ref rs) = self.wgpu_render_state {
+                        crate::wgpu_shaders::move_gpu_video_surface(
+                            rs,
+                            surface_kind,
+                            src_key,
+                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                        )
+                    } else {
+                        true
+                    };
+                    if moved {
+                        self.solo_video_gpu_surface =
+                            Some((surface_kind, placeholder.dims.0, placeholder.dims.1));
+                        self.video_texture_source_path = self
+                            .current_video_path
+                            .clone()
+                            .or_else(|| self.current_media_path());
+                        self.video_texture_dims = Some(placeholder.dims);
+                    } else {
+                        self.retained_media_placeholder_visible = false;
                     }
-                    self.solo_video_gpu_surface =
-                        Some((surface_kind, placeholder.dims.0, placeholder.dims.1));
-                    self.video_texture_source_path = self
-                        .current_video_path
-                        .clone()
-                        .or_else(|| self.current_media_path());
-                    self.video_texture_dims = Some(placeholder.dims);
                 }
             }
         }
@@ -250,7 +263,40 @@ impl ImageViewer {
                 // Mark GStreamer as initialized (it will be lazily initialized on first use)
                 self.gstreamer_initialized = true;
 
-                self.start_async_video_load(path.clone());
+                if let Some(mut handoff) = pending_solo_video_handoff {
+                    let suppress_controls_reveal = self.suppress_video_controls_for_next_video_load;
+                    self.suppress_video_controls_for_next_video_load = false;
+                    self.suppress_video_controls_for_request_id = None;
+
+                    if handoff.should_resume_playing && !handoff.player.is_playing() {
+                        handoff.player.play_async();
+                    }
+
+                    let dims = handoff.player.dimensions();
+                    if dims.0 > 0 && dims.1 > 0 {
+                        store_cached_dimensions(path, CachedMediaKind::Video, dims.0, dims.1);
+                    }
+
+                    self.video_player = Some(handoff.player);
+                    self.last_video_frame = None;
+                    self.current_video_path = Some(path.clone());
+                    self.error_message = None;
+                    self.clear_video_playback_unavailable_state();
+                    if !suppress_controls_reveal {
+                        self.show_video_controls = true;
+                        self.touch_bottom_overlays();
+                    }
+
+                    if self.defer_media_view_reset {
+                        self.pending_media_layout = false;
+                    } else {
+                        self.retained_media_placeholder_visible = false;
+                        self.image_changed = true;
+                        self.pending_media_layout = true;
+                    }
+                } else {
+                    self.start_async_video_load(path.clone());
+                }
             }
             Some(MediaType::Image) => {
                 if is_folder_entry {

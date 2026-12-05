@@ -9,12 +9,13 @@ use eframe::{egui, egui_wgpu};
 use crate::config::TextureFilter;
 use crate::video_player::{VideoFrame, VideoPixelFormat};
 
-/// Key identifying a persistent GPU video surface (solo viewer, inline manga tile, or stash hover preview).
+/// Key identifying a persistent GPU video surface (solo viewer, inline manga tile, stash hover preview, or mode-switch transition).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VideoSurfaceKey {
     Solo,
     Manga(usize),
     Stash,
+    Transition,
 }
 
 /// Active GPU video shader backend backing a surface key.

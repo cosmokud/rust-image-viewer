@@ -45,12 +45,36 @@ impl ImageViewer {
         Some((idx, fraction))
     }
 
+    pub(crate) fn cleanup_unused_mode_switch_placeholder(
+        &self,
+        placeholder: &ModeSwitchPlaceholder,
+    ) {
+        if let ModeSwitchPlaceholderPayload::GpuVideoSurface {
+            key: crate::wgpu_shaders::VideoSurfaceKey::Transition,
+            ..
+        } = placeholder.payload
+        {
+            if let Some(ref rs) = self.wgpu_render_state {
+                crate::wgpu_shaders::remove_gpu_video_surface(
+                    rs,
+                    crate::wgpu_shaders::VideoSurfaceKey::Transition,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn clear_pending_mode_switch_placeholder(&mut self) {
+        if let Some(placeholder) = self.pending_mode_switch_placeholder.take() {
+            self.cleanup_unused_mode_switch_placeholder(&placeholder);
+        }
+    }
+
     pub(crate) fn prepare_mode_switch_placeholder_from_manga_index(
         &mut self,
         index: usize,
         target_media_type: Option<MediaType>,
     ) {
-        self.pending_mode_switch_placeholder = None;
+        self.clear_pending_mode_switch_placeholder();
 
         let Some(target_media_type) = target_media_type else {
             return;
@@ -59,16 +83,30 @@ impl ImageViewer {
         if target_media_type == MediaType::Video && self.manga_video_texture_matches(index) {
             if let Some(&(surface_kind, w, h)) = self.manga_video_gpu_surfaces.get(&index) {
                 if w > 0 && h > 0 {
-                    let dims = self.manga_item_source_dimensions(index).unwrap_or((w, h));
-                    self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
-                        payload: ModeSwitchPlaceholderPayload::GpuVideoSurface {
-                            kind: surface_kind,
-                            key: crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
-                        },
-                        dims,
-                        media_type: MediaType::Video,
+                    let moved = self.wgpu_render_state.as_ref().is_none_or(|rs| {
+                        crate::wgpu_shaders::move_gpu_video_surface(
+                            rs,
+                            surface_kind,
+                            crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+                            crate::wgpu_shaders::VideoSurfaceKey::Transition,
+                        )
                     });
-                    return;
+                    if moved {
+                        self.manga_video_gpu_surfaces.remove(&index);
+                        if !self.manga_video_textures.contains_key(&index) {
+                            self.manga_video_texture_paths.remove(&index);
+                        }
+                        let dims = self.manga_item_source_dimensions(index).unwrap_or((w, h));
+                        self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
+                            payload: ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                                kind: surface_kind,
+                                key: crate::wgpu_shaders::VideoSurfaceKey::Transition,
+                            },
+                            dims,
+                            media_type: MediaType::Video,
+                        });
+                        return;
+                    }
                 }
             }
             if let Some((texture, w, h)) = self.manga_video_textures.get(&index) {

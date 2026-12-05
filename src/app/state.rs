@@ -1045,6 +1045,12 @@ pub(crate) struct ModeSwitchPlaceholder {
     pub(crate) media_type: MediaType,
 }
 
+pub(crate) struct PendingSoloVideoHandoff {
+    pub(crate) path: PathBuf,
+    pub(crate) player: VideoPlayer,
+    pub(crate) should_resume_playing: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingMediaLoadKind {
     Image,

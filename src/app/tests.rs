@@ -3561,3 +3561,231 @@ pub(crate) fn apply_decoder_preferences_records_pending_preference_without_eager
         })
     );
 }
+
+#[test]
+pub(crate) fn strip_to_solo_gpu_surface_placeholder_moves_to_transition_and_survives_suspend_and_clear(
+) {
+    let mut viewer = ImageViewer::default();
+    let video_path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![video_path.clone()]);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::LongStrip);
+
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080),
+    );
+    viewer
+        .manga_video_texture_paths
+        .insert(0, video_path.clone());
+
+    viewer.prepare_mode_switch_placeholder_from_manga_index(0, Some(MediaType::Video));
+
+    assert!(
+        !viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "moving GPU surface to Transition must detach Manga(0) before strip cleanup"
+    );
+    match viewer
+        .pending_mode_switch_placeholder
+        .as_ref()
+        .map(|p| (&p.payload, p.dims, p.media_type))
+    {
+        Some((
+            ModeSwitchPlaceholderPayload::GpuVideoSurface { kind, key },
+            (1920, 1080),
+            MediaType::Video,
+        )) => {
+            assert_eq!(*kind, crate::wgpu_shaders::GpuVideoSurfaceKind::D3d);
+            assert_eq!(*key, crate::wgpu_shaders::VideoSurfaceKey::Transition);
+        }
+        _ => panic!("expected Transition GpuVideoSurface placeholder"),
+    }
+
+    // Both suspend and full runtime cache clear must preserve the Transition placeholder.
+    viewer.manga_suspend_runtime_for_solo_fullscreen();
+    viewer.clear_manga_runtime_cache(false);
+    assert!(
+        viewer.pending_mode_switch_placeholder.is_some(),
+        "Transition placeholder must survive strip suspend and runtime cache clear"
+    );
+
+    viewer.mode_transition(ModeEvent::LeaveStrip);
+    viewer.load_media_internal(&video_path, false);
+
+    assert_eq!(
+        viewer.solo_video_gpu_surface,
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080)),
+        "solo mode must immediately inherit the moved GPU surface with zero black flash"
+    );
+    assert_eq!(viewer.video_texture_dims, Some((1920, 1080)));
+    assert!(viewer.pending_mode_switch_placeholder.is_none());
+}
+
+#[test]
+pub(crate) fn longstrip_to_solo_resume_policy_preserves_manual_pause_and_resumes_scrolled_past() {
+    assert!(
+        ImageViewer::should_resume_handed_off_longstrip_video_in_solo(true, true),
+        "playing focused video must keep playing in solo"
+    );
+    assert!(
+        ImageViewer::should_resume_handed_off_longstrip_video_in_solo(false, false),
+        "scrolled-past paused video clicked into solo must auto-resume"
+    );
+    assert!(
+        !ImageViewer::should_resume_handed_off_longstrip_video_in_solo(false, true),
+        "focused manually-paused video must remain paused on its exact frame in solo"
+    );
+}
+
+#[test]
+pub(crate) fn grid_layouts_never_hand_off_live_video_player_to_or_from_solo() {
+    let mut viewer = ImageViewer::default();
+    let video_path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![video_path.clone()]);
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(video_path.clone());
+
+    viewer.prepare_solo_video_handoff_from_longstrip(0, &video_path, MangaLayoutMode::Masonry);
+    assert!(viewer.pending_solo_video_handoff.is_none());
+
+    viewer.prepare_solo_video_handoff_from_longstrip(0, &video_path, MangaLayoutMode::Gallery);
+    assert!(viewer.pending_solo_video_handoff.is_none());
+
+    assert!(viewer
+        .capture_solo_video_player_for_longstrip_entry(false)
+        .is_none());
+}
+
+#[test]
+pub(crate) fn solo_to_longstrip_install_video_texture_moves_gpu_surface_and_clears_entry_placeholder(
+) {
+    let mut viewer = ImageViewer::default();
+    let video_path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![video_path.clone()]);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(video_path.clone());
+    viewer.solo_video_gpu_surface =
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 1280, 720));
+    viewer.video_texture_dims = Some((1280, 720));
+    viewer.video_texture_source_path = Some(video_path.clone());
+
+    let captured = viewer
+        .capture_solo_video_texture_for_manga_return()
+        .expect("solo GPU video surface should be captured for longstrip return");
+    assert_eq!(captured.0, video_path);
+    assert!(captured.1.is_none());
+    assert_eq!((captured.2, captured.3), (1280, 720));
+
+    viewer.prepare_enter_manga_mode_state(Some(MediaType::Video));
+    assert_eq!(viewer.strip_entry_placeholder_index, Some(0));
+
+    viewer.install_manga_video_texture_for_path(captured.0, captured.1, captured.2, captured.3);
+
+    assert_eq!(
+        viewer.manga_video_gpu_surfaces.get(&0).copied(),
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 1280, 720))
+    );
+    assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_path));
+    assert!(viewer.solo_video_gpu_surface.is_none());
+    assert_eq!(
+        viewer.strip_entry_placeholder_index, None,
+        "installed live manga video surface must clear redundant strip entry placeholder"
+    );
+}
+
+#[test]
+pub(crate) fn longstrip_scroll_past_video_to_image_retains_last_frame_until_offscreen() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::LongStrip);
+    viewer.screen_size = egui::vec2(1280.0, 900.0);
+    viewer.zoom = 1.0;
+    viewer.zoom_target = 1.0;
+
+    let video_path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![
+        video_path.clone(),
+        PathBuf::from("page_1.png"),
+        PathBuf::from("page_2.png"),
+        PathBuf::from("page_3.png"),
+    ]);
+
+    let mut loader = MangaLoader::without_workers();
+    loader
+        .dimension_cache
+        .insert(0, (800, 600, MangaMediaType::Video));
+    loader
+        .dimension_cache
+        .insert(1, (800, 600, MangaMediaType::StaticImage));
+    loader
+        .dimension_cache
+        .insert(2, (800, 600, MangaMediaType::StaticImage));
+    loader
+        .dimension_cache
+        .insert(3, (800, 600, MangaMediaType::StaticImage));
+    viewer.manga_loader = Some(loader);
+    viewer.invalidate_manga_layout_cache();
+
+    // Simulate an active video at index 0 with a rendered GPU surface.
+    viewer.manga_focused_video_index = Some(0);
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 800, 600),
+    );
+    viewer
+        .manga_video_texture_paths
+        .insert(0, video_path.clone());
+
+    // Scroll so index 1 (image) is focused while index 0 (video) is still visible in viewport.
+    viewer.manga_scroll_offset = 450.0;
+    viewer.manga_scroll_target = 450.0;
+    assert_eq!(viewer.manga_get_focused_media_index(), 1);
+
+    viewer.manga_update_video_focus();
+
+    assert_eq!(viewer.manga_focused_video_index, None);
+    assert!(
+        viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "scrolling past an active video onto an image in longstrip must keep its last-frame surface visible"
+    );
+    assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_path));
+
+    // Scroll index 0 completely offscreen and verify hidden preview pruning cleans it up.
+    viewer.manga_scroll_offset = 1400.0;
+    viewer.manga_scroll_target = 1400.0;
+    let _ = viewer.manga_prune_hidden_video_preview_state();
+
+    assert!(
+        !viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "offscreen longstrip video surface must be pruned once scrolled out of view"
+    );
+    assert!(!viewer.manga_video_texture_paths.contains_key(&0));
+}
+
+#[test]
+pub(crate) fn manga_prune_hidden_video_preview_state_skips_when_viewport_uninitialized() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::LongStrip);
+    viewer.screen_size = egui::vec2(0.0, 0.0);
+
+    let video_path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![video_path.clone()]);
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080),
+    );
+    viewer
+        .manga_video_texture_paths
+        .insert(0, video_path.clone());
+
+    assert!(viewer.manga_prune_hidden_video_preview_state().is_none());
+    assert!(
+        viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "uninitialized viewport must not prematurely prune handed-off video surface on frame 1"
+    );
+}

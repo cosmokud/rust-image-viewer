@@ -20,11 +20,6 @@ impl ImageViewer {
         focused_idx: usize,
         visible_indices_hint: Option<&HashSet<usize>>,
     ) {
-        if !self.mode().is_masonry() {
-            self.manga_strip_retain_only_focused_video(focused_idx);
-            return;
-        }
-
         if self.manga_video_players.len() <= self.manga_max_video_players {
             return;
         }
@@ -38,8 +33,8 @@ impl ImageViewer {
             .or(computed_visible_indices.as_ref())
             .expect("visible indices must be available");
 
-        // Calculate distances and sort by distance from focused
-        let mut indexed_distances: Vec<(usize, usize)> = self
+        // Calculate distances and sort by distance from focused.
+        let mut hidden_distances: Vec<(usize, usize)> = self
             .manga_video_players
             .keys()
             .map(|&idx| {
@@ -51,12 +46,12 @@ impl ImageViewer {
             })
             .collect();
 
-        indexed_distances.sort_by_key(|&(_, dist)| dist);
+        hidden_distances.sort_by_key(|&(_, dist)| dist);
 
-        // Remove the furthest *non-visible* players until we're under the limit.
-        // Visible previewed videos must stay alive in RAM for seamless hover resume.
+        // Pass 1: Remove the furthest *non-visible* players until we're under the limit.
+        // Visible previewed videos stay alive in RAM for seamless resume whenever possible.
         while self.manga_video_players.len() > self.manga_max_video_players {
-            if let Some((idx, _)) = indexed_distances.pop() {
+            if let Some((idx, _)) = hidden_distances.pop() {
                 let record_position = self.manga_video_player_matches(idx);
                 if let Some(mut player) = self.remove_manga_video_player(idx) {
                     if record_position {
@@ -65,10 +60,50 @@ impl ImageViewer {
                             self.manga_record_video_preview_resume_secs(idx, position);
                         }
                     }
+                    if player.is_playing() {
+                        player.pause_async();
+                    }
                 }
                 self.remove_manga_video_texture(idx);
             } else {
                 break;
+            }
+        }
+
+        // Pass 2 (long-strip only): If a zoomed-out viewport still has more visible players
+        // than `manga_max_video_players`, evict the furthest non-focused player while keeping
+        // its last-frame texture/GPU surface visible until it scrolls offscreen.
+        if !self.mode().is_masonry()
+            && self.manga_video_players.len() > self.manga_max_video_players
+        {
+            let mut visible_distances: Vec<(usize, usize)> = self
+                .manga_video_players
+                .keys()
+                .map(|&idx| (idx, idx.abs_diff(focused_idx)))
+                .filter(|(idx, _)| {
+                    *idx != focused_idx && Some(*idx) != self.manga_focused_video_index
+                })
+                .collect();
+            visible_distances.sort_by_key(|&(_, dist)| dist);
+
+            while self.manga_video_players.len() > self.manga_max_video_players {
+                if let Some((idx, _)) = visible_distances.pop() {
+                    let record_position = self.manga_video_player_matches(idx);
+                    if let Some(mut player) = self.remove_manga_video_player(idx) {
+                        if record_position {
+                            if let Some(position) =
+                                Self::latest_video_position_from_player(&mut player)
+                            {
+                                self.manga_record_video_preview_resume_secs(idx, position);
+                            }
+                        }
+                        if player.is_playing() {
+                            player.pause_async();
+                        }
+                    }
+                } else {
+                    break;
+                }
             }
         }
     }
