@@ -1205,7 +1205,11 @@ impl Default for ImageViewer {
             last_pointer_hover_pos: None,
             last_pointer_activity_at: Instant::now(),
             config,
-            pending_idle_config_sync: true,
+            // A test viewer must never write a preset: `Drop` flushes this flag straight to
+            // `config.save()`, which would overwrite the user's live preset with whatever the
+            // test mutated in memory. The sandboxed config dir in `app_dirs` is the second line
+            // of defence; this one stops the write from being requested at all.
+            pending_idle_config_sync: !cfg!(test),
             mode_state: ModeState::default(),
             show_controls: false,
             show_breadcrumb_bar,

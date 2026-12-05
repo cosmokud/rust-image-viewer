@@ -281,3 +281,31 @@ pub(crate) fn theme_defaults_to_system_and_roundtrips_case_insensitively() {
     let invalid = Config::parse_ini("[Settings]\ntheme = neon_purple\n");
     assert_eq!(invalid.theme, UiTheme::System);
 }
+
+/// A test build must never resolve the user's real profile directory.
+///
+/// `ImageViewer::default()` runs `Config::load()`, which creates and repairs the active preset,
+/// and `Drop` flushes `pending_idle_config_sync` through `config.save()`. Without this split a
+/// `cargo test` run rewrites the live `presets/<name>.ini` with whatever a test mutated in
+/// memory, which is how a test-only value like `manga_arrow_scroll_speed = 400` (default 140)
+/// ended up deciding how the shipped app scrolled.
+#[test]
+pub(crate) fn tests_never_resolve_the_real_profile_directory() {
+    let config_dir = crate::app_dirs::app_config_dir().expect("a config dir");
+    let local_dir = crate::app_dirs::app_local_data_dir().expect("a local data dir");
+    let sandbox = std::env::temp_dir().join("riv-test-config");
+
+    assert!(
+        config_dir.starts_with(&sandbox),
+        "test config dir {config_dir:?} escapes the sandbox {sandbox:?}"
+    );
+    assert!(
+        local_dir.starts_with(&sandbox),
+        "test local data dir {local_dir:?} escapes the sandbox {sandbox:?}"
+    );
+    assert_ne!(
+        config_dir,
+        std::path::PathBuf::from(crate::app_dirs::APP_DIR_NAME),
+        "test config dir resolved to a bare app directory"
+    );
+}
