@@ -58,6 +58,10 @@ impl MangaLoader {
         for _ in 0..max_items {
             match self.result_rx.try_recv() {
                 Ok(decoded) => {
+                    // Discard late payloads from a cancelled generation.
+                    if decoded.generation != 0 && decoded.generation != self.current_generation {
+                        continue;
+                    }
                     // Cache dimensions and media type for stable layout. A corrupt header must not
                     // land in `dimension_cache`; prefer the decoded texture size, else keep the
                     // dimensions the layout already has.

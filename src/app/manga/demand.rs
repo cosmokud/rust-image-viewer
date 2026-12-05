@@ -249,20 +249,29 @@ impl ImageViewer {
     }
 
     /// True when a visible tile has no texture for its current path although the loader may
-    /// still report it loaded.
+    /// still report it loaded. Includes supported videos when video thumbnail extraction is
+    /// available so stuck video tiles are tracked, show spinners, and self-heal without hover.
     pub(crate) fn manga_visible_texture_missed(&self, index: usize) -> bool {
         let Some(path) = self.image_list.get(index) else {
             return false;
         };
 
-        Self::manga_tile_needs_texture(
-            crate::image_loader::is_supported_image(path),
-            self.manga_texture_cache
-                .contains_for_path(index, path.as_path()),
-            self.manga_loader
-                .as_ref()
-                .is_some_and(|loader| loader.retry_blocked(index)),
-        )
+        let is_image = crate::image_loader::is_supported_image(path);
+        let is_video = crate::image_loader::is_supported_video(path)
+            && (gstreamer_runtime_available() || cfg!(target_os = "windows"));
+        let has_texture = self
+            .manga_texture_cache
+            .contains_for_path(index, path.as_path())
+            || (is_video
+                && self.manga_video_texture_matches(index)
+                && (self.manga_video_textures.contains_key(&index)
+                    || self.manga_video_gpu_surfaces.contains_key(&index)));
+        let retry_settled = self
+            .manga_loader
+            .as_ref()
+            .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+
+        Self::manga_tile_needs_texture(is_image || is_video, has_texture, retry_settled)
     }
 
     /// Self-healing containment for visible tiles the loader believes are done: repair them,
@@ -328,6 +337,36 @@ impl ImageViewer {
                 .manga_loader
                 .as_ref()
                 .is_some_and(|loader| loader.is_index_in_flight(index))
+            {
+                self.manga_texture_missing_since.entry(index).or_insert(now);
+                still_missing = true;
+                continue;
+            }
+
+            // Videos parked on gate backoff or the revive schedule are already tracked by
+            // `manga_probe_blocked_wake` / `manga_video_revive_wake`: record their missing-since
+            // timestamp so placeholder spinners still appear, without resetting their backoff or
+            // forcing 250ms watchdog polling.
+            let is_video = self
+                .image_list
+                .get(index)
+                .is_some_and(|path| crate::image_loader::is_supported_video(path));
+            if is_video
+                && self.manga_loader.as_ref().is_some_and(|loader| {
+                    loader.probe_backoff_active(index, now)
+                        || (loader.retry_blocked(index) && !loader.is_retry_settled(index, true))
+                })
+            {
+                self.manga_texture_missing_since.entry(index).or_insert(now);
+                continue;
+            }
+
+            // A tile waiting out a short post-failure retry backoff should keep pumping until
+            // `next_retry_at` elapses, without resetting its retry counter.
+            if self
+                .manga_loader
+                .as_ref()
+                .is_some_and(|loader| loader.retry_waiting(index, now))
             {
                 self.manga_texture_missing_since.entry(index).or_insert(now);
                 still_missing = true;
@@ -435,6 +474,15 @@ impl ImageViewer {
         }
 
         stale
+    }
+
+    /// Bypass preload cooldown/throttle and immediately kick off a preload pass (used on
+    /// mode switches and Home/End jumps).
+    pub(crate) fn manga_force_immediate_preload_update(&mut self) {
+        self.manga_demand_last_visible.clear();
+        self.manga_preload_cooldown = 0;
+        self.manga_last_preload_update = Instant::now() - Duration::from_millis(100);
+        self.manga_update_preload_queue();
     }
 
     /// Update the preload queue based on current scroll position

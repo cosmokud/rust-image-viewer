@@ -1608,6 +1608,7 @@ fn make_test_decoded_page(index: usize, path: PathBuf, width: u32, height: u32) 
         requested_side: width.max(height),
         media_type: MangaMediaType::StaticImage,
         deferred: false,
+        generation: 0,
         queue_wait: Duration::ZERO,
         decode_time: Duration::ZERO,
         resize_time: Duration::ZERO,
@@ -2680,4 +2681,112 @@ pub(crate) fn folder_thumbnail_requests_are_tracked_as_pending() {
         viewer.folder_placeholder_thumbnail_pending.contains(&path),
         "a queued thumbnail must hold its pending budget until its result lands"
     );
+}
+
+#[test]
+pub(crate) fn clear_manga_runtime_workloads_forgets_dropped_mailbox_indices() {
+    let mut viewer = long_strip_scroll_test_viewer(6);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    let loader = MangaLoader::without_workers();
+    let idx = 3;
+    let path = viewer.image_list[idx].clone();
+    loader.loaded_levels.write().insert(idx, 512);
+    viewer.manga_loader = Some(loader);
+    viewer
+        .manga_decoded_mailbox
+        .push_back(make_test_decoded_page(idx, path, 256, 256));
+
+    viewer.manga_suspend_runtime_for_solo_fullscreen();
+
+    assert!(viewer.manga_decoded_mailbox.is_empty());
+    let loader = viewer.manga_loader.as_ref().expect("loader kept resident");
+    assert_eq!(
+        loader.loaded_level_for(idx),
+        None,
+        "dropping mailbox payloads on solo-fullscreen suspend must forget loaded_levels"
+    );
+    assert!(
+        loader.demand_outstanding(&viewer.image_list, &[idx], 1024, 512),
+        "returning to masonry must treat forgotten mailbox item as outstanding demand"
+    );
+}
+
+#[test]
+pub(crate) fn manga_visible_texture_missed_tracks_and_heals_stuck_videos_without_hover() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.image_list = vec![PathBuf::from("clip0001.mp4")];
+    viewer.image_list_signature = ImageViewer::compute_image_list_signature(&viewer.image_list);
+
+    let loader = MangaLoader::without_workers();
+    // Simulate desynced loaded_levels with no cached texture.
+    loader.loaded_levels.write().insert(0, 512);
+    viewer.manga_loader = Some(loader);
+
+    assert!(
+        viewer.manga_visible_texture_missed(0),
+        "supported video with no thumbnail or live video texture must be tracked as missed"
+    );
+
+    // First repair pass records missing-since timestamp and keeps pumping.
+    assert!(viewer.manga_repair_visible_textures(&[0]));
+    assert!(viewer.manga_texture_missing_since.contains_key(&0));
+
+    // Once past heal threshold, stuck video self-heals without hover and is never marked unloadable.
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_TEXTURE_MISS_HEAL_AFTER - Duration::from_millis(50),
+    );
+    assert!(viewer.manga_repair_visible_textures(&[0]));
+    assert_eq!(
+        viewer.manga_loader.as_ref().unwrap().loaded_level_for(0),
+        None,
+        "stuck video loaded_levels must be reset automatically"
+    );
+    assert!(
+        !viewer.manga_media_is_unloadable(0),
+        "videos must never be marked unloadable X-cards"
+    );
+
+    // A probe-blocked video keeps its missing-since timestamp (for spinner) without thrashing backoff.
+    viewer.manga_loader.as_mut().unwrap().note_probe_blocked(0);
+    assert!(
+        !viewer.manga_repair_visible_textures(&[0]),
+        "probe-blocked video must park on probe_blocked_wake instead of 250ms watchdog"
+    );
+    assert!(viewer.manga_texture_missing_since.contains_key(&0));
+    assert!(viewer.manga_loader.as_ref().unwrap().is_probe_blocked(0));
+
+    // Exhausted video_revive + retry_blocked settles cleanly.
+    let loader = viewer.manga_loader.as_mut().unwrap();
+    loader.probe_blocked.clear();
+    for _ in 0..3 {
+        loader.register_upload_failure(0, Path::new("clip0001.mp4"));
+    }
+    loader.video_revive.insert(
+        0,
+        crate::manga_loader::VideoReviveState {
+            revives: crate::manga_loader::VIDEO_THUMBNAIL_REVIVE_MAX,
+            next_revive_at: Instant::now() + Duration::from_secs(60),
+        },
+    );
+    assert!(
+        !viewer.manga_visible_texture_missed(0),
+        "video with exhausted revive budget must settle cleanly"
+    );
+}
+
+#[test]
+pub(crate) fn mode_return_preload_ignores_stale_cooldown_and_throttle() {
+    let mut viewer = long_strip_scroll_test_viewer(4);
+    viewer.manga_preload_cooldown = 5;
+    viewer.manga_last_preload_update = Instant::now();
+    viewer.manga_demand_last_visible = vec![0, 1];
+
+    viewer.manga_force_immediate_preload_update();
+
+    assert_eq!(viewer.manga_preload_cooldown, 0);
+    assert!(viewer.manga_demand_last_visible.is_empty());
 }

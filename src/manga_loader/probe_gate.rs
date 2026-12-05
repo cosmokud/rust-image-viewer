@@ -58,17 +58,22 @@ pub(crate) fn probe_cooldown_map() -> &'static parking_lot::Mutex<HashMap<usize,
     VIDEO_PROBE_COOLDOWN_UNTIL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
-/// `true` while this index must skip gated video probes and keep its cheap dimensions.
-pub(crate) fn probe_cooldown_active(index: usize) -> bool {
+/// Remaining cooldown deadline for `index`, or `None` when not in cooldown.
+pub(crate) fn probe_cooldown_deadline(index: usize) -> Option<Instant> {
     let mut map = probe_cooldown_map().lock();
     match map.get(&index).copied() {
-        Some(deadline) if deadline > Instant::now() => true,
+        Some(deadline) if deadline > Instant::now() => Some(deadline),
         Some(_) => {
             map.remove(&index);
-            false
+            None
         }
-        None => false,
+        None => None,
     }
+}
+
+/// `true` while this index must skip gated video probes and keep its cheap dimensions.
+pub(crate) fn probe_cooldown_active(index: usize) -> bool {
+    probe_cooldown_deadline(index).is_some()
 }
 
 pub(crate) fn start_probe_cooldown(index: usize) {
@@ -195,15 +200,22 @@ pub(crate) fn probe_permit<'a>(
     owned.as_ref()
 }
 
-/// Gate permit for one tile. A timeout starts the index cooldown, so the next pass reuses the
-/// cheap dimensions instead of queueing behind the same saturated gate.
-pub(crate) fn probe_permit_for_index(index: usize) -> Option<VideoProbePermit> {
+/// Gate permit for one tile, guarded by `generation` so a cancelled old-generation worker never
+/// starts a cooldown that would block the new generation.
+pub(crate) fn probe_permit_for_index_if_current(
+    index: usize,
+    generation: &AtomicUsize,
+    req_generation: usize,
+) -> Option<VideoProbePermit> {
+    if generation.load(Ordering::Acquire) != req_generation {
+        return None;
+    }
     if probe_cooldown_active(index) {
         return None;
     }
 
     let permit = acquire_probe_permit();
-    if permit.is_none() {
+    if permit.is_none() && generation.load(Ordering::Acquire) == req_generation {
         start_probe_cooldown(index);
     }
     permit

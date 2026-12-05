@@ -295,10 +295,7 @@ impl ImageViewer {
         // Invalidate height cache since we're at a new position
         self.invalidate_manga_layout_cache();
         // Immediately trigger preload for new position (no cooldown)
-        self.manga_preload_cooldown = 0;
-        self.manga_last_preload_update = Instant::now() - Duration::from_millis(100);
-        // Force immediate preload queue update
-        self.manga_update_preload_queue();
+        self.manga_force_immediate_preload_update();
     }
 
     /// Scroll to the last image in manga mode
@@ -322,10 +319,7 @@ impl ImageViewer {
         self.manga_scroll_just_woke_from_idle = false;
         self.last_manga_wheel_input_at = None;
         // Immediately trigger preload for new position (no cooldown)
-        self.manga_preload_cooldown = 0;
-        self.manga_last_preload_update = Instant::now() - Duration::from_millis(100);
-        // Force immediate preload queue update
-        self.manga_update_preload_queue();
+        self.manga_force_immediate_preload_update();
     }
 
     pub(crate) fn stop_manga_wheel_scroll(&mut self) {

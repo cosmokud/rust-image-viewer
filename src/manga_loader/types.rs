@@ -70,6 +70,8 @@ pub struct DecodedImage {
     /// Payload carries no texture because a gated probe could not run (permit timeout or cooldown),
     /// not because the file failed: it must not spend the index's retry budget.
     pub deferred: bool,
+    /// Loader generation that produced this decode (0 for synthetic/test payloads).
+    pub generation: usize,
 }
 
 impl DecodedImage {

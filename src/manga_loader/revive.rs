@@ -104,10 +104,10 @@ impl MangaLoader {
     pub fn accelerate_video_thumbnail_revive(&mut self, index: usize) {
         let now = Instant::now();
         let pacing = self.probe_blocked.contains_key(&index)
-            || self
-                .video_revive
-                .get(&index)
-                .is_some_and(|state| now < state.next_revive_at);
+            || probe_cooldown_active(index)
+            || self.video_revive.get(&index).is_some_and(|state| {
+                state.revives < VIDEO_THUMBNAIL_REVIVE_MAX && now < state.next_revive_at
+            });
         if !pacing {
             return;
         }

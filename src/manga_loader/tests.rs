@@ -1744,4 +1744,111 @@ mod tests {
         assert!(ran.load(Ordering::Acquire));
         assert!(different_thread.load(Ordering::Acquire));
     }
+
+    #[test]
+    pub(crate) fn cancel_all_clears_probe_blocked_video_revive_and_probe_cooldowns() {
+        let mut loader = MangaLoader::without_workers();
+        let idx = 9101;
+        start_probe_cooldown(idx);
+        loader.note_probe_blocked(idx);
+        loader.video_revive.insert(
+            idx,
+            VideoReviveState {
+                revives: VIDEO_THUMBNAIL_REVIVE_MAX,
+                next_revive_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        assert!(probe_cooldown_active(idx));
+        assert!(loader.is_probe_blocked(idx));
+
+        loader.cancel_all();
+
+        assert!(loader.probe_blocked.is_empty());
+        assert!(loader.video_revive.is_empty());
+        assert!(!probe_cooldown_active(idx));
+    }
+
+    #[test]
+    pub(crate) fn take_decoded_discards_stale_generation_payloads() {
+        let (result_tx, result_rx) = crossbeam_channel::bounded::<DecodedImage>(4);
+        let mut loader = MangaLoader::without_workers();
+        loader.result_rx = result_rx;
+        loader.current_generation = 5;
+
+        let make = |index: usize, generation: usize| DecodedImage {
+            index,
+            path: PathBuf::from(format!("img{index:04}.png")),
+            color_image: None,
+            tiles: None,
+            width: 100,
+            height: 100,
+            original_width: 100,
+            original_height: 100,
+            media_type: MangaMediaType::StaticImage,
+            requested_side: 100,
+            queue_wait: Duration::ZERO,
+            decode_time: Duration::ZERO,
+            resize_time: Duration::ZERO,
+            deferred: false,
+            generation,
+        };
+
+        result_tx.send(make(0, 4)).unwrap(); // stale generation
+        result_tx.send(make(1, 5)).unwrap(); // current generation
+
+        let (decoded, _) = loader.take_decoded(4);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].index, 1);
+        assert_eq!(decoded[0].generation, 5);
+    }
+
+    #[test]
+    pub(crate) fn note_probe_blocked_aligns_deadline_with_global_probe_cooldown() {
+        let mut loader = MangaLoader::without_workers();
+        let idx = 9102;
+        start_probe_cooldown(idx);
+        loader.note_probe_blocked(idx);
+
+        let wake = loader
+            .probe_blocked_visible_wake(&[idx], Instant::now())
+            .expect("probe_blocked must schedule a wake");
+        assert!(
+            wake >= VIDEO_PROBE_COOLDOWN - Duration::from_secs(1),
+            "probe_blocked deadline should align with global 5s cooldown instead of bouncing at 250ms, got {:?}",
+            wake
+        );
+        clear_probe_cooldown(idx);
+    }
+
+    #[test]
+    pub(crate) fn video_thumbnail_pacing_includes_video_revive_waiting_and_hover_accelerates() {
+        let mut loader = MangaLoader::without_workers();
+        loader.video_revive.insert(
+            0,
+            VideoReviveState {
+                revives: 1,
+                next_revive_at: Instant::now() + Duration::from_secs(30),
+            },
+        );
+        assert!(
+            loader.video_thumbnail_pacing(Instant::now()),
+            "waiting video_revive must enable hover acceleration"
+        );
+        loader.accelerate_video_thumbnail_revive(0);
+        assert!(loader.video_revive_due(0, Instant::now()));
+    }
+
+    #[test]
+    pub(crate) fn stale_generation_worker_does_not_start_probe_cooldown() {
+        let idx = 9103;
+        clear_probe_cooldown(idx);
+        let generation = AtomicUsize::new(2);
+        let permit = probe_permit_for_index_if_current(idx, &generation, 1);
+        assert!(permit.is_none());
+        assert!(
+            !probe_cooldown_active(idx),
+            "stale generation must not poison probe cooldown for the new generation"
+        );
+    }
 }

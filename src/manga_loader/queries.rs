@@ -150,13 +150,13 @@ impl MangaLoader {
             .min()
     }
 
-    /// True while the probe gate paces a video attempt. Hover is only worth a pointer hit test
-    /// then: a spent budget is already re-opened by the preload window on its own schedule, so a
-    /// per-frame spatial query would buy nothing for it.
+    /// True while the probe gate or revive schedule paces a video thumbnail attempt. Hover is
+    /// only worth a pointer hit test when at least one tile is pacing.
     pub fn video_thumbnail_pacing(&self, now: Instant) -> bool {
         self.probe_blocked
             .values()
             .any(|state| now < state.next_probe_at)
+            || self.video_revive_waiting(now)
     }
 
     /// Number of cached dimensions for indices in `[0, total_len)`.

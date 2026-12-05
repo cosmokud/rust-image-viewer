@@ -117,11 +117,12 @@ impl MangaLoader {
     /// stay useful because the texture cache keeps everything under the byte budget.
     /// Stale in-flight results are dropped by generation checks in the coordinator.
     pub fn cancel_all(&mut self) {
-        // Increment generation to invalidate in-flight requests
-        // The coordinator thread will check this and skip stale requests
+        // Increment generation to invalidate in-flight requests.
+        // `SeqCst` pairs with `publish_one`'s locked generation check so no worker can write
+        // `loaded_levels` / `retry_state` after we drain `result_rx`.
         self.current_generation += 1;
         self.generation
-            .store(self.current_generation, Ordering::Release);
+            .store(self.current_generation, Ordering::SeqCst);
 
         // Clear loading indices (they'll be re-requested around the new position). The queue is
         // dropped as well: its entries are the old position's screen, and the generation bump
@@ -136,7 +137,7 @@ impl MangaLoader {
         while let Ok(decoded) = self.result_rx.try_recv() {
             drained_indices.push(decoded.index);
         }
-        if !drained_indices.is_empty() {
+        {
             let mut loaded = self.loaded_levels.write();
             let mut retry = self.retry_state.write();
             for idx in drained_indices {
@@ -144,6 +145,12 @@ impl MangaLoader {
                 retry.remove(&idx);
             }
         }
+
+        // Drop stale video probe throttle / revive state so returning from solo fullscreen gives
+        // visible video tiles a clean slate instead of inheriting old-generation backoffs.
+        self.probe_blocked.clear();
+        self.video_revive.clear();
+        clear_all_probe_cooldowns();
 
         // Clear any queued dimension probes and drain stale results
         self.dim_pending.clear();

@@ -75,7 +75,10 @@ impl MangaLoader {
 
     /// Load a single image on a worker thread.
     /// For video files, this extracts the first frame as a thumbnail placeholder.
-    pub(crate) fn load_single_image(req: &LoadRequest) -> Option<DecodedImage> {
+    pub(crate) fn load_single_image(
+        req: &LoadRequest,
+        generation: &AtomicUsize,
+    ) -> Option<DecodedImage> {
         // Diag forensics wrap: a failed decode returns `None` from several depths, and the log has
         // to name the file, so wrap the whole thing instead of instrumenting each exit.
         let started = Instant::now();
@@ -92,7 +95,7 @@ impl MangaLoader {
                 declared.map_or_else(|| "?".to_string(), |(w, h)| format!("{w}x{h}"))
             )
         });
-        let decoded = Self::load_single_image_inner(req);
+        let decoded = Self::load_single_image_inner(req, generation);
         let elapsed = started.elapsed();
 
         let slow = elapsed >= DECODE_FORENSICS_SLOW;
@@ -122,7 +125,10 @@ impl MangaLoader {
         decoded
     }
 
-    pub(crate) fn load_single_image_inner(req: &LoadRequest) -> Option<DecodedImage> {
+    pub(crate) fn load_single_image_inner(
+        req: &LoadRequest,
+        generation: &AtomicUsize,
+    ) -> Option<DecodedImage> {
         let effective_texture_side = req
             .target_texture_side
             .max(1)
@@ -136,8 +142,9 @@ impl MangaLoader {
                 // For videos, try to extract the first frame as a thumbnail
                 // This provides a visual preview instead of a gray placeholder
                 // One permit for the whole tile: extraction and its inner dimension probe share it.
-                // A gate timeout starts this index's cooldown instead of retrying next pass.
-                let tile_permit = probe_permit_for_index(req.index);
+                // A gate timeout starts this index's cooldown only if the request is still current.
+                let tile_permit =
+                    probe_permit_for_index_if_current(req.index, generation, req.generation);
                 // No permit (gate timeout or cooldown) is a transient miss, not a bad file: the
                 // payload still carries cheap dimensions, but the tile must stay re-requestable.
                 let deferred = tile_permit.is_none();
@@ -184,6 +191,7 @@ impl MangaLoader {
                             decode_time: Duration::ZERO,
                             resize_time,
                             deferred: false,
+                            generation: req.generation,
                         })
                     }
                     None => {
@@ -208,6 +216,7 @@ impl MangaLoader {
                             decode_time: Duration::ZERO,
                             resize_time: Duration::ZERO,
                             deferred,
+                            generation: req.generation,
                         })
                     }
                 }
@@ -302,6 +311,7 @@ impl MangaLoader {
                         decode_time: Duration::ZERO,
                         resize_time,
                         deferred: false,
+                        generation: req.generation,
                     });
                 }
 
@@ -370,6 +380,7 @@ impl MangaLoader {
                     decode_time: Duration::ZERO,
                     resize_time,
                     deferred: false,
+                    generation: req.generation,
                 })
             }
         }

@@ -42,10 +42,15 @@ impl MangaLoader {
 
     /// True while a video index waits out its `ProbeBlockedState` backoff after gate misses.
     /// Paces probe attempts only; the caller still treats the tile as outstanding work.
-    pub(crate) fn probe_backoff_active(&self, index: usize, now: Instant) -> bool {
+    pub fn probe_backoff_active(&self, index: usize, now: Instant) -> bool {
         self.probe_blocked
             .get(&index)
             .is_some_and(|state| now < state.next_probe_at)
+    }
+
+    /// True when `index` is currently tracked as gate-blocked (even if its backoff is due).
+    pub fn is_probe_blocked(&self, index: usize) -> bool {
+        self.probe_blocked.contains_key(&index) || probe_cooldown_active(index)
     }
 
     /// Clear the gate-failure history for `index`: a payload actually reached the texture cache.
@@ -58,15 +63,23 @@ impl MangaLoader {
     }
 
     /// Record that the last attempt for `index` could not run its gated probe.
+    /// Aligns the backoff deadline with any active global `VIDEO_PROBE_COOLDOWN` so waking up
+    /// does not immediately bounce against an unexpired cooldown.
     pub fn note_probe_blocked(&mut self, index: usize) {
         let now = Instant::now();
-        self.probe_blocked
+        let state = self
+            .probe_blocked
             .entry(index)
             .or_insert_with(|| ProbeBlockedState {
                 misses: 0,
                 next_probe_at: now,
-            })
-            .note_miss(now);
+            });
+        state.note_miss(now);
+        if let Some(cooldown_until) = probe_cooldown_deadline(index) {
+            if cooldown_until > state.next_probe_at {
+                state.next_probe_at = cooldown_until;
+            }
+        }
     }
 
     /// Drop every memo that makes `index` look settled: retry ceiling, in-flight/loaded levels,
@@ -131,6 +144,21 @@ impl MangaLoader {
             .read()
             .get(&index)
             .is_some_and(|state| state.attempts >= PRELOAD_RETRY_MAX_ATTEMPTS)
+    }
+
+    /// True when `index` has permanently settled its retry budget (no further automatic retries
+    /// or video-revive attempts will run). Images settle at `PRELOAD_RETRY_MAX_ATTEMPTS`; videos
+    /// stay active while `video_revive` still has re-opens remaining.
+    pub fn is_retry_settled(&self, index: usize, is_video: bool) -> bool {
+        if !self.retry_blocked(index) {
+            return false;
+        }
+        if !is_video {
+            return true;
+        }
+        self.video_revive
+            .get(&index)
+            .is_some_and(|state| state.revives >= VIDEO_THUMBNAIL_REVIVE_MAX)
     }
 
     /// True while `index` is waiting out a post-failure backoff window before its next attempt.

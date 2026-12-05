@@ -42,16 +42,15 @@ impl MangaLoader {
         Duration::from_millis(delay_ms)
     }
 
-    pub(crate) fn register_decode_failure(
-        loaded_levels: &Arc<RwLock<HashMap<usize, u32>>>,
-        retry_state: &Arc<RwLock<HashMap<usize, RetryState>>>,
+    pub(crate) fn register_decode_failure_locked(
+        loaded: &mut HashMap<usize, u32>,
+        retry: &mut HashMap<usize, RetryState>,
         index: usize,
         stamp: Option<FileStamp>,
     ) {
-        loaded_levels.write().remove(&index);
+        loaded.remove(&index);
 
         let now = Instant::now();
-        let mut retry = retry_state.write();
         // The stamp this failure happened at outlives the attempt count: once the budget is
         // spent, an unchanged file must stay dead, and any change to the file must revive it.
         let stamp = stamp.or_else(|| retry.get(&index).and_then(|state| state.stamp));
@@ -70,6 +69,17 @@ impl MangaLoader {
                 stamp_checked_at: now,
             },
         );
+    }
+
+    pub(crate) fn register_decode_failure(
+        loaded_levels: &Arc<RwLock<HashMap<usize, u32>>>,
+        retry_state: &Arc<RwLock<HashMap<usize, RetryState>>>,
+        index: usize,
+        stamp: Option<FileStamp>,
+    ) {
+        let mut loaded = loaded_levels.write();
+        let mut retry = retry_state.write();
+        Self::register_decode_failure_locked(&mut loaded, &mut retry, index, stamp);
     }
 
     /// `rearm_failed_indices` over whatever is still blocked in this window, rate-limited per

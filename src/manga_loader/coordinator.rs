@@ -76,11 +76,6 @@ impl MangaLoader {
             // Get current generation for filtering stale requests
             let current_gen = generation.load(Ordering::Acquire);
 
-            // If the generation changes while we're decoding (e.g., a fast scrollbar jump),
-            // we prefer to drop the whole batch's outputs rather than clog the result channel
-            // with stale work.
-            let generation_changed = || generation.load(Ordering::Acquire) != current_gen;
-
             enum DecodeOutcome {
                 Skipped,
                 /// Decode returned nothing; carries the file shape it failed at.
@@ -126,7 +121,7 @@ impl MangaLoader {
                     );
                 }
                 let decode_started = Instant::now();
-                let decoded = Self::load_single_image(req);
+                let decoded = Self::load_single_image(req, &generation);
                 let decode_time = decode_started.elapsed();
 
                 let outcome = match decoded {
@@ -145,14 +140,19 @@ impl MangaLoader {
                 // Request has finished one way or another; allow it to be re-requested if needed.
                 Self::clear_loading_if_generation(&loading_indices, idx, req_generation);
 
-                if generation_changed() {
+                if generation.load(Ordering::SeqCst) != req_generation {
                     return true;
                 }
 
                 match outcome {
                     DecodeOutcome::Skipped => {}
                     DecodeOutcome::Failed(stamp) => {
-                        Self::register_decode_failure(&loaded_levels, &retry_state, idx, stamp);
+                        let mut loaded = loaded_levels.write();
+                        let mut retry = retry_state.write();
+                        if generation.load(Ordering::SeqCst) != req_generation {
+                            return true;
+                        }
+                        Self::register_decode_failure_locked(&mut loaded, &mut retry, idx, stamp);
                     }
                     DecodeOutcome::Decoded(decoded) => {
                         let stamp = FileStamp::of_path(decoded.path.as_path());
@@ -178,20 +178,28 @@ impl MangaLoader {
 
                         match result_tx.try_send(decoded) {
                             Ok(_) => {
+                                let mut loaded = loaded_levels.write();
+                                let mut retry = retry_state.write();
+                                // Re-check generation inside the lock so `cancel_all()` cannot
+                                // bump the generation and drain `result_rx` between `try_send`
+                                // and this bookkeeping update, leaving a stale `loaded_levels`
+                                // entry for a dropped payload.
+                                if generation.load(Ordering::SeqCst) != req_generation {
+                                    return true;
+                                }
                                 if has_usable_pixels {
-                                    let mut loaded = loaded_levels.write();
                                     loaded
                                         .entry(idx)
                                         .and_modify(|side| *side = (*side).max(loaded_side))
                                         .or_insert(loaded_side);
-                                    retry_state.write().remove(&idx);
+                                    retry.remove(&idx);
                                 } else if deferred {
                                     // The probe cooldown already paces the next attempt.
-                                    loaded_levels.write().remove(&idx);
+                                    loaded.remove(&idx);
                                 } else {
-                                    Self::register_decode_failure(
-                                        &loaded_levels,
-                                        &retry_state,
+                                    Self::register_decode_failure_locked(
+                                        &mut loaded,
+                                        &mut retry,
                                         idx,
                                         stamp,
                                     );
@@ -200,7 +208,10 @@ impl MangaLoader {
                             Err(TrySendError::Full(_decoded)) => {
                                 // Channel full: drop decoded result.
                                 // We intentionally do NOT mark as loaded so the main thread can re-request.
-                                loaded_levels.write().remove(&idx);
+                                let mut loaded = loaded_levels.write();
+                                if generation.load(Ordering::SeqCst) == req_generation {
+                                    loaded.remove(&idx);
+                                }
                             }
                             Err(TrySendError::Disconnected(_decoded)) => {
                                 return false; // Main thread gone, exit

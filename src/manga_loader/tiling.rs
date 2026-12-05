@@ -430,8 +430,10 @@ mod tests {
             queued_at: std::time::Instant::now(),
             allow_vertical_tiling: true,
         };
-        let strip_decoded = crate::manga_loader::MangaLoader::load_single_image(&strip_req)
-            .expect("tall strip decode must succeed");
+        let generation = std::sync::atomic::AtomicUsize::new(0);
+        let strip_decoded =
+            crate::manga_loader::MangaLoader::load_single_image(&strip_req, &generation)
+                .expect("tall strip decode must succeed");
         assert!(strip_decoded.color_image.is_none());
         let tiles = strip_decoded.tiles.as_ref().expect("strip must be tiled");
         assert_eq!(
@@ -446,8 +448,9 @@ mod tests {
             allow_vertical_tiling: false,
             ..strip_req
         };
-        let grid_decoded = crate::manga_loader::MangaLoader::load_single_image(&grid_req)
-            .expect("grid thumbnail decode must succeed");
+        let grid_decoded =
+            crate::manga_loader::MangaLoader::load_single_image(&grid_req, &generation)
+                .expect("grid thumbnail decode must succeed");
         assert!(grid_decoded.tiles.is_none());
         assert!(grid_decoded.color_image.is_some());
         assert_eq!(grid_decoded.height, 1024);

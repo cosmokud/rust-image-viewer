@@ -405,7 +405,15 @@ impl ImageViewer {
     pub(crate) fn clear_manga_runtime_workloads(&mut self) {
         self.clear_pending_manga_video_load();
         let dropped_mailbox: Vec<DecodedImage> = self.manga_decoded_mailbox.drain(..).collect();
+        if !dropped_mailbox.is_empty() {
+            if let Some(loader) = self.manga_loader.as_mut() {
+                loader.forget_indices(dropped_mailbox.iter().map(|decoded| decoded.index));
+            }
+        }
         crate::manga_loader::drop_decoded_batch_off_thread(dropped_mailbox);
+        self.manga_texture_missing_since.clear();
+        self.manga_texture_heal_budget.clear();
+        self.manga_demand_last_visible.clear();
         self.clear_manga_video_players();
         self.manga_video_failed.clear();
         self.manga_focused_video_index = None;

@@ -144,7 +144,7 @@ impl ImageViewer {
             && (!restored_masonry_session || !masonry_authoritative_ready);
         self.maybe_begin_masonry_metadata_preload(allow_startup_preload);
 
-        self.manga_update_preload_queue();
+        self.manga_force_immediate_preload_update();
     }
 
     pub(crate) fn masonry_slot_source_dimensions(&self, index: usize) -> Option<(u32, u32)> {
