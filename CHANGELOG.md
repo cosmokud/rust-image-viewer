@@ -18,6 +18,7 @@
 
 ### Changed
 
+- All third-party material now lives under `LICENSES/`: the attribution manifest moved from `THIRD-PARTY.md` to `LICENSES/THIRD-PARTY.md` (alongside the SPDX texts, dependency NOTICE files in `notices/`, and the bundled GStreamer runtime's LGPL text in `extra/`), and the installer ships that one folder instead of four separate paths. Nothing changes in the app; the "third-party notices" shortcut now opens `LICENSES\THIRD-PARTY.md`.
 - Significantly reduced cold and warm startup latency when opening images in Floating mode (~52% faster cold, ~40% faster warm): Windows `wgpu` initialization now defaults to `Backends::DX12` (instead of enumerating both Vulkan ICDs/layers and DX12 on every launch, while keeping `WGPU_BACKEND` override support), custom WGSL pipelines (`scaling`, `nv12_video`, `d3d_video`) are initialized lazily on first use instead of blocking Frame 1, GStreamer DLL probing for decoder preferences is deferred until immediately before the first `gst::init()`, and `ImageViewer::with_config` reuses the already-loaded startup `Config` instead of reading `config.ini` twice.
 
 ## [0.5.0] - 2026-12-06

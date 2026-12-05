@@ -79,7 +79,7 @@ than one file.
 | --- | --- | --- |
 | `src/main.rs` | Module list, `GLOBAL_ALLOCATOR`, crate-root re-exports | Touched only to declare a new top-level module |
 | `src/prelude.rs` | All crate-root imports, re-exported `pub(crate)` | One line of `use crate::prelude::*;` gives a module the whole dependency set |
-| `src/app_dirs.rs` | `%APPDATA%` / `%LOCALAPPDATA%` app dirs via `directories::BaseDirs` | Single source of persistence paths |
+| `src/app_dirs.rs` | `%APPDATA%` / `%LOCALAPPDATA%` app dirs via `directories::BaseDirs`; a test build resolves to a per-process temp sandbox instead | Single source of persistence paths, and a `cargo test` run can never rewrite the live profile |
 | `src/async_runtime.rs` | Shared Tokio runtime, `spawn_blocking_or_thread` with OS-thread fallback | Standard background execution; never blocks the UI thread |
 | `src/cache_key.rs` | Path → cache-key identity, with `KeyScope::{Bare, TextureSide, TravelLayout}` | One spelling of cache identity across RAM and redb tiers |
 | `src/first_frame.rs` | `FirstFrame`: RGBA payload of a video's first frame | Shared by video thumbnails and the decoded-image cache |
@@ -99,7 +99,7 @@ than one file.
 | `src/wgpu_shaders/` | `scaling` (WGSL Catmull-Rom/Lanczos/nearest scaling + rotation/flip), `nv12_video` (planar Y/UV → RGB), `d3d_video` (imported D3D12/D3D11 shared textures) | The GPU half of the frame: what `egui-wgpu` could not do alone |
 | `src/work_queue.rs` | `WorkQueue`: a shared, re-keyable, droppable priority queue (`(priority, seq)` order, coalesced wakes) | Lets the UI reorder background work up to the instant a worker pops it |
 | `src/window_geometry.rs` | Physical-pixel display/work-area geometry, clamping, DPI transitions | Windows never become unreachable (including fully off the left/top edge) |
-| `src/windows_env.rs` | Win32 glue: registry PATH refresh, maximize/restore, scale-change subclass, icon install, taskbar identity, DWM cloak, `main_hwnd` primary-mouse capture, synchronous cursor resync | Native window behaviour |
+| `src/windows_env.rs` | Win32 glue: registry PATH refresh, maximize/restore, scale-change subclass, icon install, taskbar identity, DWM cloak, native frame theme (`set_window_dark_titlebar`), `main_hwnd` primary-mouse capture, synchronous cursor resync | Native window behaviour |
 | `src/windows_zoom_stage.rs` | `ZoomStageWindow`: reusable `WS_EX_LAYERED` window + capacity-bucketed DIB, `UpdateLayeredWindow` commits, wheel/interrupt/mouse queues, `dwm_flush` and composition-refresh pacing | The zero-flicker floating zoom stage |
 | `src/diag.rs` | Opt-in `env.local` forensics: stage timings, counters, hang watchdog, panic hook | The only way to see a real freeze after the fact |
 | `assets/config.ini` | Canonical config template | Ship-time source of truth for defaults |
@@ -191,12 +191,19 @@ Quick index of the hot entry points:
 | Where is the metadata cache written? | `src/metadata_cache/writer.rs` |
 | Where is a decode-size limit enforced? | `src/image_loader/budget.rs`, `src/image_loader/large_decode.rs`, `src/image_loader/memory_budget.rs`, `src/texture_upload.rs` |
 
-Two structural notes:
+Three structural notes:
 
 - Multi-item fullscreen browsing is called "manga mode" in the code. It has two layouts:
   `LongStrip` and `Masonry` (plus `Gallery`, a grid variant that shares the masonry layout
   maths but keeps the 2–100 items-per-row range every grid layout uses).
 - Windows packaging is NSIS-first; WiX-era installs are migration targets only.
+- All third-party material lives under `LICENSES/`: the generated manifest at
+  `LICENSES/THIRD-PARTY.md`, the SPDX texts beside it, dependency NOTICE files in
+  `LICENSES/notices/`, and texts nothing in the dependency tree references (the bundled
+  GStreamer runtime's LGPL) in `LICENSES/extra/`. The manifest's links are relative to its own
+  folder, so the whole directory travels as one unit into the installer. `extra/` is a
+  subfolder because `cargo tribute` prunes a flat file in `LICENSES/` named after an SPDX id
+  the tree does not use.
 
 ---
 
@@ -258,9 +265,9 @@ window on a scaled display and push the title-bar buttons off screen.
 
 ### 3.3 `NativeOptions`
 
-`renderer: Wgpu` (`DX12 | VULKAN` on Windows, `PRIMARY | GL` elsewhere), `wgpu_options` with
+`renderer: Wgpu` (`DX12` on Windows, `PRIMARY | GL` elsewhere), `wgpu_options` with
 `SurfaceConfig::LOW_LATENCY` (present mode from `config.vsync`), a `native_adapter_selector` that
-prefers a DX12 adapter able to present to the window, and a `device_descriptor` requesting adapter
+only considers adapters able to present to the window, and a `device_descriptor` requesting adapter
 resolution limits (`max_texture_dimension_2d`). `multisampling: 0`, `depth_buffer: 0`,
 `stencil_buffer: 0`, `with_decorations(false)`, `with_transparent(false)`, icon from
 `build_app_icon()`, `with_visible(start_visible)`, min inner size 48×48, pre-computed inner size
@@ -269,11 +276,13 @@ and position, `with_drag_and_drop(true)`.
 The app draws its own title bar, so there are no native decorations. MSAA/depth/stencil are
 dropped because the frame is 2D UI plus a handful of media quads.
 
-Both backends stay enabled so a machine without a usable DX12 adapter still starts, but
-`request_adapter` walks them in bit order (which puts Vulkan first) and would then draw through
-Vulkan while every video path here is DX12 code — the zero-copy D3D12 interop, the DXGI
-memory/removal diagnostics — and GStreamer decodes through D3D12 anyway. The selector therefore
-picks DX12 first and leaves Vulkan as the fallback; the chosen adapter, backend and DX12-ness are
+On Windows the instance descriptor asks for `Backends::DX12` alone (`Backends::from_env()`, so
+`WGPU_BACKEND` still overrides). Enumerating Vulkan loads `vulkan-1.dll` and every installed ICD
+and layer synchronously on the startup path, and every video path here is DX12 code — the
+zero-copy D3D12 interop, the DXGI memory/removal diagnostics — while GStreamer decodes through
+D3D12 anyway, so the enumeration could never win. The selector then ranks the DX12 adapters
+hardware-discrete first, then any non-CPU device, then anything DX12, and only falls through to
+a non-DX12 adapter if no DX12 adapter can present; the chosen adapter, backend and DX12-ness are
 logged once as `[gpu]`.
 
 `windows_env::claim_taskbar_identity()` runs in `bootstrap::main` *before* any window exists and
@@ -285,11 +294,13 @@ groups a Start-Menu launch and a file-association launch under one button.
 
 `init_viewer` stores the single-instance receiver and installs the wake callback, captures the
 runtime `max_texture_dimension_2d` from `wgpu_render_state.device.limits()` (falling back to 8192
-when the backend cannot report limits), registers the three shader resource sets in
-`callback_resources` (`scaling::register_scaling_resources`,
-`wgpu_shaders::register_video_shader_resources`, `app::device_loss::install`), configures the
-`Dark` and `Light` visual sets and applies `config.theme`, adjusts double-click timing, and issues
-the first `load_image` / `load_media_internal`.
+when the backend cannot report limits), and installs `app::device_loss::install`. The custom WGSL
+pipeline sets (`scaling`, `nv12_video`, `d3d_video`) initialize on their first `prepare` instead
+of before Frame 1, so image startup never pays for the video pipelines. `ImageViewer::new`
+receives the `Config` `bootstrap::main` already loaded, so `config.ini` is read once per launch
+instead of twice. It then configures the `Dark` and `Light` visual sets and applies
+`config.theme`, adjusts double-click timing, and issues the first `load_image` /
+`load_media_internal`.
 
 One `Visuals` per theme is installed up front (`set_visuals_of(Theme::Dark, ...)`,
 `set_visuals_of(Theme::Light, ...)`) so a live theme switch is a `ctx.set_theme(...)` and not a
@@ -504,6 +515,9 @@ result drain.
   `available_parallelism - 2`, clamped to 1-6, each set `THREAD_PRIORITY_BELOW_NORMAL` at start
   (`ctor.rs`), so background decodes never compete evenly with the UI thread, thumbnails or the
   global rayon pool
+- dimension probes: their own `manga-dimension-worker` OS thread (`ctor.rs`), never a
+  `decode_pool` slot — a folder of slow video probes used to occupy every decode worker and
+  starve the tiles that needed a thumbnail
 - large buffers a decode is done with are released through `defer_large_drop`, a single
   `bg-large-dropper` thread, so a `VirtualFree` of a 100 MiB frame never runs on the UI thread
 
@@ -524,8 +538,13 @@ Layout must be correct before textures exist, so dimensions are cached independe
 
 If probing stalls, `seed_fallback_dimensions_for_range` plants conservative sizes
 (`FALLBACK_IMAGE_DIMENSIONS = (1200,1600)`, `FALLBACK_VIDEO_DIMENSIONS = (1920,1080)`) so the
-warm-up overlay finishes; real probes replace them later. Warm-up pauses when leaving masonry,
-resumes when the list signature is unchanged.
+warm-up overlay finishes; real probes replace them later. Every planted or guessed size is also
+recorded in `fallback_dimension_indices`, which is what keeps a guess from becoming a fact:
+`dimension_cache` rejects a fallback that would overwrite a real probe, a deferred or empty video
+decode never writes `1920x1080` at all, and `activate_masonry_authoritative_dimension_lock()`
+refuses to lock while `has_fallback_dimensions()` is still true — so the folder metadata snapshot
+is never persisted from invented geometry, and the layout cannot freeze on a guess. Warm-up
+pauses when leaving masonry, resumes when the list signature is unchanged.
 
 Code: `src/manga_loader/dim_base.rs`, `src/app/masonry/dim_cache.rs`,
 `src/app/manga/preload_meta.rs`.
@@ -553,10 +572,14 @@ throttled preload pass:
   `SCREEN_DROP_RADIUS_SCREENS = 2` viewports on each side — is removed instead of decoded, and its
   `loading_indices` mark is cleared so the tile re-requests itself when it comes back. A fling
   therefore stops paying for the region it left behind, and nothing is lost permanently.
-- **Worker side** (`manga_loader/coordinator.rs`): the coordinator pops one wave (`num_threads`)
-  at a time, lowest priority first. An on-screen head is decoded on the coordinator thread itself
-  so it starts even while every pool thread is still busy with the previous wave. A deeper batch
-  would only make queued work staler before a worker could start it.
+- **`loading_indices` invariant**: the mark is inserted *before* `scheduler.submit()` wakes the
+  coordinator, and `coordinator_loop` holds an RAII guard that clears it on every exit path. The
+  reverse order let a fast worker finish and remove a mark that the submitting thread had not
+  written yet, stranding the index as "loading" forever — a permanently blank tile.
+- **Worker side** (`manga_loader/coordinator.rs`): the coordinator dispatches one slot at a time
+  (not one whole `num_threads` wave), lowest priority first. An on-screen head is decoded on the
+  coordinator thread itself so it starts even while every pool thread is still busy with the
+  previous wave. A deeper batch would only make queued work staler before a worker could start it.
 
 The same policy runs the folder-placeholder thumbnail workers (`app/workers.rs`): the draw path
 re-keys every card it paints to the top band ordered by screen position, and
@@ -580,7 +603,11 @@ Recovery path when the UI shows a placeholder but the loader believes the index 
 - A stalled placeholder heals after `MANGA_PLACEHOLDER_STALL_RETRY_MS = 900 ms`.
 - Texture miss heal: after `MANGA_TEXTURE_MISS_HEAL_AFTER = 1500 ms`, at most
   `MANGA_TEXTURE_HEAL_MAX = 3` per `MANGA_TEXTURE_HEAL_WINDOW = 30 s`.
-- Spinner appears after `MANGA_PLACEHOLDER_SPINNER_AFTER = 300 ms`, capped at 64 per frame.
+- Spinner appears after `MANGA_PLACEHOLDER_SPINNER_AFTER = 300 ms`, capped at 64 per frame, and
+  stays on from the grey placeholder through the low-resolution preview until full quality or
+  native resolution lands: `manga_texture_missing_since` is one continuous timer for both cases,
+  so a quality upgrade no longer restarts the wait and flashes the spinner off and on. The timer
+  wakes the idle loop at the threshold, and the spinner rect is clamped to the clipped tile.
 
 Code: `src/manga_loader/retry.rs`, `src/manga_loader/retry_visible.rs`, `src/app/manga/demand.rs`.
 
@@ -615,6 +642,14 @@ loader's visible index stays in sync after large jumps.
 wheel input within `MANGA_WHEEL_NAV_GRACE_MS = 150 ms`, a pan, a zoom held down, an unsettled
 scroll target (`> 0.25 px`), a seek drag, or a GIF scrub. Heavy work (uploads, refine passes,
 mipmap upgrades, folder-card thumbnails) stands down while it is true.
+
+Standing down is not the same as being woken up again, so `manga_settle_upgrade_wake()` in the
+same file returns how long the idle loop may sleep before the policy flips: the scrollbar and
+autoscroll motion windows *and* `manga_settle_debounce_remaining()`. Without the debounce term
+the loop parked through the moment settle expired and the Stage-2 full-quality upgrade never
+started, leaving visible tiles at preview resolution until something else asked for a repaint —
+the symptom showed up after `End`/`Home` jumps, scrollbar drags and pans, all of which leave the
+loader idle with the debounce still running.
 
 ### 6.10 GPU upload discipline
 
@@ -895,6 +930,25 @@ extractor, which is why a WebM with an alpha track also produces a thumbnail. Bo
 decoder per probed file leaves decoder devices and shared-texture handles behind, which is how a
 folder sweep exhausted GPU memory. Playback still uses the ranked hardware decoders.
 
+A tile's thumbnail walks its sources in order: OS shell thumbnailer, software GStreamer, then
+hardware GStreamer as a last resort — the shell path is the one that answers for a codec no
+installed software decoder can handle (HEVC/H.265 on a plain Windows install) and it costs no
+decoder device at all. `extract_first_frame_attempt()` aborts the moment the bus reports `Error`
+or `AsyncDone`/`Eos` with no prerolled frame, instead of sleeping out the 2.5 s preroll while it
+holds a `VIDEO_PROBE_GATE` permit, and it falls back to the pre-seek preroll frame if the seek to
+zero fails. A thumbnail returned below `requested_side` is recorded as full resolution, so it
+does not re-queue forever as a pending quality upgrade.
+
+A video has two sizes: its **coded** size and the size it should be displayed at. Coded
+`1080x1080` with a `9:16` pixel aspect ratio is a `1080x1920` portrait clip, and a phone clip
+carries its rotation in the container, not in the frame. Every path that learns a video's
+dimensions — `probe_video_dimensions_with_gstreamer`, the Windows shell metadata
+(`System.Video.HorizontalAspectRatio`/`VerticalAspectRatio`/`Orientation`), the first-frame
+extractor, and `VideoPlayer` (`process_video_sample`, `VideoFrame::display_dimensions`) — applies
+PAR and rotation, so masonry slots, thumbnail bitmaps and live playback agree. `draw_manga_item()`
+also fits a texture whose aspect ratio diverges from a transient slot rect rather than stretching
+it.
+
 ### 10.5 Frame queue and reuse (`state.rs`, `player_frames.rs`)
 
 Frames land in a shared `VideoState` with an adaptive queue (4, max 6) and a 16-buffer pool;
@@ -925,6 +979,15 @@ exhaust GPU memory. Long Strip plays the focused video; visible previews keep a 
 pruned by spatial visibility (`src/app/video/resume.rs`); a focused load resumes from the last
 preview position and keeps mute/volume when output bounds change. Long Strip keeps focused
 playback at source quality and does not restart on zoom.
+
+A file that cannot be decoded at all has to be allowed to *stay* failed. The per-index attempt
+count lives in `backoff.rs` and both `request_visible_retry()` and the stall-heal
+`RetryRepair::ResetState` preserve it instead of zeroing it — a retry that forgets the failures
+it already paid for is an infinite loop for a corrupt file, since every frame that notices the
+blank tile asks again. Once `is_retry_settled(index, is_video)` reports the ceiling
+(`VIDEO_THUMBNAIL_REVIVE_MAX`) the tile is marked unloadable: it stops spinning, stops respawning
+a hover player, and paints the X. A tile the probe gate merely deferred is not settled and keeps
+its retries.
 
 A decoder that accepts a stream but never fills the appsink is treated as a decoder failure
 during player construction (`src/video_player/create.rs`): when a playing pipeline delivers no
@@ -982,12 +1045,11 @@ what separates memory pressure from a hung command.
 
 ### 10.9 GPU probes (`--probe-gpu`, `--probe-gpu-play`)
 
-The viewer draws through DX12 on Windows: `native_adapter_selector` in `bootstrap.rs` picks a
-DX12 adapter that can present to the window instead of letting `request_adapter` walk the
-backends in bit order (which puts Vulkan first). Every video path here is DX12 code — the
-zero-copy D3D12 interop, the DXGI memory/removal diagnostics — while GStreamer decodes through
-D3D12 regardless, so Vulkan is only the fallback. The chosen adapter, backend and DX12-ness are
-logged once as `[gpu]` at startup.
+The viewer draws through DX12 on Windows: the instance descriptor requests `Backends::DX12`
+(§3.3), so `request_adapter` never has a Vulkan adapter to walk to first. Every video path here
+is DX12 code — the zero-copy D3D12 interop, the DXGI memory/removal diagnostics — while GStreamer
+decodes through D3D12 regardless; Vulkan is reachable only through an explicit `WGPU_BACKEND`.
+The chosen adapter, backend and DX12-ness are logged once as `[gpu]` at startup.
 
 Both hold a DX12 wgpu device open with no window and no input. `--probe-gpu <path|folder>` runs
 the tile path per file — shell video dimensions, GStreamer dimension probe, first-frame
@@ -1097,13 +1159,21 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
   `texture_cache_vram_limit_mb` and `theme` need one too: the cache budget is applied through
   `MangaTextureCache::set_max_bytes`, and the theme through `ctx.set_theme` plus
   `windows_env::set_window_dark_titlebar`, which the dialogs, Settings viewport and Stash each
-  re-sync on every frame they draw. That function writes both halves of the native frame theme —
-  `DWMWA_USE_IMMERSIVE_DARK_MODE` for the compositor and `SetWindowTheme("DarkMode_Explorer"|"")`
-  for the caption buttons, window menu and scrollbar — then re-sends `WM_NCACTIVATE` so the
-  non-client area repaints instead of waiting for the next focus change. Setting only the DWM
-  half left the caption bar on the OS theme whenever the app theme differed from it, and setting
-  it once left a reused window with a stale bar; both are why the sync is per-frame and why the
-  DWM attribute is read back first to skip a `WM_NCACTIVATE` storm when nothing changed.
+  re-sync on every frame they draw. That function writes every switch that decides the native
+  frame theme, because Windows honours whichever ran last and none of them alone is enough:
+  `SetWindowTheme("DarkMode_Explorer" | "")` for the caption-button glyphs, window menu and
+  scrollbar, `SetWindowCompositionAttribute(WCA_USEDARKMODECOLORS)` for the window's dark-mode
+  colours, and `DWMWA_USE_IMMERSIVE_DARK_MODE` (20, or 19 before 20H1) for the compositor's own
+  copy of the intent. All three are *hints* Windows re-derives from the system setting, so on
+  Windows 11 build 22000+ it also writes the explicit `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR` /
+  `DWMWA_BORDER_COLOR` from the app's own chrome tones — that is what actually outranks the OS
+  theme, and it is the approach VS Code, Terminal and Explorer's dark mode take. `WM_NCACTIVATE`
+  is then re-sent (only for a window that has a non-client area) so the bar repaints instead of
+  waiting for the next focus change. Two failure modes made the per-frame sync necessary: setting
+  only the DWM half left the caption bar on the OS theme whenever the app theme differed from it,
+  and latching on the last `(hwnd, dark)` pair let a reused window keep a stale bar. The record is
+  checked before any syscall, so a themed window costs one mutex lock, and the repair is
+  scheduled from the `WM_SETTINGCHANGE` the app's own wndproc receives — never from a timer.
 - `text.rs`: value formatting, section names, and cross-setting guards (e.g. autoscroll min ≤
   max).
 - `presets.rs`: render/parse/rewrite of a preset file and the `default.ini` + user preset
@@ -1169,6 +1239,14 @@ bindings.
   a slider drag from being stolen by a zoom action.
 - Audio/subtitle popups are in `src/app/video/tracks.rs`; external subtitle discovery matches the
   video stem (`external_subtitle_options_for_video`).
+- Solo Fullscreen / Floating Solo failure view (`src/app/ui/draw_image.rs::draw_solo_media_error`):
+  the centered `X` plus the real decode/playback text, verbose and selectable, with a Copy button
+  — the missing-GStreamer notice is reserved for when GStreamer genuinely is not installed. The
+  card is a `ScrollArea` with its own `solo_error_panel_rect`, and that rect is what splits input:
+  inside it left-click select, drag-select, wheel scroll and Ctrl+C belong to the text, while
+  right-click still runs the normal Solo zones (center back/fullscreen, outer 1/9 previous/next,
+  Ctrl+right-click file menu). Without the rect, the card would swallow the navigation the rest of
+  Solo provides.
 
 ### 12.7 Stash and marked files (`src/app/stash/`, `src/app/files/marks.rs`)
 
@@ -1418,7 +1496,7 @@ active Criterion harness; `benches/` is present but empty.
 | `egui` | Widgets, input, texture handles, geometry, custom title bar |
 | `egui-wgpu` | `egui` `wgpu` renderer integration (`RenderState`, `WgpuConfiguration`, `PaintCallback`) |
 | `egui_extras` | SVG/icon loaders for `include_image!` |
-| `wgpu` | GPU abstraction; on Windows the viewer uses the DX12 backend, with Vulkan only as fallback |
+| `wgpu` | GPU abstraction; on Windows the viewer requests the DX12 backend only, and Vulkan is reachable only through an explicit `WGPU_BACKEND` |
 | `tokio` | Shared background runtime, OS-thread fallback |
 | `tracing`, `tracing-subscriber` | Structured runtime diagnostics |
 | `puffin` | Optional profiling scopes (`RIV_PUFFIN`) |
