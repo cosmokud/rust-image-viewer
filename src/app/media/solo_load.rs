@@ -361,9 +361,7 @@ impl ImageViewer {
                                     let diff = new_pos
                                         .map(|p| (p.as_secs_f64() - target_pos.as_secs_f64()).abs())
                                         .unwrap_or(f64::INFINITY);
-                                    if target_pos.as_secs_f64() > Self::VIDEO_RESUME_MIN_SECONDS
-                                        && diff > 0.05
-                                    {
+                                    if diff > 0.05 {
                                         let _ = new_player.seek_to_time_with_mode(
                                             target_pos.as_secs_f64(),
                                             VideoSeekMode::Accurate,
