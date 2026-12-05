@@ -94,30 +94,16 @@ impl ImageViewer {
         let size = egui::vec2(Self::UPDATE_CHIP_WIDTH, 22.0);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
-        let palette = ui_palette_for_ui(ui);
-        let chrome = chrome_palette_for_ui(ui);
-        let fill = if downloading {
-            if response.is_pointer_button_down_on() {
-                palette.surface_active
-            } else if response.hovered() {
-                palette.surface_hover
-            } else {
-                palette.surface_active
-            }
-        } else if response.is_pointer_button_down_on() || response.hovered() {
-            palette.text_strong
-        } else {
-            palette.accent
-        };
-        let text_color = if downloading {
-            chrome.icon
-        } else {
-            palette.accent_text
-        };
+        let (fill, text_color, border) = update_chip_colors(
+            ui.visuals().dark_mode,
+            downloading,
+            response.hovered(),
+            response.is_pointer_button_down_on(),
+        );
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
-            painter.rect_filled(rect, 11.0, fill);
+            ui_paint_surface(painter, rect, 11.0, fill, border);
 
             let dot = egui::pos2(rect.left() + 11.0, rect.center().y);
             painter.circle_filled(dot, 3.0, text_color);
@@ -128,15 +114,16 @@ impl ImageViewer {
             painter.galley(text_pos, galley, text_color);
         }
 
-        let response = response.on_hover_text(if downloading {
-            "Downloading the update..."
-        } else {
-            "Update available - click to review"
-        });
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if downloading {
+                "Downloading the update..."
+            } else {
+                "Update available - click to review"
+            });
 
         if response.clicked() {
             self.update_dialog_open = true;
-            crate::updater::clear_error();
         }
     }
 
@@ -151,6 +138,9 @@ impl ImageViewer {
         };
 
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if !crate::updater::is_downloading() {
+                crate::updater::clear_error();
+            }
             self.update_dialog_open = false;
             return;
         }
@@ -317,7 +307,7 @@ impl ImageViewer {
                                             );
                                             if settings_button(
                                                 ui,
-                                                "Release Page",
+                                                "Open Release Page",
                                                 half,
                                                 true,
                                                 SettingsButtonKind::Secondary,
@@ -367,7 +357,7 @@ impl ImageViewer {
                                             );
                                             if settings_button(
                                                 ui,
-                                                "Release Page",
+                                                "Open Release Page",
                                                 half,
                                                 true,
                                                 SettingsButtonKind::Secondary,
@@ -396,13 +386,19 @@ impl ImageViewer {
 
         match action {
             UpdateDialogAction::None => {}
-            UpdateDialogAction::Close => self.update_dialog_open = false,
+            UpdateDialogAction::Close => {
+                if !downloading {
+                    crate::updater::clear_error();
+                }
+                self.update_dialog_open = false;
+            }
             UpdateDialogAction::Install => {
                 crate::updater::clear_error();
                 crate::updater::download_and_install(&version);
                 ctx.request_repaint();
             }
             UpdateDialogAction::Release => {
+                crate::updater::clear_error();
                 crate::updater::open_release_page();
                 self.update_dialog_open = false;
             }

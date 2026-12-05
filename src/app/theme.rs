@@ -310,6 +310,36 @@ pub(crate) fn ui_palette_for_ui(ui: &egui::Ui) -> &'static UiPalette {
     ui_palette(ui.visuals().dark_mode)
 }
 
+/// Fill, foreground (dot + label), and optional 1px border for the title-bar update chip.
+pub(crate) fn update_chip_colors(
+    dark_mode: bool,
+    downloading: bool,
+    hovered: bool,
+    pressed: bool,
+) -> (egui::Color32, egui::Color32, Option<egui::Color32>) {
+    let palette = ui_palette(dark_mode);
+    let chrome = chrome_palette(dark_mode);
+    if downloading {
+        let fill = if pressed {
+            palette.surface_active
+        } else if hovered {
+            palette.surface_hover
+        } else {
+            palette.surface
+        };
+        (fill, chrome.icon, Some(palette.border))
+    } else {
+        let fill = if pressed {
+            palette.text
+        } else if hovered {
+            palette.text_strong
+        } else {
+            palette.accent
+        };
+        (fill, palette.accent_text, None)
+    }
+}
+
 /// Colour at a lower alpha, for hover and separator tints.
 pub(crate) fn ui_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
@@ -1144,6 +1174,74 @@ mod tests {
                 "preload_muted contrast too low over {name}: {:.2}",
                 contrast_ratio(c.preload_muted, preload)
             );
+        }
+    }
+
+    #[test]
+    fn update_chip_meets_wcag_contrast_in_light_and_dark_modes() {
+        let backdrops = [
+            ("white", egui::Color32::WHITE),
+            ("dark", egui::Color32::from_rgb(24, 25, 28)),
+        ];
+        let states = [
+            ("idle", false, false),
+            ("hover", true, false),
+            ("pressed", false, true),
+        ];
+
+        for dark_mode in [false, true] {
+            let mode_name = if dark_mode { "dark" } else { "light" };
+            let chrome = chrome_palette(dark_mode);
+
+            for downloading in [false, true] {
+                let (idle_fill, _, idle_border) =
+                    update_chip_colors(dark_mode, downloading, false, false);
+                let (hover_fill, _, _) = update_chip_colors(dark_mode, downloading, true, false);
+                let (pressed_fill, _, _) = update_chip_colors(dark_mode, downloading, false, true);
+
+                assert_ne!(
+                    idle_fill, hover_fill,
+                    "{mode_name} downloading={downloading} idle and hover fills should differ"
+                );
+                assert_ne!(
+                    hover_fill, pressed_fill,
+                    "{mode_name} downloading={downloading} hover and pressed fills should differ"
+                );
+                assert_ne!(
+                    idle_fill, pressed_fill,
+                    "{mode_name} downloading={downloading} idle and pressed fills should differ"
+                );
+                if downloading {
+                    assert!(
+                        idle_border.is_some(),
+                        "{mode_name} downloading chip should have a border"
+                    );
+                }
+
+                for (state_name, hovered, pressed) in states {
+                    let (fill, text_color, _) =
+                        update_chip_colors(dark_mode, downloading, hovered, pressed);
+
+                    for (backdrop_name, backdrop) in backdrops {
+                        let titlebar = composite_over(chrome.titlebar_bg, backdrop);
+                        let chip_bg = composite_over(fill, titlebar);
+                        let text_ratio = contrast_ratio(text_color, chip_bg);
+                        assert!(
+                            text_ratio >= 4.5,
+                            "{mode_name} downloading={downloading} {state_name} over {backdrop_name}: \
+                             text contrast too low ({text_ratio:.2})"
+                        );
+                        if !downloading {
+                            let chip_vs_bar = contrast_ratio(chip_bg, titlebar);
+                            assert!(
+                                chip_vs_bar >= 4.5,
+                                "{mode_name} non-downloading {state_name} over {backdrop_name}: \
+                                 chip fill contrast vs titlebar too low ({chip_vs_bar:.2})"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

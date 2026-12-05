@@ -166,18 +166,23 @@ pub(crate) fn download_and_install(version: &str) {
 
     let version = version.to_owned();
     std::thread::spawn(move || {
-        let result = fetch_installer(&version);
-        DOWNLOADING.store(false, Ordering::SeqCst);
-        match result {
-            Some(path) => *READY.lock() = Some(path),
-            None => {
-                *ERROR.lock() = Some(
-                    "The update could not be downloaded. Check your connection and try again."
-                        .to_string(),
-                )
-            }
-        }
+        finish_download(fetch_installer(&version));
     });
+}
+
+/// Publish the download outcome before clearing `DOWNLOADING` so `poll_updates`
+/// cannot observe `is_downloading() == false` while `READY`/`ERROR` is still empty.
+fn finish_download(result: Option<PathBuf>) {
+    match result {
+        Some(path) => *READY.lock() = Some(path),
+        None => {
+            *ERROR.lock() = Some(
+                "The update could not be downloaded. Check your connection and try again."
+                    .to_string(),
+            );
+        }
+    }
+    DOWNLOADING.store(false, Ordering::SeqCst);
 }
 
 /// Take the installer a download finished with, if one did.
@@ -188,6 +193,9 @@ pub(crate) fn take_ready_installer() -> Option<PathBuf> {
 /// Start an installer silently, and ask it to start the app again once the new
 /// version is in place. `false` is answered where the program could not be
 /// started.
+///
+/// `/NS` is intentionally omitted: in `packaging/nsis/installer.nsi` it suppresses
+/// both Desktop and Start Menu shortcut creation rather than Desktop-only.
 pub(crate) fn run_installer(installer: &Path) -> bool {
     INSTALLING.store(true, Ordering::SeqCst);
     let started = std::process::Command::new(installer)
@@ -311,9 +319,19 @@ fn newer_release() -> Option<String> {
     let body = http::request(RELEASE_HOST, &format!("{LATEST_PATH}/{VERSION_ASSET}"))?
         .read_all(4 * 1024)?;
     let text = String::from_utf8(body).ok()?;
-    let version = text.trim();
+    newer_release_from_text(&text, env!("CARGO_PKG_VERSION"))
+}
 
-    is_newer(version, env!("CARGO_PKG_VERSION")).then(|| version.to_owned())
+/// Parse and normalize `version.txt` content, stripping a single leading `v`/`V`
+/// so stored release versions never produce `vv` in `installer_path`.
+fn newer_release_from_text(text: &str, running: &str) -> Option<String> {
+    let trimmed = text.trim();
+    is_newer(trimmed, running).then(|| {
+        trimmed
+            .strip_prefix(['v', 'V'])
+            .unwrap_or(trimmed)
+            .to_owned()
+    })
 }
 
 /// Whether a release is one to offer: a version this app reads, newer than the
@@ -336,7 +354,7 @@ fn is_newer(published: &str, running: &str) -> bool {
 /// A version as the three numbers it is made of.
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let text = text.trim();
-    let text = text.strip_prefix('v').unwrap_or(text);
+    let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
 
     let mut parts = text.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -612,5 +630,58 @@ mod tests {
             installer_name("0.5.0", InstallVariant::LegacySeparate),
             "rust-image-viewer_0.5.0_x64-setup-no-gstreamer-legacy.exe"
         );
+    }
+
+    #[test]
+    fn newer_release_strips_leading_v_prefix_for_installer_path() {
+        assert_eq!(
+            newer_release_from_text("v0.5.0\n", "0.4.8"),
+            Some("0.5.0".to_string())
+        );
+        assert_eq!(
+            newer_release_from_text(" V0.5.0 \r\n", "0.4.8"),
+            Some("0.5.0".to_string())
+        );
+        assert_eq!(
+            newer_release_from_text("0.5.0", "0.4.8"),
+            Some("0.5.0".to_string())
+        );
+        assert_eq!(newer_release_from_text("vv0.5.0", "0.4.8"), None);
+        assert_eq!(newer_release_from_text("v0.4.8", "0.4.8"), None);
+
+        let offered = newer_release_from_text("v0.5.0", "0.4.8").unwrap();
+        let path = installer_path(&offered, InstallVariant::ModernBundled);
+        assert!(
+            !path.contains("/vv"),
+            "installer_path must never contain double v: {path}"
+        );
+        assert_eq!(
+            path,
+            "/cosmokud/rust-image-viewer/releases/download/v0.5.0/\
+             rust-image-viewer_0.5.0_x64-setup.exe"
+        );
+    }
+
+    #[test]
+    fn finish_download_publishes_outcome_before_clearing_downloading() {
+        // Success path: READY is visible as soon as DOWNLOADING becomes false.
+        clear_error();
+        let _ = take_ready_installer();
+        DOWNLOADING.store(true, Ordering::SeqCst);
+        let sample = PathBuf::from("rust-image-viewer-setup.exe");
+        finish_download(Some(sample.clone()));
+        assert!(!is_downloading());
+        assert_eq!(take_ready_installer(), Some(sample));
+        assert_eq!(error(), None);
+
+        // Failure path: ERROR is visible as soon as DOWNLOADING becomes false.
+        DOWNLOADING.store(true, Ordering::SeqCst);
+        finish_download(None);
+        assert!(!is_downloading());
+        assert_eq!(take_ready_installer(), None);
+        assert!(error().is_some());
+
+        // Leave global state clean for any subsequent tests.
+        clear_error();
     }
 }
