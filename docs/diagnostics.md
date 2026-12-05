@@ -10,7 +10,7 @@ Enable with `show_fps = true` in `config.ini`. The overlay appears in the top-ri
 | `L`           | Pending load requests (plus peak).                    |
 | `D`           | Pending decoded images (plus peak).                   |
 | `V`           | Visible item count (plus peak).                       |
-| `SQ q/d/r`    | Decodes queued right now, dropped as too far, and re-keyed by the screen policy. |
+| `SQ q/d/r`    | Decodes queued right now, dropped as too far away, and re-keyed by the screen policy. A rising drop count during a fling is the feature working. |
 | `IDX H/M`     | Directory-index cache hits / misses.                  |
 | `DC H/M`      | Decoded-image cache hits / misses.                    |
 | `MC ...`      | Metadata-cache hits, misses, expirations, evictions.  |
@@ -25,3 +25,7 @@ Enable with `show_fps = true` in `config.ini`. The overlay appears in the top-ri
 | `VQ R/L`      | R-tree vs linear visible-query counts.                |
 | `RR`          | Retry requests enqueued / rejected.                   |
 | `TS L/M/H`    | Low / mid / high target-side distribution.            |
+
+Strip and masonry lines also carry `U` (upload batch limit), `L/D/V` (pending loads, pending
+decoded images, visible tiles). The counters are per-frame values with peaks, so `L3/64` means
+three pending right now and a peak of 64 since the mode was entered.

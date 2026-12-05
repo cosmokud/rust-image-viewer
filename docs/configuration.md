@@ -74,13 +74,14 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `use_hardware_acceleration`   | `true`  | Master switch for hardware-accelerated paths.             |
 | `enable_d3d12`                | `true`  | Prefer D3D12 decoders (falls back to D3D11).              |
 | `max_decode_megapixels`       | `256`   | Largest still image the decoder opens, in decimal megapixels (`width x height / 1,000,000`); raise it for 150-200 MP panoramas, lower it to cap RAM. The Settings slider covers 8-1024; typing in the number box or editing this key accepts any larger value (e.g. `10000`) as it stands. |
-| `large_decode_threshold_megapixels` | `64` | Images above this size count as large: they take the limited slots below and are the ones checked against free RAM. Slider 8-256; typed or hand-edited values are honoured as they stand. |
-| `parallel_large_decodes`      | `1`     | How many images above the threshold may decode at once. 1 bounds the peak memory of a gallery sweep; raise it on a big-RAM machine. |
+| `large_decode_threshold_megapixels` | `16` | Images above this size count as large: they take the limited slots below and are the ones checked against free RAM. Slider 8-256; typed or hand-edited values are honoured as they stand. |
+| `parallel_large_decodes`      | `1`     | How many images above the threshold may decode at once, 1-2. 1 keeps memory bandwidth and heap contention bounded during a gallery sweep; 2 is the ceiling. |
 | `decode_memory_guard`         | `true`  | Refuse a decode that needs more than half of the memory Windows reports as available, instead of thrashing the pagefile. |
 | `texture_cache_vram_limit_mb` | `1024`  | Budget in MiB for textures the gallery/long-strip cache keeps resident. Nothing is evicted below it; least-recently-used off-screen tiles are released only when it is exceeded. Visible tiles are never evicted, and decoded tiled-page pixels count too. |
 
 The four decode rows form the **Decode limits** card in Settings -> Performance; the cache
-budgets form the **Caches** card. For the two megapixel
+budgets (`metadata_cache_max_size_mb`, `masonry_metadata_ram_cache_limit_mb`,
+`texture_cache_vram_limit_mb`) form the **Caches** card. For the two megapixel
 rows the slider range is a convenience: typing a number into the box next to it, or writing the
 key in `config.ini`, is not limited to that range, and the value is used exactly as written.
 
@@ -88,7 +89,7 @@ key in `config.ini`, is not limited to that range, and the value is used exactly
 
 | Key                             | Default    | Meaning                                                                           |
 | ------------------------------- | ---------- | --------------------------------------------------------------------------------- |
-| `downscale_filter`              | `lanczos3` | CPU resize filter for shrinking images.                                           |
+| `downscale_filter`              | `lanczos3` | Downscale filter for the CPU decode path (solo stills, thumbnails, strip/page decodes before upload). The GPU scaling shader picks its own kernel from the texture filter and the actual scale ratio. |
 | `gif_resize_filter`             | `triangle` | CPU resize filter for GIF frames.                                                 |
 | `texture_filter_static`         | `linear`   | GPU texture filtering for static images.                                          |
 | `texture_filter_animated`       | `linear`   | GPU texture filtering for GIF / animated WebP.                                    |
@@ -104,3 +105,17 @@ Supported values:
 - Texture filters: `nearest`, `linear`
 - Startup window modes: `floating`, `fullscreen`
 - Video seek policies: `adaptive`, `accurate`, `keyframe`
+
+## Updates
+
+| Key                  | Default | Meaning                                                                                                        |
+| -------------------- | ------- | -------------------------------------------------------------------------------------------------------------- |
+| `check_for_updates`  | `true`  | Read the newest GitHub release's `version.txt` on startup and every six hours. Found updates only add a title-bar chip; nothing is downloaded until it is clicked. |
+
+## Theme
+
+The `theme` key takes `system` (default), `light`, or `dark`, and applies live: the viewer chrome,
+title bar, breadcrumbs, media bars, Settings, Stash, and the detached dialogs all switch together,
+and the native title bars of the secondary windows follow through DWM's immersive dark-mode
+attribute. `system` tracks the Windows app-mode setting. The picture keeps the configured
+`background_rgb` in every theme.

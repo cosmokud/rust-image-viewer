@@ -8,6 +8,8 @@
 4. Decode shows unavailable — check GStreamer runtime and GPU drivers, then restart.
 5. Stale `PATH` — restart the app after installing GStreamer so the refreshed environment and plugin registry are picked up.
 6. Hardware decoder hangs — the app demotes the offending tier automatically and retries with the next one down to software. Restart to reset demotion.
+7. `This video's container is nested too deeply to open safely.` — the file is an MP4/MOV whose boxes nest past 64 levels, which overflows the demuxer's own stack. The file is malformed; re-mux it rather than trying another setting.
+8. Audio plays but the picture is black, or a 4K clip has no preview — check `%TEMP%\rust-image-viewer\device-loss.log`. Sources larger than 4096 px a side deliberately skip the hardware decoders; see the Images section.
 
 ## Config file
 
@@ -17,20 +19,39 @@
 
 ## Images
 
-1. `Image is too large to decode` — the file exceeds `max_decode_megapixels` (default 256 MP). Raise it in Settings -> Performance -> Decode Limits, or in `config.ini`. The slider stops at 1024 MP, but the number box beside it (and the key itself in `config.ini`) accepts more, so `10000` is a valid entry.
+1. `Image is too large to decode` — the file exceeds `max_decode_megapixels` (default 256 MP). Raise it in Settings -> Performance -> Decode limits, or in `config.ini`. The slider stops at 1024 MP, but the number box beside it (and the key itself in `config.ini`) accepts more, so `10000` is a valid entry.
 2. `Not enough free memory to decode` — the file is above `large_decode_threshold_megapixels` and needs more than half of the currently available RAM. Close something, or raise the threshold so the check stops applying to files that size.
-3. Large images load slowly one at a time — that is `parallel_large_decodes = 1`. Raise it (up to 8) on a machine with plenty of RAM.
+3. Large images load slowly one at a time — that is `parallel_large_decodes = 1`. The setting accepts 1 or 2; 2 is the ceiling, because past that the limit that binds is memory bandwidth rather than the slot count. Raise `large_decode_threshold_megapixels` instead if ordinary photos are being treated as large (the default threshold is 16 MP).
+4. An animated GIF or WebP inside Long Strip / Masonry shows a spinner longer than expected — tiles only decode as far as the screen reaches and sharpen once motion settles for 600 ms; stop scrolling and the visible tiles refine.
 
 ## Cache
 
 1. If metadata seems stale, delete `%LOCALAPPDATA%\rust-image-viewer\metadata_cache.redb`. The app also resets the cache automatically on schema changes or corruption.
 2. To cap disk usage, lower `metadata_cache_max_size_mb`.
+3. Gallery and Long Strip tiles stay resident until `texture_cache_vram_limit_mb` is exceeded — this is deliberate, and a tile you scroll back to is a redraw rather than a reload. Lower the budget (it applies live) if VRAM is tight; raising it releases nothing until the next eviction.
+
+## Appearance
+
+1. Nothing visibly changes after setting `theme` — the value is `system`, or the key is misspelled. The accepted values are exactly `system`, `light`, `dark`; an invalid value falls back to `system`.
+2. The main viewer background stays black in Light theme — that is `background_rgb`, which is independent of the UI theme. Set it to a light triplet if you want a light canvas too.
+3. A secondary window's title bar does not follow the theme — that attribute is DWM's immersive dark mode (Windows 10 build 18362+ / Windows 11); older systems keep the system title bar.
+4. The title-bar update chip costs screen space — turn `check_for_updates` off in Settings -> General -> Updates and the chip and the periodic check both stop.
 
 ## Crash logs
 
 Panic reports are written to `%TEMP%\rust-image-viewer\panic.log`.
 
+A GPU device loss writes `%TEMP%\rust-image-viewer\device-loss.log` instead, with DXGI's own
+removal reason (TDR, driver fault, or a refused allocation) and the local/non-local VRAM budget.
+That file appears even when diagnostics are off, because the next texture upload through a dead
+device would otherwise kill the process with no report. If it names a driver fault on a specific
+file, that file's decoder is the culprit rather than the viewer; `--probe-gpu-play <file>`
+reproduces the path headlessly and `--probe-gpu <folder>` names the load step that takes the device
+down.
+
 ## Build issues
 
 1. `pkg-config` errors — `PKG_CONFIG_PATH` is not pointing at GStreamer's `pkgconfig` directory.
 2. Linker errors — the GStreamer development package is missing.
+3. The build needs MSVC and the GStreamer 64-bit MSVC development package; the CI builds with GStreamer 1.28.9 installed from its Inno setup, which is the version the release binaries ship against.
+4. `--features turbojpeg` adds an optional `libjpeg-turbo` decoder; it is off by default, and without it JPEGs decode through `zune-image`.

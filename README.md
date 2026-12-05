@@ -68,7 +68,9 @@ It is not a bloated photo editor, cloud-synced cataloger, or heavy DAM. It focus
 ## Key Features
 
 - **Borderless Floating Photo & Video Window:** Clean frameless window with a custom title bar, auto-hiding controls, smooth fullscreen transitions, and accurate maximize, window dragging, and per-monitor DPI scaling on Windows 10 and 11.
-- **Zero-Flicker Scroll Zoom:** A native layered overlay resizes and repaints above a cloaked window while zooming, handing every queued click, drag, right-click, middle-click, and keyboard shortcut back cleanly without flicker.
+- **Zero-Flicker Scroll Zoom:** A native layered overlay resizes and repaints above a cloaked window while zooming, handing every queued click, drag, right-click, middle-click, and keyboard shortcut back cleanly without flicker. Zoom, rotation, and filtering run on the GPU through a WGSL shader.
+- **GPU Renderer with Zero-Copy Video:** The viewer draws through `wgpu` on DX12, and decoded video frames are imported as shared D3D12/D3D11 textures instead of being copied through the CPU, so 4K playback and dense grids cost far less memory bandwidth.
+- **Light and Dark Themes:** Follow the Windows light/dark setting or pin either theme, applied instantly to the viewer chrome, Settings, Stash, dialogs, and native title bars.
 - **Long Strip & Masonry Fullscreen Layouts:** Switch seamlessly between **Long Strip** (continuous vertical scrolling ideal for sequential frames, reference sheets, and multi-page image sets) and **Masonry** (dense multi-column grid for browsing large photo and media directories). Both use directional prefetching, LOD buckets, and self-healing visible tiles to stay smooth across thousands of items.
 - **Instant Large-Folder Navigation:** Natural filename sorting, single-instance window reuse, drag-and-drop loading, and a persistent metadata cache that makes reopening large directories noticeably faster.
 - **Unified Animated GIF, Animated WebP & Video Playback:** Play animated GIFs, animated WebP files, and videos directly alongside static photos in the same viewer—including inside Long Strip and Masonry grids, where frames decode only for visible tiles.
@@ -76,7 +78,8 @@ It is not a bloated photo editor, cloud-synced cataloger, or heavy DAM. It focus
 - **Dedicated Stash Window for Asset Curation:** Mark, collect, filter, preview, and organize files across multiple folders in a standalone gallery window with drag-and-drop, badges, and a file details inspector.
 - **Safe File Management with Full Undo & Redo:** Use `Ctrl+Z` / `Ctrl+Y` to undo or redo Recycle Bin deletions, file renames, and Stash changes behind detached confirmation dialogs that verify the file is still restorable.
 - **Searchable Settings UI & Plain `.ini` Config:** Manage live presets, reset individual options to defaults, or edit every parameter directly in a human-readable `.ini` file.
-- **Very Large Photos:** Stills up to a configurable 256 MP open in full quality; a Decode Limits card in Settings bounds how many oversized images decode at once and refuses one that would not fit in free RAM.
+- **Optional Update Check:** One small request on startup and every six hours; a newer release only adds a chip to the title bar, and nothing is downloaded until you click it.
+- **Very Large Photos:** Stills up to a configurable 256 MP open in full quality; a Decode limits card in Settings bounds how many oversized images decode at once and refuses one that would not fit in free RAM.
 - **Portable & Installer Builds (AVX2 + Legacy SSE4.2):** Choose between standard AVX2 (`x86-64-v3`) builds for modern PCs and SSE4.2 (`-legacy`) builds for older CPUs, available as standalone portable `.exe` binaries or installers with GStreamer bundled.
 
 ---
@@ -216,6 +219,12 @@ Need help fixing GStreamer video playback, resetting configuration files, cleari
 
 ---
 
+## Updates
+
+A check reads the `version.txt` of the newest GitHub release on startup and every six hours; disable it with `check_for_updates = false`. When a newer release exists, a chip appears beside the title-bar buttons — clicking it offers the installer this copy was installed from (AVX2 or legacy, with or without the bundled GStreamer runtime) or opens the release page. Nothing is downloaded until then.
+
+---
+
 ## Frequently Asked Questions
 
 ### Is Rust Image Viewer a good replacement for Windows Photos?
@@ -267,10 +276,11 @@ See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the complete technical deep dive.
 
 At a high level, a single synchronous **`egui`** UI thread drives the borderless Windows interface while heavy operations run across bounded background pipelines:
 - **Directory Indexer:** Scans and naturally sorts a folder's mixed media list once.
-- **Decode Worker Pool & LRU Cache:** Decodes images off-thread with bounded memory usage.
-- **Paced Texture Uploader:** Uploads GPU textures per frame to prevent frame drops during rapid scrolling.
+- **Decode Worker Pool & LRU Cache:** Decodes images off-thread on a dedicated below-normal-priority pool with bounded memory usage.
+- **Paced Texture Uploader:** Uploads GPU textures per frame under a time and byte budget to prevent frame drops during rapid scrolling.
 - **Persistent Metadata Cache:** Accelerates repeat visits to folders containing thousands of files.
 - **Tiered GStreamer Video Pipeline:** Attempts D3D12/D3D11 hardware decoding and automatically steps down to software decoding if a hardware path stalls.
+- **GPU Shader Pipelines:** `wgpu` 30 renderer with WGSL shaders for image scaling (Catmull-Rom, Lanczos, nearest), NV12 YUV→RGB conversion, and zero-copy D3D shared textures.
 - **Unified Tile Demand Planner:** Powers both Long Strip and Masonry with visible-tile tracking, directional prefetch margins, and LOD target sizing so thousand-item scrolls remain memory- and CPU-bounded.
 
 ---
