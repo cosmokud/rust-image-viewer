@@ -45,6 +45,33 @@ impl ImageViewer {
             .clamp(1, max_side)
     }
 
+    /// Index-aware wrapper around `manga_texture_upgrade_needed`: returns `false` immediately when
+    /// the cached texture is already at the media's full native source resolution, so a locked
+    /// Masonry layout slot with fallback dimensions can never loop upgrade requests or spinners.
+    pub(crate) fn manga_texture_upgrade_needed_for_index(
+        &self,
+        index: usize,
+        existing_width: u32,
+        existing_height: u32,
+        desired_width: u32,
+        desired_height: u32,
+        media_type: MangaMediaType,
+    ) -> bool {
+        if self.image_list.get(index).is_some_and(|path| {
+            self.manga_texture_cache
+                .is_full_resolution_for_path(index, path.as_path())
+        }) {
+            return false;
+        }
+        self.manga_texture_upgrade_needed(
+            existing_width,
+            existing_height,
+            desired_width,
+            desired_height,
+            media_type,
+        )
+    }
+
     pub(crate) fn manga_texture_upgrade_needed(
         &self,
         existing_width: u32,

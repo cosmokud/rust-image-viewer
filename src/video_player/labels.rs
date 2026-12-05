@@ -554,6 +554,15 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
         return;
     }
 
+    let par = video_info.par();
+    let (display_width, display_height) = crate::video_thumbnail::video_display_dimensions(
+        width,
+        height,
+        par.numer(),
+        par.denom(),
+        0,
+    );
+
     let pts = buffer.pts().map(|pts| Duration::from_nanos(pts.nseconds()));
 
     #[cfg(target_os = "windows")]
@@ -563,14 +572,16 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
         });
         if let Some(shared) = shared {
             state.samples.fetch_add(1, Ordering::Relaxed);
-            state.video_width.store(width, Ordering::Release);
-            state.video_height.store(height, Ordering::Release);
+            state.video_width.store(display_width, Ordering::Release);
+            state.video_height.store(display_height, Ordering::Release);
             state.update_queue_capacity(width, height);
 
             state.push_frame(VideoFrame {
                 pixels: Bytes::new(),
                 width,
                 height,
+                display_width,
+                display_height,
                 pts,
                 pixel_format: VideoPixelFormat::SharedGpu(Arc::new(shared)),
             });
@@ -706,14 +717,16 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
     };
 
     state.samples.fetch_add(1, Ordering::Relaxed);
-    state.video_width.store(width, Ordering::Release);
-    state.video_height.store(height, Ordering::Release);
+    state.video_width.store(display_width, Ordering::Release);
+    state.video_height.store(display_height, Ordering::Release);
     state.update_queue_capacity(width, height);
 
     let frame = VideoFrame {
         pixels: data.freeze(),
         width,
         height,
+        display_width,
+        display_height,
         pts,
         pixel_format,
     };

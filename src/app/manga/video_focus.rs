@@ -94,10 +94,11 @@ impl ImageViewer {
             })
             .flatten();
 
+        let (disp_w, disp_h) = frame.display_dimensions();
         if let Some(surface_kind) = uploaded_gpu {
             self.manga_video_textures.remove(&index);
             self.manga_video_gpu_surfaces
-                .insert(index, (surface_kind, frame.width, frame.height));
+                .insert(index, (surface_kind, disp_w, disp_h));
         } else {
             self.manga_video_gpu_surfaces.remove(&index);
             if let Some(ref rs) = self.wgpu_render_state {
@@ -122,16 +123,62 @@ impl ImageViewer {
                 downscale_filter,
                 &policy,
             );
-            if let Some((_, stored_w, stored_h)) = self.manga_video_textures.get_mut(&index) {
-                *stored_w = w;
-                *stored_h = h;
+            let (stored_disp_w, stored_disp_h) = if disp_w != frame.width || disp_h != frame.height
+            {
+                (disp_w, disp_h)
             } else {
-                self.manga_video_textures.insert(index, (handle, w, h));
+                (w, h)
+            };
+            if let Some((_, stored_w, stored_h)) = self.manga_video_textures.get_mut(&index) {
+                *stored_w = stored_disp_w;
+                *stored_h = stored_disp_h;
+            } else {
+                self.manga_video_textures
+                    .insert(index, (handle, stored_disp_w, stored_disp_h));
             }
         }
 
         if let Some(path) = self.image_list.get(index).cloned() {
-            self.manga_video_texture_paths.insert(index, path);
+            self.manga_video_texture_paths.insert(index, path.clone());
+
+            // If this video has no static poster in `manga_texture_cache` yet and we already have
+            // CPU-readable frame pixels from live playback, seed the static thumbnail cache now so
+            // unhovering never drops the tile back to a grey placeholder.
+            if !self
+                .manga_texture_cache
+                .contains_for_path(index, path.as_path())
+                && !matches!(frame.pixel_format, VideoPixelFormat::SharedGpu(_))
+            {
+                let thumb_side = upload_side.min(512).max(1);
+                let thumb_policy = self.manga_upload_policy(
+                    index,
+                    MangaMediaType::Video,
+                    (frame.width, frame.height),
+                );
+                let (thumb_handle, thumb_w, thumb_h) = upload_video_frame_rgba_fallback(
+                    ctx,
+                    &format!("manga_{}", index),
+                    None,
+                    &frame,
+                    thumb_side,
+                    downscale_filter,
+                    &thumb_policy,
+                );
+                let evicted = self.manga_texture_cache.insert_with_type(
+                    index,
+                    path,
+                    thumb_handle,
+                    thumb_w,
+                    thumb_h,
+                    MangaMediaType::Video,
+                );
+                if let Some(loader) = self.manga_loader.as_mut() {
+                    loader.note_probe_succeeded(index);
+                    if !evicted.is_empty() {
+                        loader.forget_indices(evicted);
+                    }
+                }
+            }
         }
     }
 

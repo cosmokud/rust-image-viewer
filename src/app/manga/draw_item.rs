@@ -20,8 +20,19 @@ impl ImageViewer {
         };
         let gallery_mode = self.mode().is_gallery();
         let gallery_fit_rect = |rect: egui::Rect, width: u32, height: u32| -> egui::Rect {
-            if !gallery_mode || width == 0 || height == 0 {
+            if width == 0 || height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
                 return rect;
+            }
+            if !gallery_mode {
+                let tex_aspect = width as f32 / height as f32;
+                let rect_aspect = rect.width() / rect.height();
+                let rel_diff = (tex_aspect - rect_aspect).abs() / tex_aspect.max(rect_aspect);
+                // Normal masonry tiles match their slot aspect ratio within rounding tolerance;
+                // only letterbox if a fallback/transient slot disagrees significantly so a
+                // thumbnail or live video is never visibly squished or stretched.
+                if rel_diff <= 0.05 {
+                    return rect;
+                }
             }
             let fitted = Self::fit_size_preserving_aspect(
                 egui::vec2(width as f32, height as f32),
@@ -108,7 +119,12 @@ impl ImageViewer {
             None
         };
 
-        if is_video {
+        if self.manga_media_is_unloadable(idx) {
+            // The file already failed to produce a drawable texture: X card, no request, no
+            // spinner. Applies to both unloadable images and permanently failed videos so
+            // nothing here touches the loader or keeps spinning.
+            self.paint_unloadable_media_placeholder(ui, image_rect, "Can't load");
+        } else if is_video {
             // Video item: prioritize live video texture, fall back to first-frame thumbnail
             if !self.manga_video_texture_matches(idx) {
                 self.remove_manga_video_texture(idx);
@@ -146,6 +162,7 @@ impl ImageViewer {
             };
 
             if live_video_drawn {
+                self.manga_texture_missing_since.remove(&idx);
                 // Draw play indicator only when not actively playing.
                 let is_playing = self
                     .manga_video_players
@@ -162,6 +179,22 @@ impl ImageViewer {
                     } else {
                         Self::paint_tile_play_glyph(ui.painter(), image_rect);
                     }
+                }
+
+                // Ensure a static thumbnail is still cached in `manga_texture_cache` even while
+                // the live hover player is active, so moving the cursor away never drops the tile
+                // back to a grey placeholder.
+                let has_static_thumb = media_path
+                    .as_deref()
+                    .is_some_and(|path| self.manga_texture_cache.contains_for_path(idx, path));
+                if !has_static_thumb && video_thumbnail_retry_allowed {
+                    requested_retry |= self.manga_request_retry_for_visible_item(
+                        idx,
+                        fill_retry_target_side,
+                        false,
+                        retry_media_type,
+                        navigation_active_for_visible_retry,
+                    );
                 }
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-video fullscreen.
@@ -199,10 +232,12 @@ impl ImageViewer {
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
+                        self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
+                    self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                 }
 
                 if video_thumbnail_retry_allowed {
@@ -248,7 +283,8 @@ impl ImageViewer {
                 }
 
                 let thumbnail_upgrade_pending = video_thumbnail_retry_allowed
-                    && self.manga_texture_upgrade_needed(
+                    && self.manga_texture_upgrade_needed_for_index(
+                        idx,
                         tex_w,
                         tex_h,
                         final_retry_dims.0,
@@ -256,11 +292,9 @@ impl ImageViewer {
                         retry_media_type,
                     );
                 if thumbnail_upgrade_pending {
-                    // A low-resolution first frame is still loading: keep the spinner up until
-                    // the sharper texture lands, not just until the first frame appears.
-                    let time = ui.input(|i| i.time);
-                    paint_loading_spinner(ui.painter(), image_rect, time);
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    // Keep the loading spinner continuous across grey placeholder -> low-res
+                    // preview until the full-quality thumbnail lands.
+                    self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -268,6 +302,8 @@ impl ImageViewer {
                         retry_media_type,
                         navigation_active_for_visible_retry,
                     );
+                } else {
+                    self.manga_texture_missing_since.remove(&idx);
                 }
             } else {
                 // Video not yet loaded: an empty placeholder plus the loading spinner. No
@@ -296,17 +332,15 @@ impl ImageViewer {
                 }
             }
 
-            if video_load_pending
+            if self.config.show_loading_spinners
+                && video_load_pending
                 && self.manga_focused_video_index == Some(idx)
                 && !self.manga_video_texture_matches(idx)
             {
                 let time = ui.input(|i| i.time);
                 paint_loading_spinner(ui.painter(), image_rect, time);
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
-        } else if self.manga_media_is_unloadable(idx) {
-            // The file already failed to produce a drawable texture: X card, no request, no
-            // spinner. Nothing here may touch the loader, or every frame would re-decode it.
-            self.paint_unloadable_media_placeholder(ui, image_rect, "Can't load");
         } else {
             // Image item: use regular texture cache
             if let Some((texture_id, tex_w, tex_h)) = self.image_list.get(idx).and_then(|path| {
@@ -342,9 +376,8 @@ impl ImageViewer {
                     );
                 }
 
-                // The spinner stays up while the texture is still below its target side
-                // (a blurry low-LOD fill) as well as while a focused animation streams.
-                let texture_upgrade_pending = self.manga_texture_upgrade_needed(
+                let texture_upgrade_pending = self.manga_texture_upgrade_needed_for_index(
+                    idx,
                     tex_w,
                     tex_h,
                     final_retry_dims.0,
@@ -357,14 +390,13 @@ impl ImageViewer {
                     .get(&idx)
                     .map_or(false, |&done| !done);
                 let has_active_stream = self.manga_anim_streams.contains_key(&idx);
-                if texture_upgrade_pending
-                    || (is_focused_anim && (still_streaming || has_active_stream))
-                {
+                let painted_anim_spinner = self.config.show_loading_spinners
+                    && is_focused_anim
+                    && (still_streaming || has_active_stream);
+                if painted_anim_spinner {
                     let time = ui.input(|i| i.time);
                     paint_loading_spinner(ui.painter(), image_rect, time);
-                    if texture_upgrade_pending {
-                        ui.ctx().request_repaint_after(Duration::from_millis(16));
-                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
                 }
 
                 if is_animated_image {
@@ -381,6 +413,11 @@ impl ImageViewer {
                 }
 
                 if texture_upgrade_pending {
+                    // Keep the loading spinner continuous across grey placeholder -> low-res
+                    // preview until the full-quality thumbnail lands.
+                    if !painted_anim_spinner {
+                        self.manga_paint_placeholder_spinner(ui, idx, image_rect);
+                    }
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -388,6 +425,8 @@ impl ImageViewer {
                         retry_media_type,
                         navigation_active_for_visible_retry,
                     );
+                } else {
+                    self.manga_texture_missing_since.remove(&idx);
                 }
             } else if let Some((path, (tex_w, tex_h, tile_height))) =
                 media_path.as_deref().and_then(|path| {
@@ -451,10 +490,12 @@ impl ImageViewer {
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
+                        self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
+                    self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                 }
 
                 requested_retry |= self.manga_request_retry_for_visible_item(
@@ -678,13 +719,15 @@ impl ImageViewer {
             ctx.request_repaint();
         }
 
-        if self.manga_texture_upgrade_needed(
+        if self.manga_texture_upgrade_needed_for_index(
+            idx,
             tex_w,
             tex_h,
             final_retry_dims.0,
             final_retry_dims.1,
             retry_media_type,
         ) {
+            self.manga_paint_placeholder_spinner(ui, idx, image_rect);
             self.manga_request_retry_for_visible_item(
                 idx,
                 final_retry_target_side,
@@ -693,6 +736,7 @@ impl ImageViewer {
                 navigation_active_for_visible_retry,
             )
         } else {
+            self.manga_texture_missing_since.remove(&idx);
             false
         }
     }

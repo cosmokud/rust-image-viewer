@@ -103,24 +103,6 @@ impl ImageViewer {
         self.manga_unloadable_media.contains_key(&index)
     }
 
-    /// `manga_mark_media_unloadable` for images only: a video whose thumbnail failed keeps its
-    /// placeholder and its scheduled revive, because the file itself is still playable.
-    pub(crate) fn manga_mark_unloadable_if_image(
-        &mut self,
-        index: usize,
-        media_type: MangaMediaType,
-    ) {
-        if media_type == MangaMediaType::Video
-            || self
-                .image_list
-                .get(index)
-                .is_some_and(|path| is_supported_video(path.as_path()))
-        {
-            return;
-        }
-        self.manga_mark_media_unloadable(index);
-    }
-
     /// Record that `index` cannot be decoded. The tile paints an X from now on and no loader
     /// request is issued for it, so a corrupt file cannot keep a decode chain alive.
     pub(crate) fn manga_mark_media_unloadable(&mut self, index: usize) {
@@ -178,6 +160,7 @@ impl ImageViewer {
             self.manga_anim_failed.remove(&index);
             self.manga_ttv_pending.remove(&index);
             if let Some(loader) = self.manga_loader.as_mut() {
+                loader.clear_video_revive_for(index);
                 loader.reset_index_state_for(index);
             }
             crate::manga_loader::trace_rule("unloadable-revived", index);
@@ -215,26 +198,38 @@ impl ImageViewer {
     }
 
     /// Indeterminate spinner on a placeholder tile still waiting for its texture.
+    ///
+    /// Records `manga_texture_missing_since` immediately on draw so placeholder spinner timing
+    /// and demand-repair never depend on `manga_repair_visible_textures()` running later.
     pub(crate) fn manga_paint_placeholder_spinner(
         &mut self,
         ui: &egui::Ui,
         index: usize,
         rect: egui::Rect,
     ) {
-        if !self.config.show_loading_spinners {
-            return;
-        }
-
-        let pending_for = self
-            .manga_texture_missing_since
-            .get(&index)
-            .map(|since| since.elapsed());
+        let is_video = self
+            .image_list
+            .get(index)
+            .is_some_and(|path| crate::image_loader::is_supported_video(path));
         let retry_blocked = self.manga_media_is_unloadable(index)
             || self
                 .manga_loader
                 .as_ref()
-                .is_some_and(|loader| loader.retry_blocked(index));
+                .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+        if retry_blocked {
+            return;
+        }
 
+        let since = *self
+            .manga_texture_missing_since
+            .entry(index)
+            .or_insert_with(Instant::now);
+
+        if !self.config.show_loading_spinners {
+            return;
+        }
+
+        let pending_for = Some(since.elapsed());
         if !Self::manga_placeholder_spinner_due(
             pending_for,
             retry_blocked,
@@ -248,21 +243,83 @@ impl ImageViewer {
         self.manga_placeholder_spinners_left -= 1;
     }
 
+    /// Soonest wake-up for a visible tile whose `MANGA_TEXTURE_HEAL_MAX` budget was spent in the
+    /// current `MANGA_TEXTURE_HEAL_WINDOW`, so it is never abandoned forever while visibly blank.
+    pub(crate) fn manga_heal_budget_wake(&self) -> Option<Duration> {
+        if self.mode().is_solo() || self.manga_texture_heal_budget.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        self.manga_texture_heal_budget
+            .values()
+            .filter(|(spent, _)| *spent >= Self::MANGA_TEXTURE_HEAL_MAX)
+            .map(|(_, window_start)| {
+                let elapsed = now.saturating_duration_since(*window_start);
+                Self::MANGA_TEXTURE_HEAL_WINDOW.saturating_sub(elapsed)
+            })
+            .min()
+    }
+
+    /// Soonest wake-up needed so a missing-texture placeholder tile starts or continues animating
+    /// its spinner right at `MANGA_PLACEHOLDER_SPINNER_AFTER` even when the event loop is quiet.
+    pub(crate) fn manga_placeholder_spinner_wake(&self) -> Option<Duration> {
+        if !self.config.show_loading_spinners
+            || self.mode().is_solo()
+            || self.manga_texture_missing_since.is_empty()
+        {
+            return None;
+        }
+
+        let now = Instant::now();
+        self.manga_texture_missing_since
+            .iter()
+            .filter_map(|(&index, &since)| {
+                let is_video = self
+                    .image_list
+                    .get(index)
+                    .is_some_and(|path| crate::image_loader::is_supported_video(path));
+                let settled = self.manga_media_is_unloadable(index)
+                    || self
+                        .manga_loader
+                        .as_ref()
+                        .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+                if settled {
+                    return None;
+                }
+                let elapsed = now.saturating_duration_since(since);
+                if elapsed >= Self::MANGA_PLACEHOLDER_SPINNER_AFTER {
+                    Some(Self::MANGA_PLACEHOLDER_SPINNER_REPAINT)
+                } else {
+                    Some(Self::MANGA_PLACEHOLDER_SPINNER_AFTER - elapsed)
+                }
+            })
+            .min()
+    }
+
     /// True when a visible tile has no texture for its current path although the loader may
-    /// still report it loaded.
+    /// still report it loaded. Includes supported videos when video thumbnail extraction is
+    /// available so stuck video tiles are tracked, show spinners, and self-heal without hover.
     pub(crate) fn manga_visible_texture_missed(&self, index: usize) -> bool {
         let Some(path) = self.image_list.get(index) else {
             return false;
         };
 
-        Self::manga_tile_needs_texture(
-            crate::image_loader::is_supported_image(path),
-            self.manga_texture_cache
-                .contains_for_path(index, path.as_path()),
-            self.manga_loader
-                .as_ref()
-                .is_some_and(|loader| loader.retry_blocked(index)),
-        )
+        let is_image = crate::image_loader::is_supported_image(path);
+        let is_video = crate::image_loader::is_supported_video(path)
+            && (gstreamer_runtime_available() || cfg!(target_os = "windows"));
+        let has_texture = self
+            .manga_texture_cache
+            .contains_for_path(index, path.as_path())
+            || (is_video
+                && self.manga_video_texture_matches(index)
+                && (self.manga_video_textures.contains_key(&index)
+                    || self.manga_video_gpu_surfaces.contains_key(&index)));
+        let retry_settled = self
+            .manga_loader
+            .as_ref()
+            .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+
+        Self::manga_tile_needs_texture(is_image || is_video, has_texture, retry_settled)
     }
 
     /// Self-healing containment for visible tiles the loader believes are done: repair them,
@@ -277,23 +334,39 @@ impl ImageViewer {
             self.manga_evict_stale_work(now);
         }
 
-        // Out of retries on an image that still renders nothing: the file is broken, so give it
-        // the X card. Videos are excluded: a video with no thumbnail is still playable.
+        // Permanently settled media (images past retry ceiling; videos past retry ceiling +
+        // revive budget) that still render nothing: the file is broken, so give it the X card.
+        // Gate-deferred videos never spend retries and stay unaffected.
         let exhausted: Vec<usize> = visible
             .iter()
             .copied()
             .filter(|&index| {
-                !self.manga_media_is_unloadable(index)
-                    && self
-                        .manga_loader
-                        .as_ref()
-                        .is_some_and(|loader| loader.retry_blocked(index))
-                    && self.image_list.get(index).is_some_and(|path| {
-                        crate::image_loader::is_supported_image(path)
-                            && !self
-                                .manga_texture_cache
-                                .contains_for_path(index, path.as_path())
-                    })
+                if self.manga_media_is_unloadable(index) {
+                    return false;
+                }
+                let Some(path) = self.image_list.get(index) else {
+                    return false;
+                };
+                let is_image = crate::image_loader::is_supported_image(path);
+                let is_video = crate::image_loader::is_supported_video(path);
+                if !is_image && !is_video {
+                    return false;
+                }
+                let settled = self
+                    .manga_loader
+                    .as_ref()
+                    .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+                if !settled {
+                    return false;
+                }
+                let has_texture = self
+                    .manga_texture_cache
+                    .contains_for_path(index, path.as_path())
+                    || (is_video
+                        && self.manga_video_texture_matches(index)
+                        && (self.manga_video_textures.contains_key(&index)
+                            || self.manga_video_gpu_surfaces.contains_key(&index)));
+                !has_texture
             })
             .collect();
         for index in exhausted {
@@ -308,9 +381,32 @@ impl ImageViewer {
             })
             .collect();
 
-        // Prune timers for tiles that have a texture again or scrolled out of view.
-        self.manga_texture_missing_since
-            .retain(|index, _| missing.contains(index));
+        // Prune timers for tiles that scrolled out of view, became unloadable/settled, or already
+        // reached full native resolution. Keep timers alive for visible tiles that still have a
+        // low-res preview pending Stage 2 quality upgrade (`draw_item` removes them immediately
+        // once full quality lands); heal budgets still only track tiles with NO texture (`missing`).
+        let image_list = &self.image_list;
+        let texture_cache = &self.manga_texture_cache;
+        let unloadable = &self.manga_unloadable_media;
+        let loader_ref = self.manga_loader.as_ref();
+        self.manga_texture_missing_since.retain(|&index, _| {
+            if missing.contains(&index) {
+                return true;
+            }
+            if !visible.contains(&index) || unloadable.contains_key(&index) {
+                return false;
+            }
+            let Some(path) = image_list.get(index) else {
+                return false;
+            };
+            let is_video = crate::image_loader::is_supported_video(path);
+            let retry_settled =
+                loader_ref.is_some_and(|loader| loader.is_retry_settled(index, is_video));
+            if retry_settled {
+                return false;
+            }
+            !texture_cache.is_full_resolution_for_path(index, path.as_path())
+        });
         self.manga_texture_heal_budget
             .retain(|index, (_, window_start)| {
                 missing.contains(index)
@@ -328,6 +424,36 @@ impl ImageViewer {
                 .manga_loader
                 .as_ref()
                 .is_some_and(|loader| loader.is_index_in_flight(index))
+            {
+                self.manga_texture_missing_since.entry(index).or_insert(now);
+                still_missing = true;
+                continue;
+            }
+
+            // Videos parked on gate backoff or the revive schedule are already tracked by
+            // `manga_probe_blocked_wake` / `manga_video_revive_wake`: record their missing-since
+            // timestamp so placeholder spinners still appear, without resetting their backoff or
+            // forcing 250ms watchdog polling.
+            let is_video = self
+                .image_list
+                .get(index)
+                .is_some_and(|path| crate::image_loader::is_supported_video(path));
+            if is_video
+                && self.manga_loader.as_ref().is_some_and(|loader| {
+                    loader.probe_backoff_active(index, now)
+                        || (loader.retry_blocked(index) && !loader.is_retry_settled(index, true))
+                })
+            {
+                self.manga_texture_missing_since.entry(index).or_insert(now);
+                continue;
+            }
+
+            // A tile waiting out a short post-failure retry backoff should keep pumping until
+            // `next_retry_at` elapses, without resetting its retry counter.
+            if self
+                .manga_loader
+                .as_ref()
+                .is_some_and(|loader| loader.retry_waiting(index, now))
             {
                 self.manga_texture_missing_since.entry(index).or_insert(now);
                 still_missing = true;
@@ -435,6 +561,15 @@ impl ImageViewer {
         }
 
         stale
+    }
+
+    /// Bypass preload cooldown/throttle and immediately kick off a preload pass (used on
+    /// mode switches and Home/End jumps).
+    pub(crate) fn manga_force_immediate_preload_update(&mut self) {
+        self.manga_demand_last_visible.clear();
+        self.manga_preload_cooldown = 0;
+        self.manga_last_preload_update = Instant::now() - Duration::from_millis(100);
+        self.manga_update_preload_queue();
     }
 
     /// Update the preload queue based on current scroll position
@@ -570,18 +705,20 @@ impl ImageViewer {
     }
 
     /// Visible-set signature the decode queue was last re-keyed from.
-    fn manga_screen_priority_signature(
+    ///
+    /// Hashes ALL visible indices (not just first/last/len) so Masonry column subset changes
+    /// with the same endpoints always trigger `retarget_pending()`.
+    pub(crate) fn manga_screen_priority_signature(
         visible: &[usize],
         moving_up: bool,
         navigation_active: bool,
-    ) -> (usize, usize, usize, bool, bool) {
-        (
-            visible.first().copied().unwrap_or(usize::MAX),
-            visible.last().copied().unwrap_or(usize::MAX),
-            visible.len(),
-            moving_up,
-            navigation_active,
-        )
+    ) -> (u64, usize, bool, bool) {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &idx in visible {
+            hash ^= idx as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (hash, visible.len(), moving_up, navigation_active)
     }
 
     /// Frame-path screen sync for the decode queue.

@@ -297,21 +297,24 @@ impl MangaLoader {
             .saturating_add(1)
             .min(image_list.len());
 
+        let visible_rank = screen.visible_rank();
         // A video that scrolled out of the window gets a fresh probe chance on the way back:
         // both its gate cooldown and (for videos only) the download budget spent on blocked
-        // probes are dropped once the index leaves the window.
-        clear_probe_cooldowns_outside(start_idx, end_idx);
+        // probes are dropped once the index leaves the window (never dropping currently visible
+        // Masonry tiles that sit outside `start_idx..end_idx`).
+        clear_probe_cooldowns_outside_visible(start_idx, end_idx, &visible_rank);
         let mut reentered: Vec<usize> = Vec::new();
         if !self.probe_blocked.is_empty() {
             let (start, end) = (start_idx, end_idx);
+            let in_window =
+                |index: usize| (index >= start && index < end) || visible_rank.contains_key(&index);
             reentered = self
                 .probe_blocked
                 .keys()
                 .copied()
-                .filter(|index| *index < start || *index >= end)
+                .filter(|&index| !in_window(index))
                 .collect();
-            self.probe_blocked
-                .retain(|index, _| *index >= start && *index < end);
+            self.probe_blocked.retain(|&index, _| in_window(index));
         }
         // An image with a spent budget is genuinely broken (corrupt header), so only videos are
         // revived here: their budget was burnt by gate timeouts rather than by the file.
@@ -321,22 +324,35 @@ impl MangaLoader {
                 .is_some_and(|path| is_supported_video(path))
         });
         self.rearm_indices(reentered);
-        // A video tile inside the window whose budget is spent waits for its revive window; the
-        // ceiling has to pace re-attempts here or nothing would ever re-request it again.
-        self.revive_spent_video_thumbnails(image_list, start_idx, end_idx);
+        // A video tile inside the window (or currently visible in Masonry) whose budget is spent
+        // waits for its revive window; the ceiling has to pace re-attempts here or nothing would
+        // ever re-request it again.
+        self.revive_spent_video_thumbnails(image_list, screen.visible, start_idx, end_idx);
 
         // Collect indices that need loading, with the priority they should be served at.
+        // CRITICAL: Iterate `screen.visible` directly FIRST so non-contiguous Masonry tiles
+        // (e.g., shorter columns visible after pressing `End`) are NEVER skipped when they fall
+        // outside `start_idx..end_idx`, then iterate the off-screen lookahead/behind window.
         let mut requests: Vec<(i32, LoadRequest)> = Vec::new();
         let generation = self.current_generation;
         let now = Instant::now();
-        let visible_rank = screen.visible_rank();
+        let mut seen: HashSet<usize> = HashSet::with_capacity(
+            screen
+                .visible
+                .len()
+                .saturating_add(end_idx.saturating_sub(start_idx)),
+        );
 
         {
             let loading = self.loading_indices.read();
             let loaded = self.loaded_levels.read();
             let retry = self.retry_state.read();
 
-            for idx in start_idx..end_idx {
+            let mut consider_index = |idx: usize| {
+                if idx >= image_list.len() || !seen.insert(idx) {
+                    return;
+                }
+
                 let request_target_texture_side = self.limit_target_texture_side_for_index(
                     idx,
                     target_texture_side,
@@ -347,22 +363,32 @@ impl MangaLoader {
                 let is_image = is_supported_image(&image_list[idx]);
                 let is_video = is_supported_video(&image_list[idx]);
                 if !is_image && !is_video {
-                    continue;
+                    return;
                 }
 
-                // Skip if already loading or loaded at sufficient LOD.
-                if loading.get(&idx).copied() == Some(generation)
-                    || loaded
-                        .get(&idx)
-                        .is_some_and(|side| *side >= request_target_texture_side)
+                // On-screen tiles own the negative band (in the order the viewport will need
+                // them); the rest is speculative and ordered by distance from the viewport.
+                let priority = screen.priority_for(idx, &visible_rank);
+
+                // Skip if already loading or loaded at sufficient LOD. If an on-screen tile is
+                // already queued in `scheduler` at a lower (off-screen) priority, promote it now.
+                if loading.get(&idx).copied() == Some(generation) {
+                    if priority < PRIORITY_OFF_SCREEN_BASE && self.scheduler.touch(&idx, priority) {
+                        self.scheduler.wake();
+                    }
+                    return;
+                }
+                if loaded
+                    .get(&idx)
+                    .is_some_and(|side| *side >= request_target_texture_side)
                 {
-                    continue;
+                    return;
                 }
 
                 if let Some(retry_state) = retry.get(&idx) {
                     let retry_due = now >= retry_state.next_retry_at;
                     if retry_state.attempts >= PRELOAD_RETRY_MAX_ATTEMPTS || !retry_due {
-                        continue;
+                        return;
                     }
                 }
 
@@ -372,12 +398,8 @@ impl MangaLoader {
                     .get(&idx)
                     .is_some_and(|state| now < state.next_probe_at)
                 {
-                    continue;
+                    return;
                 }
-
-                // On-screen tiles own the negative band (in the order the viewport will need
-                // them); the rest is speculative and ordered by distance from the viewport.
-                let priority = screen.priority_for(idx, &visible_rank);
 
                 requests.push((
                     priority,
@@ -393,6 +415,13 @@ impl MangaLoader {
                         allow_vertical_tiling: !self.last_layout.is_grid(),
                     },
                 ));
+            };
+
+            for &idx in screen.visible {
+                consider_index(idx);
+            }
+            for idx in start_idx..end_idx {
+                consider_index(idx);
             }
         }
 
@@ -431,17 +460,22 @@ impl MangaLoader {
     /// Queue one decode. A re-request for an index that is already pending merges into the
     /// queued entry (keeping the sharper target) instead of queueing a second decode of the same
     /// file; only a genuinely new entry marks the index as loading.
+    ///
+    /// `loading_indices` is populated *before* `scheduler.submit()` wakes the coordinator so a
+    /// fast worker completion can never race ahead of the insert and leave `index` stranded in
+    /// `loading_indices` forever.
     pub(crate) fn enqueue_load(&self, priority: i32, request: LoadRequest) -> bool {
         let index = request.index;
-        let is_new = self
-            .scheduler
-            .submit(index, priority, request, Self::merge_load_request);
-        if is_new {
-            self.loading_indices
-                .write()
-                .insert(index, self.current_generation);
+        let req_generation = request.generation;
+        {
+            let mut loading = self.loading_indices.write();
+            if self.generation.load(Ordering::SeqCst) != req_generation {
+                return false;
+            }
+            loading.insert(index, req_generation);
         }
-        is_new
+        self.scheduler
+            .submit(index, priority, request, Self::merge_load_request)
     }
 
     /// Merge a re-request into the entry that is already queued for the same index.
@@ -477,7 +511,8 @@ impl MangaLoader {
         let rank = screen.visible_rank();
 
         let outcome = self.scheduler.rekey(|index, priority, _touched_at| {
-            if !(*index >= keep_start && *index < keep_end) {
+            let on_screen = rank.contains_key(index);
+            if !on_screen && !(*index >= keep_start && *index < keep_end) {
                 return None;
             }
             // An explicit visible-repair request is already as urgent as the queue gets.

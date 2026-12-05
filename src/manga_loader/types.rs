@@ -70,6 +70,8 @@ pub struct DecodedImage {
     /// Payload carries no texture because a gated probe could not run (permit timeout or cooldown),
     /// not because the file failed: it must not spend the index's retry budget.
     pub deferred: bool,
+    /// Loader generation that produced this decode (0 for synthetic/test payloads).
+    pub generation: usize,
 }
 
 impl DecodedImage {
@@ -191,10 +193,19 @@ pub struct LoadRequest {
 #[derive(Clone)]
 pub(crate) struct DimRequest {
     pub(crate) generation: usize,
+    /// True when this batch contains currently visible on-screen indices (never yields to
+    /// off-screen work; off-screen batches yield while visible thumbnail decodes are pending).
+    pub(crate) is_visible: bool,
     pub(crate) items: Vec<(usize, PathBuf)>,
 }
 
 pub(crate) struct DimResult {
     pub(crate) generation: usize,
     pub(crate) items: Vec<(usize, u32, u32, MangaMediaType)>,
+    /// Indices whose entry in `items` came from a synthetic fallback rather than a real probe.
+    pub(crate) fallback: Vec<usize>,
+    /// Indices deferred (e.g. off-screen video while urgent visible decodes are active or
+    /// probe slots are saturated) so `dim_pending` is released without poisoning
+    /// `dimension_cache` with fake fallback dimensions.
+    pub(crate) deferred: Vec<usize>,
 }

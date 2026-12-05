@@ -75,16 +75,33 @@ mod tests {
         }
     }
 
-    /// Dimension window `(start, end)` of the last queued probe batch.
+    /// Dimension window `(start, end)` of the last queued probe operation (`demand` queues an
+    /// optional `is_visible` batch followed by the range batch; `prime` queues one range batch).
     pub(crate) fn dim_window(loader: &MangaLoader) -> (usize, usize) {
         let probe = loader.probe.as_ref().expect("probe channels");
-        let mut last: Option<DimRequest> = None;
+        let mut reqs: Vec<DimRequest> = Vec::new();
         while let Ok(req) = probe.dim_requests.try_recv() {
-            last = Some(req);
+            reqs.push(req);
         }
-        let req = last.expect("demand must enqueue a dimension probe window");
-        let start = req.items.first().map(|(idx, _)| *idx).unwrap();
-        let end = req.items.last().map(|(idx, _)| *idx + 1).unwrap();
+        let last = reqs
+            .pop()
+            .expect("demand must enqueue a dimension probe window");
+        let mut min_idx: Option<usize> = None;
+        let mut max_idx: Option<usize> = None;
+        let mut include = |req: &DimRequest| {
+            for &(idx, _) in &req.items {
+                min_idx = Some(min_idx.map_or(idx, |m| m.min(idx)));
+                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+            }
+        };
+        if !last.is_visible {
+            if let Some(prev) = reqs.last().filter(|req| req.is_visible) {
+                include(prev);
+            }
+        }
+        include(&last);
+        let start = min_idx.expect("demand must enqueue a dimension probe window");
+        let end = max_idx.expect("demand must enqueue a dimension probe window") + 1;
         (start, end)
     }
 
@@ -149,6 +166,8 @@ mod tests {
             .try_send(DimResult {
                 generation: loader.current_generation,
                 items,
+                fallback: Vec::new(),
+                deferred: Vec::new(),
             })
             .expect("dimension result channel has room");
     }
@@ -183,6 +202,8 @@ mod tests {
         let chunk = |index: usize| DimResult {
             generation: 0,
             items: vec![(index, 640, 480, MangaMediaType::StaticImage)],
+            fallback: Vec::new(),
+            deferred: Vec::new(),
         };
 
         // First chunk fills the only slot, the second cannot follow it.
@@ -1368,6 +1389,8 @@ mod tests {
             .try_send(DimResult {
                 generation: 0,
                 items: vec![(4, 100, 200, MangaMediaType::StaticImage)],
+                fallback: Vec::new(),
+                deferred: Vec::new(),
             })
             .expect("dimension result channel has room");
 
@@ -1743,5 +1766,653 @@ mod tests {
         }
         assert!(ran.load(Ordering::Acquire));
         assert!(different_thread.load(Ordering::Acquire));
+    }
+
+    #[test]
+    pub(crate) fn cancel_all_clears_probe_blocked_video_revive_and_probe_cooldowns() {
+        let mut loader = MangaLoader::without_workers();
+        let idx = 9101;
+        start_probe_cooldown(idx);
+        loader.note_probe_blocked(idx);
+        loader.video_revive.insert(
+            idx,
+            VideoReviveState {
+                revives: VIDEO_THUMBNAIL_REVIVE_MAX,
+                next_revive_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        assert!(probe_cooldown_active(idx));
+        assert!(loader.is_probe_blocked(idx));
+
+        loader.cancel_all();
+
+        assert!(loader.probe_blocked.is_empty());
+        assert!(loader.video_revive.is_empty());
+        assert!(!probe_cooldown_active(idx));
+    }
+
+    #[test]
+    pub(crate) fn take_decoded_discards_stale_generation_payloads() {
+        let (result_tx, result_rx) = crossbeam_channel::bounded::<DecodedImage>(4);
+        let mut loader = MangaLoader::without_workers();
+        loader.result_rx = result_rx;
+        loader.current_generation = 5;
+
+        let make = |index: usize, generation: usize| DecodedImage {
+            index,
+            path: PathBuf::from(format!("img{index:04}.png")),
+            color_image: None,
+            tiles: None,
+            width: 100,
+            height: 100,
+            original_width: 100,
+            original_height: 100,
+            media_type: MangaMediaType::StaticImage,
+            requested_side: 100,
+            queue_wait: Duration::ZERO,
+            decode_time: Duration::ZERO,
+            resize_time: Duration::ZERO,
+            deferred: false,
+            generation,
+        };
+
+        result_tx.send(make(0, 4)).unwrap(); // stale generation
+        result_tx.send(make(1, 5)).unwrap(); // current generation
+
+        let (decoded, _) = loader.take_decoded(4);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].index, 1);
+        assert_eq!(decoded[0].generation, 5);
+    }
+
+    #[test]
+    pub(crate) fn note_probe_blocked_aligns_deadline_with_global_probe_cooldown() {
+        let mut loader = MangaLoader::without_workers();
+        let idx = 9102;
+        start_probe_cooldown(idx);
+        loader.note_probe_blocked(idx);
+
+        let wake = loader
+            .probe_blocked_visible_wake(&[idx], Instant::now())
+            .expect("probe_blocked must schedule a wake");
+        assert!(
+            wake >= VIDEO_PROBE_COOLDOWN - Duration::from_secs(1),
+            "probe_blocked deadline should align with global 5s cooldown instead of bouncing at 250ms, got {:?}",
+            wake
+        );
+        clear_probe_cooldown(idx);
+    }
+
+    #[test]
+    pub(crate) fn video_thumbnail_pacing_includes_video_revive_waiting_and_hover_accelerates() {
+        let mut loader = MangaLoader::without_workers();
+        loader.video_revive.insert(
+            0,
+            VideoReviveState {
+                revives: 1,
+                next_revive_at: Instant::now() + Duration::from_secs(30),
+            },
+        );
+        assert!(
+            loader.video_thumbnail_pacing(Instant::now()),
+            "waiting video_revive must enable hover acceleration"
+        );
+        loader.accelerate_video_thumbnail_revive(0);
+        assert!(loader.video_revive_due(0, Instant::now()));
+    }
+
+    #[test]
+    pub(crate) fn stale_generation_worker_does_not_start_probe_cooldown() {
+        let idx = 9103;
+        clear_probe_cooldown(idx);
+        let generation = AtomicUsize::new(2);
+        let permit = probe_permit_for_index_if_current(idx, &generation, 1);
+        assert!(permit.is_none());
+        assert!(
+            !probe_cooldown_active(idx),
+            "stale generation must not poison probe cooldown for the new generation"
+        );
+    }
+
+    #[test]
+    pub(crate) fn prefetch_enqueues_non_contiguous_visible_indices_first_even_outside_anchor_window(
+    ) {
+        let list = paths(200);
+        let mut loader = MangaLoader::without_workers();
+        // Simulate pressing `End` in Masonry: anchor is at 199 (scroll_direction = 1 gives a
+        // small `behind` window), while shorter Masonry columns show indices 120 and 150.
+        let visible = [120usize, 150, 198, 199];
+        loader.demand(&demand(&list, &visible, &[], 199, MangaLayoutMode::Masonry));
+
+        let queued = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .scheduler
+            .drain();
+        assert!(queued.len() >= visible.len());
+        let first_four: Vec<usize> = queued.iter().take(4).map(|s| s.item.index).collect();
+        assert_eq!(
+            first_four,
+            vec![120, 150, 198, 199],
+            "all visible indices (including shorter Masonry columns outside start..end) must be served first in visual order"
+        );
+        for (rank, scheduled) in queued.iter().take(4).enumerate() {
+            assert_eq!(scheduled.priority, PRIORITY_ON_SCREEN_BASE + rank as i32);
+        }
+    }
+
+    #[test]
+    pub(crate) fn request_visible_retry_promotes_already_queued_off_screen_item_to_urgent_priority()
+    {
+        let list = paths(50);
+        let mut loader = MangaLoader::without_workers();
+
+        // Queue index 10 at low off-screen priority and index 11 at higher off-screen priority.
+        loader.enqueue_load(
+            PRIORITY_OFF_SCREEN_BASE + 50,
+            LoadRequest {
+                generation: 0,
+                index: 10,
+                path: list[10].clone(),
+                max_texture_side: MAX_SIDE,
+                target_texture_side: TARGET_SIDE,
+                downscale_filter: FilterType::Triangle,
+                gif_filter: FilterType::Triangle,
+                queued_at: Instant::now(),
+                allow_vertical_tiling: false,
+            },
+        );
+        loader.enqueue_load(
+            PRIORITY_OFF_SCREEN_BASE + 1,
+            LoadRequest {
+                generation: 0,
+                index: 11,
+                path: list[11].clone(),
+                max_texture_side: MAX_SIDE,
+                target_texture_side: TARGET_SIDE,
+                downscale_filter: FilterType::Triangle,
+                gif_filter: FilterType::Triangle,
+                queued_at: Instant::now(),
+                allow_vertical_tiling: false,
+            },
+        );
+
+        // Requesting a visible retry for already-queued index 10 must promote it to
+        // PRIORITY_URGENT_RETRY ahead of index 11.
+        let started_new = loader.request_visible_retry(
+            &list,
+            10,
+            MAX_SIDE,
+            TARGET_SIDE,
+            FilterType::Triangle,
+            FilterType::Triangle,
+            true,
+        );
+        assert!(!started_new);
+
+        let drained = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .scheduler
+            .drain();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].item.index, 10);
+        assert_eq!(drained[0].priority, PRIORITY_URGENT_RETRY);
+        assert_eq!(drained[1].item.index, 11);
+    }
+
+    #[test]
+    pub(crate) fn dim_probe_permit_reserves_slot_for_visible_thumbnails() {
+        let gate = Arc::new(VideoProbeGate::new(2));
+        // With 2 permits available, reserving 1 allows a dimension probe to take 1 permit.
+        let p1 = gate.try_acquire_reserving(1);
+        assert!(p1.is_some());
+        assert_eq!(gate.available(), 1);
+
+        // With only 1 permit left (the reserved slot), a dimension probe must yield `None`.
+        let p2 = gate.try_acquire_reserving(1);
+        assert!(p2.is_none());
+        assert_eq!(gate.available(), 1);
+
+        // A visible thumbnail decode can still claim the reserved permit immediately.
+        let visible_permit = gate.acquire_timeout(Duration::from_millis(10));
+        assert!(visible_permit.is_some());
+        assert_eq!(gate.available(), 0);
+
+        drop(visible_permit);
+        drop(p1);
+        assert_eq!(gate.available(), 2);
+    }
+
+    #[test]
+    pub(crate) fn cancel_pending_dimension_probes_invalidates_stale_dim_results_only() {
+        let mut loader = MangaLoader::without_workers();
+        loader
+            .dimension_cache
+            .insert(1, (800, 600, MangaMediaType::StaticImage));
+        loader.dim_pending.insert(5);
+        let prev_decode_gen = loader.current_generation;
+
+        loader.cancel_pending_dimension_probes();
+
+        assert_eq!(loader.current_generation, prev_decode_gen);
+        assert!(loader.dim_pending.is_empty());
+        assert_eq!(loader.get_dimensions(1), Some((800, 600)));
+
+        // A late DimResult from the cancelled dim generation must be discarded.
+        let results = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .dim_results
+            .clone();
+        results
+            .try_send(DimResult {
+                generation: 0,
+                items: vec![(5, 100, 200, MangaMediaType::StaticImage)],
+                fallback: Vec::new(),
+                deferred: Vec::new(),
+            })
+            .expect("dim result channel has room");
+        assert!(loader.take(0, 4).dimension_updates.is_empty());
+        assert_eq!(loader.get_dimensions(5), None);
+    }
+
+    #[test]
+    pub(crate) fn coordinator_loop_dispatches_urgent_item_without_waiting_for_full_wave() {
+        // Verify single-slot dispatch: when 1 of 2 workers finishes, the coordinator immediately
+        // pops and processes the highest-priority item from WorkQueue instead of blocking on a
+        // wave barrier.
+        let (scheduler, wake_rx) = WorkQueue::<usize, LoadRequest>::new();
+        let (result_tx, _result_rx) = crossbeam_channel::bounded::<DecodedImage>(16);
+        let loading_indices = Arc::new(RwLock::new(HashMap::new()));
+        let loaded_levels = Arc::new(RwLock::new(HashMap::new()));
+        let retry_state = Arc::new(RwLock::new(HashMap::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicUsize::new(0));
+        let urgent_in_flight = Arc::new(AtomicUsize::new(0));
+        let decode_pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("2-thread test pool"),
+        );
+
+        let coord_sched = Arc::clone(&scheduler);
+        let coord_loading = Arc::clone(&loading_indices);
+        let coord_loaded = Arc::clone(&loaded_levels);
+        let coord_retry = Arc::clone(&retry_state);
+        let coord_shutdown = Arc::clone(&shutdown);
+        let coord_gen = Arc::clone(&generation);
+        let coord_pool = Arc::clone(&decode_pool);
+        let coord_urgent = Arc::clone(&urgent_in_flight);
+
+        let handle = std::thread::spawn(move || {
+            MangaLoader::coordinator_loop(
+                coord_sched,
+                wake_rx,
+                result_tx,
+                coord_loading,
+                coord_loaded,
+                coord_retry,
+                coord_shutdown,
+                coord_gen,
+                coord_pool,
+                coord_urgent,
+            );
+        });
+
+        let make_req = |index: usize| LoadRequest {
+            generation: 0,
+            index,
+            path: PathBuf::from(format!("nonexistent_test_{index}.png")),
+            max_texture_side: MAX_SIDE,
+            target_texture_side: TARGET_SIDE,
+            downscale_filter: FilterType::Triangle,
+            gif_filter: FilterType::Triangle,
+            queued_at: Instant::now(),
+            allow_vertical_tiling: false,
+        };
+
+        // Submit an urgent on-screen item and an off-screen item; both should complete quickly
+        // and clear their loading_indices entries.
+        loading_indices.write().insert(1, 0);
+        loading_indices.write().insert(2, 0);
+        scheduler.submit(2, PRIORITY_OFF_SCREEN_BASE + 10, make_req(2), |_, _| {});
+        scheduler.submit(1, PRIORITY_ON_SCREEN_BASE, make_req(1), |_, _| {});
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !loading_indices.read().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            loading_indices.read().is_empty(),
+            "coordinator should drain all dispatched tasks cleanly"
+        );
+        assert_eq!(urgent_in_flight.load(Ordering::Acquire), 0);
+
+        shutdown.store(true, Ordering::Release);
+        scheduler.wake();
+        handle.join().expect("coordinator thread exited cleanly");
+    }
+
+    #[test]
+    pub(crate) fn enqueue_load_marks_loading_before_submit_and_never_strands_fast_worker() {
+        let mut loader = MangaLoader::new();
+        let files: Vec<PathBuf> = (0..24)
+            .map(|i| PathBuf::from(format!("nonexistent_fast_race_{i}.png")))
+            .collect();
+
+        // Repeatedly enqueue fast-failing visible retries against live workers. Before the fix,
+        // `loading_indices.insert()` ran after `scheduler.submit()`, so a fast worker could call
+        // `clear_loading_if_generation()` first and strand the index in `loading_indices` forever.
+        for round in 0..4 {
+            for idx in 0..files.len() {
+                let _ = loader.retry_visible(&VisibleRetry {
+                    image_list: &files,
+                    index: idx,
+                    max_texture_side: MAX_SIDE,
+                    target_texture_side: TARGET_SIDE,
+                    downscale_filter: FilterType::Triangle,
+                    gif_filter: FilterType::Triangle,
+                    force_triangle_filters: true,
+                    repair: RetryRepair::ResetState,
+                });
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !loader.loading_indices.read().is_empty() {
+                let _ = loader.take(32, 4);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                loader.loading_indices.read().is_empty(),
+                "round {round}: fast worker completions must never leave indices stranded in loading_indices"
+            );
+        }
+
+        // Stale-generation requests must be rejected without inserting into `loading_indices`.
+        let stale_gen = loader.current_generation + 99;
+        let stale_req = LoadRequest {
+            generation: stale_gen,
+            index: 0,
+            path: files[0].clone(),
+            max_texture_side: MAX_SIDE,
+            target_texture_side: TARGET_SIDE,
+            downscale_filter: FilterType::Triangle,
+            gif_filter: FilterType::Triangle,
+            queued_at: Instant::now(),
+            allow_vertical_tiling: false,
+        };
+        assert!(!loader.enqueue_load(PRIORITY_URGENT_RETRY, stale_req));
+        assert!(!loader.loading_indices.read().contains_key(&0));
+    }
+
+    #[test]
+    pub(crate) fn offscreen_video_dim_probe_defers_instead_of_caching_fallback_when_urgent_active()
+    {
+        let mut loader = MangaLoader::without_workers();
+        let path = PathBuf::from("unprobed_offscreen_video_clip.mp4");
+        loader.dim_pending.insert(7);
+
+        let dim_tx = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .dim_results
+            .clone();
+        let dim_gen = AtomicUsize::new(loader.current_dim_generation);
+        let mut parked = std::collections::VecDeque::new();
+
+        MangaLoader::run_dim_request(
+            DimRequest {
+                generation: loader.current_dim_generation,
+                is_visible: false,
+                items: vec![(7, path)],
+            },
+            &dim_tx,
+            &dim_gen,
+            &mut parked,
+            &|| true,
+        );
+
+        let taken = loader.take(0, 4);
+        assert!(
+            taken.dimension_updates.is_empty(),
+            "deferred off-screen video must not emit a fake fallback dimension update"
+        );
+        assert_eq!(
+            loader.backlog().dimension_probes,
+            0,
+            "deferred off-screen video must release dim_pending so warmup can re-probe it"
+        );
+        assert_eq!(
+            loader.get_dimensions(7),
+            None,
+            "dimension_cache must not be poisoned with fake FALLBACK_VIDEO_DIMENSIONS while urgent decodes are active"
+        );
+    }
+
+    #[test]
+    pub(crate) fn deferred_empty_video_decode_does_not_poison_dimension_cache() {
+        let (result_tx, result_rx) = crossbeam_channel::bounded::<DecodedImage>(4);
+        let mut loader = MangaLoader::without_workers();
+        loader.result_rx = result_rx;
+
+        result_tx
+            .try_send(DecodedImage {
+                index: 2,
+                path: PathBuf::from("sample_video_1.webm"),
+                color_image: None,
+                tiles: None,
+                width: 0,
+                height: 0,
+                original_width: 1920,
+                original_height: 1080,
+                media_type: MangaMediaType::Video,
+                requested_side: 256,
+                queue_wait: Duration::ZERO,
+                decode_time: Duration::ZERO,
+                resize_time: Duration::ZERO,
+                deferred: true,
+                generation: 0,
+            })
+            .expect("result channel has room");
+
+        let taken = loader.take(4, 0);
+        assert_eq!(taken.decoded.len(), 1);
+        assert!(
+            taken.dimension_updates.is_empty(),
+            "deferred empty video decode must not emit fake fallback dimension updates"
+        );
+        assert_eq!(
+            loader.get_dimensions(2),
+            None,
+            "deferred empty video decode must not write fake 1920x1080 into dimension_cache"
+        );
+    }
+
+    #[test]
+    pub(crate) fn fallback_dimension_entry_is_tracked_and_cleared_by_real_probe() {
+        let mut loader = MangaLoader::without_workers();
+        let files = vec![PathBuf::from("sample_video_2.mp4")];
+
+        let seeded = loader.seed_fallback_dimensions_for_range(&files, 0, 1, 1);
+        assert_eq!(seeded, 1);
+        assert_eq!(loader.get_dimensions(0), Some(FALLBACK_VIDEO_DIMENSIONS));
+        assert!(loader.is_fallback_dimension(0));
+        assert!(loader.has_fallback_dimensions());
+
+        // Real probe replaces fallback dimensions and clears the fallback flag.
+        let dim_tx = loader
+            .probe
+            .as_ref()
+            .expect("probe channels")
+            .dim_results
+            .clone();
+        dim_tx
+            .try_send(DimResult {
+                generation: loader.current_dim_generation,
+                items: vec![(0, 1080, 1920, MangaMediaType::Video)],
+                fallback: Vec::new(),
+                deferred: Vec::new(),
+            })
+            .expect("dim result channel has room");
+
+        let taken = loader.take(0, 4);
+        assert_eq!(taken.dimension_updates, vec![0]);
+        assert_eq!(loader.get_dimensions(0), Some((1080, 1920)));
+        assert!(!loader.is_fallback_dimension(0));
+        assert!(!loader.has_fallback_dimensions());
+
+        // A later synthetic fallback result must never overwrite an already-probed real dimension.
+        dim_tx
+            .try_send(DimResult {
+                generation: loader.current_dim_generation,
+                items: vec![(0, 1920, 1080, MangaMediaType::Video)],
+                fallback: vec![0],
+                deferred: Vec::new(),
+            })
+            .expect("dim result channel has room");
+        let taken2 = loader.take(0, 4);
+        assert!(taken2.dimension_updates.is_empty());
+        assert_eq!(loader.get_dimensions(0), Some((1080, 1920)));
+        assert!(!loader.is_fallback_dimension(0));
+    }
+
+    #[test]
+    pub(crate) fn visible_retry_preserves_attempt_count_until_retry_ceiling() {
+        let dir = std::env::temp_dir().join(format!(
+            "riv_retry_preserve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("corrupt_video.mp4");
+        std::fs::write(
+            &path,
+            b"<html><head><title>404 Not Found</title></head></html>",
+        )
+        .unwrap();
+        let list = vec![path.clone()];
+
+        let mut loader = MangaLoader::without_workers();
+        let retry = VisibleRetry {
+            image_list: &list,
+            index: 0,
+            max_texture_side: MAX_SIDE,
+            target_texture_side: TARGET_SIDE,
+            downscale_filter: FilterType::Triangle,
+            gif_filter: FilterType::Triangle,
+            force_triangle_filters: false,
+            repair: RetryRepair::None,
+        };
+
+        // Failure #1 -> attempts == 1.
+        loader.register_upload_failure(0, path.as_path());
+        assert_eq!(loader.retry_state.read().get(&0).unwrap().attempts, 1);
+
+        // Expire backoff and issue a visible retry: attempts must stay 1, not reset to 0.
+        loader
+            .retry_state
+            .write()
+            .get_mut(&0)
+            .unwrap()
+            .next_retry_at = Instant::now() - Duration::from_millis(1);
+        assert!(loader.retry_visible(&retry));
+        assert_eq!(
+            loader.retry_state.read().get(&0).unwrap().attempts,
+            1,
+            "request_visible_retry must not wipe retry_state attempts"
+        );
+        loader.release_inflight(0);
+
+        // Failure #2 -> attempts == 2; stall-heal ResetState during active backoff must NOT wipe it.
+        loader.register_upload_failure(0, path.as_path());
+        assert_eq!(loader.retry_state.read().get(&0).unwrap().attempts, 2);
+        let reset_retry = VisibleRetry {
+            repair: RetryRepair::ResetState,
+            ..retry
+        };
+        assert!(!loader.retry_visible(&reset_retry));
+        assert_eq!(
+            loader.retry_state.read().get(&0).unwrap().attempts,
+            2,
+            "ResetState must not wipe an active post-failure retry backoff"
+        );
+
+        // Failure #3 -> hits PRELOAD_RETRY_MAX_ATTEMPTS ceiling.
+        loader.register_upload_failure(0, path.as_path());
+        assert!(loader.retry_blocked(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    pub(crate) fn unloadable_video_is_skipped_by_all_request_paths_and_revives_on_file_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "riv_unloadable_video_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("corrupt_video.mp4");
+        std::fs::write(
+            &path,
+            b"<html><head><title>404 Not Found</title></head></html>",
+        )
+        .unwrap();
+        let list = vec![path.clone()];
+
+        let mut loader = MangaLoader::without_workers();
+        loader.mark_unloadable(0, path.as_path());
+
+        assert!(loader.retry_blocked(0));
+        assert!(loader.is_retry_settled(0, true));
+        assert_eq!(
+            loader.video_revive_visible_wake(&list, &[0], Instant::now()),
+            None
+        );
+
+        loader.demand(&demand(&list, &[0], &[], 0, MangaLayoutMode::Masonry));
+        assert!(preload_requests(&loader).is_empty());
+        assert!(urgent_requests(&loader).is_empty());
+
+        let retry = VisibleRetry {
+            image_list: &list,
+            index: 0,
+            max_texture_side: MAX_SIDE,
+            target_texture_side: TARGET_SIDE,
+            downscale_filter: FilterType::Triangle,
+            gif_filter: FilterType::Triangle,
+            force_triangle_filters: false,
+            repair: RetryRepair::ForceReload,
+        };
+        assert!(!loader.retry_visible(&retry));
+        assert!(!loader.demand_outstanding(&list, &[0], MAX_SIDE, TARGET_SIDE));
+
+        // Replacing the file on disk revives the video with a fresh retry & revive budget.
+        std::fs::write(&path, b"different bytes representing a replaced video file").unwrap();
+        loader
+            .retry_state
+            .write()
+            .get_mut(&0)
+            .unwrap()
+            .stamp_checked_at = Instant::now() - FAILED_STAMP_RECHECK;
+        let rearmed = loader.rearm_failed_in_window(&list, 0, 1);
+        assert_eq!(rearmed, 1);
+        assert!(!loader.retry_blocked(0));
+        assert!(!loader.is_retry_settled(0, true));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1608,6 +1608,7 @@ fn make_test_decoded_page(index: usize, path: PathBuf, width: u32, height: u32) 
         requested_side: width.max(height),
         media_type: MangaMediaType::StaticImage,
         deferred: false,
+        generation: 0,
         queue_wait: Duration::ZERO,
         decode_time: Duration::ZERO,
         resize_time: Duration::ZERO,
@@ -2679,5 +2680,884 @@ pub(crate) fn folder_thumbnail_requests_are_tracked_as_pending() {
     assert!(
         viewer.folder_placeholder_thumbnail_pending.contains(&path),
         "a queued thumbnail must hold its pending budget until its result lands"
+    );
+}
+
+#[test]
+pub(crate) fn clear_manga_runtime_workloads_forgets_dropped_mailbox_indices() {
+    let mut viewer = long_strip_scroll_test_viewer(6);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    let loader = MangaLoader::without_workers();
+    let idx = 3;
+    let path = viewer.image_list[idx].clone();
+    loader.loaded_levels.write().insert(idx, 512);
+    viewer.manga_loader = Some(loader);
+    viewer
+        .manga_decoded_mailbox
+        .push_back(make_test_decoded_page(idx, path, 256, 256));
+
+    viewer.manga_suspend_runtime_for_solo_fullscreen();
+
+    assert!(viewer.manga_decoded_mailbox.is_empty());
+    let loader = viewer.manga_loader.as_ref().expect("loader kept resident");
+    assert_eq!(
+        loader.loaded_level_for(idx),
+        None,
+        "dropping mailbox payloads on solo-fullscreen suspend must forget loaded_levels"
+    );
+    assert!(
+        loader.demand_outstanding(&viewer.image_list, &[idx], 1024, 512),
+        "returning to masonry must treat forgotten mailbox item as outstanding demand"
+    );
+}
+
+#[test]
+pub(crate) fn manga_visible_texture_missed_tracks_and_heals_stuck_videos_without_hover() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.image_list = vec![PathBuf::from("clip0001.mp4")];
+    viewer.image_list_signature = ImageViewer::compute_image_list_signature(&viewer.image_list);
+
+    let loader = MangaLoader::without_workers();
+    // Simulate desynced loaded_levels with no cached texture.
+    loader.loaded_levels.write().insert(0, 512);
+    viewer.manga_loader = Some(loader);
+
+    assert!(
+        viewer.manga_visible_texture_missed(0),
+        "supported video with no thumbnail or live video texture must be tracked as missed"
+    );
+
+    // First repair pass records missing-since timestamp and keeps pumping.
+    assert!(viewer.manga_repair_visible_textures(&[0]));
+    assert!(viewer.manga_texture_missing_since.contains_key(&0));
+
+    // Once past heal threshold, stuck video self-heals without hover and is never marked unloadable.
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_TEXTURE_MISS_HEAL_AFTER - Duration::from_millis(50),
+    );
+    assert!(viewer.manga_repair_visible_textures(&[0]));
+    assert_eq!(
+        viewer.manga_loader.as_ref().unwrap().loaded_level_for(0),
+        None,
+        "stuck video loaded_levels must be reset automatically"
+    );
+    assert!(
+        !viewer.manga_media_is_unloadable(0),
+        "a transiently stuck video must self-heal rather than be marked unloadable"
+    );
+
+    // A probe-blocked video keeps its missing-since timestamp (for spinner) without thrashing backoff.
+    viewer.manga_loader.as_mut().unwrap().note_probe_blocked(0);
+    assert!(
+        !viewer.manga_repair_visible_textures(&[0]),
+        "probe-blocked video must park on probe_blocked_wake instead of 250ms watchdog"
+    );
+    assert!(viewer.manga_texture_missing_since.contains_key(&0));
+    assert!(viewer.manga_loader.as_ref().unwrap().is_probe_blocked(0));
+
+    // Exhausted video_revive + retry_blocked settles cleanly into an unloadable X-card.
+    let loader = viewer.manga_loader.as_mut().unwrap();
+    loader.probe_blocked.clear();
+    for _ in 0..3 {
+        loader.register_upload_failure(0, Path::new("clip0001.mp4"));
+    }
+    loader.video_revive.insert(
+        0,
+        crate::manga_loader::VideoReviveState {
+            revives: crate::manga_loader::VIDEO_THUMBNAIL_REVIVE_MAX,
+            next_revive_at: Instant::now() + Duration::from_secs(60),
+        },
+    );
+    assert!(
+        !viewer.manga_visible_texture_missed(0),
+        "video with exhausted revive budget must settle cleanly"
+    );
+    assert!(!viewer.manga_repair_visible_textures(&[0]));
+    assert!(
+        viewer.manga_media_is_unloadable(0),
+        "video with exhausted retry + revive budget must be marked unloadable X-card"
+    );
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
+}
+
+#[test]
+pub(crate) fn mode_return_preload_ignores_stale_cooldown_and_throttle() {
+    let mut viewer = long_strip_scroll_test_viewer(4);
+    viewer.manga_preload_cooldown = 5;
+    viewer.manga_last_preload_update = Instant::now();
+    viewer.manga_demand_last_visible = vec![0, 1];
+
+    viewer.manga_force_immediate_preload_update();
+
+    assert_eq!(viewer.manga_preload_cooldown, 0);
+    assert!(viewer.manga_demand_last_visible.is_empty());
+}
+
+#[test]
+pub(crate) fn manga_placeholder_spinner_wake_schedules_300ms_threshold_and_respects_config() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.image_list = vec![PathBuf::from("clip0001.mp4"), PathBuf::from("img0002.png")];
+    viewer.image_list_signature = ImageViewer::compute_image_list_signature(&viewer.image_list);
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+
+    // Nothing missing -> no wake needed.
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
+
+    // Video missing for < 300ms -> schedules wake for remaining duration until 300ms threshold.
+    viewer
+        .manga_texture_missing_since
+        .insert(0, Instant::now() - Duration::from_millis(100));
+    let wake = viewer
+        .manga_placeholder_spinner_wake()
+        .expect("missing video tile must schedule spinner threshold wake");
+    assert!(
+        wake <= Duration::from_millis(220),
+        "expected remaining wake <= 220ms, got {:?}",
+        wake
+    );
+
+    // Once past 300ms -> schedules 16ms spinner animation repaint.
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER - Duration::from_millis(10),
+    );
+    assert_eq!(
+        viewer.manga_placeholder_spinner_wake(),
+        Some(ImageViewer::MANGA_PLACEHOLDER_SPINNER_REPAINT)
+    );
+
+    // Disabled in config -> never schedules spinner wake.
+    viewer.config.show_loading_spinners = false;
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
+    viewer.config.show_loading_spinners = true;
+
+    // Video with spent retry budget but revives remaining still schedules spinner wake.
+    let loader = viewer.manga_loader.as_mut().unwrap();
+    for _ in 0..3 {
+        loader.register_upload_failure(0, Path::new("clip0001.mp4"));
+    }
+    assert_eq!(
+        viewer.manga_placeholder_spinner_wake(),
+        Some(ImageViewer::MANGA_PLACEHOLDER_SPINNER_REPAINT)
+    );
+
+    // Exhausted video revive settles -> no spinner wake.
+    viewer.manga_loader.as_mut().unwrap().video_revive.insert(
+        0,
+        crate::manga_loader::VideoReviveState {
+            revives: crate::manga_loader::VIDEO_THUMBNAIL_REVIVE_MAX,
+            next_revive_at: Instant::now() + Duration::from_secs(60),
+        },
+    );
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
+}
+
+#[test]
+pub(crate) fn solo_pending_load_spinner_appears_after_threshold_on_retained_placeholder() {
+    let threshold = ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER;
+    let repaint = ImageViewer::MANGA_PLACEHOLDER_SPINNER_REPAINT;
+
+    // Disabled in config -> hidden, no repaint.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(false, Some(Duration::from_secs(5)), false),
+        (false, None)
+    );
+    // No pending load -> hidden, no repaint.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, None, false),
+        (false, None)
+    );
+    // Non-retained placeholder -> spinner shows immediately at 16ms cadence.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, Some(Duration::from_millis(5)), false),
+        (true, Some(repaint))
+    );
+    // Retained placeholder below 300ms -> no flash yet, but schedules wake at 300ms.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, Some(Duration::from_millis(100)), true),
+        (false, Some(threshold - Duration::from_millis(100)))
+    );
+    // Retained placeholder at/past 300ms -> spinner appears and animates at 16ms.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, Some(threshold), true),
+        (true, Some(repaint))
+    );
+}
+
+#[test]
+pub(crate) fn manga_screen_priority_signature_distinguishes_masonry_middle_subsets() {
+    // Two Masonry visible sets with identical (first, last, len) must NOT collide.
+    let sig_a = ImageViewer::manga_screen_priority_signature(&[10, 20, 30, 50], false, false);
+    let sig_b = ImageViewer::manga_screen_priority_signature(&[10, 25, 30, 50], false, false);
+    assert_ne!(
+        sig_a, sig_b,
+        "Masonry visible subsets with same endpoints/len must produce distinct signatures"
+    );
+    assert_eq!(
+        sig_a,
+        ImageViewer::manga_screen_priority_signature(&[10, 20, 30, 50], false, false)
+    );
+}
+
+#[test]
+pub(crate) fn manga_heal_budget_wake_schedules_window_expiry_when_budget_exhausted() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    assert_eq!(viewer.manga_heal_budget_wake(), None);
+
+    // Below ceiling -> no wake needed.
+    viewer
+        .manga_texture_heal_budget
+        .insert(0, (ImageViewer::MANGA_TEXTURE_HEAL_MAX - 1, Instant::now()));
+    assert_eq!(viewer.manga_heal_budget_wake(), None);
+
+    // Exhausted ceiling -> schedules wake for remaining window duration.
+    viewer.manga_texture_heal_budget.insert(
+        1,
+        (
+            ImageViewer::MANGA_TEXTURE_HEAL_MAX,
+            Instant::now() - Duration::from_secs(5),
+        ),
+    );
+    let wake = viewer
+        .manga_heal_budget_wake()
+        .expect("exhausted heal budget must schedule wake at window expiry");
+    assert!(wake <= ImageViewer::MANGA_TEXTURE_HEAL_WINDOW);
+    assert!(wake >= ImageViewer::MANGA_TEXTURE_HEAL_WINDOW - Duration::from_secs(6));
+}
+
+#[test]
+pub(crate) fn manga_paint_placeholder_spinner_records_missing_since_and_spins_after_threshold() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.config.show_loading_spinners = true;
+    viewer.image_list = vec![PathBuf::from("tile_0.png")];
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+    viewer.manga_placeholder_spinners_left = ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
+
+    let ctx = egui::Context::default();
+    let tile_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+
+    // First draw: records `manga_texture_missing_since` immediately, but does NOT paint spinner
+    // before `MANGA_PLACEHOLDER_SPINNER_AFTER` (300ms).
+    let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        viewer.manga_paint_placeholder_spinner(ui, 0, tile_rect);
+    });
+    out1.textures_delta.clear();
+    assert!(
+        viewer.manga_texture_missing_since.contains_key(&0),
+        "drawing a grey placeholder must record missing-since immediately"
+    );
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME,
+        "spinner must stay hidden below MANGA_PLACEHOLDER_SPINNER_AFTER"
+    );
+    assert!(
+        viewer.manga_placeholder_spinner_wake().is_some(),
+        "placeholder below threshold must schedule a wake at 300ms"
+    );
+
+    // Advance elapsed time past threshold -> spinner paints and consumes 1 per-frame slot.
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER - Duration::from_millis(10),
+    );
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        viewer.manga_paint_placeholder_spinner(ui, 0, tile_rect);
+    });
+    out2.textures_delta.clear();
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME - 1,
+        "grey placeholder past threshold must paint a loading spinner"
+    );
+}
+
+#[test]
+pub(crate) fn masonry_warmup_completion_locks_authoritative_dimensions_against_late_shifts() {
+    let mut viewer = masonry_test_viewer(1920.0, 6);
+    viewer.masonry_metadata_preload_active = true;
+    viewer.masonry_metadata_preload_total = 6;
+    viewer.masonry_metadata_preload_loaded = 0;
+    viewer.masonry_metadata_preload_defer_first_tick = false;
+    viewer.clear_masonry_authoritative_dimension_lock();
+
+    viewer.tick_masonry_metadata_preload();
+    assert!(!viewer.masonry_metadata_preload_active);
+    assert!(
+        viewer.masonry_authoritative_dimension_lock_active(),
+        "completing masonry metadata warmup must activate the authoritative dimension lock"
+    );
+
+    let before_rects = masonry_rects(&viewer);
+
+    // Late dimension updates from thumbnail decodes must not invalidate or shift the locked layout.
+    viewer.masonry_queue_dimension_updates(std::iter::once(0));
+    assert!(viewer.masonry_pending_dimension_updates.is_empty());
+    assert!(!viewer.masonry_flush_pending_dimension_updates(true));
+    assert!(viewer.masonry_layout_valid);
+
+    let original_dim0 = viewer
+        .manga_loader
+        .as_ref()
+        .and_then(|l| l.dimension_cache.get(&0).copied())
+        .expect("dim 0 cached");
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        loader
+            .dimension_cache
+            .insert(0, (1920, 1080, MangaMediaType::Video));
+    }
+    let corrected = viewer.sync_masonry_authoritative_dimensions();
+    assert_eq!(corrected, 1);
+    assert_eq!(
+        viewer
+            .manga_loader
+            .as_ref()
+            .and_then(|l| l.dimension_cache.get(&0).copied()),
+        Some(original_dim0)
+    );
+    assert_eq!(masonry_rects(&viewer), before_rects);
+}
+
+#[test]
+pub(crate) fn manga_settle_upgrade_wake_includes_settle_debounce_remaining() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+
+    // Right after End/Home or scrollbar release, only `last_manga_nav_active_at` is set.
+    viewer.last_manga_nav_active_at = Some(Instant::now() - Duration::from_millis(50));
+    viewer.last_manga_wheel_input_at = None;
+    viewer.masonry_quality_refine_due_at = None;
+    viewer.manga_deferred_mipmap_wake_at = None;
+
+    assert!(viewer.manga_settle_debounce_remaining().is_some());
+    let wake = viewer
+        .manga_settle_upgrade_wake()
+        .expect("settle debounce must schedule a wake so low-res tiles upgrade after End/Home");
+    assert!(wake <= Duration::from_millis(ImageViewer::MANGA_SETTLE_DEBOUNCE_MS));
+
+    // Once debounce has elapsed, wake returns None so idle loop does not spin.
+    viewer.last_manga_nav_active_at =
+        Some(Instant::now() - Duration::from_millis(ImageViewer::MANGA_SETTLE_DEBOUNCE_MS + 10));
+    assert_eq!(viewer.manga_settle_debounce_remaining(), None);
+    assert_eq!(viewer.manga_settle_upgrade_wake(), None);
+}
+
+#[test]
+pub(crate) fn continuous_loading_spinner_persists_across_low_res_until_full_quality() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.config.show_loading_spinners = true;
+    viewer.max_texture_side = 4096;
+    viewer.manga_target_texture_side = 1024;
+    let path = PathBuf::from("tile_0.png");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    let mut loader = MangaLoader::without_workers();
+    loader
+        .dimension_cache
+        .insert(0, (1920, 1080, MangaMediaType::StaticImage));
+    viewer.manga_loader = Some(loader);
+
+    let ctx = egui::Context::default();
+    let low_res_tex = ctx.load_texture(
+        "test_low_res",
+        egui::ColorImage::filled([256, 144], egui::Color32::GRAY),
+        egui::TextureOptions::default(),
+    );
+    viewer.manga_texture_cache.insert_with_type(
+        0,
+        path.clone(),
+        low_res_tex,
+        256,
+        144,
+        MangaMediaType::StaticImage,
+    );
+
+    // Timer started while the tile was a grey placeholder (> 300ms ago).
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER - Duration::from_millis(50),
+    );
+
+    // `manga_repair_visible_textures` must keep the timer alive while low-res is awaiting upgrade,
+    // without triggering a placeholder-miss heal budget entry.
+    let _ = viewer.manga_repair_visible_textures(&[0]);
+    assert!(
+        viewer.manga_texture_missing_since.contains_key(&0),
+        "low-res tile awaiting full-quality upgrade must retain its continuous spinner timer"
+    );
+    assert!(
+        !viewer.manga_texture_heal_budget.contains_key(&0),
+        "low-res tile with a texture must not trigger placeholder-miss heal budgets"
+    );
+
+    // Drawing the low-res tile paints the spinner continuously.
+    let tile_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 338.0));
+    viewer.manga_placeholder_spinners_left = ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
+    let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = viewer.draw_manga_item(ui, 0, tile_rect, false);
+    });
+    out1.textures_delta.clear();
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME - 1,
+        "low-res tile awaiting full-quality upgrade must keep painting the loading spinner"
+    );
+
+    // Once the texture is marked full native resolution (e.g. natively small media inside a locked
+    // 1920x1080 Masonry slot), upgrade_needed becomes false, spinner stops, and timer is cleared.
+    viewer
+        .manga_texture_cache
+        .set_full_resolution_for_path(0, path.as_path(), true);
+    assert!(!viewer.manga_texture_upgrade_needed_for_index(
+        0,
+        256,
+        144,
+        1024,
+        576,
+        MangaMediaType::StaticImage
+    ));
+    viewer.manga_placeholder_spinners_left = ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = viewer.draw_manga_item(ui, 0, tile_rect, false);
+    });
+    out2.textures_delta.clear();
+    assert_eq!(
+        viewer.manga_placeholder_spinners_left,
+        ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME,
+        "full-resolution tile must immediately stop painting the loading spinner"
+    );
+    assert!(
+        !viewer.manga_texture_missing_since.contains_key(&0),
+        "full-resolution tile must clear its loading timer immediately"
+    );
+}
+
+#[test]
+pub(crate) fn capped_video_thumbnail_marks_full_resolution_and_stops_upgrade_loop() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.config.show_loading_spinners = true;
+    viewer.max_texture_side = 4096;
+    viewer.manga_target_texture_side = 1024;
+    let path = PathBuf::from("video_01.mp4");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    let mut loader = MangaLoader::without_workers();
+    loader
+        .dimension_cache
+        .insert(0, (3840, 2160, MangaMediaType::Video));
+    viewer.manga_loader = Some(loader);
+
+    let ctx = egui::Context::default();
+
+    // Simulate OS thumbnailer returning a capped 600x338 frame for a 3840x2160 video when
+    // `requested_side` was 1024.
+    viewer
+        .manga_decoded_mailbox
+        .push_back(crate::manga_loader::DecodedImage {
+            index: 0,
+            path: path.clone(),
+            color_image: Some(Arc::new(egui::ColorImage::filled(
+                [600, 338],
+                egui::Color32::GRAY,
+            ))),
+            tiles: None,
+            width: 600,
+            height: 338,
+            original_width: 3840,
+            original_height: 2160,
+            media_type: MangaMediaType::Video,
+            requested_side: 1024,
+            queue_wait: Duration::ZERO,
+            decode_time: Duration::ZERO,
+            resize_time: Duration::ZERO,
+            deferred: false,
+            generation: 0,
+        });
+    let _ = viewer.manga_process_pending_loads(&ctx);
+
+    assert!(
+        viewer
+            .manga_texture_cache
+            .is_full_resolution_for_path(0, path.as_path()),
+        "capped video thumbnail (< requested_side) must be marked full-resolution so Stage 2 does not spin forever"
+    );
+    assert!(
+        !viewer.manga_texture_upgrade_needed_for_index(
+            0,
+            600,
+            338,
+            1024,
+            576,
+            MangaMediaType::Video
+        ),
+        "capped video thumbnail must not request further upgrades"
+    );
+
+    // Also verify the `!dim_upgrade` path when a 600x338 texture is already cached (not yet
+    // marked full-res) and a second capped 600x338 decode arrives for `requested_side = 1024`.
+    viewer
+        .manga_texture_cache
+        .set_full_resolution_for_path(0, path.as_path(), false);
+    viewer
+        .manga_decoded_mailbox
+        .push_back(crate::manga_loader::DecodedImage {
+            index: 0,
+            path: path.clone(),
+            color_image: Some(Arc::new(egui::ColorImage::filled(
+                [600, 338],
+                egui::Color32::GRAY,
+            ))),
+            tiles: None,
+            width: 600,
+            height: 338,
+            original_width: 3840,
+            original_height: 2160,
+            media_type: MangaMediaType::Video,
+            requested_side: 1024,
+            queue_wait: Duration::ZERO,
+            decode_time: Duration::ZERO,
+            resize_time: Duration::ZERO,
+            deferred: false,
+            generation: 0,
+        });
+    let _ = viewer.manga_process_pending_loads(&ctx);
+
+    assert!(
+        viewer
+            .manga_texture_cache
+            .is_full_resolution_for_path(0, path.as_path()),
+        "duplicate capped video thumbnail must also settle full-resolution flag"
+    );
+}
+
+#[test]
+pub(crate) fn masonry_authoritative_lock_refuses_fallback_dimensions_until_real_dims_arrive() {
+    let mut viewer = masonry_test_viewer(1920.0, 2);
+    viewer.clear_masonry_authoritative_dimension_lock();
+
+    let files = vec![
+        PathBuf::from("sample_folder/sample_video_1.mp4"),
+        PathBuf::from("sample_folder/sample_video_2.webm"),
+    ];
+    viewer.set_image_list_raw(files.clone());
+
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        loader.dimension_cache.clear();
+        loader
+            .dimension_cache
+            .insert(0, (1080, 1920, MangaMediaType::Video));
+        // Seed index 1 with a synthetic fallback 1920x1080.
+        let seeded = loader.seed_fallback_dimensions_for_range(&files, 1, 2, 1);
+        assert_eq!(seeded, 1);
+    }
+
+    // Snapshot must exclude synthetic fallback index 1.
+    let (_, snapshot) = viewer
+        .collect_current_masonry_folder_metadata_snapshot()
+        .expect("real index 0 present");
+    assert!(snapshot.contains_key(&files[0]));
+    assert!(
+        !snapshot.contains_key(&files[1]),
+        "fallback 1920x1080 entry must never be persisted into masonry folder snapshot"
+    );
+
+    // Authoritative lock must refuse to activate while any fallback entry remains.
+    viewer.activate_masonry_authoritative_dimension_lock();
+    assert!(
+        !viewer.masonry_authoritative_dimension_lock_active(),
+        "must not lock authoritative dimensions while synthetic fallback entries remain"
+    );
+
+    // Once real dimensions arrive for index 1, the fallback flag clears and lock succeeds.
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        assert!(loader.update_video_dimensions(1, 1080, 1920));
+    }
+    viewer.activate_masonry_authoritative_dimension_lock();
+    assert!(
+        viewer.masonry_authoritative_dimension_lock_active(),
+        "once all entries have real dimensions, authoritative lock must activate"
+    );
+}
+
+#[test]
+pub(crate) fn corrupt_video_settles_to_unloadable_x_card_while_deferred_video_stays_active() {
+    let dir = std::env::temp_dir().join(format!(
+        "riv_corrupt_video_x_card_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt_path = dir.join("corrupt_video.mp4");
+    let deferred_path = dir.join("deferred_video.mp4");
+    std::fs::write(
+        &corrupt_path,
+        b"<html><head><title>404 Not Found</title></head></html>",
+    )
+    .unwrap();
+    std::fs::write(&deferred_path, b"placeholder bytes").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.image_list = vec![corrupt_path.clone(), deferred_path.clone()];
+    viewer.image_list_signature = ImageViewer::compute_image_list_signature(&viewer.image_list);
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+
+    // Simulate transient gate contention on index 1 (healthy deferred video): never marked unloadable.
+    viewer.manga_loader.as_mut().unwrap().note_probe_blocked(1);
+    assert!(!viewer.manga_repair_visible_textures(&[1]));
+    assert!(
+        !viewer.manga_media_is_unloadable(1),
+        "gate-deferred video must never be falsely marked unloadable"
+    );
+
+    // Simulate permanently failed decode + exhausted revives on index 0 (corrupt_video.mp4).
+    {
+        let loader = viewer.manga_loader.as_mut().unwrap();
+        for _ in 0..3 {
+            loader.register_upload_failure(0, corrupt_path.as_path());
+        }
+        loader.video_revive.insert(
+            0,
+            crate::manga_loader::VideoReviveState {
+                revives: crate::manga_loader::VIDEO_THUMBNAIL_REVIVE_MAX,
+                next_revive_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+    }
+
+    assert!(!viewer.manga_repair_visible_textures(&[0, 1]));
+    assert!(
+        viewer.manga_media_is_unloadable(0),
+        "permanently failed corrupt video must become an unloadable X-card"
+    );
+    assert!(
+        !viewer.manga_media_is_unloadable(1),
+        "deferred video must remain active while corrupt video settles"
+    );
+    assert!(!viewer.manga_texture_missing_since.contains_key(&0));
+    assert!(
+        !viewer.manga_request_retry_for_visible_item(0, 512, false, MangaMediaType::Video, false),
+        "unloadable corrupt video must refuse further visible retry requests"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn solo_media_error_text_reports_real_video_error_when_gstreamer_available() {
+    let dir = std::env::temp_dir().join(format!(
+        "riv_solo_video_err_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt_path = dir.join("corrupt_video.mp4");
+    let body = b"<html><head><title>404 Not Found</title></head></html>";
+    std::fs::write(&corrupt_path, body).unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.image_list = vec![corrupt_path.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(corrupt_path.clone());
+    let real_reason =
+        "Failed to load video: This file contains no playable streams.: gstdecodebin2.c"
+            .to_string();
+    viewer.video_playback_unavailable_reason = Some(real_reason.clone());
+
+    let displayed = viewer
+        .solo_media_error_text()
+        .expect("video error must produce solo error text");
+    if gstreamer_runtime_available() {
+        assert_eq!(displayed, real_reason);
+        assert_ne!(
+            displayed,
+            ImageViewer::gstreamer_missing_video_error_text(),
+            "corrupt video must never report 'GStreamer library is not installed' when GStreamer is available"
+        );
+    } else {
+        assert_eq!(displayed, ImageViewer::gstreamer_missing_video_error_text());
+    }
+
+    let verbose = viewer.solo_verbose_error_display_text(&displayed);
+    assert!(verbose.contains(&displayed));
+    assert!(verbose.contains("corrupt_video.mp4"));
+    assert!(verbose.contains(&format!("Size: {} bytes", body.len())));
+
+    // Image error_message takes precedence and is also returned verbatim.
+    viewer.error_message = Some("Failed to decode image: corrupt header".to_string());
+    assert_eq!(
+        viewer.solo_media_error_text().as_deref(),
+        Some("Failed to decode image: corrupt header")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn solo_error_view_right_click_toggles_fullscreen_and_preserves_card_left_click_guard() {
+    let screen_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 600.0));
+    let error_card_rect =
+        egui::Rect::from_center_size(egui::pos2(450.0, 340.0), egui::vec2(420.0, 160.0));
+    let outside_card_center = egui::pos2(450.0, 180.0); // background / X icon in center 7/9
+    let inside_card_center = error_card_rect.center();
+
+    // 1. Solo Fullscreen with an active media error (no loaded media rect)
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.image_list = vec![
+        PathBuf::from("item_1.mp4"),
+        PathBuf::from("item_2.mp4"),
+        PathBuf::from("item_3.mp4"),
+    ];
+    viewer.current_index = 1;
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.video_playback_unavailable_reason = Some("Failed to load video.".to_string());
+    viewer.solo_error_panel_rect = Some(error_card_rect);
+
+    assert!(viewer.current_media_rect(screen_rect).is_none());
+    assert!(viewer.point_over_current_media(outside_card_center, screen_rect));
+    assert!(viewer.point_over_current_media(inside_card_center, screen_rect));
+
+    // Left-click / drag / wheel / Ctrl+click shortcuts stay guarded inside the error card.
+    assert!(viewer.pointer_over_shortcut_blocking_ui(Some(inside_card_center), screen_rect));
+    assert!(!viewer.pointer_over_shortcut_blocking_ui(Some(outside_card_center), screen_rect));
+    // Secondary (right) clicks are allowed through the error card.
+    assert!(!viewer.pointer_over_secondary_click_blocking_ui(Some(inside_card_center), screen_rect));
+
+    // Unmodified right-click on background / X icon triggers fullscreen toggle.
+    viewer.toggle_fullscreen = false;
+    assert!(viewer.handle_solo_secondary_click(outside_card_center, screen_rect, false));
+    assert!(
+        viewer.toggle_fullscreen,
+        "right-click outside error card in center 7/9 should toggle fullscreen"
+    );
+
+    // Unmodified right-click inside the error card also triggers fullscreen toggle.
+    viewer.toggle_fullscreen = false;
+    assert!(viewer.handle_solo_secondary_click(inside_card_center, screen_rect, false));
+    assert!(
+        viewer.toggle_fullscreen,
+        "right-click inside error card in center 7/9 should toggle fullscreen"
+    );
+
+    // Ctrl+Right-click inside the error card opens the file action menu.
+    assert!(viewer.file_action_menu.is_none());
+    assert!(viewer.handle_solo_secondary_click(inside_card_center, screen_rect, true));
+    assert!(
+        viewer.file_action_menu.is_some(),
+        "Ctrl+Right-click on solo error card should open file action menu"
+    );
+    viewer.file_action_menu = None;
+
+    // 2. Floating Solo with an image decode error: right-click inside card also toggles fullscreen.
+    let mut floating = ImageViewer::default();
+    floating.image_list = vec![PathBuf::from("broken.png")];
+    floating.current_index = 0;
+    floating.error_message = Some("Failed to decode image".to_string());
+    floating.solo_error_panel_rect = Some(error_card_rect);
+    assert!(!floating.mode().is_fullscreen());
+    assert!(floating.handle_solo_secondary_click(inside_card_center, screen_rect, false));
+    assert!(
+        floating.toggle_fullscreen,
+        "right-click on floating solo error card should toggle fullscreen"
+    );
+
+    // 3. Full handle_input() path with egui secondary click inside the error card.
+    let mut ctx_viewer = ImageViewer::default();
+    ctx_viewer.mode_transition(ModeEvent::EnterFullscreen);
+    ctx_viewer.image_list = vec![PathBuf::from("broken_video.mp4")];
+    ctx_viewer.current_index = 0;
+    ctx_viewer.error_message = Some("Failed to decode video".to_string());
+    ctx_viewer.solo_error_panel_rect = Some(error_card_rect);
+
+    let ctx = egui::Context::default();
+    let mut raw_down = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        ..Default::default()
+    };
+    raw_down
+        .events
+        .push(egui::Event::PointerMoved(inside_card_center));
+    raw_down.events.push(egui::Event::PointerButton {
+        pos: inside_card_center,
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut out_down = ctx.run_ui(raw_down, |_| {});
+    out_down.textures_delta.clear();
+
+    let mut raw_up = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        ..Default::default()
+    };
+    raw_up
+        .events
+        .push(egui::Event::PointerMoved(inside_card_center));
+    raw_up.events.push(egui::Event::PointerButton {
+        pos: inside_card_center,
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut out_up = ctx.run_ui(raw_up, |ui| {
+        ctx_viewer.handle_input(ui.ctx());
+    });
+    out_up.textures_delta.clear();
+    assert!(
+        ctx_viewer.toggle_fullscreen,
+        "egui secondary click inside solo error card must trigger fullscreen/back toggle"
+    );
+}
+
+#[test]
+pub(crate) fn apply_decoder_preferences_records_pending_preference_without_eager_gst_probe() {
+    let cfg = Config {
+        use_hardware_acceleration: true,
+        video_prefer_hardware_decode: true,
+        video_disable_hardware_decode: false,
+        enable_d3d12: false,
+        ..Config::default()
+    };
+
+    let viewer = ImageViewer::with_config(cfg);
+    assert!(!viewer.config.enable_d3d12);
+    assert_eq!(
+        crate::video_player::pending_decoder_preference(),
+        Some(crate::video_player::PendingDecoderPreference {
+            use_hardware_acceleration: true,
+            prefer_hardware_decode: true,
+            disable_hardware_decode: false,
+            enable_d3d12: false,
+        })
     );
 }

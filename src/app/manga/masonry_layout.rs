@@ -227,7 +227,7 @@ impl ImageViewer {
     where
         I: IntoIterator<Item = usize>,
     {
-        if self.mode().is_gallery() {
+        if self.mode().is_gallery() || self.masonry_authoritative_dimension_lock_active() {
             self.masonry_pending_dimension_updates.clear();
             self.masonry_layout_invalidation_deferred = false;
             return;
@@ -244,6 +244,11 @@ impl ImageViewer {
 
     pub(crate) fn masonry_flush_pending_dimension_updates(&mut self, force: bool) -> bool {
         crate::diag::note_stage("dimension_flush");
+        if self.masonry_authoritative_dimension_lock_active() {
+            self.masonry_pending_dimension_updates.clear();
+            self.masonry_layout_invalidation_deferred = false;
+            return false;
+        }
         if self.masonry_pending_dimension_updates.is_empty() {
             self.masonry_layout_invalidation_deferred = false;
             return false;

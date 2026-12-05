@@ -360,6 +360,10 @@ pub(crate) struct ImageViewer {
     pub(crate) controls_show_time: Instant,
     /// Error message to display
     pub(crate) error_message: Option<String>,
+    /// Last rendered solo error card rect (blocks pan/window-drag/zoom while selecting error text)
+    pub(crate) solo_error_panel_rect: Option<egui::Rect>,
+    /// Brief feedback deadline after clicking "Copy" on the solo error card
+    pub(crate) solo_error_copied_until: Option<Instant>,
     /// Whether we should apply post-load layout logic next frame
     pub(crate) image_changed: bool,
     /// For videos, dimensions may be unknown until the first decoded frame.
@@ -872,7 +876,7 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_upload_batch_limit: usize,
     /// Visible-set signature the decode queue was last re-keyed from, so the frame-path screen
     /// sync only runs when the viewport actually changed.
-    pub(crate) manga_screen_priority_signature: (usize, usize, usize, bool, bool),
+    pub(crate) manga_screen_priority_signature: (u64, usize, bool, bool),
     /// Last sampled number of visible media tiles in manga mode.
     pub(crate) manga_visible_indices_last: usize,
     /// Last sampled long-strip viewport coverage expressed as visible-page equivalents.
@@ -1037,27 +1041,26 @@ pub(crate) fn apply_decoder_preferences_from_config(config: &Config) {
     );
     crate::image_loader::set_parallel_large_decodes(config.parallel_large_decodes);
     crate::image_loader::set_memory_guard_enabled(config.decode_memory_guard);
-    let hardware_available = detect_video_acceleration_capabilities().hardware_decode_available;
-    if !config.use_hardware_acceleration || !hardware_available {
-        crate::video_player::apply_decoder_preference_windows(false, true, false);
-        return;
-    }
-
-    let disable_hardware_decode = config.video_disable_hardware_decode;
-    let prefer_hardware_decode = config.video_prefer_hardware_decode;
-    let enable_d3d12_decode = !disable_hardware_decode
-        && config.enable_d3d12
-        && detect_video_acceleration_capabilities().d3d12_available;
-    crate::video_player::apply_decoder_preference_windows(
-        prefer_hardware_decode,
-        disable_hardware_decode,
-        enable_d3d12_decode,
+    // Store the GStreamer decoder preference without probing GStreamer DLLs on image startup;
+    // `apply_pending_decoder_preference_before_gst_init()` applies it right before `gst::init()`.
+    crate::video_player::set_pending_decoder_preference(
+        crate::video_player::PendingDecoderPreference {
+            use_hardware_acceleration: config.use_hardware_acceleration,
+            prefer_hardware_decode: config.video_prefer_hardware_decode,
+            disable_hardware_decode: config.video_disable_hardware_decode,
+            enable_d3d12: config.enable_d3d12,
+        },
     );
 }
 
 impl Default for ImageViewer {
     fn default() -> Self {
-        let config = Config::load();
+        Self::with_config(Config::load())
+    }
+}
+
+impl ImageViewer {
+    pub(crate) fn with_config(config: Config) -> Self {
         // Built-ins are regenerated whenever their bytes drift from the embedded template.
         let _ = crate::settings_registry::ensure_builtin_presets();
 
@@ -1222,6 +1225,8 @@ impl Default for ImageViewer {
             breadcrumb_edit_focus_requested: false,
             controls_show_time: Instant::now(),
             error_message: None,
+            solo_error_panel_rect: None,
+            solo_error_copied_until: None,
             image_changed: false,
             pending_media_layout: false,
             pending_display_refit: false,
@@ -1463,7 +1468,7 @@ impl Default for ImageViewer {
             manga_pending_probe_since: HashMap::new(),
             manga_stale_scan_at: Instant::now(),
             manga_upload_batch_limit: 4,
-            manga_screen_priority_signature: (usize::MAX, usize::MAX, 0, false, false),
+            manga_screen_priority_signature: (0, 0, false, false),
             manga_visible_indices_last: 0,
             manga_visible_strip_equivalent_last: 0.0,
             manga_visible_indices_peak: 0,

@@ -42,85 +42,149 @@ impl MangaLoader {
         (req.generation == generation.load(Ordering::Acquire)).then_some(req)
     }
 
-    /// Probe one batch and hand every chunk to the result channel, parking what it refuses.
+    /// Probe one batch on the dedicated dimension-worker thread (never hijacking `decode_pool`)
+    /// and hand every chunk to the result channel, parking what it refuses.
+    ///
+    /// Checks `dim_generation` per item so Home/End jumps abort obsolete off-screen batches
+    /// immediately, and yields between off-screen items while urgent/visible thumbnail decodes
+    /// are queued or in-flight.
     pub(crate) fn run_dim_request(
         req: DimRequest,
         dim_result_tx: &Sender<DimResult>,
-        generation: &AtomicUsize,
+        dim_generation: &AtomicUsize,
         parked: &mut std::collections::VecDeque<DimResult>,
-        decode_pool: Option<&rayon::ThreadPool>,
+        urgent_decode_active: &dyn Fn() -> bool,
     ) {
-        let probe_batch = || {
-            let mut out: Vec<(usize, u32, u32, MangaMediaType)> = req
-                .items
-                .into_par_iter()
-                .filter_map(|(idx, path)| {
-                    let is_video = is_supported_video(&path);
-                    let is_image = is_supported_image(&path);
+        let mut out: Vec<(usize, u32, u32, MangaMediaType)> =
+            Vec::with_capacity(DIM_RESULT_CHUNK_SIZE.min(req.items.len()));
+        let mut fallback: Vec<usize> = Vec::new();
+        let mut deferred: Vec<usize> = Vec::new();
+        let mut last_flush = Instant::now();
+        let flush_interval = Duration::from_millis(120);
 
-                    if !is_video && !is_image {
-                        return None;
-                    }
-
-                    let media_type = if is_video {
-                        MangaMediaType::Video
-                    } else {
-                        MangaMediaType::StaticImage
-                    };
-
-                    // Breadcrumb before a probe: same reason as the decode one.
-                    crate::diag::note_file(idx, "dim-probe", || {
-                        format!(
-                            "idx={} file={} bytes={} kind={}",
-                            idx,
-                            diag_file_label(&path),
-                            std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
-                            if is_video { "video" } else { "image" }
-                        )
-                    });
-
-                    let dims = if is_video {
-                        Self::probe_video_dimensions(idx, &path)
-                    } else {
-                        Self::probe_image_dimensions_cached(&path)
-                    };
-
-                    let (w, h) = if let Some((w, h)) = dims {
-                        (w, h)
-                    } else if is_video {
-                        FALLBACK_VIDEO_DIMENSIONS
-                    } else {
-                        FALLBACK_IMAGE_DIMENSIONS
-                    };
-
-                    Some((idx, w, h, media_type))
-                })
-                .collect();
-
-            out.par_sort_unstable_by_key(|(idx, _, _, _)| *idx);
-            out
-        };
-        let out = if let Some(pool) = decode_pool {
-            pool.install(probe_batch)
-        } else {
-            probe_batch()
-        };
-
-        for chunk in out.chunks(DIM_RESULT_CHUNK_SIZE) {
-            // Generation may advance while probing; avoid pushing obsolete results. The
-            // dropped indices stay in `dim_pending`; the caller's stale-probe reaper
-            // releases them so they can be probed again.
-            if req.generation != generation.load(Ordering::Acquire) {
-                break;
+        let flush_out = |out: &mut Vec<(usize, u32, u32, MangaMediaType)>,
+                         fallback: &mut Vec<usize>,
+                         parked: &mut std::collections::VecDeque<DimResult>|
+         -> bool {
+            if out.is_empty() {
+                return true;
             }
-
+            if req.generation != dim_generation.load(Ordering::Acquire) {
+                out.clear();
+                fallback.clear();
+                return false;
+            }
+            out.sort_unstable_by_key(|(idx, _, _, _)| *idx);
             let chunk = DimResult {
                 generation: req.generation,
-                items: chunk.to_vec(),
+                items: std::mem::take(out),
+                fallback: std::mem::take(fallback),
+                deferred: Vec::new(),
             };
-            if Self::queue_dim_chunk(dim_result_tx, chunk, parked) == DimSend::Disconnected {
+            Self::queue_dim_chunk(dim_result_tx, chunk, parked) != DimSend::Disconnected
+        };
+
+        for (idx, path) in req.items {
+            if req.generation != dim_generation.load(Ordering::Acquire) {
                 return;
             }
+            if !req.is_visible && urgent_decode_active() {
+                // Yield briefly so visible thumbnail decodes keep full CPU/disk/probe priority.
+                std::thread::sleep(Duration::from_millis(2));
+                if req.generation != dim_generation.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+
+            let is_video = is_supported_video(&path);
+            let is_image = is_supported_image(&path);
+            if !is_video && !is_image {
+                continue;
+            }
+
+            let media_type = if is_video {
+                MangaMediaType::Video
+            } else {
+                MangaMediaType::StaticImage
+            };
+
+            // Breadcrumb before a probe: same reason as the decode one.
+            crate::diag::note_file(idx, "dim-probe", || {
+                format!(
+                    "idx={} file={} bytes={} kind={}",
+                    idx,
+                    diag_file_label(&path),
+                    std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
+                    if is_video { "video" } else { "image" }
+                )
+            });
+
+            let dims = if is_video {
+                // While visible thumbnails are actively decoding, off-screen video dim probes
+                // use genuine non-gstreamer metadata if available, and otherwise defer rather than
+                // poisoning `dimension_cache` with fake `FALLBACK_VIDEO_DIMENSIONS`.
+                if !req.is_visible && urgent_decode_active() {
+                    match Self::probe_video_dimensions_cheap_real(&path) {
+                        Some((w, h)) => Some((w, h)),
+                        None => {
+                            deferred.push(idx);
+                            continue;
+                        }
+                    }
+                } else {
+                    match Self::probe_video_dimensions_with_defer(idx, &path, !req.is_visible) {
+                        Ok(dims) => dims,
+                        Err(()) => {
+                            deferred.push(idx);
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                Self::probe_image_dimensions_cached(&path)
+            };
+
+            let (w, h, is_fallback) = if let Some((w, h)) = dims {
+                (w, h, false)
+            } else if is_video {
+                let fb =
+                    Self::fallback_video_dimensions(&path).unwrap_or(FALLBACK_VIDEO_DIMENSIONS);
+                (fb.0, fb.1, true)
+            } else {
+                (
+                    FALLBACK_IMAGE_DIMENSIONS.0,
+                    FALLBACK_IMAGE_DIMENSIONS.1,
+                    true,
+                )
+            };
+
+            out.push((idx, w, h, media_type));
+            if is_fallback {
+                fallback.push(idx);
+            }
+
+            // Stream completed chunks incrementally so masonry warmup progress never stalls
+            // behind a long batch of slow video probes.
+            if out.len() >= DIM_RESULT_CHUNK_SIZE || last_flush.elapsed() >= flush_interval {
+                if !flush_out(&mut out, &mut fallback, parked) {
+                    return;
+                }
+                last_flush = Instant::now();
+            }
+        }
+
+        if !flush_out(&mut out, &mut fallback, parked) {
+            return;
+        }
+
+        if !deferred.is_empty() && req.generation == dim_generation.load(Ordering::Acquire) {
+            let chunk = DimResult {
+                generation: req.generation,
+                items: Vec::new(),
+                fallback: Vec::new(),
+                deferred,
+            };
+            let _ = Self::queue_dim_chunk(dim_result_tx, chunk, parked);
         }
     }
 
@@ -197,6 +261,7 @@ impl MangaLoader {
             probe_blocked: HashMap::new(),
             video_revive: HashMap::new(),
             dimension_cache: HashMap::new(),
+            fallback_dimension_indices: HashSet::new(),
             dim_request_tx: channels.dim_request_tx,
             dim_background_request_tx: channels.dim_background_request_tx,
             dim_result_rx: channels.dim_result_rx,
@@ -206,6 +271,8 @@ impl MangaLoader {
             last_visible_index: 0,
             generation: Arc::new(AtomicUsize::new(0)),
             current_generation: 0,
+            dim_generation: Arc::new(AtomicUsize::new(0)),
+            current_dim_generation: 0,
             stats: LoaderStats::default(),
             visible_page_count: 1,
             strip_visible_item_equivalent: None,
@@ -219,6 +286,53 @@ impl MangaLoader {
                 dim_background_requests: channels.dim_background_request_rx,
                 dim_results: channels.dim_result_tx,
             }),
+        }
+    }
+
+    /// Queue async dimension probes for currently visible indices FIRST (with `is_visible = true`).
+    pub(crate) fn queue_visible_dimension_indices(
+        &mut self,
+        image_list: &[PathBuf],
+        visible_indices: &[usize],
+    ) {
+        if visible_indices.is_empty() || image_list.is_empty() {
+            return;
+        }
+
+        let mut items: Vec<(usize, PathBuf)> = Vec::new();
+        for &idx in visible_indices {
+            if items.len() >= DIM_REQUEST_BATCH_SIZE {
+                break;
+            }
+            if self.dimension_cache.contains_key(&idx) || self.dim_pending.contains(&idx) {
+                continue;
+            }
+            let Some(path) = image_list.get(idx) else {
+                continue;
+            };
+            if !is_supported_image(path) && !is_supported_video(path) {
+                continue;
+            }
+            items.push((idx, path.clone()));
+        }
+
+        if items.is_empty() {
+            return;
+        }
+
+        let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
+        if self
+            .dim_request_tx
+            .try_send(DimRequest {
+                generation: self.current_dim_generation,
+                is_visible: true,
+                items,
+            })
+            .is_ok()
+        {
+            for idx in indices {
+                self.dim_pending.insert(idx);
+            }
         }
     }
 
@@ -293,7 +407,8 @@ impl MangaLoader {
 
         let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
         match request_tx.try_send(DimRequest {
-            generation: self.current_generation,
+            generation: self.current_dim_generation,
+            is_visible: false,
             items,
         }) {
             Ok(()) => {
@@ -339,18 +454,38 @@ impl MangaLoader {
                 Err(_) => break,
             };
 
-            // Drop stale results (e.g., after cancel/clear) but release the probe bookkeeping so
-            // those indices are not stranded in `dim_pending` for the whole next generation.
-            if res.generation != self.current_generation {
+            // Drop stale results (e.g., after cancel/clear or Home/End jump) but release the
+            // probe bookkeeping so those indices are not stranded in `dim_pending`.
+            let active_dim_gen = self.current_dim_generation.max(self.current_generation);
+            if res.generation != active_dim_gen {
                 for (idx, _, _, _) in res.items {
+                    self.dim_pending.remove(&idx);
+                }
+                for idx in res.deferred {
                     self.dim_pending.remove(&idx);
                 }
                 continue;
             }
 
+            for idx in res.deferred {
+                self.dim_pending.remove(&idx);
+            }
+
+            let fallback_set: HashSet<usize> = res.fallback.into_iter().collect();
+
             for (idx, raw_w, raw_h, mt) in res.items {
                 // Unsanitized header dims poison layout and can clamp the request target to 1.
-                let (w, h) = probed_or_fallback_dimensions(Some((raw_w, raw_h)), mt);
+                let sanitized = sanitize_probed_dimensions(raw_w, raw_h);
+                let is_fallback = fallback_set.contains(&idx) || sanitized.is_none();
+                let (w, h) = probed_or_fallback_dimensions(sanitized, mt);
+                // Never let a synthetic fallback overwrite an already-probed real dimension.
+                if is_fallback
+                    && self.dimension_cache.contains_key(&idx)
+                    && !self.fallback_dimension_indices.contains(&idx)
+                {
+                    self.dim_pending.remove(&idx);
+                    continue;
+                }
                 let changed =
                     self.dimension_cache
                         .get(&idx)
@@ -375,6 +510,12 @@ impl MangaLoader {
 
                             true
                         });
+
+                if is_fallback {
+                    self.fallback_dimension_indices.insert(idx);
+                } else {
+                    self.fallback_dimension_indices.remove(&idx);
+                }
 
                 if changed {
                     self.dimension_cache.insert(idx, (w, h, mt));
@@ -448,6 +589,7 @@ impl MangaLoader {
             };
 
             self.dimension_cache.insert(idx, fallback);
+            self.fallback_dimension_indices.insert(idx);
             self.dim_pending.remove(&idx);
             seeded = seeded.saturating_add(1);
         }

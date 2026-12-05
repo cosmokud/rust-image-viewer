@@ -38,6 +38,9 @@ impl MangaLoader {
         self.current_generation += 1;
         self.generation
             .store(self.current_generation, Ordering::Release);
+        self.current_dim_generation += 1;
+        self.dim_generation
+            .store(self.current_dim_generation, Ordering::Release);
 
         // Clear indices. Queued work is dropped too: it belongs to the list that just went away.
         self.scheduler.clear();
@@ -50,6 +53,7 @@ impl MangaLoader {
         // Clear dimension cache
         if !preserve_dimensions {
             self.dimension_cache.clear();
+            self.fallback_dimension_indices.clear();
         }
 
         // Clear any queued dimension probes
@@ -117,11 +121,12 @@ impl MangaLoader {
     /// stay useful because the texture cache keeps everything under the byte budget.
     /// Stale in-flight results are dropped by generation checks in the coordinator.
     pub fn cancel_all(&mut self) {
-        // Increment generation to invalidate in-flight requests
-        // The coordinator thread will check this and skip stale requests
+        // Increment generation to invalidate in-flight requests.
+        // `SeqCst` pairs with `publish_one`'s locked generation check so no worker can write
+        // `loaded_levels` / `retry_state` after we drain `result_rx`.
         self.current_generation += 1;
         self.generation
-            .store(self.current_generation, Ordering::Release);
+            .store(self.current_generation, Ordering::SeqCst);
 
         // Clear loading indices (they'll be re-requested around the new position). The queue is
         // dropped as well: its entries are the old position's screen, and the generation bump
@@ -136,7 +141,7 @@ impl MangaLoader {
         while let Ok(decoded) = self.result_rx.try_recv() {
             drained_indices.push(decoded.index);
         }
-        if !drained_indices.is_empty() {
+        {
             let mut loaded = self.loaded_levels.write();
             let mut retry = self.retry_state.write();
             for idx in drained_indices {
@@ -145,11 +150,30 @@ impl MangaLoader {
             }
         }
 
+        // Drop stale video probe throttle / revive state so returning from solo fullscreen gives
+        // visible video tiles a clean slate instead of inheriting old-generation backoffs.
+        self.probe_blocked.clear();
+        self.video_revive.clear();
+        clear_all_probe_cooldowns();
+
         // Clear any queued dimension probes and drain stale results
+        self.current_dim_generation += 1;
+        self.dim_generation
+            .store(self.current_dim_generation, Ordering::Release);
         self.dim_pending.clear();
         while self.dim_result_rx.try_recv().is_ok() {}
 
         self.stats.images_pending = 0;
+    }
+
+    /// Drop stale queued dimension probes (e.g. on Home/End large jumps) without cancelling
+    /// already-decoded textures or discarding cached dimensions.
+    pub fn cancel_pending_dimension_probes(&mut self) {
+        self.current_dim_generation += 1;
+        self.dim_generation
+            .store(self.current_dim_generation, Ordering::Release);
+        self.dim_pending.clear();
+        while self.dim_result_rx.try_recv().is_ok() {}
     }
 
     /// Get cached dimensions for an index (width, height only).
@@ -163,11 +187,22 @@ impl MangaLoader {
         self.dimension_cache.get(&index).map(|(_, _, mt)| *mt)
     }
 
+    /// True when `index`'s cached dimension entry is a synthetic fallback rather than a real probe.
+    pub fn is_fallback_dimension(&self, index: usize) -> bool {
+        self.fallback_dimension_indices.contains(&index)
+    }
+
+    /// True when any cached dimension entry is still a synthetic fallback.
+    pub fn has_fallback_dimensions(&self) -> bool {
+        !self.fallback_dimension_indices.is_empty()
+    }
+
     /// Update dimensions for a video (called when actual dimensions are known from playback).
     pub fn update_video_dimensions(&mut self, index: usize, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 {
             return false;
         }
+        self.fallback_dimension_indices.remove(&index);
 
         if let Some(entry) = self.dimension_cache.get_mut(&index) {
             if entry.0 == width && entry.1 == height && entry.2 == MangaMediaType::Video {

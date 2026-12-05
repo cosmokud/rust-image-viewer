@@ -185,13 +185,12 @@ pub(crate) fn main() -> eframe::Result<()> {
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     #[cfg(target_os = "windows")]
     {
-        wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env()
-            .unwrap_or(eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN);
-        // Both backends are enabled, and `request_adapter` walks them in bit order, which puts
-        // Vulkan first: the viewer then draws through Vulkan while every video path here is
-        // written for DX12 (zero-copy D3D12 interop, the DXGI memory/removal diagnostics) and
-        // GStreamer decodes through D3D12 anyway. Prefer a DX12 adapter that can present to the
-        // window; Vulkan stays the fallback for a machine where DX12 cannot.
+        wgpu_setup.instance_descriptor.backends =
+            eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+        // Every video path and DXGI diagnostic in this viewer targets DX12; enumerating Vulkan
+        // on startup synchronously loads vulkan-1.dll and every installed Vulkan ICD/layer even
+        // though DX12 is always chosen. Default to DX12 directly (WGPU_BACKEND still overrides),
+        // preferring hardware DX12 adapters over WARP.
         wgpu_setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
             use eframe::wgpu;
 
@@ -205,7 +204,22 @@ pub(crate) fn main() -> eframe::Result<()> {
             let picked = usable
                 .iter()
                 .copied()
-                .find(|adapter| adapter.get_info().backend == wgpu::Backend::Dx12)
+                .find(|adapter| {
+                    adapter.get_info().backend == wgpu::Backend::Dx12
+                        && adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
+                })
+                .or_else(|| {
+                    usable.iter().copied().find(|adapter| {
+                        adapter.get_info().backend == wgpu::Backend::Dx12
+                            && adapter.get_info().device_type != wgpu::DeviceType::Cpu
+                    })
+                })
+                .or_else(|| {
+                    usable
+                        .iter()
+                        .copied()
+                        .find(|adapter| adapter.get_info().backend == wgpu::Backend::Dx12)
+                })
                 .or_else(|| {
                     usable.iter().copied().find(|adapter| {
                         adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
@@ -277,6 +291,7 @@ pub(crate) fn main() -> eframe::Result<()> {
             {
                 Ok(Box::new(ImageViewer::new(
                     cc,
+                    config,
                     startup_path,
                     start_visible,
                     file_receiver,
@@ -284,7 +299,12 @@ pub(crate) fn main() -> eframe::Result<()> {
             }
             #[cfg(not(target_os = "windows"))]
             {
-                Ok(Box::new(ImageViewer::new(cc, startup_path, start_visible)))
+                Ok(Box::new(ImageViewer::new(
+                    cc,
+                    config,
+                    startup_path,
+                    start_visible,
+                )))
             }
         }),
     )

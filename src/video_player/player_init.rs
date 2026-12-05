@@ -158,6 +158,7 @@ impl VideoPlayer {
             .get_or_init(|| {
                 #[cfg(target_os = "windows")]
                 configure_gstreamer_env_windows();
+                apply_pending_decoder_preference_before_gst_init();
 
                 gst::init()
                     .map_err(|e| format!("Failed to initialize GStreamer: {}", e))
@@ -423,6 +424,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             volume: initial_volume.clamp(0.0, 1.0),
             original_width: source_dimensions.map_or(0, |(width, _)| width),
             original_height: source_dimensions.map_or(0, |(_, height)| height),
+            has_output_dimensions: output_dimensions.is_some(),
             last_frame_pts: None,
             last_position: Cell::new(None),
             wedged: AtomicBool::new(false),

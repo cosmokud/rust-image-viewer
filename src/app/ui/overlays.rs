@@ -16,6 +16,26 @@ impl ImageViewer {
         pointer_pos: Option<egui::Pos2>,
         screen_rect: egui::Rect,
     ) -> bool {
+        self.pointer_over_shortcut_blocking_ui_inner(pointer_pos, screen_rect, true)
+    }
+
+    /// Like `pointer_over_shortcut_blocking_ui`, but allows right-clicks (fullscreen/back toggle,
+    /// side-zone prev/next, Ctrl+Right-click file menu) through the solo error panel card while
+    /// keeping left-click selection, drag, Copy button, and wheel scroll guarded on the card.
+    pub(crate) fn pointer_over_secondary_click_blocking_ui(
+        &self,
+        pointer_pos: Option<egui::Pos2>,
+        screen_rect: egui::Rect,
+    ) -> bool {
+        self.pointer_over_shortcut_blocking_ui_inner(pointer_pos, screen_rect, false)
+    }
+
+    fn pointer_over_shortcut_blocking_ui_inner(
+        &self,
+        pointer_pos: Option<egui::Pos2>,
+        screen_rect: egui::Rect,
+        block_solo_error_panel: bool,
+    ) -> bool {
         if self.title_bar_ui_blocking()
             || self.mouse_over_video_controls
             || self.file_action_menu.is_some()
@@ -27,6 +47,14 @@ impl ImageViewer {
         let Some(pos) = pointer_pos else {
             return false;
         };
+
+        if block_solo_error_panel
+            && self
+                .solo_error_panel_rect
+                .is_some_and(|rect| rect.contains(pos))
+        {
+            return true;
+        }
 
         if self.show_video_controls {
             let bar_height = 56.0;

@@ -61,6 +61,9 @@ pub struct MangaLoader {
     /// Cached original dimensions and media type (from file headers) for stable layout
     /// Maps index -> (width, height, media_type)
     pub dimension_cache: HashMap<usize, (u32, u32, MangaMediaType)>,
+    /// Indices whose `dimension_cache` entry is a synthetic fallback (not a real probe/decode).
+    /// Fallback entries must never be locked as authoritative or saved to folder snapshots.
+    pub(crate) fallback_dimension_indices: HashSet<usize>,
 
     /// Async dimension-probe request channel (main thread -> worker).
     pub(crate) dim_request_tx: Sender<DimRequest>,
@@ -80,6 +83,11 @@ pub struct MangaLoader {
     pub(crate) generation: Arc<AtomicUsize>,
     /// Current generation for filtering results
     pub(crate) current_generation: usize,
+    /// Separate generation counter for dimension probes so large jumps (Home/End) can drop
+    /// stale off-screen dimension batches without cancelling already-decoded textures.
+    pub(crate) dim_generation: Arc<AtomicUsize>,
+    /// Current dimension-probe generation on the UI thread.
+    pub(crate) current_dim_generation: usize,
     /// Statistics for debugging
     pub stats: LoaderStats,
     /// Estimated number of visible items on screen (for adaptive preloading)

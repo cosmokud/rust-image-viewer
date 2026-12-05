@@ -154,11 +154,24 @@ pub struct VideoFrame {
     pub pixels: Bytes,
     pub width: u32,
     pub height: u32,
+    /// Square-pixel display width (accounts for non-1:1 pixel aspect ratio).
+    pub display_width: u32,
+    /// Square-pixel display height (accounts for non-1:1 pixel aspect ratio).
+    pub display_height: u32,
     pub pts: Option<Duration>,
     pub pixel_format: VideoPixelFormat,
 }
 
 impl VideoFrame {
+    /// Square-pixel display dimensions for layout and rendering.
+    pub fn display_dimensions(&self) -> (u32, u32) {
+        if self.display_width > 0 && self.display_height > 0 {
+            (self.display_width, self.display_height)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
     /// Returns `true` when the frame holds a valid pixel payload or shared GPU texture handle
     /// matching its declared `width`, `height`, and `pixel_format`.
     pub fn has_valid_pixels(&self) -> bool {

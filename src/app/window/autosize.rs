@@ -288,13 +288,14 @@ impl ImageViewer {
                     })
                     .flatten();
 
+                let (disp_w, disp_h) = frame.display_dimensions();
                 if let Some(surface_kind) = uploaded_gpu {
                     self.video_texture = None;
-                    self.solo_video_gpu_surface = Some((surface_kind, frame.width, frame.height));
+                    self.solo_video_gpu_surface = Some((surface_kind, disp_w, disp_h));
                     if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
                         self.video_texture_source_path = current_video_path.clone();
                     }
-                    self.video_texture_dims = Some((frame.width, frame.height));
+                    self.video_texture_dims = Some((disp_w, disp_h));
                 } else {
                     self.solo_video_gpu_surface = None;
                     if let Some(ref rs) = self.wgpu_render_state {
@@ -320,7 +321,12 @@ impl ImageViewer {
                     if self.video_texture_source_path.as_ref() != current_video_path.as_ref() {
                         self.video_texture_source_path = current_video_path.clone();
                     }
-                    self.video_texture_dims = Some((w, h));
+                    self.video_texture_dims =
+                        Some(if disp_w != frame.width || disp_h != frame.height {
+                            (disp_w, disp_h)
+                        } else {
+                            (w, h)
+                        });
                 }
                 needs_repaint = true;
             }

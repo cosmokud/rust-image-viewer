@@ -136,6 +136,9 @@ impl ImageViewer {
 
         if fully_warm || !allow_startup_preload {
             self.reset_masonry_metadata_preload();
+            if fully_warm {
+                self.activate_masonry_authoritative_dimension_lock();
+            }
         } else {
             self.begin_masonry_metadata_preload();
         }
@@ -264,7 +267,14 @@ impl ImageViewer {
         } else {
             let stall_since = self.masonry_metadata_preload_stall_since.get_or_insert(now);
             let stall_elapsed = now.saturating_duration_since(*stall_since);
-            if stall_elapsed >= Duration::from_millis(900) {
+            // Allow active video dimension probes enough time to complete instead of stamping
+            // fake 16:9 fallback dimensions after 900ms.
+            let stall_threshold = if pending_probe_count > 0 || pending_result_count > 0 {
+                Duration::from_millis(4000)
+            } else {
+                Duration::from_millis(2000)
+            };
+            if stall_elapsed >= stall_threshold {
                 allow_preload_step = true;
 
                 let (next_loaded, next_pending_probe, next_pending_result, fallback_seeded) = {
@@ -320,6 +330,10 @@ impl ImageViewer {
             self.masonry_metadata_preload_loaded = total;
             self.masonry_metadata_preload_active = false;
             self.masonry_metadata_preload_stall_since = None;
+            if !self.masonry_pending_dimension_updates.is_empty() {
+                self.masonry_flush_pending_dimension_updates(true);
+            }
+            self.activate_masonry_authoritative_dimension_lock();
             self.manga_update_preload_queue();
             if self.masonry_pending_dimension_updates.is_empty() {
                 self.restore_masonry_scroll_after_metadata_preload();
@@ -405,7 +419,15 @@ impl ImageViewer {
     pub(crate) fn clear_manga_runtime_workloads(&mut self) {
         self.clear_pending_manga_video_load();
         let dropped_mailbox: Vec<DecodedImage> = self.manga_decoded_mailbox.drain(..).collect();
+        if !dropped_mailbox.is_empty() {
+            if let Some(loader) = self.manga_loader.as_mut() {
+                loader.forget_indices(dropped_mailbox.iter().map(|decoded| decoded.index));
+            }
+        }
         crate::manga_loader::drop_decoded_batch_off_thread(dropped_mailbox);
+        self.manga_texture_missing_since.clear();
+        self.manga_texture_heal_budget.clear();
+        self.manga_demand_last_visible.clear();
         self.clear_manga_video_players();
         self.manga_video_failed.clear();
         self.manga_focused_video_index = None;

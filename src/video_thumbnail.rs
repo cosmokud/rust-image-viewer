@@ -1,5 +1,47 @@
 use std::path::Path;
 
+/// Converts coded video frame dimensions to square-pixel display dimensions by applying
+/// pixel aspect ratio (`par_num / par_den`) and optional container rotation (`orientation_deg`).
+///
+/// Scales the axis that expands (rather than shrinks) when `par != 1:1` so full coded resolution
+/// is preserved on both axes (e.g. `1080x1080` with PAR `9:16` becomes `1080x1920`, and
+/// `1440x1080` with PAR `4:3` becomes `1920x1080`). Invalid or extreme PAR values are ignored.
+pub fn video_display_dimensions(
+    coded_width: u32,
+    coded_height: u32,
+    par_num: i32,
+    par_den: i32,
+    orientation_deg: u32,
+) -> (u32, u32) {
+    if coded_width == 0 || coded_height == 0 {
+        return (coded_width, coded_height);
+    }
+
+    let (mut w, mut h) = if par_num > 0 && par_den > 0 && par_num != par_den {
+        let ratio = (par_num as f64) / (par_den as f64);
+        if ratio.is_finite() && (0.05..=20.0).contains(&ratio) {
+            if par_num > par_den {
+                let scaled_w = ((coded_width as f64) * ratio).round();
+                (scaled_w.clamp(1.0, 65535.0) as u32, coded_height)
+            } else {
+                let scaled_h = ((coded_height as f64) / ratio).round();
+                (coded_width, scaled_h.clamp(1.0, 65535.0) as u32)
+            }
+        } else {
+            (coded_width, coded_height)
+        }
+    } else {
+        (coded_width, coded_height)
+    };
+
+    let norm_rot = orientation_deg % 360;
+    if norm_rot == 90 || norm_rot == 270 {
+        std::mem::swap(&mut w, &mut h);
+    }
+
+    (w.max(1), h.max(1))
+}
+
 /// Extract a preview frame for a video without relying on GStreamer runtime DLLs.
 ///
 /// Returns `(pixels_rgba, width, height, original_width, original_height)`.
@@ -74,6 +116,7 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
 
     static GST_INIT: std::sync::OnceLock<Result<(), ()>> = std::sync::OnceLock::new();
     let init_result = GST_INIT.get_or_init(|| {
+        crate::video_player::apply_pending_decoder_preference_before_gst_init();
         let result = gst::init().map_err(|_| ());
         if result.is_ok() {
             crate::video_player::apply_av1_decoder_stability_ranks();
@@ -106,8 +149,14 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
                 if let Ok(sample) = sink.pull_preroll() {
                     if let Some(caps) = sample.caps() {
                         if let Ok(video_info) = gst_video::VideoInfo::from_caps(caps) {
-                            let width = video_info.width();
-                            let height = video_info.height();
+                            let par = video_info.par();
+                            let (width, height) = video_display_dimensions(
+                                video_info.width(),
+                                video_info.height(),
+                                par.numer(),
+                                par.denom(),
+                                0,
+                            );
                             if width > 0 && height > 0 {
                                 *dimensions_clone.lock() = Some((width, height));
                             }
@@ -233,7 +282,25 @@ fn probe_video_dimensions_from_shell_item(
         return None;
     }
 
-    Some((width, height))
+    let par_num = property_key("System.Video.HorizontalAspectRatio")
+        .and_then(|key| unsafe { shell_item2.GetUInt32(&key).ok() })
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+    let par_den = property_key("System.Video.VerticalAspectRatio")
+        .and_then(|key| unsafe { shell_item2.GetUInt32(&key).ok() })
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+    let orientation = property_key("System.Video.Orientation")
+        .and_then(|key| unsafe { shell_item2.GetUInt32(&key).ok() })
+        .unwrap_or(0);
+
+    Some(video_display_dimensions(
+        width,
+        height,
+        par_num as i32,
+        par_den as i32,
+        orientation,
+    ))
 }
 
 #[cfg(target_os = "windows")]

@@ -58,16 +58,27 @@ impl MangaLoader {
         crate::diag::count(crate::diag::Counter::GstProbes, 1);
     }
 
-    pub(crate) fn cheap_video_dimensions(path: &std::path::Path) -> (u32, u32) {
+    /// Genuine video dimensions obtainable without touching gstreamer or `VIDEO_PROBE_GATE`.
+    /// Returns `None` if neither the metadata cache nor container header probing has real dims —
+    /// never returns `FALLBACK_VIDEO_DIMENSIONS` or filename guesses.
+    pub(crate) fn probe_video_dimensions_cheap_real(path: &std::path::Path) -> Option<(u32, u32)> {
         if let Some((w, h)) = lookup_cached_dimensions(path, CachedMediaKind::Video) {
-            return (w, h);
+            return Some((w, h));
         }
 
         if let Some((w, h)) = probe_video_dimensions_without_gstreamer(path) {
             if w > 0 && h > 0 {
                 store_cached_dimensions(path, CachedMediaKind::Video, w, h);
-                return (w, h);
+                return Some((w, h));
             }
+        }
+
+        None
+    }
+
+    pub(crate) fn cheap_video_dimensions(path: &std::path::Path) -> (u32, u32) {
+        if let Some((w, h)) = Self::probe_video_dimensions_cheap_real(path) {
+            return (w, h);
         }
 
         Self::fallback_video_dimensions(path).unwrap_or(FALLBACK_VIDEO_DIMENSIONS)
@@ -75,7 +86,10 @@ impl MangaLoader {
 
     /// Load a single image on a worker thread.
     /// For video files, this extracts the first frame as a thumbnail placeholder.
-    pub(crate) fn load_single_image(req: &LoadRequest) -> Option<DecodedImage> {
+    pub(crate) fn load_single_image(
+        req: &LoadRequest,
+        generation: &AtomicUsize,
+    ) -> Option<DecodedImage> {
         // Diag forensics wrap: a failed decode returns `None` from several depths, and the log has
         // to name the file, so wrap the whole thing instead of instrumenting each exit.
         let started = Instant::now();
@@ -92,7 +106,7 @@ impl MangaLoader {
                 declared.map_or_else(|| "?".to_string(), |(w, h)| format!("{w}x{h}"))
             )
         });
-        let decoded = Self::load_single_image_inner(req);
+        let decoded = Self::load_single_image_inner(req, generation);
         let elapsed = started.elapsed();
 
         let slow = elapsed >= DECODE_FORENSICS_SLOW;
@@ -122,7 +136,10 @@ impl MangaLoader {
         decoded
     }
 
-    pub(crate) fn load_single_image_inner(req: &LoadRequest) -> Option<DecodedImage> {
+    pub(crate) fn load_single_image_inner(
+        req: &LoadRequest,
+        generation: &AtomicUsize,
+    ) -> Option<DecodedImage> {
         let effective_texture_side = req
             .target_texture_side
             .max(1)
@@ -136,8 +153,9 @@ impl MangaLoader {
                 // For videos, try to extract the first frame as a thumbnail
                 // This provides a visual preview instead of a gray placeholder
                 // One permit for the whole tile: extraction and its inner dimension probe share it.
-                // A gate timeout starts this index's cooldown instead of retrying next pass.
-                let tile_permit = probe_permit_for_index(req.index);
+                // A gate timeout starts this index's cooldown only if the request is still current.
+                let tile_permit =
+                    probe_permit_for_index_if_current(req.index, generation, req.generation);
                 // No permit (gate timeout or cooldown) is a transient miss, not a bad file: the
                 // payload still carries cheap dimensions, but the tile must stay re-requestable.
                 let deferred = tile_permit.is_none();
@@ -184,6 +202,7 @@ impl MangaLoader {
                             decode_time: Duration::ZERO,
                             resize_time,
                             deferred: false,
+                            generation: req.generation,
                         })
                     }
                     None => {
@@ -208,6 +227,7 @@ impl MangaLoader {
                             decode_time: Duration::ZERO,
                             resize_time: Duration::ZERO,
                             deferred,
+                            generation: req.generation,
                         })
                     }
                 }
@@ -302,6 +322,7 @@ impl MangaLoader {
                         decode_time: Duration::ZERO,
                         resize_time,
                         deferred: false,
+                        generation: req.generation,
                     });
                 }
 
@@ -370,6 +391,7 @@ impl MangaLoader {
                     decode_time: Duration::ZERO,
                     resize_time,
                     deferred: false,
+                    generation: req.generation,
                 })
             }
         }
@@ -417,44 +439,42 @@ impl MangaLoader {
 
     /// Probe video dimensions for stable layout sizing.
     ///
-    /// Uses a lightweight first-frame probe, then falls back to filename heuristics. One permit
-    /// covers the whole chain: the first-frame fallback inside must not wait on the gate again.
-    pub(crate) fn probe_video_dimensions(
+    /// Uses cached/container metadata first, then a lightweight first-frame probe under the
+    /// dim-probe permit, then filename heuristics.
+    ///
+    /// Returns `Ok(dims)` when probing completed (either real dims or `None` for an unprobeable
+    /// file), or `Err(())` when `defer_on_contention` is true and no probe permit was available
+    /// so the caller can defer without poisoning `dimension_cache` with fake fallback dims.
+    pub(crate) fn probe_video_dimensions_with_defer(
         index: usize,
         path: &std::path::Path,
-    ) -> Option<(u32, u32)> {
-        if let Some((w, h)) = lookup_cached_dimensions(path, CachedMediaKind::Video) {
-            return Some((w, h));
+        defer_on_contention: bool,
+    ) -> Result<Option<(u32, u32)>, ()> {
+        if let Some((w, h)) = Self::probe_video_dimensions_cheap_real(path) {
+            return Ok(Some((w, h)));
         }
 
-        // Cooling down after a gate timeout: keep the cheap size layout already has instead of
-        // re-probing (and re-laying-out) on every pass.
+        // Cooling down after a gate timeout: defer off-screen probes instead of poisoning
+        // `dimension_cache` with fake 16:9 fallback dims.
         if probe_cooldown_active(index) {
-            return Some(Self::cheap_video_dimensions(path));
+            if defer_on_contention {
+                return Err(());
+            }
+            return Ok(None);
         }
 
-        let mut owned = None;
-        let permit = probe_permit(None, &mut owned);
-        if permit.is_none() {
-            start_probe_cooldown(index);
-        }
-        if let Some(permit) = permit {
+        // Non-blocking permit that reserves slots for visible thumbnail decodes: dimension probes
+        // MUST NEVER starve visible video thumbnails or poison `VIDEO_PROBE_COOLDOWN_UNTIL`.
+        let permit = acquire_dim_probe_permit();
+        if let Some(permit) = permit.as_ref() {
             if gstreamer_runtime_available() {
                 Self::note_gst_probe();
                 if let Some((w, h)) = probe_video_dimensions_with_gstreamer(path) {
                     if w > 0 && h > 0 {
                         store_cached_dimensions(path, CachedMediaKind::Video, w, h);
                         clear_probe_cooldown(index);
-                        return Some((w, h));
+                        return Ok(Some((w, h)));
                     }
-                }
-            }
-
-            if let Some((w, h)) = probe_video_dimensions_without_gstreamer(path) {
-                if w > 0 && h > 0 {
-                    store_cached_dimensions(path, CachedMediaKind::Video, w, h);
-                    clear_probe_cooldown(index);
-                    return Some((w, h));
                 }
             }
 
@@ -465,14 +485,26 @@ impl MangaLoader {
                 if w > 0 && h > 0 {
                     store_cached_dimensions(path, CachedMediaKind::Video, w, h);
                     clear_probe_cooldown(index);
-                    return Some((w, h));
+                    return Ok(Some((w, h)));
                 }
             }
+        } else if defer_on_contention {
+            return Err(());
         }
 
-        // The filename heuristic is a guess, not a probe: caching it pinned a loadable video at
-        // the wrong size for the whole session.
-        Self::fallback_video_dimensions(path)
+        // Return `Ok(None)` so `run_dim_request` marks any fallback dimension entry as synthetic
+        // (never locked as authoritative or saved to folder snapshots).
+        Ok(None)
+    }
+
+    /// Probe video dimensions for stable layout sizing.
+    pub(crate) fn probe_video_dimensions(
+        index: usize,
+        path: &std::path::Path,
+    ) -> Option<(u32, u32)> {
+        Self::probe_video_dimensions_with_defer(index, path, false)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn fallback_video_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {

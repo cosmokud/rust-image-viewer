@@ -44,6 +44,10 @@ impl ImageViewer {
                 continue;
             }
 
+            if loader.is_fallback_dimension(idx) {
+                continue;
+            }
+
             let Some((width, height, media_type)) = loader.dimension_cache.get(&idx).copied()
             else {
                 continue;
@@ -75,6 +79,34 @@ impl ImageViewer {
 
         self.masonry_folder_metadata_ram_cache
             .insert_snapshot(folder, entries_by_path);
+    }
+
+    /// Lock Masonry layout geometry to the currently warmed dimension set so late thumbnail
+    /// decodes or video probes never shift tiles around after warmup completes.
+    ///
+    /// Never locks while any cached dimension is still a synthetic fallback (e.g. `1920x1080`
+    /// from a stall seed or failed probe), so real thumbnail decodes can replace fallback slots
+    /// with true aspect ratios.
+    pub(crate) fn activate_masonry_authoritative_dimension_lock(&mut self) {
+        if !self.mode().is_masonry() || self.image_list.is_empty() || self.image_list_signature == 0
+        {
+            return;
+        }
+        if self
+            .manga_loader
+            .as_ref()
+            .is_some_and(|loader| loader.has_fallback_dimensions())
+        {
+            return;
+        }
+        self.persist_current_masonry_folder_metadata_snapshot();
+        if let Some(folder) = self.current_masonry_metadata_folder_key() {
+            self.masonry_authoritative_dimension_signature = self.image_list_signature;
+            self.masonry_authoritative_dimension_folder = Some(folder);
+        }
+        if self.manga_dimension_cache_covers_current_list() {
+            self.manga_dimension_cache_list_signature = self.image_list_signature;
+        }
     }
 
     pub(crate) fn restore_masonry_folder_metadata_snapshot(&mut self) -> usize {
@@ -379,6 +411,51 @@ impl ImageViewer {
             .masonry_folder_metadata_ram_cache
             .peek_entries_for_folder(folder.as_path())
         else {
+            // Fall back to the already-locked layout geometry when the RAM cache evicted or
+            // disabled snapshots, rather than dropping the authoritative lock and letting tiles
+            // jump on late decodes.
+            if self.masonry_layout_valid && self.masonry_layout_items.len() == self.image_list.len()
+            {
+                let mut layout_corrections: Vec<(usize, (u32, u32, MangaMediaType))> = Vec::new();
+                {
+                    let Some(loader) = self.manga_loader.as_ref() else {
+                        return 0;
+                    };
+                    for (idx, item) in self.masonry_layout_items.iter().enumerate() {
+                        if item.source_width == 0 || item.source_height == 0 {
+                            continue;
+                        }
+                        let Some(path) = self.image_list.get(idx) else {
+                            continue;
+                        };
+                        if self.is_folder_navigation_entry_path(path.as_path()) {
+                            continue;
+                        }
+                        let mt = loader
+                            .dimension_cache
+                            .get(&idx)
+                            .map(|(_, _, mt)| *mt)
+                            .unwrap_or_else(|| {
+                                if crate::image_loader::is_supported_video(path) {
+                                    MangaMediaType::Video
+                                } else {
+                                    MangaMediaType::StaticImage
+                                }
+                            });
+                        let locked = (item.source_width, item.source_height, mt);
+                        if loader.dimension_cache.get(&idx).copied() != Some(locked) {
+                            layout_corrections.push((idx, locked));
+                        }
+                    }
+                }
+                let Some(loader) = self.manga_loader.as_mut() else {
+                    return 0;
+                };
+                for (idx, locked) in &layout_corrections {
+                    loader.dimension_cache.insert(*idx, *locked);
+                }
+                return layout_corrections.len();
+            }
             self.clear_masonry_authoritative_dimension_lock();
             return 0;
         };

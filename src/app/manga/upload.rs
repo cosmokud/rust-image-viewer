@@ -220,17 +220,16 @@ impl ImageViewer {
                 reason
             )
         });
-        let exhausted = self
+        let settled = self
             .manga_loader
             .as_mut()
             .map(|loader| {
                 loader.register_upload_failure(index, path);
-                loader.retry_blocked(index)
+                loader.is_retry_settled(index, media_type == MangaMediaType::Video)
             })
             .unwrap_or(false);
-        if exhausted {
-            // Same rule as the empty-payload path: only an image settles into the X card.
-            self.manga_mark_unloadable_if_image(index, media_type);
+        if settled {
+            self.manga_mark_media_unloadable(index);
         }
         self.manga_ttv_pending.remove(&index);
     }
@@ -533,6 +532,20 @@ impl ImageViewer {
                         navigation_active,
                     );
                 if !dim_upgrade && !mipmap_upgrade {
+                    // If a video thumbnailer returned a frame smaller than `requested_side`, it
+                    // has reached its maximum available thumbnail size for this video: mark it
+                    // full-resolution so the UI stops requesting upgrades and stops its spinner.
+                    if decoded.media_type == MangaMediaType::Video
+                        && decoded.width > 0
+                        && decoded.height > 0
+                        && decoded.width.max(decoded.height) < decoded.requested_side
+                    {
+                        self.manga_texture_cache.set_full_resolution_for_path(
+                            decoded.index,
+                            decoded.path.as_path(),
+                            true,
+                        );
+                    }
                     self.manga_ttv_pending.remove(&decoded.index);
                     crate::manga_loader::drop_color_image_off_thread(decoded.color_image);
                     continue;
@@ -578,6 +591,10 @@ impl ImageViewer {
                 let tiled = TiledMangaTexture { tile_height, slots };
 
                 crate::diag::note_stage("cache_insert");
+                let is_full_resolution = decoded.original_width > 0
+                    && decoded.original_height > 0
+                    && decoded.width >= decoded.original_width
+                    && decoded.height >= decoded.original_height;
                 let evicted = self.manga_texture_cache.insert_tiled(
                     decoded.index,
                     decoded.path.clone(),
@@ -585,6 +602,11 @@ impl ImageViewer {
                     decoded.width,
                     decoded.height,
                     decoded.media_type,
+                );
+                self.manga_texture_cache.set_full_resolution_for_path(
+                    decoded.index,
+                    decoded.path.as_path(),
+                    is_full_resolution,
                 );
                 uploaded_textures = uploaded_textures.saturating_add(1);
 
@@ -609,7 +631,7 @@ impl ImageViewer {
                 // none. Counting it again here halved the budget towards a permanent
                 // placeholder, so the upload-side count is only kept for payloads the loader
                 // handled as failures itself.
-                let exhausted = self
+                let settled = self
                     .manga_loader
                     .as_mut()
                     .map(|loader| {
@@ -619,15 +641,17 @@ impl ImageViewer {
                         if decoded.deferred {
                             loader.note_probe_blocked(decoded.index);
                         }
-                        loader.retry_blocked(decoded.index)
+                        loader.is_retry_settled(
+                            decoded.index,
+                            decoded.media_type == MangaMediaType::Video,
+                        )
                     })
                     .unwrap_or(false);
-                // Retries spent on an image: the file will not resolve by itself, so paint the X
-                // and drop every request path for it. A video is excluded: its first frame being
-                // undecodable does not make the file undrawable (it still plays), and its spent
-                // budget re-opens on a schedule instead of ending the tile's chances.
-                if exhausted {
-                    self.manga_mark_unloadable_if_image(decoded.index, decoded.media_type);
+                // Permanently settled media (images past retry ceiling; videos past retry + revive
+                // budget): the file will not resolve by itself, so paint the X and drop every
+                // request path for it. Gate-deferred videos never spend retries and stay active.
+                if settled {
+                    self.manga_mark_media_unloadable(decoded.index);
                     self.manga_texture_cache
                         .clear_mipmap_deferred_for_path(decoded.index, decoded.path.as_path());
                 }
@@ -699,6 +723,15 @@ impl ImageViewer {
 
             // Insert into cache with media type (this may evict old entries, deferred mid-scroll)
             crate::diag::note_stage("cache_insert");
+            let video_thumbnail_capped = decoded.media_type == MangaMediaType::Video
+                && decoded.width > 0
+                && decoded.height > 0
+                && decoded.width.max(decoded.height) < decoded.requested_side;
+            let is_full_resolution = video_thumbnail_capped
+                || (decoded.original_width > 0
+                    && decoded.original_height > 0
+                    && decoded.width >= decoded.original_width
+                    && decoded.height >= decoded.original_height);
             let evicted = self
                 .manga_texture_cache
                 .insert_with_type_with_mipmap_deferred(
@@ -710,6 +743,11 @@ impl ImageViewer {
                     decoded.media_type,
                     mipmap_deferred,
                 );
+            self.manga_texture_cache.set_full_resolution_for_path(
+                decoded.index,
+                decoded.path.as_path(),
+                is_full_resolution,
+            );
             uploaded_textures = uploaded_textures.saturating_add(1);
             queued_upload_bytes = queued_upload_bytes.saturating_add(rgba_byte_len);
             if rgba_byte_len > Self::MANGA_LARGE_TEXTURE_BYTES {

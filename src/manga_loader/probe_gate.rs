@@ -46,6 +46,7 @@ pub(crate) const VIDEO_PROBE_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(4
 /// Cooldown after a gate timeout: the index keeps its cheap dimensions and no gated probe is
 /// retried until this elapses. Retrying on the next pass saturated the gate and re-ran a
 /// masonry/strip relayout every pass (20 timeouts in one session).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VIDEO_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Index -> cooldown deadline. Global because the decode workers and the single dimension worker
@@ -58,19 +59,25 @@ pub(crate) fn probe_cooldown_map() -> &'static parking_lot::Mutex<HashMap<usize,
     VIDEO_PROBE_COOLDOWN_UNTIL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
-/// `true` while this index must skip gated video probes and keep its cheap dimensions.
-pub(crate) fn probe_cooldown_active(index: usize) -> bool {
+/// Remaining cooldown deadline for `index`, or `None` when not in cooldown.
+pub(crate) fn probe_cooldown_deadline(index: usize) -> Option<Instant> {
     let mut map = probe_cooldown_map().lock();
     match map.get(&index).copied() {
-        Some(deadline) if deadline > Instant::now() => true,
+        Some(deadline) if deadline > Instant::now() => Some(deadline),
         Some(_) => {
             map.remove(&index);
-            false
+            None
         }
-        None => false,
+        None => None,
     }
 }
 
+/// `true` while this index must skip gated video probes and keep its cheap dimensions.
+pub(crate) fn probe_cooldown_active(index: usize) -> bool {
+    probe_cooldown_deadline(index).is_some()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn start_probe_cooldown(index: usize) {
     probe_cooldown_map()
         .lock()
@@ -83,12 +90,26 @@ pub(crate) fn clear_probe_cooldown(index: usize) {
 
 /// Drop cooldowns for indices outside the prefetch window: a video scrolled back into view gets a
 /// fresh chance at a real probe even though the cooldown has not expired yet.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn clear_probe_cooldowns_outside(start: usize, end: usize) {
     let mut map = probe_cooldown_map().lock();
     if map.is_empty() {
         return;
     }
     map.retain(|index, _| *index >= start && *index < end);
+}
+
+/// Drop cooldowns for indices outside both `[start, end)` and the currently visible set.
+pub(crate) fn clear_probe_cooldowns_outside_visible(
+    start: usize,
+    end: usize,
+    visible_rank: &HashMap<usize, i32>,
+) {
+    let mut map = probe_cooldown_map().lock();
+    if map.is_empty() {
+        return;
+    }
+    map.retain(|index, _| (*index >= start && *index < end) || visible_rank.contains_key(index));
 }
 
 pub(crate) fn clear_all_probe_cooldowns() {
@@ -155,6 +176,24 @@ impl VideoProbeGate {
         }
     }
 
+    /// Non-blocking permit acquisition for background/dimension probes that reserves at least
+    /// `reserve_permits` slots for visible thumbnail decodes. Never blocks and never starves
+    /// visible video thumbnail extraction.
+    pub(crate) fn try_acquire_reserving(
+        self: &std::sync::Arc<Self>,
+        reserve_permits: usize,
+    ) -> Option<VideoProbePermit> {
+        let mut available = self.available.lock();
+        if *available > reserve_permits {
+            *available -= 1;
+            PROBE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+            return Some(VideoProbePermit {
+                gate: std::sync::Arc::clone(self),
+            });
+        }
+        None
+    }
+
     #[cfg(test)]
     pub(crate) fn available(&self) -> usize {
         *self.available.lock()
@@ -195,18 +234,32 @@ pub(crate) fn probe_permit<'a>(
     owned.as_ref()
 }
 
-/// Gate permit for one tile. A timeout starts the index cooldown, so the next pass reuses the
-/// cheap dimensions instead of queueing behind the same saturated gate.
-pub(crate) fn probe_permit_for_index(index: usize) -> Option<VideoProbePermit> {
+/// Non-blocking permit for dimension probes: reserves at least 1 permit for visible thumbnail
+/// decodes so background/dimension probing can never saturate `VIDEO_PROBE_GATE`.
+pub(crate) fn acquire_dim_probe_permit() -> Option<VideoProbePermit> {
+    video_probe_gate().try_acquire_reserving(1)
+}
+
+/// Gate permit for one tile, guarded by `generation` so a cancelled old-generation worker never
+/// touches probe state for the new generation.
+///
+/// Normal concurrency contention (e.g. 20 visible videos competing for 2-4 permits after an `End`
+/// jump) returns `None` WITHOUT banishing the tile to the 5-second global cooldown: the tile's
+/// `deferred` payload paces retry via `ProbeBlockedState` (short 250ms backoff) so it picks up
+/// the very next freed permit instead of sitting blank for 5 seconds.
+pub(crate) fn probe_permit_for_index_if_current(
+    index: usize,
+    generation: &AtomicUsize,
+    req_generation: usize,
+) -> Option<VideoProbePermit> {
+    if generation.load(Ordering::Acquire) != req_generation {
+        return None;
+    }
     if probe_cooldown_active(index) {
         return None;
     }
 
-    let permit = acquire_probe_permit();
-    if permit.is_none() {
-        start_probe_cooldown(index);
-    }
-    permit
+    acquire_probe_permit()
 }
 
 /// Runs `probe` under the shared video-probe gate. `None` when the gate stayed busy past the

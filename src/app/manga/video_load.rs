@@ -49,13 +49,15 @@ impl ImageViewer {
     }
 
     /// "Stuck" = no cached texture while the loader either refuses every request
-    /// (`retry_blocked`) or has waited out `MANGA_PLACEHOLDER_STALL_RETRY_MS` on this tile
-    /// without a texture.
+    /// (`retry_blocked`), is pacing on the video probe gate (`is_probe_blocked`), or has waited
+    /// out `MANGA_PLACEHOLDER_STALL_RETRY_MS` on this tile without a texture.
     pub(crate) fn manga_placeholder_is_stuck(&self, index: usize) -> bool {
         let Some(loader) = self.manga_loader.as_ref() else {
             return false;
         };
-        loader.retry_blocked(index) || self.manga_should_heal_placeholder_retry(index)
+        loader.retry_blocked(index)
+            || loader.is_probe_blocked(index)
+            || self.manga_should_heal_placeholder_retry(index)
     }
 
     /// Hover demand on a video tile whose loader gave up on its thumbnail: drop the pacing so the

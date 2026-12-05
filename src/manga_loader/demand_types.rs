@@ -94,10 +94,20 @@ pub(crate) struct ScreenView<'a> {
 impl ScreenView<'_> {
     /// Index span the viewport covers, using the anchor when nothing is visible.
     pub(crate) fn visible_span(&self) -> (usize, usize) {
-        match (self.visible.first(), self.visible.last()) {
-            (Some(first), Some(last)) => (*first.min(last), *first.max(last)),
-            _ => (self.anchor, self.anchor),
+        let mut iter = self.visible.iter().copied();
+        let Some(first) = iter.next() else {
+            return (self.anchor, self.anchor);
+        };
+        let (mut min_idx, mut max_idx) = (first, first);
+        for idx in iter {
+            if idx < min_idx {
+                min_idx = idx;
+            }
+            if idx > max_idx {
+                max_idx = idx;
+            }
         }
+        (min_idx, max_idx)
     }
 
     /// Visible index -> serve order. Built once per pass and then reused for every candidate.

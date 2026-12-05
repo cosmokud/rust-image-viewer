@@ -224,7 +224,7 @@ impl ImageViewer {
                 }
             }
 
-            self.manga_update_preload_queue();
+            self.manga_force_immediate_preload_update();
             return;
         }
 

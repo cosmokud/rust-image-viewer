@@ -178,6 +178,36 @@ where
         true
     }
 
+    /// Pop the single highest-priority (lowest numeric priority) entry, if any.
+    pub(crate) fn pop_one(&self) -> Option<Scheduled<T>> {
+        let mut state = self.inner.lock();
+        let state = &mut *state;
+
+        while let Some(first) = state.order.keys().next().copied() {
+            let Some(key) = state.order.remove(&first) else {
+                break;
+            };
+            if let Some(slot) = state.slots.remove(&key) {
+                return Some(Scheduled {
+                    priority: slot.priority,
+                    item: slot.item,
+                });
+            }
+        }
+
+        None
+    }
+
+    /// True when at least one queued entry has priority strictly below `threshold`.
+    pub(crate) fn has_priority_below(&self, threshold: i32) -> bool {
+        self.inner
+            .lock()
+            .order
+            .keys()
+            .next()
+            .is_some_and(|(priority, _)| *priority < threshold)
+    }
+
     /// Pop up to `max` entries, lowest priority first. Empty when nothing is queued.
     pub(crate) fn pop_batch(&self, max: usize) -> Vec<Scheduled<T>> {
         if max == 0 {

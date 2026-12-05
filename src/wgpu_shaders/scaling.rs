@@ -529,8 +529,10 @@ fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
 
-/// Registers [`ScalingPipelineResources`] in `render_state.renderer`'s `callback_resources`
-/// once at startup so the first frame has zero shader-compilation hitch.
+/// Registers [`ScalingPipelineResources`] in `render_state.renderer`'s `callback_resources`.
+/// Normally initialized lazily on first [`ScalingPaintCallback::prepare`] so image startup does
+/// not block Frame 1 on WGSL shader compilation.
+#[allow(dead_code)]
 pub fn register_scaling_resources(render_state: &egui_wgpu::RenderState) {
     let mut renderer = render_state.renderer.write();
     if !renderer

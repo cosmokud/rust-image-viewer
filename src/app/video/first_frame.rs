@@ -26,6 +26,7 @@ pub(crate) fn extract_video_first_frame_thumbnail(
 
     pub(crate) static GST_INIT: OnceLock<Result<(), ()>> = OnceLock::new();
     let init_result = GST_INIT.get_or_init(|| {
+        crate::video_player::apply_pending_decoder_preference_before_gst_init();
         let result = gst::init().map_err(|_| ());
         if result.is_ok() {
             crate::video_player::apply_av1_decoder_stability_ranks();
@@ -41,18 +42,42 @@ pub(crate) fn extract_video_first_frame_thumbnail(
     let fallback = crate::video_player::alpha_opaque_fallback_enabled();
     let memoized = crate::video_player::alpha_opaque_memoized(path);
     let mut alpha_error = None;
-    let frame = {
+    let sw_frame = {
         let _guard = (memoized && fallback).then(crate::video_player::demote_alpha_decodebins);
-        extract_first_frame_attempt(path, max_texture_side, &mut alpha_error)
+        extract_first_frame_attempt(path, max_texture_side, &mut alpha_error, true)
     };
-    if frame.is_some() || memoized || !fallback {
-        return frame;
+    if sw_frame.is_some() {
+        return sw_frame;
     }
-    alpha_error.as_deref().and_then(|reason| {
-        crate::video_player::note_alpha_opaque_fallback(path, reason);
-        let _guard = crate::video_player::demote_alpha_decodebins();
-        extract_first_frame_attempt(path, max_texture_side, &mut None)
-    })
+    if !memoized && fallback {
+        if let Some(reason) = alpha_error.as_deref() {
+            crate::video_player::note_alpha_opaque_fallback(path, reason);
+            let _guard = crate::video_player::demote_alpha_decodebins();
+            if let Some(frame) =
+                extract_first_frame_attempt(path, max_texture_side, &mut None, true)
+            {
+                return Some(frame);
+            }
+        }
+    }
+
+    // Software decoding failed (e.g. HEVC/H.265 or another codec without a GStreamer SW decoder).
+    // Prefer the OS thumbnailer first so a folder sweep of hardware-only videos never spawns a
+    // trail of short-lived D3D12 decoder devices that could exhaust GPU memory / lose wgpu.
+    if let Some((pixels, width, height, original_width, original_height)) =
+        extract_video_first_frame_without_gstreamer(path, max_texture_side)
+    {
+        return Some(FirstFrame::new(
+            pixels,
+            width,
+            height,
+            original_width,
+            original_height,
+        ));
+    }
+
+    // Last resort when both software GStreamer and OS thumbnailer failed: allow hardware decoders.
+    extract_first_frame_attempt(path, max_texture_side, &mut None, false)
 }
 
 /// The first queued alpha-path bus error, if that is what the pipeline failed with.
@@ -73,12 +98,22 @@ pub(crate) fn alpha_bus_error(pipeline: &gstreamer::Pipeline) -> Option<String> 
     None
 }
 
+/// Outcome of waiting for a preroll frame on the GStreamer bus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitOutcome {
+    FrameReady,
+    Error,
+    NoVideoStream,
+    TimedOut,
+}
+
 /// One first-frame attempt on a fresh `uridecodebin` pipeline. `alpha_error` receives the
 /// alpha-path failure when that is what broke it.
 pub(crate) fn extract_first_frame_attempt(
     path: &Path,
     max_texture_side: u32,
     alpha_error: &mut Option<String>,
+    force_sw: bool,
 ) -> Option<FirstFrame> {
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -99,7 +134,9 @@ pub(crate) fn extract_first_frame_attempt(
     );
     let pipeline = gst::parse::launch(&pipeline_str).ok()?;
     let pipeline = pipeline.downcast::<gst::Pipeline>().ok()?;
-    crate::video_thumbnail::force_software_decoding(&pipeline);
+    if force_sw {
+        crate::video_thumbnail::force_software_decoding(&pipeline);
+    }
     let appsink = pipeline
         .by_name("sink")?
         .dynamic_cast::<gst_app::AppSink>()
@@ -119,23 +156,68 @@ pub(crate) fn extract_first_frame_attempt(
                 if let Ok(sample) = sink.pull_preroll() {
                     if let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) {
                         if let Ok(video_info) = gst_video::VideoInfo::from_caps(caps) {
-                            let width = video_info.width();
-                            let height = video_info.height();
+                            let coded_width = video_info.width();
+                            let coded_height = video_info.height();
+                            let par = video_info.par();
+                            let (display_width, display_height) =
+                                crate::video_thumbnail::video_display_dimensions(
+                                    coded_width,
+                                    coded_height,
+                                    par.numer(),
+                                    par.denom(),
+                                    0,
+                                );
                             if let Ok(map) = buffer.map_readable() {
-                                let (final_width, final_height, final_pixels) =
-                                    downscale_rgba_if_needed(
-                                        width,
-                                        height,
+                                let (final_width, final_height, final_pixels) = if display_width
+                                    != coded_width
+                                    || display_height != coded_height
+                                {
+                                    // Anamorphic stream (PAR != 1:1): rescale the coded frame to
+                                    // square-pixel display dimensions capped to `max_texture_side`.
+                                    let max_side = max_texture_side.max(1) as f64;
+                                    let scale = (max_side / display_width.max(1) as f64)
+                                        .min(max_side / display_height.max(1) as f64)
+                                        .min(1.0);
+                                    let target_w =
+                                        ((display_width as f64) * scale).round().max(1.0) as u32;
+                                    let target_h =
+                                        ((display_height as f64) * scale).round().max(1.0) as u32;
+                                    match crate::image_resize::resize_rgba(
+                                        coded_width,
+                                        coded_height,
+                                        map.as_slice(),
+                                        target_w,
+                                        target_h,
+                                        FilterType::Triangle,
+                                    ) {
+                                        Ok(resized) => (target_w, target_h, resized),
+                                        Err(_) => {
+                                            let (w, h, px) = downscale_rgba_if_needed(
+                                                coded_width,
+                                                coded_height,
+                                                map.as_slice(),
+                                                max_texture_side,
+                                                FilterType::Triangle,
+                                            );
+                                            (w, h, px.into_owned())
+                                        }
+                                    }
+                                } else {
+                                    let (w, h, px) = downscale_rgba_if_needed(
+                                        coded_width,
+                                        coded_height,
                                         map.as_slice(),
                                         max_texture_side,
                                         FilterType::Triangle,
                                     );
+                                    (w, h, px.into_owned())
+                                };
                                 *frame_data_clone.lock() = Some((
-                                    final_pixels.into_owned(),
+                                    final_pixels,
                                     final_width,
                                     final_height,
-                                    width,
-                                    height,
+                                    display_width,
+                                    display_height,
                                 ));
                             }
                         }
@@ -162,11 +244,11 @@ pub(crate) fn extract_first_frame_attempt(
     }
 
     let bus = pipeline.bus()?;
-    let wait_for_frame = |alpha_error: &mut Option<String>, timeout_ms: u64| -> bool {
+    let wait_for_frame = |alpha_error: &mut Option<String>, timeout_ms: u64| -> WaitOutcome {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
             if frame_data.lock().is_some() {
-                return true;
+                return WaitOutcome::FrameReady;
             }
 
             if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(50)) {
@@ -180,47 +262,63 @@ pub(crate) fn extract_first_frame_attempt(
                         ) {
                             *alpha_error = Some(reason);
                         }
-                        return false;
+                        return WaitOutcome::Error;
                     }
                     gst::MessageView::AsyncDone(_) | gst::MessageView::Eos(_) => {
-                        if frame_data.lock().is_some() {
-                            return true;
-                        }
+                        return if frame_data.lock().is_some() {
+                            WaitOutcome::FrameReady
+                        } else {
+                            // Pipeline reached PAUSED/EOS without prerolling any video frame
+                            // (e.g. missing software decoder for this codec): abort immediately
+                            // instead of holding a probe permit for the full timeout.
+                            WaitOutcome::NoVideoStream
+                        };
                     }
                     _ => {}
                 }
             }
         }
 
-        frame_data.lock().is_some()
+        if frame_data.lock().is_some() {
+            WaitOutcome::FrameReady
+        } else {
+            WaitOutcome::TimedOut
+        }
     };
 
-    let _ = wait_for_frame(alpha_error, 300);
-    let pre_seek_frame = frame_data.lock().clone();
-    *frame_data.lock() = None;
-    let pipeline_seek = pipeline.clone();
-    let seeked_to_zero = run_gst_with_timeout("thumb-seek", Duration::from_secs(2), move || {
-        pipeline_seek
-            .seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                gst::ClockTime::ZERO,
-            )
-            .is_ok()
-    })
-    .unwrap_or(false);
-    let extracted_frame = if seeked_to_zero {
-        if wait_for_frame(alpha_error, 3000) {
-            frame_data.lock().clone()
-        } else {
-            None
+    let initial_wait = wait_for_frame(alpha_error, 300);
+    let extracted_frame = match initial_wait {
+        WaitOutcome::Error | WaitOutcome::NoVideoStream => None,
+        WaitOutcome::FrameReady => {
+            let pre_seek_frame = frame_data.lock().clone();
+            *frame_data.lock() = None;
+            let pipeline_seek = pipeline.clone();
+            let seeked_to_zero =
+                run_gst_with_timeout("thumb-seek", Duration::from_secs(2), move || {
+                    pipeline_seek
+                        .seek_simple(
+                            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                            gst::ClockTime::ZERO,
+                        )
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if seeked_to_zero {
+                if wait_for_frame(alpha_error, 3000) == WaitOutcome::FrameReady {
+                    frame_data.lock().clone().or(pre_seek_frame)
+                } else {
+                    pre_seek_frame
+                }
+            } else {
+                pre_seek_frame
+            }
         }
-    } else if pre_seek_frame.is_some() {
-        pre_seek_frame
-    } else {
-        // No pre-roll frame in the short window and no seek (not prerolled yet: slow first
-        // attempt, e.g. the opaque retry on a large file). Only this path pays the longer wait.
-        wait_for_frame(alpha_error, 2500);
-        frame_data.lock().clone()
+        WaitOutcome::TimedOut => {
+            // Still prerolling (slow decode on a large file): give it the longer wait without
+            // attempting a premature seek.
+            let _ = wait_for_frame(alpha_error, 2500);
+            frame_data.lock().clone()
+        }
     };
 
     let pipeline_null = pipeline.clone();
