@@ -689,6 +689,20 @@ pub(crate) fn paint_loading_spinner(painter: &egui::Painter, rect: egui::Rect, t
         )
     };
 
+    paint_loading_spinner_arc(painter, center, radius, time);
+}
+
+/// Paint the loading spinner centred exactly on `center`, for placeholders that show the spinner
+/// over empty space (solo pending load) rather than as a corner marker over a tile.
+pub(crate) fn paint_loading_spinner_centered(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    time: f64,
+) {
+    paint_loading_spinner_arc(painter, center, 10.0, time);
+}
+
+fn paint_loading_spinner_arc(painter: &egui::Painter, center: egui::Pos2, radius: f32, time: f64) {
     // Semi-transparent background disc so the spinner is visible on any image.
     painter.circle_filled(
         center,
