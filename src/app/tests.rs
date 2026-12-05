@@ -3623,38 +3623,334 @@ pub(crate) fn strip_to_solo_gpu_surface_placeholder_moves_to_transition_and_surv
 }
 
 #[test]
-pub(crate) fn longstrip_to_solo_resume_policy_preserves_manual_pause_and_resumes_scrolled_past() {
+pub(crate) fn strip_to_solo_resume_policy_preserves_manual_pause_and_resumes_scrolled_past() {
     assert!(
-        ImageViewer::should_resume_handed_off_longstrip_video_in_solo(true, true),
+        ImageViewer::should_resume_handed_off_strip_video_in_solo(true, true),
         "playing focused video must keep playing in solo"
     );
     assert!(
-        ImageViewer::should_resume_handed_off_longstrip_video_in_solo(false, false),
-        "scrolled-past paused video clicked into solo must auto-resume"
+        ImageViewer::should_resume_handed_off_strip_video_in_solo(false, false),
+        "scrolled-past or unhovered paused video clicked into solo must auto-resume"
     );
     assert!(
-        !ImageViewer::should_resume_handed_off_longstrip_video_in_solo(false, true),
+        !ImageViewer::should_resume_handed_off_strip_video_in_solo(false, true),
         "focused manually-paused video must remain paused on its exact frame in solo"
     );
 }
 
 #[test]
-pub(crate) fn grid_layouts_never_hand_off_live_video_player_to_or_from_solo() {
+pub(crate) fn masonry_and_gallery_to_solo_handoff_flags_scaled_upgrade_and_preserves_native() {
+    let Some(scaled_player) =
+        VideoPlayer::new_test_stub((1920, 1080), true, true, Some(Duration::from_secs(7)))
+    else {
+        return;
+    };
+    let Some(native_player) =
+        VideoPlayer::new_test_stub((1920, 1080), false, false, Some(Duration::from_secs(12)))
+    else {
+        return;
+    };
+
+    assert!(scaled_player.is_scaled_output());
+    assert_eq!(scaled_player.dimensions(), (1920, 1080));
+    assert!(!native_player.is_scaled_output());
+
+    // Masonry tile-scaled player -> Solo: handed off immediately and flagged for silent upgrade.
     let mut viewer = ImageViewer::default();
     let video_path = PathBuf::from("clip_0.mp4");
     viewer.set_image_list_raw(vec![video_path.clone()]);
-    viewer.current_media_type = Some(MediaType::Video);
-    viewer.current_video_path = Some(video_path.clone());
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.manga_video_players.insert(0, scaled_player);
+    viewer
+        .manga_video_player_paths
+        .insert(0, video_path.clone());
+    viewer.manga_focused_video_index = Some(0);
 
-    viewer.prepare_solo_video_handoff_from_longstrip(0, &video_path, MangaLayoutMode::Masonry);
-    assert!(viewer.pending_solo_video_handoff.is_none());
+    viewer.prepare_solo_video_handoff_from_strip(0, &video_path);
+    let handoff = viewer
+        .pending_solo_video_handoff
+        .as_ref()
+        .expect("Masonry live video player must hand off to solo");
+    assert_eq!(handoff.path, video_path);
+    assert!(handoff.should_resume_playing);
+    assert!(
+        handoff.needs_full_res_upgrade,
+        "tile-scaled Masonry player must request silent background full-res upgrade"
+    );
 
-    viewer.prepare_solo_video_handoff_from_longstrip(0, &video_path, MangaLayoutMode::Gallery);
-    assert!(viewer.pending_solo_video_handoff.is_none());
+    // Loading into solo installs the player immediately and queues the silent upgrade.
+    viewer.mode_transition(ModeEvent::LeaveStrip);
+    viewer.load_media_internal(&video_path, false);
+    assert!(
+        viewer.video_player.is_some(),
+        "handed-off scaled player must be installed immediately on frame 0"
+    );
+    assert!(
+        viewer.pending_solo_video_upgrade_request_id.is_some(),
+        "scaled player handoff must schedule a silent full-res upgrade"
+    );
+    assert_eq!(
+        viewer.manga_video_preview_resume_by_path.get(&video_path),
+        Some(&7.0)
+    );
 
-    assert!(viewer
-        .capture_solo_video_player_for_longstrip_entry(false)
-        .is_none());
+    // Gallery native player (e.g. previously returned from solo) -> Solo: no upgrade needed.
+    let mut gallery_viewer = ImageViewer::default();
+    gallery_viewer.set_image_list_raw(vec![video_path.clone()]);
+    gallery_viewer.mode_transition(ModeEvent::EnterFullscreen);
+    gallery_viewer.mode_transition(ModeEvent::EnterStrip);
+    gallery_viewer
+        .mode_state
+        .set_layout(MangaLayoutMode::Gallery);
+    gallery_viewer.manga_video_players.insert(0, native_player);
+    gallery_viewer
+        .manga_video_player_paths
+        .insert(0, video_path.clone());
+    gallery_viewer.manga_focused_video_index = None; // unhovered paused tile clicked into solo
+
+    gallery_viewer.prepare_solo_video_handoff_from_strip(0, &video_path);
+    let handoff = gallery_viewer
+        .pending_solo_video_handoff
+        .as_ref()
+        .expect("Gallery live video player must hand off to solo");
+    assert!(
+        handoff.should_resume_playing,
+        "unhovered paused Gallery video clicked into solo must auto-resume"
+    );
+    assert!(
+        !handoff.needs_full_res_upgrade,
+        "native-resolution Gallery player must skip redundant full-res upgrade"
+    );
+
+    gallery_viewer.mode_transition(ModeEvent::LeaveStrip);
+    gallery_viewer.load_media_internal(&video_path, false);
+    assert!(gallery_viewer.video_player.is_some());
+    assert_eq!(
+        gallery_viewer.pending_solo_video_upgrade_request_id, None,
+        "native handoff must not start a redundant upgrade load"
+    );
+}
+
+#[test]
+pub(crate) fn solo_video_dimension_upgrade_rescales_zoom_without_jump() {
+    let mut viewer = ImageViewer::default();
+    viewer.zoom = 4.8;
+    viewer.zoom_target = 4.8;
+
+    // Upgrading from a 400x300 scaled player to 1920x1440 native must keep on-screen size identical.
+    viewer.rescale_zoom_for_video_dimension_upgrade((400, 300), (1920, 1440));
+    assert!((viewer.zoom - 1.0).abs() < 0.001, "zoom={}", viewer.zoom);
+    assert!(
+        (viewer.zoom_target - 1.0).abs() < 0.001,
+        "zoom_target={}",
+        viewer.zoom_target
+    );
+
+    // Identical dimensions must leave zoom untouched.
+    viewer.zoom = 1.75;
+    viewer.zoom_target = 1.75;
+    viewer.rescale_zoom_for_video_dimension_upgrade((1920, 1080), (1920, 1080));
+    assert!((viewer.zoom - 1.75).abs() < 0.0001);
+    assert!((viewer.zoom_target - 1.75).abs() < 0.0001);
+}
+
+#[test]
+pub(crate) fn solo_to_masonry_and_gallery_handoff_installs_surface_and_live_player_and_pauses_on_unhover(
+) {
+    for layout in [MangaLayoutMode::Masonry, MangaLayoutMode::Gallery] {
+        let Some(player) =
+            VideoPlayer::new_test_stub((1920, 1080), false, true, Some(Duration::from_secs(9)))
+        else {
+            return;
+        };
+
+        let mut viewer = ImageViewer::default();
+        let video_path = PathBuf::from("clip_0.mp4");
+        viewer.set_image_list_raw(vec![video_path.clone()]);
+        viewer.mode_transition(ModeEvent::EnterFullscreen);
+        viewer.screen_size = egui::vec2(1280.0, 900.0);
+        viewer.current_media_type = Some(MediaType::Video);
+        viewer.current_video_path = Some(video_path.clone());
+        viewer.video_player = Some(player);
+        viewer.solo_video_gpu_surface =
+            Some((crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 1920, 1080));
+        viewer.video_texture_dims = Some((1920, 1080));
+        viewer.video_texture_source_path = Some(video_path.clone());
+
+        let captured_tex = viewer
+            .capture_solo_video_texture_for_manga_return()
+            .expect("solo GPU surface must be captured");
+        let captured_player = viewer
+            .capture_solo_video_player_for_strip_entry()
+            .expect("solo live VideoPlayer must be captured for grid return");
+
+        viewer.mode_state.set_layout(layout);
+        viewer.mode_transition(ModeEvent::EnterStrip);
+        viewer.install_manga_video_texture_for_path(
+            captured_tex.0,
+            captured_tex.1,
+            captured_tex.2,
+            captured_tex.3,
+        );
+        assert!(
+            viewer.install_manga_video_player_for_path(captured_player.0, captured_player.1),
+            "install_manga_video_player_for_path must succeed for {layout:?}"
+        );
+        assert!(viewer.manga_video_players.contains_key(&0));
+        assert!(viewer.manga_video_gpu_surfaces.contains_key(&0));
+        assert_eq!(viewer.manga_focused_video_index, Some(0));
+
+        // When cursor is NOT hovering the tile, manga_update_video_focus records resume position,
+        // clears focus, and keeps both live player and last-frame surface intact.
+        viewer.manga_hovered_media_index = None;
+        viewer.manga_update_video_focus();
+        assert_eq!(viewer.manga_focused_video_index, None);
+        assert!(
+            viewer.manga_video_players.contains_key(&0),
+            "unhovered grid video must keep live player resident for instant resume"
+        );
+        assert!(
+            viewer.manga_video_gpu_surfaces.contains_key(&0),
+            "unhovered grid video must keep last-frame surface visible"
+        );
+        assert_eq!(
+            viewer.manga_video_preview_resume_by_path.get(&video_path),
+            Some(&9.0),
+            "unhovering in {layout:?} must record exact resume position"
+        );
+    }
+}
+
+#[test]
+pub(crate) fn direct_layout_switch_grid_to_longstrip_evicts_scaled_players_preserving_last_frame_surface(
+) {
+    let Some(scaled_player) =
+        VideoPlayer::new_test_stub((1920, 1080), true, true, Some(Duration::from_secs(14)))
+    else {
+        return;
+    };
+    let Some(native_player) =
+        VideoPlayer::new_test_stub((1920, 1080), false, false, Some(Duration::from_secs(5)))
+    else {
+        return;
+    };
+
+    let mut viewer = ImageViewer::default();
+    let clip_0 = PathBuf::from("clip_0.mp4");
+    let clip_1 = PathBuf::from("clip_1.mp4");
+    viewer.set_image_list_raw(vec![clip_0.clone(), clip_1.clone()]);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+
+    viewer.manga_video_players.insert(0, scaled_player);
+    viewer.manga_video_player_paths.insert(0, clip_0.clone());
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 480, 270),
+    );
+    viewer.manga_video_texture_paths.insert(0, clip_0.clone());
+    viewer.manga_focused_video_index = Some(0);
+
+    viewer.manga_video_players.insert(1, native_player);
+    viewer.manga_video_player_paths.insert(1, clip_1.clone());
+    viewer.manga_video_gpu_surfaces.insert(
+        1,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 1920, 1080),
+    );
+    viewer.manga_video_texture_paths.insert(1, clip_1.clone());
+
+    viewer.evict_scaled_manga_video_players_for_longstrip();
+
+    assert!(
+        !viewer.manga_video_players.contains_key(&0),
+        "tile-scaled player must be evicted on switch to LongStrip so it upgrades to native"
+    );
+    assert!(
+        viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "evicting scaled player must preserve its last-frame surface (zero grey placeholder)"
+    );
+    assert_eq!(
+        viewer.manga_video_preview_resume_by_path.get(&clip_0),
+        Some(&14.0),
+        "evicted scaled player must record its exact resume position"
+    );
+    assert_eq!(
+        viewer.manga_focused_video_index, None,
+        "focused index pointing to removed scaled player must clear so LongStrip reloads native"
+    );
+    assert!(
+        viewer.manga_video_players.contains_key(&1),
+        "already-native player must remain resident across switch to LongStrip"
+    );
+}
+
+#[test]
+pub(crate) fn masonry_and_gallery_visible_player_eviction_bounds_players_while_preserving_surfaces()
+{
+    for layout in [MangaLayoutMode::Masonry, MangaLayoutMode::Gallery] {
+        let mut viewer = ImageViewer::default();
+        viewer.mode_transition(ModeEvent::EnterFullscreen);
+        viewer.mode_transition(ModeEvent::EnterStrip);
+        viewer.mode_state.set_layout(layout);
+        viewer.manga_max_video_players = 2;
+
+        let paths: Vec<PathBuf> = (0..4)
+            .map(|i| PathBuf::from(format!("clip_{i}.mp4")))
+            .collect();
+        viewer.set_image_list_raw(paths.clone());
+
+        let mut visible = HashSet::new();
+        for (i, path) in paths.iter().enumerate() {
+            let Some(player) = VideoPlayer::new_test_stub(
+                (1280, 720),
+                true,
+                i == 0,
+                Some(Duration::from_secs((i as u64 + 1) * 3)),
+            ) else {
+                return;
+            };
+            viewer.manga_video_players.insert(i, player);
+            viewer.manga_video_player_paths.insert(i, path.clone());
+            viewer.manga_video_gpu_surfaces.insert(
+                i,
+                (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 400, 225),
+            );
+            viewer.manga_video_texture_paths.insert(i, path.clone());
+            visible.insert(i);
+        }
+        viewer.manga_focused_video_index = Some(0);
+
+        viewer.manga_evict_distant_video_players(0, Some(&visible));
+
+        assert_eq!(
+            viewer.manga_video_players.len(),
+            2,
+            "visible players in {layout:?} must be bounded to manga_max_video_players"
+        );
+        assert!(viewer.manga_video_players.contains_key(&0));
+        assert!(viewer.manga_video_players.contains_key(&1));
+        assert!(!viewer.manga_video_players.contains_key(&2));
+        assert!(!viewer.manga_video_players.contains_key(&3));
+
+        // All 4 visible tiles must retain their last-frame surfaces and evicted tiles record resume.
+        for i in 0..4 {
+            assert!(
+                viewer.manga_video_gpu_surfaces.contains_key(&i),
+                "visible tile {i} in {layout:?} must keep its last-frame surface after player eviction"
+            );
+        }
+        assert_eq!(
+            viewer.manga_video_preview_resume_by_path.get(&paths[2]),
+            Some(&9.0)
+        );
+        assert_eq!(
+            viewer.manga_video_preview_resume_by_path.get(&paths[3]),
+            Some(&12.0)
+        );
+    }
 }
 
 #[test]

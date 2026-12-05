@@ -1049,6 +1049,7 @@ pub(crate) struct PendingSoloVideoHandoff {
     pub(crate) path: PathBuf,
     pub(crate) player: VideoPlayer,
     pub(crate) should_resume_playing: bool,
+    pub(crate) needs_full_res_upgrade: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

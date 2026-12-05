@@ -18,9 +18,7 @@ impl ImageViewer {
         self.sync_current_index_to_visible_media();
         self.sync_solo_video_position_to_manga_resume();
         let return_video_texture = self.capture_solo_video_texture_for_manga_return();
-        let return_video_player = self.capture_solo_video_player_for_longstrip_entry(
-            layout_mode == MangaLayoutMode::LongStrip,
-        );
+        let return_video_player = self.capture_solo_video_player_for_strip_entry();
         self.reset_gif_seek_interaction_state();
         self.strip_open_force_fit_path = None;
 

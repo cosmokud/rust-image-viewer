@@ -58,11 +58,48 @@ impl ImageViewer {
         self.live_video_output_bounds_for_solo()
     }
 
+    pub(crate) fn rescale_zoom_for_video_dimension_upgrade(
+        &mut self,
+        old_dims: (u32, u32),
+        new_dims: (u32, u32),
+    ) {
+        if old_dims == new_dims
+            || old_dims.0 == 0
+            || old_dims.1 == 0
+            || new_dims.0 == 0
+            || new_dims.1 == 0
+        {
+            return;
+        }
+        let ratio_w = old_dims.0 as f32 / new_dims.0 as f32;
+        let ratio_h = old_dims.1 as f32 / new_dims.1 as f32;
+        let ratio = (ratio_w * ratio_h).sqrt();
+        if ratio.is_finite() && ratio > 0.0 && (ratio - 1.0).abs() > 0.001 {
+            self.zoom = self.clamp_zoom(self.zoom * ratio);
+            self.zoom_target = self.clamp_zoom(self.zoom_target * ratio);
+        }
+    }
+
     pub(crate) fn start_async_video_load(&mut self, path: PathBuf) {
+        self.start_async_video_load_internal(path, false);
+    }
+
+    /// Launch a silent background full-resolution video decode to hot-upgrade an already-playing
+    /// tile-scaled grid video player in solo mode without disturbing playback, zoom, or surfaces.
+    pub(crate) fn start_async_video_load_for_upgrade(&mut self, path: PathBuf) {
+        self.start_async_video_load_internal(path, true);
+    }
+
+    fn start_async_video_load_internal(&mut self, path: PathBuf, is_upgrade: bool) {
         if !gstreamer_runtime_available() {
+            if is_upgrade {
+                self.pending_solo_video_upgrade_request_id = None;
+                return;
+            }
             self.suppress_video_controls_for_next_video_load = false;
             self.suppress_video_controls_for_request_id = None;
             self.pending_media_load = None;
+            self.pending_solo_video_upgrade_request_id = None;
             self.drop_retained_media_placeholder();
             self.set_video_playback_unavailable_for_path(
                 &path,
@@ -74,22 +111,48 @@ impl ImageViewer {
         let request_id = self.next_media_load_request_id;
         self.next_media_load_request_id = self.next_media_load_request_id.saturating_add(1).max(1);
 
-        if self.suppress_video_controls_for_next_video_load {
+        if is_upgrade {
+            self.pending_solo_video_upgrade_request_id = Some(request_id);
             self.suppress_video_controls_for_request_id = Some(request_id);
         } else {
-            self.suppress_video_controls_for_request_id = None;
+            self.pending_solo_video_upgrade_request_id = None;
+            if self.suppress_video_controls_for_next_video_load {
+                self.suppress_video_controls_for_request_id = Some(request_id);
+            } else {
+                self.suppress_video_controls_for_request_id = None;
+            }
         }
         self.suppress_video_controls_for_next_video_load = false;
 
-        let muted = if self.config.video_muted_remember {
-            self.config.state_muted
+        let (muted, initial_volume) = if is_upgrade {
+            self.video_player.as_ref().map_or_else(
+                || {
+                    let muted = if self.config.video_muted_remember {
+                        self.config.state_muted
+                    } else {
+                        self.config.video_muted_by_default
+                    };
+                    let volume = if self.config.video_volume_remember {
+                        self.config.state_volume
+                    } else {
+                        self.config.video_default_volume
+                    };
+                    (muted, volume)
+                },
+                |player| (player.is_muted(), player.volume()),
+            )
         } else {
-            self.config.video_muted_by_default
-        };
-        let initial_volume = if self.config.video_volume_remember {
-            self.config.state_volume
-        } else {
-            self.config.video_default_volume
+            let muted = if self.config.video_muted_remember {
+                self.config.state_muted
+            } else {
+                self.config.video_muted_by_default
+            };
+            let initial_volume = if self.config.video_volume_remember {
+                self.config.state_volume
+            } else {
+                self.config.video_default_volume
+            };
+            (muted, initial_volume)
         };
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
@@ -110,14 +173,15 @@ impl ImageViewer {
             path: path.clone(),
             kind: PendingMediaLoadKind::Video,
             max_texture_side: output_bounds.map(|(width, height)| width.max(height)),
-            preserve_view_on_complete: false,
+            preserve_view_on_complete: is_upgrade,
             started_at: Instant::now(),
         });
 
         let saved_position = self.manga_video_preview_resume_by_path.get(&path).copied();
 
         // FIX: Destroy the 1st-frame thumbnail so the UI is forced to use our seamless masonry frame!
-        if saved_position.is_some() || self.pending_mode_switch_placeholder.is_some() {
+        if is_upgrade || saved_position.is_some() || self.pending_mode_switch_placeholder.is_some()
+        {
             self.pending_video_thumbnail_placeholder = None;
         }
 
@@ -248,10 +312,114 @@ impl ImageViewer {
                     }
                 },
                 MediaLoadResult::Video { path, result, .. } => {
+                    let is_silent_upgrade =
+                        self.pending_solo_video_upgrade_request_id == Some(result_request_id);
+                    if is_silent_upgrade {
+                        self.pending_solo_video_upgrade_request_id = None;
+                    }
                     let suppress_controls_reveal =
                         self.suppress_video_controls_for_request_id == Some(result_request_id);
                     if suppress_controls_reveal {
                         self.suppress_video_controls_for_request_id = None;
+                    }
+
+                    if is_silent_upgrade {
+                        if !self.mode().is_solo()
+                            || self.current_video_path.as_ref() != Some(&path)
+                            || self.video_player.is_none()
+                        {
+                            self.perf_metrics.count(Metric::LoadMediaAsyncStale, 1);
+                            continue;
+                        }
+
+                        if let Ok(mut new_player) = result {
+                            let old_dims = self.media_display_dimensions();
+                            let (live_playing, live_muted, live_volume, live_pos) = {
+                                let outgoing = self
+                                    .video_player
+                                    .as_mut()
+                                    .expect("checked video_player.is_some() above");
+                                let pos = outgoing
+                                    .displayed_position()
+                                    .or_else(|| outgoing.position());
+                                (
+                                    outgoing.is_playing(),
+                                    outgoing.is_muted(),
+                                    outgoing.volume(),
+                                    pos,
+                                )
+                            };
+
+                            new_player.set_muted(live_muted);
+                            new_player.set_volume(live_volume);
+
+                            let new_pos = new_player
+                                .displayed_position()
+                                .or_else(|| new_player.position());
+                            if live_playing {
+                                if let Some(target_pos) = live_pos {
+                                    let diff = new_pos
+                                        .map(|p| (p.as_secs_f64() - target_pos.as_secs_f64()).abs())
+                                        .unwrap_or(f64::INFINITY);
+                                    if target_pos.as_secs_f64() > Self::VIDEO_RESUME_MIN_SECONDS
+                                        && diff > 0.05
+                                    {
+                                        let _ = new_player.seek_to_time_with_mode(
+                                            target_pos.as_secs_f64(),
+                                            VideoSeekMode::Accurate,
+                                        );
+                                    }
+                                }
+                                if !new_player.is_playing() {
+                                    new_player.play_async();
+                                }
+                            } else {
+                                if new_player.is_playing() {
+                                    new_player.pause_async();
+                                }
+                                if let Some(target_pos) = live_pos {
+                                    let diff = new_pos
+                                        .map(|p| (p.as_secs_f64() - target_pos.as_secs_f64()).abs())
+                                        .unwrap_or(f64::INFINITY);
+                                    if diff > 0.03 {
+                                        let _ = new_player.seek_to_time_with_mode(
+                                            target_pos.as_secs_f64(),
+                                            VideoSeekMode::Accurate,
+                                        );
+                                    }
+                                }
+                            }
+
+                            let new_dims = new_player.dimensions();
+                            if new_dims.0 > 0 && new_dims.1 > 0 {
+                                store_cached_dimensions(
+                                    &path,
+                                    CachedMediaKind::Video,
+                                    new_dims.0,
+                                    new_dims.1,
+                                );
+                            }
+
+                            // Hot-swap the player while leaving `video_texture` / `solo_video_gpu_surface`
+                            // intact on screen until the first full-res frame arrives (zero black flash).
+                            self.video_player = Some(new_player);
+                            self.last_video_frame = None;
+
+                            if let Some(old_dims) = old_dims {
+                                let effective_new_dims =
+                                    self.media_display_dimensions().unwrap_or(new_dims);
+                                self.rescale_zoom_for_video_dimension_upgrade(
+                                    old_dims,
+                                    effective_new_dims,
+                                );
+                            }
+
+                            if !self.defer_directory_work_for_fast_startup() {
+                                self.schedule_solo_probe_window(&path, Some(MediaType::Video));
+                            }
+                            applied_any = true;
+                        }
+                        continue;
                     }
 
                     match result {

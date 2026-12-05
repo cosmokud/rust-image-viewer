@@ -85,28 +85,25 @@ impl ImageViewer {
         Some((source_path, None, width, height))
     }
 
-    pub(crate) fn should_resume_handed_off_longstrip_video_in_solo(
+    pub(crate) fn should_resume_handed_off_strip_video_in_solo(
         was_playing: bool,
         was_focused: bool,
     ) -> bool {
         was_playing || !was_focused
     }
 
-    /// Extract a live long-strip video player for direct handoff into solo mode without
-    /// tearing down and cold-restarting the decoder pipeline.
+    /// Extract a live strip/grid video player (`LongStrip`, `Masonry`, or `Gallery`) for direct
+    /// handoff into solo mode without tearing down and cold-restarting the decoder pipeline.
     ///
-    /// Grid modes (`Masonry` / `Gallery`) use tile-sized decode bounds and must NOT hand off
-    /// their players to solo mode.
-    pub(crate) fn prepare_solo_video_handoff_from_longstrip(
+    /// Tile-scaled players from grid modes (`player.is_scaled_output()`) are still handed off for
+    /// 0ms continuity and flagged with `needs_full_res_upgrade` so solo silently hot-upgrades to
+    /// native resolution in the background.
+    pub(crate) fn prepare_solo_video_handoff_from_strip(
         &mut self,
         index: usize,
         target_path: &Path,
-        layout_mode: MangaLayoutMode,
     ) {
         self.pending_solo_video_handoff = None;
-        if layout_mode != MangaLayoutMode::LongStrip {
-            return;
-        }
         if !self.manga_video_player_matches(index)
             || self
                 .image_list
@@ -120,22 +117,21 @@ impl ImageViewer {
         let Some(player) = self.remove_manga_video_player(index) else {
             return;
         };
-        let should_resume_playing = Self::should_resume_handed_off_longstrip_video_in_solo(
-            player.is_playing(),
-            was_focused,
-        );
+        let should_resume_playing =
+            Self::should_resume_handed_off_strip_video_in_solo(player.is_playing(), was_focused);
+        let needs_full_res_upgrade = player.is_scaled_output();
         self.pending_solo_video_handoff = Some(PendingSoloVideoHandoff {
             path: target_path.to_path_buf(),
             player,
             should_resume_playing,
+            needs_full_res_upgrade,
         });
     }
 
-    pub(crate) fn capture_solo_video_player_for_longstrip_entry(
+    pub(crate) fn capture_solo_video_player_for_strip_entry(
         &mut self,
-        entering_longstrip: bool,
     ) -> Option<(PathBuf, VideoPlayer)> {
-        if !entering_longstrip || !matches!(self.current_media_type, Some(MediaType::Video)) {
+        if !matches!(self.current_media_type, Some(MediaType::Video)) {
             return None;
         }
         let path = self
@@ -143,6 +139,7 @@ impl ImageViewer {
             .clone()
             .or_else(|| self.current_media_path())?;
         let player = self.video_player.take()?;
+        self.pending_solo_video_upgrade_request_id = None;
         if self.video_texture_dims.is_none() {
             let dims = player.dimensions();
             if dims.0 > 0 && dims.1 > 0 {
@@ -157,7 +154,7 @@ impl ImageViewer {
         path: PathBuf,
         player: VideoPlayer,
     ) -> bool {
-        if !self.mode().is_manga() || self.mode().layout() != MangaLayoutMode::LongStrip {
+        if !self.mode().is_manga() {
             return false;
         }
 

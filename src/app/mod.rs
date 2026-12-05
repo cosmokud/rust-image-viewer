@@ -494,8 +494,11 @@ pub(crate) struct ImageViewer {
     /// One-shot placeholder to keep the currently visible strip item on screen
     /// while switching from strip mode back to solo mode.
     pub(crate) pending_mode_switch_placeholder: Option<ModeSwitchPlaceholder>,
-    /// Live long-strip video player being handed off directly to solo mode without cold restart.
+    /// Live strip/grid video player being handed off directly to solo mode without cold restart.
     pub(crate) pending_solo_video_handoff: Option<PendingSoloVideoHandoff>,
+    /// Request ID of a silent background full-res solo video upgrade (when a tile-scaled grid
+    /// player was handed off immediately to solo mode).
+    pub(crate) pending_solo_video_upgrade_request_id: Option<u64>,
     /// True while a previous solo-media texture is intentionally kept visible
     /// until a replacement load finishes.
     pub(crate) retained_media_placeholder_visible: bool,
@@ -1282,6 +1285,7 @@ impl ImageViewer {
             pending_video_thumbnail_placeholder: None,
             pending_mode_switch_placeholder: None,
             pending_solo_video_handoff: None,
+            pending_solo_video_upgrade_request_id: None,
             retained_media_placeholder_visible: false,
             defer_media_view_reset: false,
             strip_entry_placeholder_index: None,

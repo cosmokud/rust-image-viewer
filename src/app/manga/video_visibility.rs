@@ -36,6 +36,33 @@ impl ImageViewer {
             .is_some_and(|player| player.is_playing())
     }
 
+    /// Pause active manga video players (optionally excluding `exclude_index`) and record their
+    /// exact resume positions while keeping their players and last-frame surfaces alive until they
+    /// scroll out of view.
+    fn pause_manga_video_players_and_record_resume(&mut self, exclude_index: Option<usize>) {
+        let indices: Vec<usize> = self
+            .manga_video_players
+            .keys()
+            .copied()
+            .filter(|&idx| Some(idx) != exclude_index)
+            .collect();
+        for idx in indices {
+            let record_position = self.manga_video_player_matches(idx);
+            let mut position_to_record = None;
+            if let Some(player) = self.manga_video_players.get_mut(&idx) {
+                if record_position {
+                    position_to_record = Self::latest_video_position_from_player(player);
+                }
+                if player.is_playing() {
+                    player.pause_async();
+                }
+            }
+            if let Some(position) = position_to_record {
+                self.manga_record_video_preview_resume_secs(idx, position);
+            }
+        }
+    }
+
     /// Update manga video playback based on current scroll position.
     /// Ensures only one video plays at a time (the focused one).
     pub(crate) fn manga_update_video_focus(&mut self) {
@@ -72,13 +99,10 @@ impl ImageViewer {
             if let Some(hovered_idx) = self.manga_hovered_media_index {
                 hovered_idx
             } else {
-                // Nothing hovered: pause whatever was playing and wait for the next hover.
+                // Nothing hovered: pause whatever was playing, record exact resume positions,
+                // and keep players + last-frame surfaces alive for instant resume on re-hover.
                 if self.manga_focused_video_index.is_some() {
-                    for player in self.manga_video_players.values_mut() {
-                        if player.is_playing() {
-                            player.pause_async();
-                        }
-                    }
+                    self.pause_manga_video_players_and_record_resume(None);
                     self.manga_focused_video_index = None;
                 }
                 self.clear_pending_manga_video_load();
@@ -131,11 +155,7 @@ impl ImageViewer {
                 && !self.manga_video_players.contains_key(&focused_idx)
                 && self.masonry_video_playback_block(focused_idx).is_some()
             {
-                for player in self.manga_video_players.values_mut() {
-                    if player.is_playing() {
-                        player.pause_async();
-                    }
-                }
+                self.pause_manga_video_players_and_record_resume(None);
                 self.manga_focused_video_index = None;
                 self.clear_pending_manga_video_load();
                 return;
@@ -151,29 +171,7 @@ impl ImageViewer {
             }
 
             if focus_changed {
-                // Pause all other videos and record their exact resume positions while keeping
-                // their players and last-frame surfaces alive until they scroll out of view.
-                let other_indices: Vec<usize> = self
-                    .manga_video_players
-                    .keys()
-                    .copied()
-                    .filter(|&idx| idx != focused_idx)
-                    .collect();
-                for idx in other_indices {
-                    let record_position = self.manga_video_player_matches(idx);
-                    let mut position_to_record = None;
-                    if let Some(player) = self.manga_video_players.get_mut(&idx) {
-                        if record_position {
-                            position_to_record = Self::latest_video_position_from_player(player);
-                        }
-                        if player.is_playing() {
-                            player.pause_async();
-                        }
-                    }
-                    if let Some(position) = position_to_record {
-                        self.manga_record_video_preview_resume_secs(idx, position);
-                    }
-                }
+                self.pause_manga_video_players_and_record_resume(Some(focused_idx));
             }
 
             let mut play_refused = false;
@@ -265,22 +263,7 @@ impl ImageViewer {
             // Focused item is not a video - pause all active videos and record their exact
             // resume positions while keeping their players and last-frame surfaces alive until
             // they scroll out of the viewport.
-            let active_indices: Vec<usize> = self.manga_video_players.keys().copied().collect();
-            for idx in active_indices {
-                let record_position = self.manga_video_player_matches(idx);
-                let mut position_to_record = None;
-                if let Some(player) = self.manga_video_players.get_mut(&idx) {
-                    if player.is_playing() {
-                        if record_position {
-                            position_to_record = Self::latest_video_position_from_player(player);
-                        }
-                        player.pause_async();
-                    }
-                }
-                if let Some(position) = position_to_record {
-                    self.manga_record_video_preview_resume_secs(idx, position);
-                }
-            }
+            self.pause_manga_video_players_and_record_resume(None);
             self.manga_focused_video_index = None;
 
             self.clear_pending_manga_video_load();

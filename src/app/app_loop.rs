@@ -498,11 +498,7 @@ impl eframe::App for ImageViewer {
                         if matches!(target_media_type, Some(MediaType::Video)) {
                             self.sync_manga_video_position_to_resume(visible_idx);
                             if let Some(path) = target_path.as_ref() {
-                                self.prepare_solo_video_handoff_from_longstrip(
-                                    visible_idx,
-                                    path,
-                                    mode_before_toggle.layout(),
-                                );
+                                self.prepare_solo_video_handoff_from_strip(visible_idx, path);
                             }
                         } else {
                             self.pending_solo_video_handoff = None;

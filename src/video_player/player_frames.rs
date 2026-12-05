@@ -111,6 +111,67 @@ impl VideoPlayer {
         }
     }
 
+    /// True when the pipeline was configured with output-dimension scaling (e.g. grid tile preview).
+    pub(crate) fn is_scaled_output(&self) -> bool {
+        self.has_output_dimensions
+    }
+
+    /// Lightweight `VideoPlayer` stub for unit tests (no decoder threads or media files).
+    #[cfg(test)]
+    pub(crate) fn new_test_stub(
+        original_dims: (u32, u32),
+        has_output_dimensions: bool,
+        is_playing: bool,
+        last_frame_pts: Option<Duration>,
+    ) -> Option<Self> {
+        Self::ensure_init().ok()?;
+        let pipeline = gst::Pipeline::new();
+        let video_sink = gst_app::AppSink::builder().build();
+        let (_tx, control_events) = crossbeam_channel::bounded(1);
+        let state = Arc::new(VideoState {
+            frame_queue: Mutex::new(VecDeque::new()),
+            frame_queue_capacity: AtomicUsize::new(DEFAULT_FRAME_QUEUE_CAPACITY),
+            buffer_pool: ArrayQueue::new(1),
+            video_width: AtomicU32::new(original_dims.0),
+            video_height: AtomicU32::new(original_dims.1),
+            seek_in_progress: AtomicBool::new(false),
+            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+            samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
+        });
+        Some(Self {
+            pipeline,
+            video_sink,
+            state,
+            volume_element: None,
+            duration: Some(Duration::from_secs(60)),
+            is_playing,
+            buffering_paused: false,
+            buffering_pause_suppressed_until: None,
+            is_muted: false,
+            volume: 1.0,
+            original_width: original_dims.0,
+            original_height: original_dims.1,
+            has_output_dimensions,
+            last_frame_pts,
+            last_position: Cell::new(None),
+            wedged: AtomicBool::new(false),
+            last_frame_at: Cell::new(None),
+            play_started_at: Cell::new(None),
+            last_polled_at: Cell::new(None),
+            eos_seen: false,
+            audio_track_disabled: false,
+            subtitle_track_disabled: false,
+            subtitle_selection: VideoSubtitleSelection::Off,
+            stream_collection: None,
+            selected_stream_ids: Vec::new(),
+            control_queue: None,
+            control_events,
+            control_error: None,
+            alpha_decode_error: None,
+        })
+    }
+
     /// Check if video has ended
     pub fn is_eos(&mut self) -> bool {
         const EOS_BUS_MESSAGES_PER_TICK: usize = 64;

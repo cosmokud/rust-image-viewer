@@ -277,6 +277,19 @@ impl ImageViewer {
                         store_cached_dimensions(path, CachedMediaKind::Video, dims.0, dims.1);
                     }
 
+                    let needs_full_res_upgrade = handoff.needs_full_res_upgrade;
+                    if needs_full_res_upgrade {
+                        if let Some(pos) =
+                            Self::latest_video_position_from_player(&mut handoff.player)
+                        {
+                            let secs = pos.as_secs_f64();
+                            if secs.is_finite() && secs >= 0.0 {
+                                self.manga_video_preview_resume_by_path
+                                    .insert(path.clone(), secs);
+                            }
+                        }
+                    }
+
                     self.video_player = Some(handoff.player);
                     self.last_video_frame = None;
                     self.current_video_path = Some(path.clone());
@@ -293,6 +306,10 @@ impl ImageViewer {
                         self.retained_media_placeholder_visible = false;
                         self.image_changed = true;
                         self.pending_media_layout = true;
+                    }
+
+                    if needs_full_res_upgrade {
+                        self.start_async_video_load_for_upgrade(path.clone());
                     }
                 } else {
                     self.start_async_video_load(path.clone());
@@ -396,6 +413,7 @@ impl ImageViewer {
 
     pub(crate) fn clear_pending_media_load(&mut self) {
         self.pending_media_load = None;
+        self.pending_solo_video_upgrade_request_id = None;
         self.retained_media_placeholder_visible = false;
         self.defer_media_view_reset = false;
     }

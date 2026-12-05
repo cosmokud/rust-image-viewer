@@ -70,12 +70,10 @@ impl ImageViewer {
             }
         }
 
-        // Pass 2 (long-strip only): If a zoomed-out viewport still has more visible players
-        // than `manga_max_video_players`, evict the furthest non-focused player while keeping
-        // its last-frame texture/GPU surface visible until it scrolls offscreen.
-        if !self.mode().is_masonry()
-            && self.manga_video_players.len() > self.manga_max_video_players
-        {
+        // Pass 2 (all strip/grid layouts): If the viewport still has more visible players than
+        // `manga_max_video_players`, evict the furthest non-focused player while keeping its
+        // last-frame texture/GPU surface visible until it scrolls offscreen.
+        if self.manga_video_players.len() > self.manga_max_video_players {
             let mut visible_distances: Vec<(usize, usize)> = self
                 .manga_video_players
                 .keys()

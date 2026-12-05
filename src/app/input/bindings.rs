@@ -248,6 +248,7 @@ impl ImageViewer {
         if let Some(player) = self.video_player.take() {
             drop(player);
         }
+        self.pending_solo_video_upgrade_request_id = None;
         self.show_video_controls = false;
     }
 }
