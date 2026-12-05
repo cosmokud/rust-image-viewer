@@ -28,6 +28,13 @@ impl ImageViewer {
             return false;
         };
 
+        if self
+            .solo_error_panel_rect
+            .is_some_and(|rect| rect.contains(pos))
+        {
+            return true;
+        }
+
         if self.show_video_controls {
             let bar_height = 56.0;
             if pos.y > screen_rect.height() - bar_height {

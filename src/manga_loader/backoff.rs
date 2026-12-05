@@ -100,24 +100,41 @@ impl MangaLoader {
         }
     }
 
+    /// Drop the video-revive history for `index` (e.g. when a replaced file is revived).
+    pub fn clear_video_revive_for(&mut self, index: usize) {
+        self.video_revive.remove(&index);
+    }
+
     /// Record that `index` cannot be drawn at all: pin it at the retry ceiling (so prefetch
     /// and every visible-retry path skip it) and drop its in-flight/loaded bookkeeping.
     ///
     /// This is the "X card" state. It is cleared only by [`Self::rearm_failed_indices`], i.e.
-    /// when the file itself changed, which is what keeps a corrupt GIF off the CPU entirely.
+    /// when the file itself changed, which is what keeps a corrupt file off the CPU entirely.
     pub fn mark_unloadable(&mut self, index: usize, path: &Path) {
+        let now = Instant::now();
         let stamp = FileStamp::of_path(path);
         self.loading_indices.write().remove(&index);
         self.loaded_levels.write().remove(&index);
+        self.probe_blocked.remove(&index);
+        clear_probe_cooldown(index);
         self.retry_state.write().insert(
             index,
             RetryState {
                 attempts: PRELOAD_RETRY_MAX_ATTEMPTS,
-                next_retry_at: Instant::now(),
+                next_retry_at: now,
                 stamp,
-                stamp_checked_at: Instant::now(),
+                stamp_checked_at: now,
             },
         );
+        if is_supported_video(path) {
+            self.video_revive.insert(
+                index,
+                VideoReviveState {
+                    revives: VIDEO_THUMBNAIL_REVIVE_MAX,
+                    next_revive_at: now,
+                },
+            );
+        }
         self.stats.images_pending = self.loading_indices.read().len();
     }
 

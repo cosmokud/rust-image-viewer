@@ -103,24 +103,6 @@ impl ImageViewer {
         self.manga_unloadable_media.contains_key(&index)
     }
 
-    /// `manga_mark_media_unloadable` for images only: a video whose thumbnail failed keeps its
-    /// placeholder and its scheduled revive, because the file itself is still playable.
-    pub(crate) fn manga_mark_unloadable_if_image(
-        &mut self,
-        index: usize,
-        media_type: MangaMediaType,
-    ) {
-        if media_type == MangaMediaType::Video
-            || self
-                .image_list
-                .get(index)
-                .is_some_and(|path| is_supported_video(path.as_path()))
-        {
-            return;
-        }
-        self.manga_mark_media_unloadable(index);
-    }
-
     /// Record that `index` cannot be decoded. The tile paints an X from now on and no loader
     /// request is issued for it, so a corrupt file cannot keep a decode chain alive.
     pub(crate) fn manga_mark_media_unloadable(&mut self, index: usize) {
@@ -178,6 +160,7 @@ impl ImageViewer {
             self.manga_anim_failed.remove(&index);
             self.manga_ttv_pending.remove(&index);
             if let Some(loader) = self.manga_loader.as_mut() {
+                loader.clear_video_revive_for(index);
                 loader.reset_index_state_for(index);
             }
             crate::manga_loader::trace_rule("unloadable-revived", index);
@@ -351,23 +334,39 @@ impl ImageViewer {
             self.manga_evict_stale_work(now);
         }
 
-        // Out of retries on an image that still renders nothing: the file is broken, so give it
-        // the X card. Videos are excluded: a video with no thumbnail is still playable.
+        // Permanently settled media (images past retry ceiling; videos past retry ceiling +
+        // revive budget) that still render nothing: the file is broken, so give it the X card.
+        // Gate-deferred videos never spend retries and stay unaffected.
         let exhausted: Vec<usize> = visible
             .iter()
             .copied()
             .filter(|&index| {
-                !self.manga_media_is_unloadable(index)
-                    && self
-                        .manga_loader
-                        .as_ref()
-                        .is_some_and(|loader| loader.retry_blocked(index))
-                    && self.image_list.get(index).is_some_and(|path| {
-                        crate::image_loader::is_supported_image(path)
-                            && !self
-                                .manga_texture_cache
-                                .contains_for_path(index, path.as_path())
-                    })
+                if self.manga_media_is_unloadable(index) {
+                    return false;
+                }
+                let Some(path) = self.image_list.get(index) else {
+                    return false;
+                };
+                let is_image = crate::image_loader::is_supported_image(path);
+                let is_video = crate::image_loader::is_supported_video(path);
+                if !is_image && !is_video {
+                    return false;
+                }
+                let settled = self
+                    .manga_loader
+                    .as_ref()
+                    .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+                if !settled {
+                    return false;
+                }
+                let has_texture = self
+                    .manga_texture_cache
+                    .contains_for_path(index, path.as_path())
+                    || (is_video
+                        && self.manga_video_texture_matches(index)
+                        && (self.manga_video_textures.contains_key(&index)
+                            || self.manga_video_gpu_surfaces.contains_key(&index)));
+                !has_texture
             })
             .collect();
         for index in exhausted {

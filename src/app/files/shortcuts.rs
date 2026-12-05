@@ -95,7 +95,7 @@ impl ImageViewer {
             return true;
         }
 
-        if self.title_bar_ui_blocking() {
+        if self.title_bar_ui_blocking() || ctx.egui_wants_keyboard_input() {
             return false;
         }
 

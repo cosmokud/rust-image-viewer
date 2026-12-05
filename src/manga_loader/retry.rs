@@ -159,6 +159,9 @@ impl MangaLoader {
         for &index in &rearmed {
             loaded.remove(&index);
             loading.remove(&index);
+            self.video_revive.remove(&index);
+            self.probe_blocked.remove(&index);
+            clear_probe_cooldown(index);
         }
         self.stats.images_pending = loading.len();
         drop(loading);

@@ -119,7 +119,12 @@ impl ImageViewer {
             None
         };
 
-        if is_video {
+        if self.manga_media_is_unloadable(idx) {
+            // The file already failed to produce a drawable texture: X card, no request, no
+            // spinner. Applies to both unloadable images and permanently failed videos so
+            // nothing here touches the loader or keeps spinning.
+            self.paint_unloadable_media_placeholder(ui, image_rect, "Can't load");
+        } else if is_video {
             // Video item: prioritize live video texture, fall back to first-frame thumbnail
             if !self.manga_video_texture_matches(idx) {
                 self.remove_manga_video_texture(idx);
@@ -336,10 +341,6 @@ impl ImageViewer {
                 paint_loading_spinner(ui.painter(), image_rect, time);
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
-        } else if self.manga_media_is_unloadable(idx) {
-            // The file already failed to produce a drawable texture: X card, no request, no
-            // spinner. Nothing here may touch the loader, or every frame would re-decode it.
-            self.paint_unloadable_media_placeholder(ui, image_rect, "Can't load");
         } else {
             // Image item: use regular texture cache
             if let Some((texture_id, tex_w, tex_h)) = self.image_list.get(idx).and_then(|path| {

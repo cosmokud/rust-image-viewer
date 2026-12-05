@@ -56,7 +56,16 @@ impl MangaLoader {
         match request.repair {
             RetryRepair::None => {}
             RetryRepair::ForceReload => self.forget_indices(std::iter::once(request.index)),
-            RetryRepair::ResetState => self.reset_index_state_for(request.index),
+            RetryRepair::ResetState => {
+                let now = Instant::now();
+                // Never wipe an active retry backoff or probe backoff:
+                // doing so resets `attempts` to 0 and keeps a broken file spinning forever.
+                if !self.retry_waiting(request.index, now)
+                    && !self.probe_backoff_active(request.index, now)
+                {
+                    self.reset_index_state_for(request.index);
+                }
+            }
         }
 
         self.request_visible_retry(
@@ -143,8 +152,10 @@ impl MangaLoader {
         // The repair band sits above the viewport band: the loader thinks this tile is done,
         // so it must be re-decoded before any fresh visible work. `enqueue_load` records
         // `loading_indices` before submitting to the scheduler so fast workers cannot race it.
+        // Keep `retry_state` intact until a decode actually succeeds (`coordinator::publish_one`
+        // clears it on usable pixels); wiping it here reset `attempts` to 0 on every retry and
+        // prevented corrupt media from ever reaching `PRELOAD_RETRY_MAX_ATTEMPTS`.
         self.enqueue_load(PRIORITY_URGENT_RETRY, req);
-        self.retry_state.write().remove(&index);
         self.stats.images_pending = self.loading_indices.read().len();
         true
     }

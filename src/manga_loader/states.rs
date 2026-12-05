@@ -65,7 +65,7 @@ pub(crate) const VIDEO_THUMBNAIL_REVIVE_BASE_DELAY: Duration = Duration::from_se
 
 pub(crate) const VIDEO_THUMBNAIL_REVIVE_MAX_DELAY: Duration = Duration::from_secs(10);
 
-pub(crate) const VIDEO_THUMBNAIL_REVIVE_MAX: u32 = 4;
+pub(crate) const VIDEO_THUMBNAIL_REVIVE_MAX: u32 = 2;
 
 /// Verification re-reads allowed for a file that keeps failing at the *same* stamp.
 /// A GIF that decodes but cannot be rendered keeps failing until it is rewritten, and the

@@ -2747,7 +2747,7 @@ pub(crate) fn manga_visible_texture_missed_tracks_and_heals_stuck_videos_without
     );
     assert!(
         !viewer.manga_media_is_unloadable(0),
-        "videos must never be marked unloadable X-cards"
+        "a transiently stuck video must self-heal rather than be marked unloadable"
     );
 
     // A probe-blocked video keeps its missing-since timestamp (for spinner) without thrashing backoff.
@@ -2759,7 +2759,7 @@ pub(crate) fn manga_visible_texture_missed_tracks_and_heals_stuck_videos_without
     assert!(viewer.manga_texture_missing_since.contains_key(&0));
     assert!(viewer.manga_loader.as_ref().unwrap().is_probe_blocked(0));
 
-    // Exhausted video_revive + retry_blocked settles cleanly.
+    // Exhausted video_revive + retry_blocked settles cleanly into an unloadable X-card.
     let loader = viewer.manga_loader.as_mut().unwrap();
     loader.probe_blocked.clear();
     for _ in 0..3 {
@@ -2776,6 +2776,12 @@ pub(crate) fn manga_visible_texture_missed_tracks_and_heals_stuck_videos_without
         !viewer.manga_visible_texture_missed(0),
         "video with exhausted revive budget must settle cleanly"
     );
+    assert!(!viewer.manga_repair_visible_textures(&[0]));
+    assert!(
+        viewer.manga_media_is_unloadable(0),
+        "video with exhausted retry + revive budget must be marked unloadable X-card"
+    );
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
 }
 
 #[test]
@@ -3290,4 +3296,128 @@ pub(crate) fn masonry_authoritative_lock_refuses_fallback_dimensions_until_real_
         viewer.masonry_authoritative_dimension_lock_active(),
         "once all entries have real dimensions, authoritative lock must activate"
     );
+}
+
+#[test]
+pub(crate) fn corrupt_video_settles_to_unloadable_x_card_while_deferred_video_stays_active() {
+    let dir = std::env::temp_dir().join(format!(
+        "riv_corrupt_video_x_card_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt_path = dir.join("corrupt_video.mp4");
+    let deferred_path = dir.join("deferred_video.mp4");
+    std::fs::write(
+        &corrupt_path,
+        b"<html><head><title>404 Not Found</title></head></html>",
+    )
+    .unwrap();
+    std::fs::write(&deferred_path, b"placeholder bytes").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.image_list = vec![corrupt_path.clone(), deferred_path.clone()];
+    viewer.image_list_signature = ImageViewer::compute_image_list_signature(&viewer.image_list);
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+
+    // Simulate transient gate contention on index 1 (healthy deferred video): never marked unloadable.
+    viewer.manga_loader.as_mut().unwrap().note_probe_blocked(1);
+    assert!(!viewer.manga_repair_visible_textures(&[1]));
+    assert!(
+        !viewer.manga_media_is_unloadable(1),
+        "gate-deferred video must never be falsely marked unloadable"
+    );
+
+    // Simulate permanently failed decode + exhausted revives on index 0 (corrupt_video.mp4).
+    {
+        let loader = viewer.manga_loader.as_mut().unwrap();
+        for _ in 0..3 {
+            loader.register_upload_failure(0, corrupt_path.as_path());
+        }
+        loader.video_revive.insert(
+            0,
+            crate::manga_loader::VideoReviveState {
+                revives: crate::manga_loader::VIDEO_THUMBNAIL_REVIVE_MAX,
+                next_revive_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+    }
+
+    assert!(!viewer.manga_repair_visible_textures(&[0, 1]));
+    assert!(
+        viewer.manga_media_is_unloadable(0),
+        "permanently failed corrupt video must become an unloadable X-card"
+    );
+    assert!(
+        !viewer.manga_media_is_unloadable(1),
+        "deferred video must remain active while corrupt video settles"
+    );
+    assert!(!viewer.manga_texture_missing_since.contains_key(&0));
+    assert!(
+        !viewer.manga_request_retry_for_visible_item(0, 512, false, MangaMediaType::Video, false),
+        "unloadable corrupt video must refuse further visible retry requests"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn solo_media_error_text_reports_real_video_error_when_gstreamer_available() {
+    let dir = std::env::temp_dir().join(format!(
+        "riv_solo_video_err_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt_path = dir.join("corrupt_video.mp4");
+    let body = b"<html><head><title>404 Not Found</title></head></html>";
+    std::fs::write(&corrupt_path, body).unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.image_list = vec![corrupt_path.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(corrupt_path.clone());
+    let real_reason =
+        "Failed to load video: This file contains no playable streams.: gstdecodebin2.c"
+            .to_string();
+    viewer.video_playback_unavailable_reason = Some(real_reason.clone());
+
+    let displayed = viewer
+        .solo_media_error_text()
+        .expect("video error must produce solo error text");
+    if gstreamer_runtime_available() {
+        assert_eq!(displayed, real_reason);
+        assert_ne!(
+            displayed,
+            ImageViewer::gstreamer_missing_video_error_text(),
+            "corrupt video must never report 'GStreamer library is not installed' when GStreamer is available"
+        );
+    } else {
+        assert_eq!(displayed, ImageViewer::gstreamer_missing_video_error_text());
+    }
+
+    let verbose = viewer.solo_verbose_error_display_text(&displayed);
+    assert!(verbose.contains(&displayed));
+    assert!(verbose.contains("corrupt_video.mp4"));
+    assert!(verbose.contains(&format!("Size: {} bytes", body.len())));
+
+    // Image error_message takes precedence and is also returned verbatim.
+    viewer.error_message = Some("Failed to decode image: corrupt header".to_string());
+    assert_eq!(
+        viewer.solo_media_error_text().as_deref(),
+        Some("Failed to decode image: corrupt header")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

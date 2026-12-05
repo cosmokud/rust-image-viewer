@@ -123,12 +123,14 @@ impl ImageViewer {
             .and_then(|loader| loader.get_media_type(focused_idx))
             .map_or(false, |mt| mt == MangaMediaType::Video);
 
-        // Also check by file extension as a fallback
-        let focused_is_video = focused_is_video
-            || self
-                .image_list
-                .get(focused_idx)
-                .map_or(false, |p| is_supported_video(p));
+        // Also check by file extension as a fallback. Skip videos already marked unloadable so
+        // hovering/focusing a broken file does not loop-spawn failed players.
+        let focused_is_video = !self.manga_media_is_unloadable(focused_idx)
+            && (focused_is_video
+                || self
+                    .image_list
+                    .get(focused_idx)
+                    .is_some_and(|p| is_supported_video(p)));
 
         let muted_override = self.manga_video_user_muted;
         let volume_override = self.manga_video_user_volume;

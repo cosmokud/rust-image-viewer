@@ -2282,4 +2282,137 @@ mod tests {
         assert_eq!(loader.get_dimensions(0), Some((1080, 1920)));
         assert!(!loader.is_fallback_dimension(0));
     }
+
+    #[test]
+    pub(crate) fn visible_retry_preserves_attempt_count_until_retry_ceiling() {
+        let dir = std::env::temp_dir().join(format!(
+            "riv_retry_preserve_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("corrupt_video.mp4");
+        std::fs::write(
+            &path,
+            b"<html><head><title>404 Not Found</title></head></html>",
+        )
+        .unwrap();
+        let list = vec![path.clone()];
+
+        let mut loader = MangaLoader::without_workers();
+        let retry = VisibleRetry {
+            image_list: &list,
+            index: 0,
+            max_texture_side: MAX_SIDE,
+            target_texture_side: TARGET_SIDE,
+            downscale_filter: FilterType::Triangle,
+            gif_filter: FilterType::Triangle,
+            force_triangle_filters: false,
+            repair: RetryRepair::None,
+        };
+
+        // Failure #1 -> attempts == 1.
+        loader.register_upload_failure(0, path.as_path());
+        assert_eq!(loader.retry_state.read().get(&0).unwrap().attempts, 1);
+
+        // Expire backoff and issue a visible retry: attempts must stay 1, not reset to 0.
+        loader
+            .retry_state
+            .write()
+            .get_mut(&0)
+            .unwrap()
+            .next_retry_at = Instant::now() - Duration::from_millis(1);
+        assert!(loader.retry_visible(&retry));
+        assert_eq!(
+            loader.retry_state.read().get(&0).unwrap().attempts,
+            1,
+            "request_visible_retry must not wipe retry_state attempts"
+        );
+        loader.release_inflight(0);
+
+        // Failure #2 -> attempts == 2; stall-heal ResetState during active backoff must NOT wipe it.
+        loader.register_upload_failure(0, path.as_path());
+        assert_eq!(loader.retry_state.read().get(&0).unwrap().attempts, 2);
+        let reset_retry = VisibleRetry {
+            repair: RetryRepair::ResetState,
+            ..retry
+        };
+        assert!(!loader.retry_visible(&reset_retry));
+        assert_eq!(
+            loader.retry_state.read().get(&0).unwrap().attempts,
+            2,
+            "ResetState must not wipe an active post-failure retry backoff"
+        );
+
+        // Failure #3 -> hits PRELOAD_RETRY_MAX_ATTEMPTS ceiling.
+        loader.register_upload_failure(0, path.as_path());
+        assert!(loader.retry_blocked(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    pub(crate) fn unloadable_video_is_skipped_by_all_request_paths_and_revives_on_file_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "riv_unloadable_video_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("corrupt_video.mp4");
+        std::fs::write(
+            &path,
+            b"<html><head><title>404 Not Found</title></head></html>",
+        )
+        .unwrap();
+        let list = vec![path.clone()];
+
+        let mut loader = MangaLoader::without_workers();
+        loader.mark_unloadable(0, path.as_path());
+
+        assert!(loader.retry_blocked(0));
+        assert!(loader.is_retry_settled(0, true));
+        assert_eq!(
+            loader.video_revive_visible_wake(&list, &[0], Instant::now()),
+            None
+        );
+
+        loader.demand(&demand(&list, &[0], &[], 0, MangaLayoutMode::Masonry));
+        assert!(preload_requests(&loader).is_empty());
+        assert!(urgent_requests(&loader).is_empty());
+
+        let retry = VisibleRetry {
+            image_list: &list,
+            index: 0,
+            max_texture_side: MAX_SIDE,
+            target_texture_side: TARGET_SIDE,
+            downscale_filter: FilterType::Triangle,
+            gif_filter: FilterType::Triangle,
+            force_triangle_filters: false,
+            repair: RetryRepair::ForceReload,
+        };
+        assert!(!loader.retry_visible(&retry));
+        assert!(!loader.demand_outstanding(&list, &[0], MAX_SIDE, TARGET_SIDE));
+
+        // Replacing the file on disk revives the video with a fresh retry & revive budget.
+        std::fs::write(&path, b"different bytes representing a replaced video file").unwrap();
+        loader
+            .retry_state
+            .write()
+            .get_mut(&0)
+            .unwrap()
+            .stamp_checked_at = Instant::now() - FAILED_STAMP_RECHECK;
+        let rearmed = loader.rearm_failed_in_window(&list, 0, 1);
+        assert_eq!(rearmed, 1);
+        assert!(!loader.retry_blocked(0));
+        assert!(!loader.is_retry_settled(0, true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

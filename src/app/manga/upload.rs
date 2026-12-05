@@ -220,17 +220,16 @@ impl ImageViewer {
                 reason
             )
         });
-        let exhausted = self
+        let settled = self
             .manga_loader
             .as_mut()
             .map(|loader| {
                 loader.register_upload_failure(index, path);
-                loader.retry_blocked(index)
+                loader.is_retry_settled(index, media_type == MangaMediaType::Video)
             })
             .unwrap_or(false);
-        if exhausted {
-            // Same rule as the empty-payload path: only an image settles into the X card.
-            self.manga_mark_unloadable_if_image(index, media_type);
+        if settled {
+            self.manga_mark_media_unloadable(index);
         }
         self.manga_ttv_pending.remove(&index);
     }
@@ -632,7 +631,7 @@ impl ImageViewer {
                 // none. Counting it again here halved the budget towards a permanent
                 // placeholder, so the upload-side count is only kept for payloads the loader
                 // handled as failures itself.
-                let exhausted = self
+                let settled = self
                     .manga_loader
                     .as_mut()
                     .map(|loader| {
@@ -642,15 +641,17 @@ impl ImageViewer {
                         if decoded.deferred {
                             loader.note_probe_blocked(decoded.index);
                         }
-                        loader.retry_blocked(decoded.index)
+                        loader.is_retry_settled(
+                            decoded.index,
+                            decoded.media_type == MangaMediaType::Video,
+                        )
                     })
                     .unwrap_or(false);
-                // Retries spent on an image: the file will not resolve by itself, so paint the X
-                // and drop every request path for it. A video is excluded: its first frame being
-                // undecodable does not make the file undrawable (it still plays), and its spent
-                // budget re-opens on a schedule instead of ending the tile's chances.
-                if exhausted {
-                    self.manga_mark_unloadable_if_image(decoded.index, decoded.media_type);
+                // Permanently settled media (images past retry ceiling; videos past retry + revive
+                // budget): the file will not resolve by itself, so paint the X and drop every
+                // request path for it. Gate-deferred videos never spend retries and stay active.
+                if settled {
+                    self.manga_mark_media_unloadable(decoded.index);
                     self.manga_texture_cache
                         .clear_mipmap_deferred_for_path(decoded.index, decoded.path.as_path());
                 }

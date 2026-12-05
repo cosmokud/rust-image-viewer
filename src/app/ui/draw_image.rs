@@ -61,6 +61,7 @@ impl ImageViewer {
     pub(crate) fn draw_image(&mut self, root_ui: &mut egui::Ui) -> bool {
         // In manga mode, delegate to the manga-specific drawing routine
         if self.mode().is_strip() {
+            self.solo_error_panel_rect = None;
             self.floating_primary_double_click.clear_all();
             #[cfg(target_os = "windows")]
             crate::windows_env::clear_main_primary_mouse_events();
@@ -995,6 +996,7 @@ impl ImageViewer {
                 if let Some((img_w, img_h)) =
                     display_dims.filter(|_| solo_gpu_dims.is_some() || active_texture.is_some())
                 {
+                    self.solo_error_panel_rect = None;
                     let available = ui.available_rect_before_wrap();
                     let precise_rotation_degrees = self.current_precise_rotation_angle_degrees();
                     let flip_horizontal = self.mode().is_solo() && self.flip_horizontal;
@@ -1197,25 +1199,10 @@ impl ImageViewer {
                             ctx.request_repaint_after(Duration::from_millis(16));
                         }
                     }
-                } else if let Some(ref error) = self.error_message {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new(error)
-                                .color(egui::Color32::RED)
-                                .size(18.0),
-                        );
-                    });
-                } else if self.is_video_playback_unavailable_active() {
-                    ui.painter()
-                        .rect_filled(ui.max_rect(), 0.0, egui::Color32::BLACK);
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new(Self::gstreamer_missing_video_error_text())
-                                .color(egui::Color32::from_rgb(255, 190, 135))
-                                .size(16.0),
-                        );
-                    });
+                } else if let Some(error_text) = self.solo_media_error_text() {
+                    self.draw_solo_media_error(ui, &error_text);
                 } else {
+                    self.solo_error_panel_rect = None;
                     if let Some(pending) = self.pending_media_load.as_ref() {
                         let rect = ui.max_rect();
                         if self.config.show_loading_spinners {
@@ -1285,5 +1272,179 @@ impl ImageViewer {
         } else {
             (false, Some(Self::MANGA_PLACEHOLDER_SPINNER_AFTER - elapsed))
         }
+    }
+
+    /// Returns the accurate error message for Solo (Fullscreen / Floating) when the current media
+    /// failed to load or cannot be played, or `None` when no error is active.
+    ///
+    /// Only reports the "GStreamer library is not installed" message when GStreamer runtime is
+    /// genuinely unavailable (`!gstreamer_runtime_available()`); when GStreamer IS installed, the
+    /// real decode/playback failure reason is returned instead.
+    pub(crate) fn solo_media_error_text(&self) -> Option<String> {
+        if let Some(ref error) = self.error_message {
+            return Some(error.clone());
+        }
+        if self.is_video_playback_unavailable_active() {
+            if !gstreamer_runtime_available() {
+                return Some(Self::gstreamer_missing_video_error_text().to_string());
+            }
+            let detail = self
+                .video_playback_unavailable_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Failed to load video.");
+            return Some(detail.to_string());
+        }
+        None
+    }
+
+    /// Builds the full verbose, copy-pasteable error text shown below the solo `X` icon.
+    pub(crate) fn solo_verbose_error_display_text(&self, error_text: &str) -> String {
+        let trimmed = error_text.trim();
+        let current_path = self
+            .current_video_path
+            .as_ref()
+            .or_else(|| self.image_list.get(self.current_index));
+        let Some(path) = current_path else {
+            return trimmed.to_string();
+        };
+        let path_str = path.display().to_string();
+        let mut lines = Vec::with_capacity(3);
+        lines.push(trimmed.to_string());
+        if !path_str.is_empty() && !trimmed.contains(&path_str) {
+            lines.push(format!("File: {}", path_str));
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            lines.push(format!("Size: {} bytes", meta.len()));
+        }
+        lines.join("\n")
+    }
+
+    /// Paints the centered `X` error icon with a verbose, selectable, copy-pasteable error panel
+    /// directly below it (legible in both Light and Dark themes).
+    fn draw_solo_media_error(&mut self, ui: &mut egui::Ui, error_text: &str) {
+        let palette = ui_palette_for_ui(ui);
+        let available = ui.available_rect_before_wrap();
+        let verbose_text = self.solo_verbose_error_display_text(error_text);
+        let title_text = if matches!(self.current_media_type, Some(MediaType::Video)) {
+            if gstreamer_runtime_available() {
+                "Unable to play video"
+            } else {
+                "GStreamer not installed"
+            }
+        } else {
+            "Unable to load media"
+        };
+
+        let card_width = (available.width() - 48.0)
+            .clamp(
+                220.0,
+                if self.mode().is_fullscreen() {
+                    760.0
+                } else {
+                    520.0
+                },
+            )
+            .min((available.width() - 16.0).max(120.0));
+        let scroll_max_height = (available.height() * 0.36).clamp(72.0, 260.0);
+        let icon_slot_size = (available.width().min(available.height()) * 0.14).clamp(44.0, 68.0);
+        let estimated_total_h =
+            icon_slot_size + 16.0 + (scroll_max_height * 0.55).clamp(84.0, 180.0);
+        let top_y = (available.center().y - estimated_total_h * 0.5)
+            .max(available.top() + self.top_controls_visible_height() + 16.0);
+
+        let content_rect = egui::Rect::from_min_max(
+            egui::pos2(available.center().x - card_width * 0.5, top_y),
+            egui::pos2(
+                available.center().x + card_width * 0.5,
+                available.bottom() - 16.0,
+            ),
+        );
+
+        let mut panel_rect = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            ui.vertical_centered(|ui| {
+                // Centered X error icon matching the unloadable-media cross across the app.
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(icon_slot_size), egui::Sense::hover());
+                // `paint_unloadable_cross` scales the cross to 26% of its rect (clamped to 40px),
+                // so pass a generous centered rect for a crisp full-size solo X icon.
+                let cross_bounds = egui::Rect::from_center_size(
+                    icon_rect.center(),
+                    egui::Vec2::splat((icon_slot_size * 2.6).max(140.0)),
+                );
+                paint_unloadable_cross(ui.painter(), cross_bounds, palette.error_cross);
+
+                ui.add_space(12.0);
+
+                let frame_response = egui::Frame::new()
+                    .fill(palette.surface)
+                    .stroke(egui::Stroke::new(1.0, palette.border))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((card_width - 28.0).max(120.0));
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(title_text)
+                                    .strong()
+                                    .size(14.0)
+                                    .color(palette.text_strong),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let now = Instant::now();
+                                    let copied = self
+                                        .solo_error_copied_until
+                                        .is_some_and(|until| now < until);
+                                    if copied {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                                    }
+                                    let btn_label = if copied { "Copied" } else { "Copy" };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(btn_label)
+                                            .size(12.0)
+                                            .color(palette.text_strong),
+                                    )
+                                    .fill(palette.surface_hover)
+                                    .stroke(egui::Stroke::new(1.0, palette.border))
+                                    .corner_radius(egui::CornerRadius::same(5));
+                                    if ui.add(btn).clicked() {
+                                        ui.ctx().copy_text(verbose_text.clone());
+                                        self.solo_error_copied_until =
+                                            Some(now + Duration::from_millis(1500));
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(6.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("solo_media_error_scroll")
+                            .max_height(scroll_max_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let mut read_only_text = verbose_text.as_str();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut read_only_text)
+                                        .id_salt("solo_media_error_text")
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(3)
+                                        .font(egui::TextStyle::Monospace)
+                                        .text_color(palette.text)
+                                        .frame(egui::Frame::NONE),
+                                );
+                            });
+                    });
+
+                panel_rect = Some(frame_response.response.rect);
+            });
+        });
+
+        self.solo_error_panel_rect = panel_rect;
     }
 }

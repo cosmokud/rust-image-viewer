@@ -361,6 +361,10 @@ pub(crate) struct ImageViewer {
     pub(crate) controls_show_time: Instant,
     /// Error message to display
     pub(crate) error_message: Option<String>,
+    /// Last rendered solo error card rect (blocks pan/window-drag/zoom while selecting error text)
+    pub(crate) solo_error_panel_rect: Option<egui::Rect>,
+    /// Brief feedback deadline after clicking "Copy" on the solo error card
+    pub(crate) solo_error_copied_until: Option<Instant>,
     /// Whether we should apply post-load layout logic next frame
     pub(crate) image_changed: bool,
     /// For videos, dimensions may be unknown until the first decoded frame.
@@ -1219,6 +1223,8 @@ impl Default for ImageViewer {
             breadcrumb_edit_focus_requested: false,
             controls_show_time: Instant::now(),
             error_message: None,
+            solo_error_panel_rect: None,
+            solo_error_copied_until: None,
             image_changed: false,
             pending_media_layout: false,
             pending_display_refit: false,

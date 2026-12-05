@@ -210,7 +210,14 @@ impl ImageViewer {
             }
         }
 
+        let waiting_or_inflight = self.manga_loader.as_ref().is_some_and(|loader| {
+            let now = Instant::now();
+            loader.is_index_in_flight(index)
+                || loader.retry_waiting(index, now)
+                || loader.probe_backoff_active(index, now)
+        });
         if !requested
+            && !waiting_or_inflight
             && !quality_upgrade
             && current_texture_dims == (0, 0)
             && self.manga_should_heal_placeholder_retry(index)
