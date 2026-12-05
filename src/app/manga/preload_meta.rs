@@ -136,6 +136,9 @@ impl ImageViewer {
 
         if fully_warm || !allow_startup_preload {
             self.reset_masonry_metadata_preload();
+            if fully_warm {
+                self.activate_masonry_authoritative_dimension_lock();
+            }
         } else {
             self.begin_masonry_metadata_preload();
         }
@@ -320,6 +323,10 @@ impl ImageViewer {
             self.masonry_metadata_preload_loaded = total;
             self.masonry_metadata_preload_active = false;
             self.masonry_metadata_preload_stall_since = None;
+            if !self.masonry_pending_dimension_updates.is_empty() {
+                self.masonry_flush_pending_dimension_updates(true);
+            }
+            self.activate_masonry_authoritative_dimension_lock();
             self.manga_update_preload_queue();
             if self.masonry_pending_dimension_updates.is_empty() {
                 self.restore_masonry_scroll_after_metadata_preload();

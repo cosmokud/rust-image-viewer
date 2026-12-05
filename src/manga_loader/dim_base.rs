@@ -56,6 +56,7 @@ impl MangaLoader {
         urgent_decode_active: &dyn Fn() -> bool,
     ) {
         let mut out: Vec<(usize, u32, u32, MangaMediaType)> = Vec::with_capacity(req.items.len());
+        let mut deferred: Vec<usize> = Vec::new();
         for (idx, path) in req.items {
             if req.generation != dim_generation.load(Ordering::Acquire) {
                 return;
@@ -93,12 +94,24 @@ impl MangaLoader {
 
             let dims = if is_video {
                 // While visible thumbnails are actively decoding, off-screen video dim probes
-                // use cheap non-gstreamer metadata only so they never compete on disk or
-                // `VIDEO_PROBE_GATE`.
+                // use genuine non-gstreamer metadata if available, and otherwise defer rather than
+                // poisoning `dimension_cache` with fake `FALLBACK_VIDEO_DIMENSIONS`.
                 if !req.is_visible && urgent_decode_active() {
-                    Some(Self::cheap_video_dimensions(&path))
+                    match Self::probe_video_dimensions_cheap_real(&path) {
+                        Some((w, h)) => Some((w, h)),
+                        None => {
+                            deferred.push(idx);
+                            continue;
+                        }
+                    }
                 } else {
-                    Self::probe_video_dimensions(idx, &path)
+                    match Self::probe_video_dimensions_with_defer(idx, &path, !req.is_visible) {
+                        Ok(dims) => dims,
+                        Err(()) => {
+                            deferred.push(idx);
+                            continue;
+                        }
+                    }
                 }
             } else {
                 Self::probe_image_dimensions_cached(&path)
@@ -128,10 +141,20 @@ impl MangaLoader {
             let chunk = DimResult {
                 generation: req.generation,
                 items: chunk.to_vec(),
+                deferred: Vec::new(),
             };
             if Self::queue_dim_chunk(dim_result_tx, chunk, parked) == DimSend::Disconnected {
                 return;
             }
+        }
+
+        if !deferred.is_empty() && req.generation == dim_generation.load(Ordering::Acquire) {
+            let chunk = DimResult {
+                generation: req.generation,
+                items: Vec::new(),
+                deferred,
+            };
+            let _ = Self::queue_dim_chunk(dim_result_tx, chunk, parked);
         }
     }
 
@@ -407,7 +430,14 @@ impl MangaLoader {
                 for (idx, _, _, _) in res.items {
                     self.dim_pending.remove(&idx);
                 }
+                for idx in res.deferred {
+                    self.dim_pending.remove(&idx);
+                }
                 continue;
+            }
+
+            for idx in res.deferred {
+                self.dim_pending.remove(&idx);
             }
 
             for (idx, raw_w, raw_h, mt) in res.items {

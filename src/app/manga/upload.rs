@@ -578,6 +578,10 @@ impl ImageViewer {
                 let tiled = TiledMangaTexture { tile_height, slots };
 
                 crate::diag::note_stage("cache_insert");
+                let is_full_resolution = decoded.original_width > 0
+                    && decoded.original_height > 0
+                    && decoded.width >= decoded.original_width
+                    && decoded.height >= decoded.original_height;
                 let evicted = self.manga_texture_cache.insert_tiled(
                     decoded.index,
                     decoded.path.clone(),
@@ -585,6 +589,11 @@ impl ImageViewer {
                     decoded.width,
                     decoded.height,
                     decoded.media_type,
+                );
+                self.manga_texture_cache.set_full_resolution_for_path(
+                    decoded.index,
+                    decoded.path.as_path(),
+                    is_full_resolution,
                 );
                 uploaded_textures = uploaded_textures.saturating_add(1);
 
@@ -699,6 +708,10 @@ impl ImageViewer {
 
             // Insert into cache with media type (this may evict old entries, deferred mid-scroll)
             crate::diag::note_stage("cache_insert");
+            let is_full_resolution = decoded.original_width > 0
+                && decoded.original_height > 0
+                && decoded.width >= decoded.original_width
+                && decoded.height >= decoded.original_height;
             let evicted = self
                 .manga_texture_cache
                 .insert_with_type_with_mipmap_deferred(
@@ -710,6 +723,11 @@ impl ImageViewer {
                     decoded.media_type,
                     mipmap_deferred,
                 );
+            self.manga_texture_cache.set_full_resolution_for_path(
+                decoded.index,
+                decoded.path.as_path(),
+                is_full_resolution,
+            );
             uploaded_textures = uploaded_textures.saturating_add(1);
             queued_upload_bytes = queued_upload_bytes.saturating_add(rgba_byte_len);
             if rgba_byte_len > Self::MANGA_LARGE_TEXTURE_BYTES {

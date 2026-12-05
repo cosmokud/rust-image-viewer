@@ -183,7 +183,8 @@ impl ImageViewer {
         if !requested
             && quality_upgrade
             && current_texture_dims.0 > 0
-            && self.manga_texture_upgrade_needed(
+            && self.manga_texture_upgrade_needed_for_index(
+                index,
                 current_texture_dims.0,
                 current_texture_dims.1,
                 desired_texture_dims.0,

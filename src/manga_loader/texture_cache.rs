@@ -103,6 +103,9 @@ pub(crate) struct MangaTextureEntry {
     pub(crate) media_type: MangaMediaType,
     /// Mipmaps were suppressed by temporary navigation/budget gating; settle upgrades re-request.
     pub(crate) mipmap_deferred: bool,
+    /// True when the uploaded texture already contains the media's full native source resolution
+    /// (not downscaled). Prevents upgrade loops when the locked Masonry layout uses fallback dims.
+    pub(crate) full_resolution: bool,
 }
 
 impl MangaTextureEntry {
@@ -339,6 +342,35 @@ impl MangaTextureCache {
             .is_some_and(|(_, _, _, deferred)| deferred)
     }
 
+    pub fn is_full_resolution_for_path(&self, index: usize, path: &Path) -> bool {
+        self.peek_entry(index)
+            .is_some_and(|entry| entry.path.as_path() == path && entry.full_resolution)
+    }
+
+    pub fn set_full_resolution_for_path(
+        &mut self,
+        index: usize,
+        path: &Path,
+        full_resolution: bool,
+    ) -> bool {
+        if let Some(entry) = self.pinned_entries.get_mut(&index) {
+            if entry.path.as_path() == path {
+                entry.full_resolution = full_resolution;
+                return true;
+            }
+            return false;
+        }
+
+        if let Some(entry) = self.unpinned_entries.peek_mut(&index) {
+            if entry.path.as_path() == path {
+                entry.full_resolution = full_resolution;
+                return true;
+            }
+        }
+
+        false
+    }
+
     /// Clear the deferred-mipmap flag (the texture now has, or can no longer get, its mipmaps).
     pub fn clear_mipmap_deferred_for_path(&mut self, index: usize, path: &Path) -> bool {
         if let Some(entry) = self.pinned_entries.get_mut(&index) {
@@ -530,6 +562,7 @@ impl MangaTextureCache {
             height,
             media_type,
             mipmap_deferred,
+            full_resolution: false,
         };
 
         self.insert_entry(index, entry)
@@ -553,6 +586,7 @@ impl MangaTextureCache {
             height,
             media_type,
             mipmap_deferred: false,
+            full_resolution: false,
         };
 
         self.insert_entry(index, entry)
