@@ -17,7 +17,7 @@ impl ImageViewer {
         if !self.mode().is_solo() {
             return false;
         }
-        if self.pointer_over_shortcut_blocking_ui(Some(pos), screen_rect) {
+        if self.pointer_over_secondary_click_blocking_ui(Some(pos), screen_rect) {
             return false;
         }
 
@@ -297,6 +297,8 @@ impl ImageViewer {
             let content_rect = input.content_rect();
             let pointer_over_shortcut_ui =
                 self.pointer_over_shortcut_blocking_ui(pointer_pos, content_rect);
+            let pointer_over_secondary_click_ui =
+                self.pointer_over_secondary_click_blocking_ui(pointer_pos, content_rect);
 
             if self.mode().is_solo()
                 && self.action_binding_triggered(Action::GotoFile, input, ctrl, shift, alt)
@@ -323,7 +325,11 @@ impl ImageViewer {
                 }
             }
 
-            if secondary_clicked && ctrl && self.mode().is_solo() && !pointer_over_shortcut_ui {
+            if secondary_clicked
+                && ctrl
+                && self.mode().is_solo()
+                && !pointer_over_secondary_click_ui
+            {
                 ctrl_secondary_single_file_menu_pos =
                     Some(pointer_pos.unwrap_or(content_rect.center()));
                 return;
@@ -480,7 +486,7 @@ impl ImageViewer {
                 }
             }
 
-            if secondary_clicked && !pointer_over_shortcut_ui {
+            if secondary_clicked && !pointer_over_secondary_click_ui {
                 if manga_fullscreen && self.strip_item_open_uses_right_click() {
                     return;
                 }
@@ -570,7 +576,8 @@ impl ImageViewer {
                     .hover_pos()
                     .or_else(|| input.pointer.interact_pos())
                     .or(live_pointer_fallback);
-                if self.pointer_over_shortcut_blocking_ui(pointer_pos, input.content_rect()) {
+                if self.pointer_over_secondary_click_blocking_ui(pointer_pos, input.content_rect())
+                {
                     return false;
                 }
 

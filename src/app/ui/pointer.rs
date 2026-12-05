@@ -11,8 +11,12 @@ impl ImageViewer {
         pos: egui::Pos2,
         screen_rect: egui::Rect,
     ) -> bool {
-        self.current_media_rect(screen_rect)
-            .is_some_and(|image_rect| image_rect.contains(pos))
+        if let Some(image_rect) = self.current_media_rect(screen_rect) {
+            return image_rect.contains(pos);
+        }
+        self.mode().is_solo()
+            && (self.solo_media_error_text().is_some() || self.solo_error_panel_rect.is_some())
+            && screen_rect.contains(pos)
     }
 
     pub(crate) fn strip_item_screen_rect_for_cursor_autohide(
