@@ -229,6 +229,14 @@ impl MangaLoader {
                                 } else {
                                     decoded.requested_side.max(decoded.width)
                                 }
+                            } else if decoded.media_type == MangaMediaType::Video {
+                                // A video thumbnailer (e.g. OS shell fallback) may cap its output
+                                // below `requested_side`; record `requested_side` as satisfied so
+                                // the loader does not re-decode the same capped frame in a loop.
+                                decoded
+                                    .width
+                                    .max(decoded.height)
+                                    .max(decoded.requested_side)
                             } else {
                                 decoded.width.max(decoded.height)
                             };

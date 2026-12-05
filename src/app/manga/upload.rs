@@ -533,6 +533,20 @@ impl ImageViewer {
                         navigation_active,
                     );
                 if !dim_upgrade && !mipmap_upgrade {
+                    // If a video thumbnailer returned a frame smaller than `requested_side`, it
+                    // has reached its maximum available thumbnail size for this video: mark it
+                    // full-resolution so the UI stops requesting upgrades and stops its spinner.
+                    if decoded.media_type == MangaMediaType::Video
+                        && decoded.width > 0
+                        && decoded.height > 0
+                        && decoded.width.max(decoded.height) < decoded.requested_side
+                    {
+                        self.manga_texture_cache.set_full_resolution_for_path(
+                            decoded.index,
+                            decoded.path.as_path(),
+                            true,
+                        );
+                    }
                     self.manga_ttv_pending.remove(&decoded.index);
                     crate::manga_loader::drop_color_image_off_thread(decoded.color_image);
                     continue;
@@ -708,10 +722,15 @@ impl ImageViewer {
 
             // Insert into cache with media type (this may evict old entries, deferred mid-scroll)
             crate::diag::note_stage("cache_insert");
-            let is_full_resolution = decoded.original_width > 0
-                && decoded.original_height > 0
-                && decoded.width >= decoded.original_width
-                && decoded.height >= decoded.original_height;
+            let video_thumbnail_capped = decoded.media_type == MangaMediaType::Video
+                && decoded.width > 0
+                && decoded.height > 0
+                && decoded.width.max(decoded.height) < decoded.requested_side;
+            let is_full_resolution = video_thumbnail_capped
+                || (decoded.original_width > 0
+                    && decoded.original_height > 0
+                    && decoded.width >= decoded.original_width
+                    && decoded.height >= decoded.original_height);
             let evicted = self
                 .manga_texture_cache
                 .insert_with_type_with_mipmap_deferred(

@@ -3142,3 +3142,103 @@ pub(crate) fn continuous_loading_spinner_persists_across_low_res_until_full_qual
         "full-resolution tile must clear its loading timer immediately"
     );
 }
+
+#[test]
+pub(crate) fn capped_video_thumbnail_marks_full_resolution_and_stops_upgrade_loop() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.config.show_loading_spinners = true;
+    viewer.max_texture_side = 4096;
+    viewer.manga_target_texture_side = 1024;
+    let path = PathBuf::from("video_01.mp4");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    let mut loader = MangaLoader::without_workers();
+    loader
+        .dimension_cache
+        .insert(0, (3840, 2160, MangaMediaType::Video));
+    viewer.manga_loader = Some(loader);
+
+    let ctx = egui::Context::default();
+
+    // Simulate OS thumbnailer returning a capped 600x338 frame for a 3840x2160 video when
+    // `requested_side` was 1024.
+    viewer
+        .manga_decoded_mailbox
+        .push_back(crate::manga_loader::DecodedImage {
+            index: 0,
+            path: path.clone(),
+            color_image: Some(Arc::new(egui::ColorImage::filled(
+                [600, 338],
+                egui::Color32::GRAY,
+            ))),
+            tiles: None,
+            width: 600,
+            height: 338,
+            original_width: 3840,
+            original_height: 2160,
+            media_type: MangaMediaType::Video,
+            requested_side: 1024,
+            queue_wait: Duration::ZERO,
+            decode_time: Duration::ZERO,
+            resize_time: Duration::ZERO,
+            deferred: false,
+            generation: 0,
+        });
+    let _ = viewer.manga_process_pending_loads(&ctx);
+
+    assert!(
+        viewer
+            .manga_texture_cache
+            .is_full_resolution_for_path(0, path.as_path()),
+        "capped video thumbnail (< requested_side) must be marked full-resolution so Stage 2 does not spin forever"
+    );
+    assert!(
+        !viewer.manga_texture_upgrade_needed_for_index(
+            0,
+            600,
+            338,
+            1024,
+            576,
+            MangaMediaType::Video
+        ),
+        "capped video thumbnail must not request further upgrades"
+    );
+
+    // Also verify the `!dim_upgrade` path when a 600x338 texture is already cached (not yet
+    // marked full-res) and a second capped 600x338 decode arrives for `requested_side = 1024`.
+    viewer
+        .manga_texture_cache
+        .set_full_resolution_for_path(0, path.as_path(), false);
+    viewer
+        .manga_decoded_mailbox
+        .push_back(crate::manga_loader::DecodedImage {
+            index: 0,
+            path: path.clone(),
+            color_image: Some(Arc::new(egui::ColorImage::filled(
+                [600, 338],
+                egui::Color32::GRAY,
+            ))),
+            tiles: None,
+            width: 600,
+            height: 338,
+            original_width: 3840,
+            original_height: 2160,
+            media_type: MangaMediaType::Video,
+            requested_side: 1024,
+            queue_wait: Duration::ZERO,
+            decode_time: Duration::ZERO,
+            resize_time: Duration::ZERO,
+            deferred: false,
+            generation: 0,
+        });
+    let _ = viewer.manga_process_pending_loads(&ctx);
+
+    assert!(
+        viewer
+            .manga_texture_cache
+            .is_full_resolution_for_path(0, path.as_path()),
+        "duplicate capped video thumbnail must also settle full-resolution flag"
+    );
+}
