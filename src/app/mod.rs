@@ -376,9 +376,6 @@ pub(crate) struct ImageViewer {
     pub(crate) last_ppp: f32,
     /// Native window handle of the main window (0 until the window exists).
     pub(crate) main_hwnd: isize,
-    /// `system_theme` last seen on the raw input. A change means Windows itself changed its app
-    /// theme, and winit re-themes every window behind the app's back when that happens.
-    pub(crate) last_system_theme: Option<egui::Theme>,
     /// Last valid monitor size reported by the viewport.
     pub(crate) last_known_monitor_size: egui::Vec2,
     /// Request to exit
@@ -1228,7 +1225,6 @@ impl Default for ImageViewer {
             screen_size: egui::Vec2::new(1920.0, 1080.0),
             last_ppp: 0.0,
             main_hwnd: 0,
-            last_system_theme: None,
             last_known_monitor_size: egui::Vec2::new(1920.0, 1080.0),
             should_exit: false,
             toggle_fullscreen: false,

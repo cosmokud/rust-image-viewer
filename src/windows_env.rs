@@ -547,6 +547,14 @@ fn set_window_theme(hwnd: HWND, dark: bool) {
 #[cfg(not(target_os = "windows"))]
 fn set_window_theme(_hwnd: HWND, _dark: bool) {}
 
+/// Whether Windows draws a frame for this window (`WS_CAPTION`), i.e. whether there is a
+/// non-client area whose colours a theme change could affect.
+fn has_non_client_area(hwnd: HWND) -> bool {
+    use winapi::um::winuser::{GetWindowLongW, GWL_STYLE, WS_CAPTION};
+
+    unsafe { 0 != (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION) }
+}
+
 /// `SetWindowCompositionAttribute(hwnd, WCA_USEDARKMODECOLORS)` — the undocumented switch
 /// winit's own dark-mode support flips, and the one that actually recolours the caption bar
 /// fill and its caption buttons.
@@ -646,23 +654,36 @@ fn refresh_non_client_activation(hwnd: HWND) {
     }
 }
 
-/// The last `(hwnd, dark)` this module wrote and has not seen changed behind it.
+/// Set when a message the processes sees says the system's visual settings may have changed.
 ///
-/// `DwmGetWindowAttribute` cannot stand in for this. It reports only the DWM copy of the intent,
-/// and winit writes *only* the composition attribute when it answers `WM_SETTINGCHANGE`: after a
-/// system theme switch the DWM attribute still reads back as whatever the app last wrote, while
-/// the caption bar has already been repainted in the system theme. Trusting that read-back is
-/// what made the bar flip back and forth. A record of what this module itself wrote is the only
-/// state that can be trusted, so the per-frame sync compares against it.
+/// This is the only thing that can invalidate a window's frame theme behind the app's back, and
+/// it is exactly why the repair is event-driven rather than polled: `WM_SETTINGCHANGE` is
+/// broadcast to every top-level window, so the viewer's own wndproc sees it and nothing has to be
+/// probed per frame. Consumed once per frame by the app loop.
+static FRAME_THEME_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Takes the "the OS may have re-themed our windows" flag, clearing it.
+pub fn take_frame_theme_dirty() -> bool {
+    FRAME_THEME_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+fn note_frame_theme_may_have_changed() {
+    FRAME_THEME_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Per-window record of the frame theme this module last wrote.
 ///
-/// Bounded by the handful of windows the app opens, and dropped when a window closes so a
-/// recycled handle cannot answer for the next one.
+/// Only used to skip redundant writes: the native calls are cheap, but `WM_NCACTIVATE` is a
+/// message and re-sending it every frame would be work for the UI thread for no reason. The
+/// record is invalidated by [`forget_window_frame_theme`] / [`forget_all_window_frame_themes`]
+/// when the OS or the app changes something behind it.
 #[cfg(target_os = "windows")]
 static SYNCED_FRAME_THEME: std::sync::Mutex<Vec<(isize, bool)>> = std::sync::Mutex::new(Vec::new());
 
+/// Records `(hwnd, dark)`; returns `true` when it was already the recorded state, meaning the
+/// caller has nothing to write.
 #[cfg(target_os = "windows")]
-fn remember_synced_frame_theme(hwnd: HWND, dark: bool) -> bool {
-    // Returns true when `(hwnd, dark)` was already recorded.
+fn frame_theme_already_written(hwnd: HWND, dark: bool) -> bool {
     let mut synced = SYNCED_FRAME_THEME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -727,11 +748,13 @@ pub fn forget_all_window_frame_themes() {
 /// created — the *system* theme. All three are written on every sync now, in the order winit
 /// writes them (theme, then the composition attribute).
 ///
-/// Cheap to call every frame: the first call for a `(window, theme)` pair writes all three and
-/// re-sends `WM_NCACTIVATE`; every call after it returns immediately. `forget_window_frame_theme`
-/// and `forget_all_window_frame_themes` drop that record when the window or the OS has changed
-/// the frame behind the app, which makes the next sync write all three again. Returns `false`
-/// only when the window is not there to theme.
+/// Cheap to call every frame, and deliberately so: the record check comes first, so a window
+/// already carrying the app's theme costs one uncontended mutex lock and a two-element scan, and
+/// no syscall at all. Only the first call for a `(window, theme)` pair — and the one after the OS
+/// has changed the theme behind the app — reaches the three native calls and the `WM_NCACTIVATE`.
+/// `forget_window_frame_theme` / `forget_all_window_frame_themes` drop the record, which is how
+/// the repair is scheduled: from the `WM_SETTINGCHANGE` the app's own wndproc already receives,
+/// never from a timer or a poll. Returns `false` only when the window is not there to theme.
 pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
     use winapi::shared::minwindef::BOOL;
     use winapi::um::dwmapi::{DwmGetWindowAttribute, DwmSetWindowAttribute};
@@ -740,6 +763,10 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
     if hwnd.is_null() {
         return false;
     }
+    // Record first: this is the branch every frame takes once the window is themed.
+    if frame_theme_already_written(hwnd, dark) {
+        return true;
+    }
     unsafe {
         if IsWindow(hwnd) == 0 {
             return false;
@@ -747,13 +774,6 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
         let value: BOOL = if dark { 1 } else { 0 };
-
-        // What this module last wrote is the only trustworthy state: the DWM attribute reads
-        // back as written even after winit has repainted the window in the system theme, so it
-        // cannot be used to decide whether a write is needed.
-        if remember_synced_frame_theme(hwnd, dark) {
-            return true;
-        }
 
         // Which attribute this build understands. Windows 10 before 20H1 only has 19.
         let attribute_20_works = DwmGetWindowAttribute(
@@ -782,8 +802,12 @@ pub fn set_window_dark_titlebar(hwnd: HWND, dark: bool) -> bool {
 
         // The non-client area is only *redrawn* when it is told to repaint its activation
         // state: the change is otherwise picked up at the next activation change, which can be
-        // minutes away.
-        refresh_non_client_activation(hwnd);
+        // minutes away. Skipped for a window whose frame Windows does not draw — the main viewer
+        // is undecorated and has no non-client area to repaint, so the message would be pure
+        // overhead.
+        if has_non_client_area(hwnd) {
+            refresh_non_client_activation(hwnd);
+        }
         true
     }
 }
@@ -2628,7 +2652,7 @@ unsafe extern "system" fn scale_change_wndproc(
         WM_ACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
         WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
         WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_RBUTTONDOWN,
-        WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
+        WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
         WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
     };
 
@@ -2795,6 +2819,20 @@ unsafe extern "system" fn scale_change_wndproc(
             crate::diag::trace("chord", "refused the chord's maximise");
             return 0;
         }
+        return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_SETTINGCHANGE {
+        // The system's visual settings changed. winit answers this by calling `try_theme` with
+        // its stored per-window preference — which is always `None`, because `WindowState::new`
+        // is the only place that field is ever written and `Window::set_theme` does not record
+        // anything — so the window is silently re-themed to the **OS** theme, not to the theme
+        // the app is showing. That is the whole bug: an app on `light` with Windows on `dark`
+        // had its caption bar repainted black, and nothing told egui. The flag makes the app
+        // loop drop every window's frame-theme record so the next sync writes the app's theme
+        // back. No polling and no forced repaint: this fires only when Windows says something
+        // changed.
+        note_frame_theme_may_have_changed();
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
 
