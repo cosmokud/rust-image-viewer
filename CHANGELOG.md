@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
 ### Added
 
 - **Check for updates** (**Updates** card in Settings → General, default **on**): checks the newest GitHub release's `version.txt` on startup and every six hours. A found update adds a chip to the left of the title-bar buttons; clicking it opens a dialog that either downloads and installs the matching installer (AVX2 or legacy, with or without the bundled GStreamer runtime) or opens the release page. Nothing is downloaded until the chip is clicked.
