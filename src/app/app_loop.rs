@@ -1014,6 +1014,11 @@ impl eframe::App for ImageViewer {
                 if let Some(wake) = self.manga_settle_upgrade_wake() {
                     schedule_min(wake);
                 }
+                // Wake right at the 300ms spinner threshold (and 16ms thereafter) so missing
+                // tiles never fail to display a loading spinner when the loop is otherwise quiet.
+                if let Some(wake) = self.manga_placeholder_spinner_wake() {
+                    schedule_min(wake);
+                }
             }
 
             // Watchdog: outstanding demand with zero in-flight work must keep waking the pump.

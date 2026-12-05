@@ -2790,3 +2790,97 @@ pub(crate) fn mode_return_preload_ignores_stale_cooldown_and_throttle() {
     assert_eq!(viewer.manga_preload_cooldown, 0);
     assert!(viewer.manga_demand_last_visible.is_empty());
 }
+
+#[test]
+pub(crate) fn manga_placeholder_spinner_wake_schedules_300ms_threshold_and_respects_config() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.image_list = vec![PathBuf::from("clip0001.mp4"), PathBuf::from("img0002.png")];
+    viewer.image_list_signature = ImageViewer::compute_image_list_signature(&viewer.image_list);
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+
+    // Nothing missing -> no wake needed.
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
+
+    // Video missing for < 300ms -> schedules wake for remaining duration until 300ms threshold.
+    viewer
+        .manga_texture_missing_since
+        .insert(0, Instant::now() - Duration::from_millis(100));
+    let wake = viewer
+        .manga_placeholder_spinner_wake()
+        .expect("missing video tile must schedule spinner threshold wake");
+    assert!(
+        wake <= Duration::from_millis(220),
+        "expected remaining wake <= 220ms, got {:?}",
+        wake
+    );
+
+    // Once past 300ms -> schedules 16ms spinner animation repaint.
+    viewer.manga_texture_missing_since.insert(
+        0,
+        Instant::now() - ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER - Duration::from_millis(10),
+    );
+    assert_eq!(
+        viewer.manga_placeholder_spinner_wake(),
+        Some(ImageViewer::MANGA_PLACEHOLDER_SPINNER_REPAINT)
+    );
+
+    // Disabled in config -> never schedules spinner wake.
+    viewer.config.show_loading_spinners = false;
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
+    viewer.config.show_loading_spinners = true;
+
+    // Video with spent retry budget but revives remaining still schedules spinner wake.
+    let loader = viewer.manga_loader.as_mut().unwrap();
+    for _ in 0..3 {
+        loader.register_upload_failure(0, Path::new("clip0001.mp4"));
+    }
+    assert_eq!(
+        viewer.manga_placeholder_spinner_wake(),
+        Some(ImageViewer::MANGA_PLACEHOLDER_SPINNER_REPAINT)
+    );
+
+    // Exhausted video revive settles -> no spinner wake.
+    viewer.manga_loader.as_mut().unwrap().video_revive.insert(
+        0,
+        crate::manga_loader::VideoReviveState {
+            revives: crate::manga_loader::VIDEO_THUMBNAIL_REVIVE_MAX,
+            next_revive_at: Instant::now() + Duration::from_secs(60),
+        },
+    );
+    assert_eq!(viewer.manga_placeholder_spinner_wake(), None);
+}
+
+#[test]
+pub(crate) fn solo_pending_load_spinner_appears_after_threshold_on_retained_placeholder() {
+    let threshold = ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER;
+    let repaint = ImageViewer::MANGA_PLACEHOLDER_SPINNER_REPAINT;
+
+    // Disabled in config -> hidden, no repaint.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(false, Some(Duration::from_secs(5)), false),
+        (false, None)
+    );
+    // No pending load -> hidden, no repaint.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, None, false),
+        (false, None)
+    );
+    // Non-retained placeholder -> spinner shows immediately at 16ms cadence.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, Some(Duration::from_millis(5)), false),
+        (true, Some(repaint))
+    );
+    // Retained placeholder below 300ms -> no flash yet, but schedules wake at 300ms.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, Some(Duration::from_millis(100)), true),
+        (false, Some(threshold - Duration::from_millis(100)))
+    );
+    // Retained placeholder at/past 300ms -> spinner appears and animates at 16ms.
+    assert_eq!(
+        ImageViewer::solo_pending_load_spinner_state(true, Some(threshold), true),
+        (true, Some(repaint))
+    );
+}

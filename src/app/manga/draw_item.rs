@@ -199,10 +199,12 @@ impl ImageViewer {
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
+                        self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
+                    self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                 }
 
                 if video_thumbnail_retry_allowed {
@@ -258,9 +260,11 @@ impl ImageViewer {
                 if thumbnail_upgrade_pending {
                     // A low-resolution first frame is still loading: keep the spinner up until
                     // the sharper texture lands, not just until the first frame appears.
-                    let time = ui.input(|i| i.time);
-                    paint_loading_spinner(ui.painter(), image_rect, time);
-                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    if self.config.show_loading_spinners {
+                        let time = ui.input(|i| i.time);
+                        paint_loading_spinner(ui.painter(), image_rect, time);
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
                         final_retry_target_side,
@@ -296,12 +300,14 @@ impl ImageViewer {
                 }
             }
 
-            if video_load_pending
+            if self.config.show_loading_spinners
+                && video_load_pending
                 && self.manga_focused_video_index == Some(idx)
                 && !self.manga_video_texture_matches(idx)
             {
                 let time = ui.input(|i| i.time);
                 paint_loading_spinner(ui.painter(), image_rect, time);
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
         } else if self.manga_media_is_unloadable(idx) {
             // The file already failed to produce a drawable texture: X card, no request, no
@@ -357,14 +363,13 @@ impl ImageViewer {
                     .get(&idx)
                     .map_or(false, |&done| !done);
                 let has_active_stream = self.manga_anim_streams.contains_key(&idx);
-                if texture_upgrade_pending
-                    || (is_focused_anim && (still_streaming || has_active_stream))
+                if self.config.show_loading_spinners
+                    && (texture_upgrade_pending
+                        || (is_focused_anim && (still_streaming || has_active_stream)))
                 {
                     let time = ui.input(|i| i.time);
                     paint_loading_spinner(ui.painter(), image_rect, time);
-                    if texture_upgrade_pending {
-                        ui.ctx().request_repaint_after(Duration::from_millis(16));
-                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
                 }
 
                 if is_animated_image {
@@ -451,10 +456,12 @@ impl ImageViewer {
                     } else {
                         ui.painter()
                             .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
+                        self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                     }
                 } else {
                     ui.painter()
                         .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
+                    self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                 }
 
                 requested_retry |= self.manga_request_retry_for_visible_item(

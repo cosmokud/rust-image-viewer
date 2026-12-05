@@ -1155,18 +1155,27 @@ impl ImageViewer {
                     }
 
                     // Show loading spinner while animated WebP frames are still streaming.
-                    if !self.anim_stream_done {
+                    if self.config.show_loading_spinners && !self.anim_stream_done {
                         let time = ui.input(|i| i.time);
                         paint_loading_spinner(ui.painter(), final_rect, time);
                         // Keep repainting so the spinner animates smoothly.
                         ctx.request_repaint();
                     }
 
-                    if self.pending_media_load.is_some() && !self.retained_media_placeholder_visible
-                    {
+                    let (show_pending_spinner, pending_spinner_repaint) =
+                        Self::solo_pending_load_spinner_state(
+                            self.config.show_loading_spinners,
+                            self.pending_media_load
+                                .as_ref()
+                                .map(|pending| pending.started_at.elapsed()),
+                            self.retained_media_placeholder_visible,
+                        );
+                    if show_pending_spinner {
                         let time = ui.input(|i| i.time);
                         paint_loading_spinner(ui.painter(), final_rect, time);
-                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                    if let Some(repaint_after) = pending_spinner_repaint {
+                        ctx.request_repaint_after(repaint_after);
                     }
 
                     if let Some(mark_visual) = self
@@ -1209,12 +1218,15 @@ impl ImageViewer {
                 } else {
                     if let Some(pending) = self.pending_media_load.as_ref() {
                         let rect = ui.max_rect();
-                        let spinner_rect = egui::Rect::from_center_size(
-                            rect.center() + egui::vec2(0.0, -18.0),
-                            egui::vec2(64.0, 64.0),
-                        );
-                        let time = ui.input(|i| i.time);
-                        paint_loading_spinner(ui.painter(), spinner_rect, time);
+                        if self.config.show_loading_spinners {
+                            let spinner_rect = egui::Rect::from_center_size(
+                                rect.center() + egui::vec2(0.0, -18.0),
+                                egui::vec2(64.0, 64.0),
+                            );
+                            let time = ui.input(|i| i.time);
+                            paint_loading_spinner(ui.painter(), spinner_rect, time);
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                        }
 
                         let loading_text = match pending.kind {
                             PendingMediaLoadKind::Image => "Loading image...",
@@ -1228,7 +1240,6 @@ impl ImageViewer {
                             egui::FontId::proportional(16.0),
                             egui::Color32::LIGHT_GRAY,
                         );
-                        ctx.request_repaint_after(Duration::from_millis(16));
                     } else if self.image.is_none() && self.video_player.is_none() {
                         ui.centered_and_justified(|ui| {
                             ui.label(
@@ -1250,5 +1261,29 @@ impl ImageViewer {
             });
 
         animation_active
+    }
+
+    /// Decides whether Solo Fullscreen / FloatingSolo should paint the loading spinner over a
+    /// visible texture and when to schedule the next repaint.
+    ///
+    /// When `retained_placeholder_visible` is true (e.g. transitioning from Masonry to Solo), fast
+    /// loads stay flicker-free below `MANGA_PLACEHOLDER_SPINNER_AFTER`, while slower loads wake at
+    /// that threshold and animate the spinner until completion.
+    pub(crate) fn solo_pending_load_spinner_state(
+        show_loading_spinners: bool,
+        pending_elapsed: Option<Duration>,
+        retained_placeholder_visible: bool,
+    ) -> (bool, Option<Duration>) {
+        if !show_loading_spinners {
+            return (false, None);
+        }
+        let Some(elapsed) = pending_elapsed else {
+            return (false, None);
+        };
+        if !retained_placeholder_visible || elapsed >= Self::MANGA_PLACEHOLDER_SPINNER_AFTER {
+            (true, Some(Self::MANGA_PLACEHOLDER_SPINNER_REPAINT))
+        } else {
+            (false, Some(Self::MANGA_PLACEHOLDER_SPINNER_AFTER - elapsed))
+        }
     }
 }

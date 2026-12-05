@@ -229,11 +229,15 @@ impl ImageViewer {
             .manga_texture_missing_since
             .get(&index)
             .map(|since| since.elapsed());
+        let is_video = self
+            .image_list
+            .get(index)
+            .is_some_and(|path| crate::image_loader::is_supported_video(path));
         let retry_blocked = self.manga_media_is_unloadable(index)
             || self
                 .manga_loader
                 .as_ref()
-                .is_some_and(|loader| loader.retry_blocked(index));
+                .is_some_and(|loader| loader.is_retry_settled(index, is_video));
 
         if !Self::manga_placeholder_spinner_due(
             pending_for,
@@ -246,6 +250,42 @@ impl ImageViewer {
         // Must be the egui clock, not `Instant`: the spinner only turns when we repaint.
         paint_loading_spinner(ui.painter(), rect, ui.input(|input| input.time));
         self.manga_placeholder_spinners_left -= 1;
+    }
+
+    /// Soonest wake-up needed so a missing-texture placeholder tile starts or continues animating
+    /// its spinner right at `MANGA_PLACEHOLDER_SPINNER_AFTER` even when the event loop is quiet.
+    pub(crate) fn manga_placeholder_spinner_wake(&self) -> Option<Duration> {
+        if !self.config.show_loading_spinners
+            || self.mode().is_solo()
+            || self.manga_texture_missing_since.is_empty()
+        {
+            return None;
+        }
+
+        let now = Instant::now();
+        self.manga_texture_missing_since
+            .iter()
+            .filter_map(|(&index, &since)| {
+                let is_video = self
+                    .image_list
+                    .get(index)
+                    .is_some_and(|path| crate::image_loader::is_supported_video(path));
+                let settled = self.manga_media_is_unloadable(index)
+                    || self
+                        .manga_loader
+                        .as_ref()
+                        .is_some_and(|loader| loader.is_retry_settled(index, is_video));
+                if settled {
+                    return None;
+                }
+                let elapsed = now.saturating_duration_since(since);
+                if elapsed >= Self::MANGA_PLACEHOLDER_SPINNER_AFTER {
+                    Some(Self::MANGA_PLACEHOLDER_SPINNER_REPAINT)
+                } else {
+                    Some(Self::MANGA_PLACEHOLDER_SPINNER_AFTER - elapsed)
+                }
+            })
+            .min()
     }
 
     /// True when a visible tile has no texture for its current path although the loader may
