@@ -129,12 +129,17 @@ impl ImageViewer {
                 .fixed_pos(rows_bar_pos)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
+                    let chrome = chrome_palette_for_ui(ui);
                     let panel_rect = egui::Rect::from_min_size(rows_bar_pos, bar_size);
-                    ui.painter().rect_filled(
-                        panel_rect,
-                        6.0,
-                        egui::Color32::from_rgba_unmultiplied(40, 40, 40, 180),
-                    );
+                    ui.painter().rect_filled(panel_rect, 6.0, chrome.hud_bg);
+                    if chrome.hud_border.a() > 0 {
+                        ui.painter().rect_stroke(
+                            panel_rect,
+                            6.0,
+                            egui::Stroke::new(1.0_f32, chrome.hud_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
 
                     let inner_rect = panel_rect.shrink2(egui::vec2(
                         (Self::MANGA_HUD_PANEL_WIDTH - Self::MANGA_HUD_PANEL_INNER_WIDTH) * 0.5,
@@ -151,16 +156,16 @@ impl ImageViewer {
                                 egui::Align2::CENTER_CENTER,
                                 "Cols",
                                 egui::FontId::proportional(12.0),
-                                egui::Color32::from_rgb(220, 220, 220),
+                                chrome.hud_label,
                             );
 
                             let (rows_minus_rect, rows_minus_resp) = ui
                                 .allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::click());
                             if ui.is_rect_visible(rows_minus_rect) {
                                 let minus_bg = if rows_minus_resp.is_pointer_button_down_on() {
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                                    chrome.hud_button_active
                                 } else if rows_minus_resp.hovered() {
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                    chrome.hud_button_hover
                                 } else {
                                     egui::Color32::TRANSPARENT
                                 };
@@ -170,7 +175,7 @@ impl ImageViewer {
                                     egui::Align2::CENTER_CENTER,
                                     "−",
                                     egui::FontId::proportional(15.0),
-                                    egui::Color32::WHITE,
+                                    chrome.icon,
                                 );
                             }
                             if rows_minus_resp.clicked() {
@@ -196,9 +201,9 @@ impl ImageViewer {
                                 .allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::click());
                             if ui.is_rect_visible(rows_plus_rect) {
                                 let plus_bg = if rows_plus_resp.is_pointer_button_down_on() {
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                                    chrome.hud_button_active
                                 } else if rows_plus_resp.hovered() {
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                    chrome.hud_button_hover
                                 } else {
                                     egui::Color32::TRANSPARENT
                                 };
@@ -208,7 +213,7 @@ impl ImageViewer {
                                     egui::Align2::CENTER_CENTER,
                                     "+",
                                     egui::FontId::proportional(15.0),
-                                    egui::Color32::WHITE,
+                                    chrome.icon,
                                 );
                             }
                             if rows_plus_resp.clicked() {
@@ -234,7 +239,7 @@ impl ImageViewer {
                                 egui::Align2::CENTER_CENTER,
                                 rows_value,
                                 egui::FontId::proportional(12.0),
-                                egui::Color32::from_rgb(200, 200, 200),
+                                chrome.hud_sublabel,
                             );
                         });
                     });
@@ -245,12 +250,17 @@ impl ImageViewer {
             .fixed_pos(bar_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                let chrome = chrome_palette_for_ui(ui);
                 let panel_rect = egui::Rect::from_min_size(bar_pos, bar_size);
-                ui.painter().rect_filled(
-                    panel_rect,
-                    6.0,
-                    egui::Color32::from_rgba_unmultiplied(40, 40, 40, 180),
-                );
+                ui.painter().rect_filled(panel_rect, 6.0, chrome.hud_bg);
+                if chrome.hud_border.a() > 0 {
+                    ui.painter().rect_stroke(
+                        panel_rect,
+                        6.0,
+                        egui::Stroke::new(1.0_f32, chrome.hud_border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
 
                 let inner_rect = panel_rect.shrink2(egui::vec2(
                     (Self::MANGA_HUD_PANEL_WIDTH - Self::MANGA_HUD_PANEL_INNER_WIDTH) * 0.5,
@@ -268,9 +278,9 @@ impl ImageViewer {
 
                         if ui.is_rect_visible(minus_rect) {
                             let minus_bg = if minus_resp.is_pointer_button_down_on() {
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                                chrome.hud_button_active
                             } else if minus_resp.hovered() {
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                chrome.hud_button_hover
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
@@ -280,7 +290,7 @@ impl ImageViewer {
                                 egui::Align2::CENTER_CENTER,
                                 "−",
                                 egui::FontId::proportional(16.0),
-                                egui::Color32::WHITE,
+                                chrome.icon,
                             );
                         }
 
@@ -350,9 +360,9 @@ impl ImageViewer {
 
                         if ui.is_rect_visible(plus_rect) {
                             let plus_bg = if plus_resp.is_pointer_button_down_on() {
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                                chrome.hud_button_active
                             } else if plus_resp.hovered() {
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                chrome.hud_button_hover
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
@@ -362,7 +372,7 @@ impl ImageViewer {
                                 egui::Align2::CENTER_CENTER,
                                 "+",
                                 egui::FontId::proportional(16.0),
-                                egui::Color32::WHITE,
+                                chrome.icon,
                             );
                         }
 
@@ -388,7 +398,7 @@ impl ImageViewer {
                             egui::Align2::LEFT_CENTER,
                             zoom_value,
                             egui::FontId::proportional(12.0),
-                            egui::Color32::from_rgb(200, 200, 200),
+                            chrome.hud_sublabel,
                         );
                     });
                 });

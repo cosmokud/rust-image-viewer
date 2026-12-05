@@ -94,9 +94,8 @@ impl ImageViewer {
         let size = egui::vec2(Self::UPDATE_CHIP_WIDTH, 22.0);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
-        // The update chip sits on the always-dark custom titlebar, so it explicitly uses the dark
-        // palette regardless of the OS Light/Dark theme.
-        let palette = &DARK_PALETTE;
+        let palette = ui_palette_for_ui(ui);
+        let chrome = chrome_palette_for_ui(ui);
         let fill = if downloading {
             if response.is_pointer_button_down_on() {
                 palette.surface_active
@@ -111,7 +110,7 @@ impl ImageViewer {
             palette.accent
         };
         let text_color = if downloading {
-            TITLEBAR_CONTROL_ICON_COLOR
+            chrome.icon
         } else {
             palette.accent_text
         };

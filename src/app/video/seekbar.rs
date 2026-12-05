@@ -105,12 +105,13 @@ impl ImageViewer {
                 5.5
             };
 
+            let chrome = chrome_palette_for_ui(ui);
             ui.painter()
-                .rect_filled(track_rect, 2.0, egui::Color32::from_gray(70));
+                .rect_filled(track_rect, 2.0, chrome.speed_slider_track);
             ui.painter()
-                .rect_filled(active_rect, 2.0, egui::Color32::from_rgb(76, 175, 80));
+                .rect_filled(active_rect, 2.0, chrome.gif_progress);
             ui.painter()
-                .circle_filled(handle_center, handle_radius, egui::Color32::WHITE);
+                .circle_filled(handle_center, handle_radius, chrome.slider_handle);
         }
 
         let fps_list_button = ui.add_sized(

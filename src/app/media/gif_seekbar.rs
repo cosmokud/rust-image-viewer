@@ -56,6 +56,7 @@ impl ImageViewer {
             egui::Vec2::new(screen_rect.width(), bar_height),
         );
 
+        let chrome = chrome_palette_for_ctx(ctx);
         egui::Area::new(egui::Id::unique("manga_video_control_bar"))
             .fixed_pos(bar_rect.min)
             .order(egui::Order::Foreground)
@@ -63,11 +64,17 @@ impl ImageViewer {
                 let painter = ui.painter();
 
                 // Semi-transparent background
-                painter.rect_filled(
-                    bar_rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(20, 20, 20, 230),
-                );
+                painter.rect_filled(bar_rect, 0.0, chrome.media_bar_bg);
+                if chrome.media_bar_border.a() > 0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            bar_rect.min,
+                            egui::pos2(bar_rect.max.x, bar_rect.min.y + 1.0),
+                        ),
+                        0.0,
+                        chrome.media_bar_border,
+                    );
+                }
 
                 self.mouse_over_video_controls =
                     self.mouse_over_video_controls || ui.rect_contains_pointer(bar_rect);
@@ -78,9 +85,6 @@ impl ImageViewer {
                 );
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                    // Manga video/GIF control bar is always dark translucent chrome; keep its
-                    // buttons on dark visuals in OS Light mode while popups follow the OS theme.
-                    ui.style_mut().visuals = egui::Visuals::dark();
                     ui.set_min_height(inner_rect.height());
 
                     if has_video {

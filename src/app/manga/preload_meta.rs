@@ -344,27 +344,19 @@ impl ImageViewer {
             .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
+                let chrome = chrome_palette_for_ui(ui);
                 let overlay_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
                 let _ = ui.allocate_rect(overlay_rect, egui::Sense::click_and_drag());
-                ui.painter().rect_filled(
-                    overlay_rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(5, 8, 12, 150),
-                );
+                ui.painter()
+                    .rect_filled(overlay_rect, 0.0, chrome.preload_scrim);
 
                 let panel_rect = egui::Rect::from_center_size(overlay_rect.center(), panel_size);
-                ui.painter().rect_filled(
-                    panel_rect,
-                    18.0,
-                    egui::Color32::from_rgba_unmultiplied(18, 22, 28, 240),
-                );
+                ui.painter()
+                    .rect_filled(panel_rect, 18.0, chrome.preload_bg);
                 ui.painter().rect_stroke(
                     panel_rect,
                     18.0,
-                    egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(130, 188, 255, 72),
-                    ),
+                    egui::Stroke::new(1.0_f32, chrome.preload_border),
                     egui::StrokeKind::Middle,
                 );
 
@@ -373,32 +365,29 @@ impl ImageViewer {
                     egui::Align2::CENTER_CENTER,
                     "Preparing masonry layout",
                     egui::FontId::proportional(20.0),
-                    egui::Color32::WHITE,
+                    chrome.preload_title,
                 );
                 ui.painter().text(
                     egui::pos2(panel_rect.center().x, panel_rect.min.y + 64.0),
                     egui::Align2::CENTER_CENTER,
                     progress_text,
                     egui::FontId::proportional(14.0),
-                    egui::Color32::from_gray(214),
+                    chrome.preload_body,
                 );
                 ui.painter().text(
                     egui::pos2(panel_rect.center().x, panel_rect.min.y + 88.0),
                     egui::Align2::CENTER_CENTER,
                     "Navigation is paused until the layout stabilizes.",
                     egui::FontId::proportional(12.0),
-                    egui::Color32::from_gray(170),
+                    chrome.preload_muted,
                 );
 
                 let bar_rect = egui::Rect::from_min_size(
                     egui::pos2(panel_rect.min.x + 24.0, panel_rect.max.y - 30.0),
                     egui::vec2(panel_rect.width() - 48.0, 10.0),
                 );
-                ui.painter().rect_filled(
-                    bar_rect,
-                    5.0,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-                );
+                ui.painter()
+                    .rect_filled(bar_rect, 5.0, chrome.preload_track);
                 if progress_ratio > 0.0 {
                     let fill_rect = egui::Rect::from_min_max(
                         bar_rect.min,
@@ -407,11 +396,8 @@ impl ImageViewer {
                             bar_rect.max.y,
                         ),
                     );
-                    ui.painter().rect_filled(
-                        fill_rect,
-                        5.0,
-                        egui::Color32::from_rgb(104, 184, 255),
-                    );
+                    ui.painter()
+                        .rect_filled(fill_rect, 5.0, chrome.preload_fill);
                 }
             });
     }

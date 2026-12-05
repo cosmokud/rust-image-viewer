@@ -84,17 +84,21 @@ impl ImageViewer {
             .fixed_pos(bar_rect.min)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                let chrome = chrome_palette_for_ui(ui);
                 let painter = ui.painter();
-                painter.rect_filled(
-                    bar_rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(40, 40, 40, 220),
-                );
+                painter.rect_filled(bar_rect, 0.0, chrome.titlebar_bg);
+                if chrome.titlebar_border.a() > 0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(bar_rect.min.x, bar_rect.max.y - 1.0),
+                            bar_rect.max,
+                        ),
+                        0.0,
+                        chrome.titlebar_border,
+                    );
+                }
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
-                    // The titlebar is always a dark translucent chrome bar; keep its widgets on
-                    // dark visuals in OS Light mode while popups still inherit the OS theme.
-                    ui.style_mut().visuals = egui::Visuals::dark();
                     ui.set_min_height(bar_height);
 
                     // Reserve a fixed right-side region for window buttons so they never get pushed out.
@@ -185,9 +189,9 @@ impl ImageViewer {
                                         egui::vec2(24.0, 24.0),
                                     );
                                     let bg = if toggle_resp.is_pointer_button_down_on() {
-                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)
+                                        chrome.button_active
                                     } else if toggle_resp.hovered() {
-                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                        chrome.toggle_hover
                                     } else {
                                         egui::Color32::TRANSPARENT
                                     };
@@ -195,9 +199,9 @@ impl ImageViewer {
 
                                     let icon_rect = visual_rect.shrink2(egui::vec2(4.0, 4.0));
                                     let icon_color = if self.show_breadcrumb_bar {
-                                        TITLEBAR_CONTROL_ICON_COLOR
+                                        chrome.icon
                                     } else {
-                                        TITLEBAR_CONTROL_ICON_COLOR.gamma_multiply(170.0 / 255.0)
+                                        chrome.icon_inactive
                                     };
                                     Self::paint_breadcrumb_toggle_folder_icon(
                                         ui, icon_rect, icon_color,
@@ -234,7 +238,7 @@ impl ImageViewer {
                                 if let Some((width, height)) = self.media_display_dimensions() {
                                     detail_entries.push(TitleBarDetail {
                                         text: format!("{width}x{height}"),
-                                        color: egui::Color32::GRAY,
+                                        color: chrome.detail_text,
                                         priority: DETAIL_PRIORITY_RESOLUTION,
                                     });
                                 }
@@ -249,7 +253,7 @@ impl ImageViewer {
                                     {
                                         detail_entries.push(TitleBarDetail {
                                             text: file_size_label.clone(),
-                                            color: egui::Color32::GRAY,
+                                            color: chrome.detail_text,
                                             priority: DETAIL_PRIORITY_FILE_SIZE,
                                         });
                                     }
@@ -257,14 +261,14 @@ impl ImageViewer {
 
                                 detail_entries.push(TitleBarDetail {
                                     text: format!("{:.0}%", self.zoom * 100.0),
-                                    color: egui::Color32::GRAY,
+                                    color: chrome.detail_text,
                                     priority: DETAIL_PRIORITY_ZOOM,
                                 });
 
                                 if self.video_player.is_some() {
                                     detail_entries.push(TitleBarDetail {
                                         text: "VIDEO".to_string(),
-                                        color: egui::Color32::from_rgb(66, 133, 244),
+                                        color: chrome.video_badge,
                                         priority: DETAIL_PRIORITY_VIDEO,
                                     });
                                 }
@@ -276,7 +280,7 @@ impl ImageViewer {
                                             self.current_index + 1,
                                             self.image_list.len()
                                         ),
-                                        color: egui::Color32::GRAY,
+                                        color: chrome.detail_text,
                                         priority: DETAIL_PRIORITY_POSITION,
                                     });
                                 }
@@ -333,7 +337,7 @@ impl ImageViewer {
                                     .layout_no_wrap(
                                         title_text.clone(),
                                         body_font.clone(),
-                                        egui::Color32::WHITE,
+                                        chrome.title_text,
                                     )
                                     .rect
                                     .width()
@@ -350,7 +354,7 @@ impl ImageViewer {
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(title_text)
-                                                        .color(egui::Color32::WHITE),
+                                                        .color(chrome.title_text),
                                                 )
                                                 .selectable(true)
                                                 .truncate(),
@@ -414,17 +418,17 @@ impl ImageViewer {
                                     ui.allocate_exact_size(size, egui::Sense::click());
 
                                 if ui.is_rect_visible(rect) {
+                                    let chrome = chrome_palette_for_ui(ui);
                                     let bg = if response.is_pointer_button_down_on() {
-                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)
+                                        chrome.button_active
                                     } else if response.hovered() {
-                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                        chrome.button_hover
                                     } else {
                                         egui::Color32::TRANSPARENT
                                     };
                                     ui.painter().rect_filled(rect, 4.0, bg);
 
-                                    let stroke =
-                                        egui::Stroke::new(1.6_f32, TITLEBAR_CONTROL_ICON_COLOR);
+                                    let stroke = egui::Stroke::new(1.6_f32, chrome.icon);
                                     // Keep icons visually consistent while using a taller hit-rect.
                                     let pad_x = 10.0;
                                     let pad_y = 11.0;
@@ -666,17 +670,21 @@ impl ImageViewer {
                 .fixed_pos(breadcrumb_rect.min)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    ui.painter().rect_filled(
-                        breadcrumb_rect,
-                        0.0,
-                        egui::Color32::from_rgba_unmultiplied(32, 32, 32, 214),
-                    );
+                    let chrome = chrome_palette_for_ui(ui);
+                    ui.painter()
+                        .rect_filled(breadcrumb_rect, 0.0, chrome.breadcrumb_bg);
+                    if chrome.breadcrumb_border.a() > 0 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(breadcrumb_rect.min.x, breadcrumb_rect.max.y - 1.0),
+                                breadcrumb_rect.max,
+                            ),
+                            0.0,
+                            chrome.breadcrumb_border,
+                        );
+                    }
 
                     ui.scope_builder(egui::UiBuilder::new().max_rect(breadcrumb_rect), |ui| {
-                        // Breadcrumb bar is always dark translucent chrome; keep nav buttons and
-                        // inline path editing on dark visuals in OS Light mode while popups still
-                        // follow the OS theme.
-                        ui.style_mut().visuals = egui::Visuals::dark();
                         ui.set_min_height(breadcrumb_height);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
@@ -732,12 +740,12 @@ impl ImageViewer {
 
                                     let color = if enabled {
                                         if response.hovered() {
-                                            egui::Color32::WHITE
+                                            chrome.nav_icon_hover
                                         } else {
-                                            egui::Color32::from_gray(216)
+                                            chrome.nav_icon
                                         }
                                     } else {
-                                        egui::Color32::from_gray(90)
+                                        chrome.nav_icon_disabled
                                     };
 
                                     draw_breadcrumb_nav_icon(ui, response.rect, icon, color);
@@ -964,7 +972,7 @@ impl ImageViewer {
                             let Some(current_path) = self.current_media_path() else {
                                 ui.label(
                                     egui::RichText::new("No file loaded")
-                                        .color(egui::Color32::from_gray(170)),
+                                        .color(chrome.breadcrumb_empty),
                                 );
                                 return;
                             };
@@ -976,7 +984,7 @@ impl ImageViewer {
                             if segments.is_empty() {
                                 ui.label(
                                     egui::RichText::new(current_directory.display().to_string())
-                                        .color(egui::Color32::from_gray(210)),
+                                        .color(chrome.breadcrumb_parent),
                                 );
                                 return;
                             }
@@ -990,9 +998,9 @@ impl ImageViewer {
                                 let segment_response = ui.add(
                                     egui::Button::new(egui::RichText::new(segment_label).color(
                                         if is_leaf {
-                                            egui::Color32::WHITE
+                                            chrome.breadcrumb_leaf
                                         } else {
-                                            egui::Color32::from_gray(210)
+                                            chrome.breadcrumb_parent
                                         },
                                     ))
                                     .frame(false),
@@ -1015,9 +1023,9 @@ impl ImageViewer {
                                         .frame(false),
                                 );
                                 let chevron_color = if arrow_response.hovered() {
-                                    egui::Color32::WHITE
+                                    chrome.chevron_hover
                                 } else {
-                                    egui::Color32::from_gray(150)
+                                    chrome.chevron_idle
                                 };
                                 Self::paint_lucide_icon(
                                     ui,

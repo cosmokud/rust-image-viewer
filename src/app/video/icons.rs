@@ -184,14 +184,12 @@ impl ImageViewer {
         label: Option<&str>,
         active: bool,
     ) -> egui::Response {
+        let chrome = chrome_palette_for_ui(ui);
         let label_text = label.filter(|text| !text.is_empty()).unwrap_or("");
         let font_id = egui::TextStyle::Button.resolve(ui.style());
         let label_galley = (!label_text.is_empty()).then(|| {
-            ui.painter().layout_no_wrap(
-                label_text.to_string(),
-                font_id.clone(),
-                egui::Color32::WHITE,
-            )
+            ui.painter()
+                .layout_no_wrap(label_text.to_string(), font_id.clone(), chrome.media_text)
         });
         let label_size = label_galley
             .as_ref()
@@ -222,7 +220,12 @@ impl ImageViewer {
         };
 
         let painter = ui.painter();
-        painter.rect_filled(rect, visuals.corner_radius, visuals.bg_fill);
+        let bg_fill = if ui.visuals().dark_mode {
+            visuals.bg_fill
+        } else {
+            visuals.weak_bg_fill
+        };
+        painter.rect_filled(rect, visuals.corner_radius, bg_fill);
         painter.rect_stroke(
             rect,
             visuals.corner_radius,

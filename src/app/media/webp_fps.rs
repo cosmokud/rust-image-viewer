@@ -8,6 +8,7 @@ use crate::prelude::*;
 impl ImageViewer {
     /// Draw GIF seekbar and controls for non-manga mode
     pub(crate) fn draw_gif_seekbar_inner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let chrome = chrome_palette_for_ui(ui);
         let Some(ref img) = self.image else {
             return;
         };
@@ -59,7 +60,7 @@ impl ImageViewer {
 
             // Background bar
             ui.painter()
-                .rect_filled(bar_inner, 3.0, egui::Color32::from_gray(60));
+                .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
             // Progress bar
             let display_fraction = if self.gif_seeking {
@@ -76,7 +77,7 @@ impl ImageViewer {
                     egui::Vec2::new(progress_width, seek_bar_height),
                 );
                 ui.painter()
-                    .rect_filled(progress_rect, 3.0, egui::Color32::from_rgb(76, 175, 80));
+                    .rect_filled(progress_rect, 3.0, chrome.gif_progress);
                 // Green for GIF
             }
 
@@ -89,7 +90,7 @@ impl ImageViewer {
                 6.0
             };
             ui.painter()
-                .circle_filled(handle_center, handle_radius, egui::Color32::WHITE);
+                .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
             // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
@@ -188,7 +189,7 @@ impl ImageViewer {
                         current_time,
                         duration_secs
                     ))
-                    .color(egui::Color32::WHITE)
+                    .color(chrome.media_text)
                     .size(12.0),
                 );
 
@@ -196,7 +197,7 @@ impl ImageViewer {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(animated_label)
-                            .color(egui::Color32::from_rgb(76, 175, 80))
+                            .color(chrome.gif_progress)
                             .size(14.0),
                     );
                     if show_fps_controls {

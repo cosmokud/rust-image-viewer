@@ -8,7 +8,187 @@ use crate::prelude::*;
 pub(crate) const GSTREAMER_MISSING_VIDEO_ERROR_TEXT: &str =
     "Cannot open video files because the GStreamer library is not installed. Please install GStreamer to enable video playback.";
 
-pub(crate) const TITLEBAR_CONTROL_ICON_COLOR: egui::Color32 = egui::Color32::WHITE;
+/// Semantic colour palette for translucent chrome overlays (titlebar, breadcrumb bar,
+/// video/GIF/WebP control bars, manga HUD panels, page/FPS pills, and preload card).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChromePalette {
+    // Titlebar
+    pub(crate) titlebar_bg: egui::Color32,
+    pub(crate) titlebar_border: egui::Color32,
+    pub(crate) title_text: egui::Color32,
+    pub(crate) detail_text: egui::Color32,
+    pub(crate) video_badge: egui::Color32,
+    pub(crate) icon: egui::Color32,
+    pub(crate) icon_inactive: egui::Color32,
+    pub(crate) button_hover: egui::Color32,
+    pub(crate) toggle_hover: egui::Color32,
+    pub(crate) button_active: egui::Color32,
+
+    // Breadcrumb bar
+    pub(crate) breadcrumb_bg: egui::Color32,
+    pub(crate) breadcrumb_border: egui::Color32,
+    pub(crate) nav_icon_hover: egui::Color32,
+    pub(crate) nav_icon: egui::Color32,
+    pub(crate) nav_icon_disabled: egui::Color32,
+    pub(crate) breadcrumb_leaf: egui::Color32,
+    pub(crate) breadcrumb_parent: egui::Color32,
+    pub(crate) breadcrumb_empty: egui::Color32,
+    pub(crate) chevron_hover: egui::Color32,
+    pub(crate) chevron_idle: egui::Color32,
+
+    // Video / GIF / WebP control bars
+    pub(crate) media_bar_bg: egui::Color32,
+    pub(crate) media_bar_border: egui::Color32,
+    pub(crate) slider_track: egui::Color32,
+    pub(crate) speed_slider_track: egui::Color32,
+    pub(crate) video_progress: egui::Color32,
+    pub(crate) gif_progress: egui::Color32,
+    pub(crate) slider_fill_neutral: egui::Color32,
+    pub(crate) slider_handle: egui::Color32,
+    pub(crate) media_text: egui::Color32,
+    pub(crate) media_notice: egui::Color32,
+
+    // Manga HUD, pills, and loading card
+    pub(crate) hud_bg: egui::Color32,
+    pub(crate) hud_border: egui::Color32,
+    pub(crate) hud_button_hover: egui::Color32,
+    pub(crate) hud_button_active: egui::Color32,
+    pub(crate) hud_label: egui::Color32,
+    pub(crate) hud_sublabel: egui::Color32,
+    pub(crate) page_pill_bg: egui::Color32,
+    pub(crate) page_pill_border: egui::Color32,
+    pub(crate) page_pill_text: egui::Color32,
+    pub(crate) preload_scrim: egui::Color32,
+    pub(crate) preload_bg: egui::Color32,
+    pub(crate) preload_border: egui::Color32,
+    pub(crate) preload_title: egui::Color32,
+    pub(crate) preload_body: egui::Color32,
+    pub(crate) preload_muted: egui::Color32,
+    pub(crate) preload_track: egui::Color32,
+    pub(crate) preload_fill: egui::Color32,
+}
+
+pub(crate) const DARK_CHROME_PALETTE: ChromePalette = ChromePalette {
+    titlebar_bg: egui::Color32::from_rgba_unmultiplied_const(40, 40, 40, 220),
+    titlebar_border: egui::Color32::TRANSPARENT,
+    title_text: egui::Color32::WHITE,
+    detail_text: egui::Color32::GRAY,
+    video_badge: egui::Color32::from_rgb(66, 133, 244),
+    icon: egui::Color32::WHITE,
+    icon_inactive: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 170),
+    button_hover: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 20),
+    toggle_hover: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 22),
+    button_active: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 40),
+
+    breadcrumb_bg: egui::Color32::from_rgba_unmultiplied_const(32, 32, 32, 214),
+    breadcrumb_border: egui::Color32::TRANSPARENT,
+    nav_icon_hover: egui::Color32::WHITE,
+    nav_icon: egui::Color32::from_gray(216),
+    nav_icon_disabled: egui::Color32::from_gray(90),
+    breadcrumb_leaf: egui::Color32::WHITE,
+    breadcrumb_parent: egui::Color32::from_gray(210),
+    breadcrumb_empty: egui::Color32::from_gray(170),
+    chevron_hover: egui::Color32::WHITE,
+    chevron_idle: egui::Color32::from_gray(150),
+
+    media_bar_bg: egui::Color32::from_rgba_unmultiplied_const(20, 20, 20, 230),
+    media_bar_border: egui::Color32::TRANSPARENT,
+    slider_track: egui::Color32::from_gray(60),
+    speed_slider_track: egui::Color32::from_gray(70),
+    video_progress: egui::Color32::from_rgb(66, 133, 244),
+    gif_progress: egui::Color32::from_rgb(76, 175, 80),
+    slider_fill_neutral: egui::Color32::WHITE,
+    slider_handle: egui::Color32::WHITE,
+    media_text: egui::Color32::WHITE,
+    media_notice: egui::Color32::from_rgb(255, 190, 135),
+
+    hud_bg: egui::Color32::from_rgba_unmultiplied_const(40, 40, 40, 180),
+    hud_border: egui::Color32::TRANSPARENT,
+    hud_button_hover: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 20),
+    hud_button_active: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 36),
+    hud_label: egui::Color32::from_rgb(220, 220, 220),
+    hud_sublabel: egui::Color32::from_rgb(200, 200, 200),
+    page_pill_bg: egui::Color32::from_rgba_unmultiplied_const(0, 0, 0, 160),
+    page_pill_border: egui::Color32::TRANSPARENT,
+    page_pill_text: egui::Color32::WHITE,
+    preload_scrim: egui::Color32::from_rgba_unmultiplied_const(5, 8, 12, 150),
+    preload_bg: egui::Color32::from_rgba_unmultiplied_const(18, 22, 28, 240),
+    preload_border: egui::Color32::from_rgba_unmultiplied_const(130, 188, 255, 72),
+    preload_title: egui::Color32::WHITE,
+    preload_body: egui::Color32::from_gray(214),
+    preload_muted: egui::Color32::from_gray(170),
+    preload_track: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 30),
+    preload_fill: egui::Color32::from_rgb(104, 184, 255),
+};
+
+pub(crate) const LIGHT_CHROME_PALETTE: ChromePalette = ChromePalette {
+    titlebar_bg: egui::Color32::from_rgba_unmultiplied_const(246, 247, 249, 232),
+    titlebar_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 32),
+    title_text: egui::Color32::from_rgb(20, 22, 26),
+    detail_text: egui::Color32::from_rgb(78, 84, 96),
+    video_badge: egui::Color32::from_rgb(21, 90, 198),
+    icon: egui::Color32::from_rgb(24, 27, 34),
+    icon_inactive: egui::Color32::from_rgba_unmultiplied_const(24, 27, 34, 155),
+    button_hover: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 18),
+    toggle_hover: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 18),
+    button_active: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 34),
+
+    breadcrumb_bg: egui::Color32::from_rgba_unmultiplied_const(238, 240, 244, 232),
+    breadcrumb_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 34),
+    nav_icon_hover: egui::Color32::from_rgb(16, 18, 22),
+    nav_icon: egui::Color32::from_rgb(42, 46, 54),
+    nav_icon_disabled: egui::Color32::from_rgb(156, 162, 172),
+    breadcrumb_leaf: egui::Color32::from_rgb(20, 22, 26),
+    breadcrumb_parent: egui::Color32::from_rgb(56, 61, 72),
+    breadcrumb_empty: egui::Color32::from_rgb(86, 92, 104),
+    chevron_hover: egui::Color32::from_rgb(20, 22, 26),
+    chevron_idle: egui::Color32::from_rgb(104, 110, 122),
+
+    media_bar_bg: egui::Color32::from_rgba_unmultiplied_const(246, 247, 249, 236),
+    media_bar_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 34),
+    slider_track: egui::Color32::from_rgb(200, 205, 214),
+    speed_slider_track: egui::Color32::from_rgb(200, 205, 214),
+    video_progress: egui::Color32::from_rgb(21, 90, 198),
+    gif_progress: egui::Color32::from_rgb(22, 118, 46),
+    slider_fill_neutral: egui::Color32::from_rgb(34, 38, 46),
+    slider_handle: egui::Color32::from_rgb(24, 27, 34),
+    media_text: egui::Color32::from_rgb(20, 22, 26),
+    media_notice: egui::Color32::from_rgb(154, 66, 6),
+
+    hud_bg: egui::Color32::from_rgba_unmultiplied_const(246, 247, 249, 228),
+    hud_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 36),
+    hud_button_hover: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 18),
+    hud_button_active: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 34),
+    hud_label: egui::Color32::from_rgb(48, 53, 62),
+    hud_sublabel: egui::Color32::from_rgb(78, 84, 96),
+    page_pill_bg: egui::Color32::from_rgba_unmultiplied_const(246, 247, 249, 228),
+    page_pill_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 36),
+    page_pill_text: egui::Color32::from_rgb(20, 22, 26),
+    preload_scrim: egui::Color32::from_rgba_unmultiplied_const(15, 20, 28, 96),
+    preload_bg: egui::Color32::from_rgba_unmultiplied_const(250, 251, 253, 246),
+    preload_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 44),
+    preload_title: egui::Color32::from_rgb(20, 22, 26),
+    preload_body: egui::Color32::from_rgb(56, 61, 72),
+    preload_muted: egui::Color32::from_rgb(86, 92, 104),
+    preload_track: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 26),
+    preload_fill: egui::Color32::from_rgb(21, 90, 198),
+};
+
+pub(crate) fn chrome_palette(dark_mode: bool) -> &'static ChromePalette {
+    if dark_mode {
+        &DARK_CHROME_PALETTE
+    } else {
+        &LIGHT_CHROME_PALETTE
+    }
+}
+
+pub(crate) fn chrome_palette_for_ctx(ctx: &egui::Context) -> &'static ChromePalette {
+    chrome_palette(ctx.theme() == egui::Theme::Dark)
+}
+
+pub(crate) fn chrome_palette_for_ui(ui: &egui::Ui) -> &'static ChromePalette {
+    chrome_palette(ui.visuals().dark_mode)
+}
 
 /// Semantic colour palette shared by secondary windows, dialogs, menus, and popups.
 ///
@@ -757,5 +937,213 @@ mod tests {
             ) >= 4.5,
             "light hovered button text contrast too low"
         );
+    }
+
+    #[test]
+    fn dark_chrome_palette_preserves_existing_colors() {
+        let d = &DARK_CHROME_PALETTE;
+
+        // Titlebar
+        assert_eq!(
+            d.titlebar_bg,
+            egui::Color32::from_rgba_unmultiplied(40, 40, 40, 220)
+        );
+        assert_eq!(d.titlebar_border, egui::Color32::TRANSPARENT);
+        assert_eq!(d.title_text, egui::Color32::WHITE);
+        assert_eq!(d.detail_text, egui::Color32::GRAY);
+        assert_eq!(d.video_badge, egui::Color32::from_rgb(66, 133, 244));
+        assert_eq!(d.icon, egui::Color32::WHITE);
+        assert_eq!(
+            d.icon_inactive,
+            egui::Color32::WHITE.gamma_multiply(170.0 / 255.0)
+        );
+        assert_eq!(
+            d.button_hover,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+        );
+        assert_eq!(
+            d.toggle_hover,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        );
+        assert_eq!(
+            d.button_active,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)
+        );
+
+        // Breadcrumb bar
+        assert_eq!(
+            d.breadcrumb_bg,
+            egui::Color32::from_rgba_unmultiplied(32, 32, 32, 214)
+        );
+        assert_eq!(d.breadcrumb_border, egui::Color32::TRANSPARENT);
+        assert_eq!(d.nav_icon_hover, egui::Color32::WHITE);
+        assert_eq!(d.nav_icon, egui::Color32::from_gray(216));
+        assert_eq!(d.nav_icon_disabled, egui::Color32::from_gray(90));
+        assert_eq!(d.breadcrumb_leaf, egui::Color32::WHITE);
+        assert_eq!(d.breadcrumb_parent, egui::Color32::from_gray(210));
+        assert_eq!(d.breadcrumb_empty, egui::Color32::from_gray(170));
+        assert_eq!(d.chevron_hover, egui::Color32::WHITE);
+        assert_eq!(d.chevron_idle, egui::Color32::from_gray(150));
+
+        // Media bar
+        assert_eq!(
+            d.media_bar_bg,
+            egui::Color32::from_rgba_unmultiplied(20, 20, 20, 230)
+        );
+        assert_eq!(d.media_bar_border, egui::Color32::TRANSPARENT);
+        assert_eq!(d.slider_track, egui::Color32::from_gray(60));
+        assert_eq!(d.speed_slider_track, egui::Color32::from_gray(70));
+        assert_eq!(d.video_progress, egui::Color32::from_rgb(66, 133, 244));
+        assert_eq!(d.gif_progress, egui::Color32::from_rgb(76, 175, 80));
+        assert_eq!(d.slider_fill_neutral, egui::Color32::WHITE);
+        assert_eq!(d.slider_handle, egui::Color32::WHITE);
+        assert_eq!(d.media_text, egui::Color32::WHITE);
+        assert_eq!(d.media_notice, egui::Color32::from_rgb(255, 190, 135));
+
+        // Manga HUD, page/FPS pill, and preload card
+        assert_eq!(
+            d.hud_bg,
+            egui::Color32::from_rgba_unmultiplied(40, 40, 40, 180)
+        );
+        assert_eq!(d.hud_border, egui::Color32::TRANSPARENT);
+        assert_eq!(
+            d.hud_button_hover,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+        );
+        assert_eq!(
+            d.hud_button_active,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        );
+        assert_eq!(d.hud_label, egui::Color32::from_rgb(220, 220, 220));
+        assert_eq!(d.hud_sublabel, egui::Color32::from_rgb(200, 200, 200));
+        assert_eq!(
+            d.page_pill_bg,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160)
+        );
+        assert_eq!(d.page_pill_border, egui::Color32::TRANSPARENT);
+        assert_eq!(d.page_pill_text, egui::Color32::WHITE);
+        assert_eq!(
+            d.preload_scrim,
+            egui::Color32::from_rgba_unmultiplied(5, 8, 12, 150)
+        );
+        assert_eq!(
+            d.preload_bg,
+            egui::Color32::from_rgba_unmultiplied(18, 22, 28, 240)
+        );
+        assert_eq!(
+            d.preload_border,
+            egui::Color32::from_rgba_unmultiplied(130, 188, 255, 72)
+        );
+        assert_eq!(d.preload_title, egui::Color32::WHITE);
+        assert_eq!(d.preload_body, egui::Color32::from_gray(214));
+        assert_eq!(d.preload_muted, egui::Color32::from_gray(170));
+        assert_eq!(
+            d.preload_track,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+        );
+        assert_eq!(d.preload_fill, egui::Color32::from_rgb(104, 184, 255));
+    }
+
+    #[test]
+    fn light_chrome_palette_meets_wcag_contrast() {
+        let c = &LIGHT_CHROME_PALETTE;
+        let backdrops = [
+            ("white", egui::Color32::WHITE),
+            ("dark", egui::Color32::from_rgb(24, 25, 28)),
+        ];
+
+        for (name, backdrop) in backdrops {
+            let titlebar = composite_over(c.titlebar_bg, backdrop);
+            assert!(
+                contrast_ratio(c.title_text, titlebar) >= 10.0,
+                "title_text contrast too low over {name}: {:.2}",
+                contrast_ratio(c.title_text, titlebar)
+            );
+            assert!(
+                contrast_ratio(c.detail_text, titlebar) >= 4.5,
+                "detail_text contrast too low over {name}: {:.2}",
+                contrast_ratio(c.detail_text, titlebar)
+            );
+            assert!(
+                contrast_ratio(c.video_badge, titlebar) >= 4.5,
+                "video_badge contrast too low over {name}: {:.2}",
+                contrast_ratio(c.video_badge, titlebar)
+            );
+            assert!(
+                contrast_ratio(c.icon, titlebar) >= 10.0,
+                "icon contrast too low over {name}: {:.2}",
+                contrast_ratio(c.icon, titlebar)
+            );
+
+            let breadcrumb = composite_over(c.breadcrumb_bg, backdrop);
+            assert!(
+                contrast_ratio(c.nav_icon, breadcrumb) >= 6.5,
+                "nav_icon contrast too low over {name}: {:.2}",
+                contrast_ratio(c.nav_icon, breadcrumb)
+            );
+            assert!(
+                contrast_ratio(c.breadcrumb_leaf, breadcrumb) >= 9.0,
+                "breadcrumb_leaf contrast too low over {name}: {:.2}",
+                contrast_ratio(c.breadcrumb_leaf, breadcrumb)
+            );
+            assert!(
+                contrast_ratio(c.breadcrumb_parent, breadcrumb) >= 5.0,
+                "breadcrumb_parent contrast too low over {name}: {:.2}",
+                contrast_ratio(c.breadcrumb_parent, breadcrumb)
+            );
+
+            let media_bar = composite_over(c.media_bar_bg, backdrop);
+            assert!(
+                contrast_ratio(c.media_text, media_bar) >= 10.0,
+                "media_text contrast too low over {name}: {:.2}",
+                contrast_ratio(c.media_text, media_bar)
+            );
+            assert!(
+                contrast_ratio(c.media_notice, media_bar) >= 4.5,
+                "media_notice contrast too low over {name}: {:.2}",
+                contrast_ratio(c.media_notice, media_bar)
+            );
+            assert!(
+                contrast_ratio(c.gif_progress, media_bar) >= 4.5,
+                "gif_progress contrast too low over {name}: {:.2}",
+                contrast_ratio(c.gif_progress, media_bar)
+            );
+
+            let hud = composite_over(c.hud_bg, backdrop);
+            assert!(
+                contrast_ratio(c.hud_label, hud) >= 6.0,
+                "hud_label contrast too low over {name}: {:.2}",
+                contrast_ratio(c.hud_label, hud)
+            );
+            assert!(
+                contrast_ratio(c.hud_sublabel, hud) >= 4.5,
+                "hud_sublabel contrast too low over {name}: {:.2}",
+                contrast_ratio(c.hud_sublabel, hud)
+            );
+
+            let pill = composite_over(c.page_pill_bg, backdrop);
+            assert!(
+                contrast_ratio(c.page_pill_text, pill) >= 10.0,
+                "page_pill_text contrast too low over {name}: {:.2}",
+                contrast_ratio(c.page_pill_text, pill)
+            );
+
+            let preload = composite_over(c.preload_bg, backdrop);
+            assert!(
+                contrast_ratio(c.preload_title, preload) >= 10.0,
+                "preload_title contrast too low over {name}: {:.2}",
+                contrast_ratio(c.preload_title, preload)
+            );
+            assert!(
+                contrast_ratio(c.preload_body, preload) >= 5.5,
+                "preload_body contrast too low over {name}: {:.2}",
+                contrast_ratio(c.preload_body, preload)
+            );
+            assert!(
+                contrast_ratio(c.preload_muted, preload) >= 4.5,
+                "preload_muted contrast too low over {name}: {:.2}",
+                contrast_ratio(c.preload_muted, preload)
+            );
+        }
     }
 }

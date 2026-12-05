@@ -1288,6 +1288,7 @@ impl ImageViewer {
 
                 // Draw page indicator (current image / total) - positioned near scrollbar
                 if !self.image_list.is_empty() && show_page_indicator {
+                    let chrome = chrome_palette_for_ui(ui);
                     // Use the already-updated current_index (maintained by manga_update_current_index)
                     let visible_idx = self.current_index;
 
@@ -1302,17 +1303,21 @@ impl ImageViewer {
                     let text_galley = ui.painter().layout_no_wrap(
                         indicator_text.clone(),
                         egui::FontId::proportional(13.0),
-                        egui::Color32::WHITE,
+                        chrome.page_pill_text,
                     );
                     let pill_rect = egui::Rect::from_center_size(
                         indicator_pos,
                         egui::Vec2::new(text_galley.rect.width() + 16.0, 28.0),
                     );
-                    ui.painter().rect_filled(
-                        pill_rect,
-                        6.0,
-                        egui::Color32::from_rgba_unmultiplied(40, 40, 40, 180),
-                    );
+                    ui.painter().rect_filled(pill_rect, 6.0, chrome.hud_bg);
+                    if chrome.hud_border.a() > 0 {
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            6.0,
+                            egui::Stroke::new(1.0_f32, chrome.hud_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
 
                     // Text
                     ui.painter().text(
@@ -1320,12 +1325,13 @@ impl ImageViewer {
                         egui::Align2::CENTER_CENTER,
                         indicator_text,
                         egui::FontId::proportional(13.0),
-                        egui::Color32::WHITE,
+                        chrome.page_pill_text,
                     );
                 }
 
                 // Draw bottom-center page label (hover-only at bottom of screen)
                 if !self.image_list.is_empty() && show_bottom_page_label {
+                    let chrome = chrome_palette_for_ui(ui);
                     let visible_idx = self.current_index;
                     let indicator_text = format!("{} / {}", visible_idx + 1, self.image_list.len());
                     let indicator_pos = egui::pos2(screen_width / 2.0, screen_height - 40.0);
@@ -1334,17 +1340,21 @@ impl ImageViewer {
                     let text_galley = ui.painter().layout_no_wrap(
                         indicator_text.clone(),
                         egui::FontId::proportional(14.0),
-                        egui::Color32::WHITE,
+                        chrome.page_pill_text,
                     );
                     let pill_rect = egui::Rect::from_center_size(
                         indicator_pos,
                         egui::Vec2::new(text_galley.rect.width() + 24.0, 30.0),
                     );
-                    ui.painter().rect_filled(
-                        pill_rect,
-                        6.0,
-                        egui::Color32::from_rgba_unmultiplied(40, 40, 40, 180),
-                    );
+                    ui.painter().rect_filled(pill_rect, 6.0, chrome.hud_bg);
+                    if chrome.hud_border.a() > 0 {
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            6.0,
+                            egui::Stroke::new(1.0_f32, chrome.hud_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
 
                     // Text
                     ui.painter().text(
@@ -1352,7 +1362,7 @@ impl ImageViewer {
                         egui::Align2::CENTER_CENTER,
                         indicator_text,
                         egui::FontId::proportional(14.0),
-                        egui::Color32::WHITE,
+                        chrome.page_pill_text,
                     );
                 }
 

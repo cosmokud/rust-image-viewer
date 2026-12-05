@@ -13,6 +13,7 @@ impl ImageViewer {
         ctx: &egui::Context,
         video_idx: usize,
     ) {
+        let chrome = chrome_palette_for_ui(ui);
         let video_seek_policy = self.config.video_seek_policy;
         let commit_seek_mode = self.commit_video_seek_mode();
         let mut play_toggle_requested = false;
@@ -63,7 +64,7 @@ impl ImageViewer {
 
             // Background bar
             ui.painter()
-                .rect_filled(bar_inner, 3.0, egui::Color32::from_gray(60));
+                .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
             // Progress bar
             let display_fraction = if self.manga_video_seeking {
@@ -79,7 +80,7 @@ impl ImageViewer {
                     egui::Vec2::new(progress_width, seek_bar_height),
                 );
                 ui.painter()
-                    .rect_filled(progress_rect, 3.0, egui::Color32::from_rgb(66, 133, 244));
+                    .rect_filled(progress_rect, 3.0, chrome.video_progress);
             }
 
             // Seek handle
@@ -91,7 +92,7 @@ impl ImageViewer {
                 6.0
             };
             ui.painter()
-                .circle_filled(handle_center, handle_radius, egui::Color32::WHITE);
+                .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
             // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
@@ -234,7 +235,7 @@ impl ImageViewer {
                     .unwrap_or_else(|| "0:00".to_string());
                 ui.label(
                     egui::RichText::new(format!("{} / {}", pos_str, dur_str))
-                        .color(egui::Color32::WHITE)
+                        .color(chrome.media_text)
                         .size(12.0),
                 );
 
@@ -283,8 +284,7 @@ impl ImageViewer {
                         egui::Vec2::new(vol_slider_width, vol_slider_height),
                     );
 
-                    ui.painter()
-                        .rect_filled(vol_bar, 2.0, egui::Color32::from_gray(60));
+                    ui.painter().rect_filled(vol_bar, 2.0, chrome.slider_track);
 
                     let vol_width = vol_bar.width() * volume;
                     if vol_width > 0.0 {
@@ -293,13 +293,13 @@ impl ImageViewer {
                             egui::Vec2::new(vol_width, vol_slider_height),
                         );
                         ui.painter()
-                            .rect_filled(vol_progress, 2.0, egui::Color32::WHITE);
+                            .rect_filled(vol_progress, 2.0, chrome.slider_fill_neutral);
                     }
 
                     let vol_handle_x = vol_bar.min.x + vol_width;
                     let vol_handle_center = egui::pos2(vol_handle_x, vol_bar.center().y);
                     ui.painter()
-                        .circle_filled(vol_handle_center, 5.0, egui::Color32::WHITE);
+                        .circle_filled(vol_handle_center, 5.0, chrome.slider_handle);
 
                     if vol_response.dragged() || vol_response.clicked() {
                         self.manga_video_volume_dragging = true;
@@ -426,6 +426,7 @@ impl ImageViewer {
         ctx: &egui::Context,
         gif_idx: usize,
     ) {
+        let chrome = chrome_palette_for_ui(ui);
         let Some(img) = self.manga_animated_images.get(&gif_idx) else {
             return;
         };
@@ -490,7 +491,7 @@ impl ImageViewer {
 
             // Background bar
             ui.painter()
-                .rect_filled(bar_inner, 3.0, egui::Color32::from_gray(60));
+                .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
             // Progress bar
             let display_fraction = if self.gif_seeking {
@@ -507,7 +508,7 @@ impl ImageViewer {
                     egui::Vec2::new(progress_width, seek_bar_height),
                 );
                 ui.painter()
-                    .rect_filled(progress_rect, 3.0, egui::Color32::from_rgb(76, 175, 80));
+                    .rect_filled(progress_rect, 3.0, chrome.gif_progress);
                 // Green for GIF
             }
 
@@ -520,7 +521,7 @@ impl ImageViewer {
                 6.0
             };
             ui.painter()
-                .circle_filled(handle_center, handle_radius, egui::Color32::WHITE);
+                .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
             // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
@@ -620,7 +621,7 @@ impl ImageViewer {
                         current_time,
                         duration_secs
                     ))
-                    .color(egui::Color32::WHITE)
+                    .color(chrome.media_text)
                     .size(12.0),
                 );
 
@@ -628,7 +629,7 @@ impl ImageViewer {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(animated_label)
-                            .color(egui::Color32::from_rgb(76, 175, 80))
+                            .color(chrome.gif_progress)
                             .size(14.0),
                     );
                     if show_fps_controls {

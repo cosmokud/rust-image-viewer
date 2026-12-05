@@ -13,10 +13,11 @@ impl ImageViewer {
                 self.queue_video_playback_unavailable_popup();
             }
 
+            let chrome = chrome_palette_for_ui(ui);
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(Self::gstreamer_missing_video_error_text())
-                    .color(egui::Color32::from_rgb(255, 190, 135))
+                    .color(chrome.media_notice)
                     .size(11.0),
             );
         });

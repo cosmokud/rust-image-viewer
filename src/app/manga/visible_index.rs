@@ -296,9 +296,10 @@ impl ImageViewer {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, y_offset))
             .show(ctx, |ui| {
+                let chrome = chrome_palette_for_ui(ui);
                 // Use a no-wrap galley + explicit rect sizing to prevent wrapping.
                 let font = egui::FontId::proportional(13.0);
-                let text_color = egui::Color32::WHITE;
+                let text_color = chrome.page_pill_text;
                 let galley = ui
                     .painter()
                     .layout_no_wrap(text.clone(), font.clone(), text_color);
@@ -313,11 +314,15 @@ impl ImageViewer {
                 );
 
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                ui.painter().rect_filled(
-                    rect,
-                    6.0,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-                );
+                ui.painter().rect_filled(rect, 6.0, chrome.page_pill_bg);
+                if chrome.page_pill_border.a() > 0 {
+                    ui.painter().rect_stroke(
+                        rect,
+                        6.0,
+                        egui::Stroke::new(1.0_f32, chrome.page_pill_border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,

@@ -79,6 +79,7 @@ impl ImageViewer {
 
     /// Draw video seekbar and controls (called from draw_video_controls)
     pub(crate) fn draw_video_seekbar_inner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let chrome = chrome_palette_for_ui(ui);
         let video_seek_policy = self.config.video_seek_policy;
         let commit_seek_mode = self.commit_video_seek_mode();
         let mut play_toggle_requested = false;
@@ -126,7 +127,7 @@ impl ImageViewer {
 
             // Background bar
             ui.painter()
-                .rect_filled(bar_inner, 3.0, egui::Color32::from_gray(60));
+                .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
             // Progress bar (freeze display while dragging to avoid flicker)
             let display_fraction = if self.is_seeking {
@@ -141,7 +142,7 @@ impl ImageViewer {
                     egui::Vec2::new(progress_width, seek_bar_height),
                 );
                 ui.painter()
-                    .rect_filled(progress_rect, 3.0, egui::Color32::from_rgb(66, 133, 244));
+                    .rect_filled(progress_rect, 3.0, chrome.video_progress);
             }
 
             // Seek handle
@@ -153,7 +154,7 @@ impl ImageViewer {
                 6.0
             };
             ui.painter()
-                .circle_filled(handle_center, handle_radius, egui::Color32::WHITE);
+                .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
             // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
@@ -289,7 +290,7 @@ impl ImageViewer {
                     .unwrap_or_else(|| "0:00".to_string());
                 ui.label(
                     egui::RichText::new(format!("{} / {}", pos_str, dur_str))
-                        .color(egui::Color32::WHITE)
+                        .color(chrome.media_text)
                         .size(12.0),
                 );
 
@@ -353,8 +354,7 @@ impl ImageViewer {
                     );
 
                     // Volume background
-                    ui.painter()
-                        .rect_filled(vol_bar, 2.0, egui::Color32::from_gray(60));
+                    ui.painter().rect_filled(vol_bar, 2.0, chrome.slider_track);
 
                     // Volume level
                     let vol_width = vol_bar.width() * volume_visual;
@@ -364,14 +364,14 @@ impl ImageViewer {
                             egui::Vec2::new(vol_width, vol_slider_height),
                         );
                         ui.painter()
-                            .rect_filled(vol_progress, 2.0, egui::Color32::WHITE);
+                            .rect_filled(vol_progress, 2.0, chrome.slider_fill_neutral);
                     }
 
                     // Volume handle
                     let vol_handle_x = vol_bar.min.x + vol_width;
                     let vol_handle_center = egui::pos2(vol_handle_x, vol_bar.center().y);
                     ui.painter()
-                        .circle_filled(vol_handle_center, 5.0, egui::Color32::WHITE);
+                        .circle_filled(vol_handle_center, 5.0, chrome.slider_handle);
 
                     // Handle volume changes
                     if vol_response.dragged() || vol_response.clicked() {
