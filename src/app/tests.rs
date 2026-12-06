@@ -5162,3 +5162,31 @@ pub(crate) fn solo_to_solo_navigation_preserves_outgoing_video_surface_when_not_
         "must not steal pinned Solo GPU surface while transition_placeholder holds it"
     );
 }
+
+#[test]
+pub(crate) fn mode_switch_holds_bottom_overlays_until_the_pointer_moves() {
+    let mut viewer = ImageViewer::default();
+    let pos = egui::pos2(420.0, 260.0);
+    viewer.last_pointer_hover_pos = Some(pos);
+
+    // A layout switch with the pointer parked on the button that caused it.
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    assert!(
+        viewer.bottom_overlays_reveal_blocked(Some(pos)),
+        "the spot that triggered the mode switch must not count as a hover"
+    );
+    assert!(
+        viewer.bottom_overlays_reveal_blocked(Some(pos + egui::vec2(0.5, 0.0))),
+        "sub-pixel jitter must not release the overlays"
+    );
+
+    assert!(
+        !viewer.bottom_overlays_reveal_blocked(Some(pos + egui::vec2(12.0, 0.0))),
+        "moving off the switch spot releases the overlays"
+    );
+    assert!(
+        !viewer.bottom_overlays_reveal_blocked(Some(pos)),
+        "a released latch must not re-arm when the pointer comes back"
+    );
+}

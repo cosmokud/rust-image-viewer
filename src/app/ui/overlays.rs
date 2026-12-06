@@ -189,4 +189,20 @@ impl ImageViewer {
         self.manga_toggle_show_time = now;
         self.manga_zoom_bar_show_time = now;
     }
+
+    /// A mode switch leaves the pointer wherever the switch was triggered. Keep the bottom
+    /// overlays down until the pointer actually leaves that spot.
+    pub(crate) fn latch_bottom_overlays_hidden(&mut self) {
+        self.bottom_overlays_reveal_anchor = self.last_pointer_hover_pos;
+    }
+
+    /// Clears the latch once the pointer moves, then reports whether the overlays are still held down.
+    pub(crate) fn bottom_overlays_reveal_blocked(&mut self, pointer: Option<egui::Pos2>) -> bool {
+        if let Some(anchor) = self.bottom_overlays_reveal_anchor {
+            if pointer.is_some_and(|pos| (pos - anchor).length() > 1.0) {
+                self.bottom_overlays_reveal_anchor = None;
+            }
+        }
+        self.bottom_overlays_reveal_anchor.is_some()
+    }
 }

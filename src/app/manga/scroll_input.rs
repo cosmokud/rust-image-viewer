@@ -545,7 +545,6 @@ impl ImageViewer {
                                 MangaLayoutMode::LongStrip => self.toggle_long_strip_mode(),
                             }
                         }
-                        self.touch_bottom_overlays();
                     }
 
                     if idx + 1 != buttons.len() {

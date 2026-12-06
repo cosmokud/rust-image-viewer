@@ -103,6 +103,7 @@ impl ImageViewer {
             // Each mode lays the window out for itself, and the resize that does it is a
             // transition like any other: the frame being left stands over it.
             self.cover_next_placement = true;
+            self.latch_bottom_overlays_hidden();
         }
         after
     }

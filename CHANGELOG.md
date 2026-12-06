@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- Switching mode no longer pops the bottom overlays. Opening Solo Fullscreen from Gallery, Masonry or Long Strip, switching between those three layouts, and restoring a layout from the title bar all touched the bottom-overlay timer, and a video finishing its load in Solo Fullscreen forced the seekbar open, so the seekbar and the `Gallery` / `Masonry` / `Long Strip` stack appeared although the pointer never went near the bottom of the window. A mode switch now records the pointer position that triggered it and keeps the overlays down until the pointer actually leaves that spot, and a video load no longer opens the seekbar by itself.
 - Hovering a video no longer misses its opening frames or flashes a play glyph over a starting clip: the player prerolls paused, its first frame is uploaded and painted while it is still paused, and playback starts on the next frame instead of racing the GPU upload and vsync.
 - A tile video that is paused, scrolled away or opened in Solo keeps its last frame instead of dropping back to the frame-0 thumbnail: paused players, frames and GPU surfaces survive Solo transitions and offscreen eviction up to the LRU cap, and their resume timestamps are cleared when the folder changes so a path-keyed position cannot outlive its file.
 - Hot-upgrading a Solo video to full resolution now continues from the exact preview position, including within its first quarter second: the upgrade path only synced position past `VIDEO_RESUME_MIN_SECONDS` (0.25 s), so an upgrade made early in playback jumped back to the opening frames.

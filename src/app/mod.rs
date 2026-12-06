@@ -178,11 +178,6 @@ pub(crate) struct ImageViewer {
     pub(crate) solo_probe_coordinator: SoloProbeCoordinator,
     /// Active non-blocking media load (if any).
     pub(crate) pending_media_load: Option<PendingMediaLoad>,
-    /// One-shot flag: suppress auto-showing the bottom video controls
-    /// for the next solo video load request.
-    pub(crate) suppress_video_controls_for_next_video_load: bool,
-    /// Request id for which bottom video-controls auto-show is suppressed.
-    pub(crate) suppress_video_controls_for_request_id: Option<u64>,
     /// Monotonic request id for async manga-focused video startup.
     pub(crate) next_manga_video_load_request_id: u64,
     /// Latest-only coordinator for async manga-focused video startup.
@@ -697,6 +692,9 @@ pub(crate) struct ImageViewer {
     pub(crate) masonry_items_per_row: usize,
     /// Whether the manga mode toggle button should be shown (on hover bottom-right)
     pub(crate) show_manga_toggle: bool,
+    /// Pointer position that triggered the last mode switch. While the pointer still sits
+    /// there, the bottom overlays stay down: a switch must not reveal them on its own.
+    pub(crate) bottom_overlays_reveal_anchor: Option<egui::Pos2>,
     /// Time when manga toggle was last shown (for auto-hide)
     pub(crate) manga_toggle_show_time: Instant,
 
@@ -1170,8 +1168,6 @@ impl ImageViewer {
             media_load_coordinator: MediaLoadCoordinator::new(),
             solo_probe_coordinator: SoloProbeCoordinator::new(),
             pending_media_load: None,
-            suppress_video_controls_for_next_video_load: false,
-            suppress_video_controls_for_request_id: None,
             next_manga_video_load_request_id: 1,
             manga_video_load_coordinator: MangaFocusedVideoLoadCoordinator::new(),
             pending_manga_video_load: None,
@@ -1397,6 +1393,7 @@ impl ImageViewer {
             masonry_runtime_cache_signature: 0,
             masonry_items_per_row,
             show_manga_toggle: false,
+            bottom_overlays_reveal_anchor: None,
             manga_toggle_show_time: Instant::now(),
             show_manga_zoom_bar: false,
             manga_zoom_bar_show_time: Instant::now(),

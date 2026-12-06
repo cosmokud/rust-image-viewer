@@ -207,7 +207,6 @@ impl ImageViewer {
 
         if self.mode_state.return_mode_for_fullscreen_toggle() == Some(layout_mode) {
             self.return_to_strip_mode_from_fullscreen_toggle();
-            self.touch_bottom_overlays();
             return true;
         }
 
@@ -215,7 +214,6 @@ impl ImageViewer {
         self.sync_current_index_to_visible_media();
         self.mode_state.set_layout(layout_mode);
         self.toggle_manga_mode();
-        self.touch_bottom_overlays();
         true
     }
 

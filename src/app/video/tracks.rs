@@ -470,7 +470,9 @@ impl ImageViewer {
         self.mouse_over_video_controls =
             has_controllable_media && (over_controls_bar || track_popup_active);
 
-        let should_show = if has_controllable_media {
+        let should_show = if self.bottom_overlays_reveal_blocked(mouse_pos) {
+            false
+        } else if has_controllable_media {
             hover_bottom
                 || hover_bottom_right
                 || interacting_video
@@ -487,8 +489,9 @@ impl ImageViewer {
         }
 
         let visible = should_show
-            || self.video_controls_show_time.elapsed().as_secs_f32()
-                <= self.config.bottom_overlay_hide_delay;
+            || (self.bottom_overlays_reveal_anchor.is_none()
+                && self.video_controls_show_time.elapsed().as_secs_f32()
+                    <= self.config.bottom_overlay_hide_delay);
 
         self.show_video_controls = has_controllable_media && visible;
 

@@ -96,8 +96,6 @@ impl ImageViewer {
                 self.pending_solo_video_upgrade_request_id = None;
                 return;
             }
-            self.suppress_video_controls_for_next_video_load = false;
-            self.suppress_video_controls_for_request_id = None;
             self.pending_media_load = None;
             self.pending_solo_video_upgrade_request_id = None;
             self.drop_retained_media_placeholder();
@@ -113,16 +111,9 @@ impl ImageViewer {
 
         if is_upgrade {
             self.pending_solo_video_upgrade_request_id = Some(request_id);
-            self.suppress_video_controls_for_request_id = Some(request_id);
         } else {
             self.pending_solo_video_upgrade_request_id = None;
-            if self.suppress_video_controls_for_next_video_load {
-                self.suppress_video_controls_for_request_id = Some(request_id);
-            } else {
-                self.suppress_video_controls_for_request_id = None;
-            }
         }
-        self.suppress_video_controls_for_next_video_load = false;
 
         let (muted, initial_volume) = if is_upgrade {
             self.video_player.as_ref().map_or_else(
@@ -317,11 +308,6 @@ impl ImageViewer {
                     if is_silent_upgrade {
                         self.pending_solo_video_upgrade_request_id = None;
                     }
-                    let suppress_controls_reveal =
-                        self.suppress_video_controls_for_request_id == Some(result_request_id);
-                    if suppress_controls_reveal {
-                        self.suppress_video_controls_for_request_id = None;
-                    }
 
                     if is_silent_upgrade {
                         if !self.mode().is_solo()
@@ -456,10 +442,6 @@ impl ImageViewer {
                             self.current_video_path = Some(path.clone());
                             self.error_message = None;
                             self.clear_video_playback_unavailable_state();
-                            if !suppress_controls_reveal {
-                                self.show_video_controls = true;
-                                self.touch_bottom_overlays();
-                            }
 
                             if self.defer_media_view_reset {
                                 self.pending_media_layout = false;
@@ -482,10 +464,6 @@ impl ImageViewer {
                                 &path,
                                 format!("Failed to load video: {}", err),
                             );
-                            if !suppress_controls_reveal {
-                                self.show_video_controls = true;
-                                self.touch_bottom_overlays();
-                            }
                         }
                     }
                 }

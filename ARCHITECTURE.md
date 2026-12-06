@@ -110,7 +110,7 @@ than one file.
 
 ### 2.3 `src/app/` — the application module
 
-`app/mod.rs` holds the `ImageViewer` struct (391 fields), the `impl ImageViewer` header, all of
+`app/mod.rs` holds the `ImageViewer` struct (390 fields), the `impl ImageViewer` header, all of
 its associated constants (89 of them), and `Default`/`Drop`. Every method of `ImageViewer` lives
 in a child module as its own `impl ImageViewer` block, and `app/mod.rs` re-exports each child, so
 a method is callable from anywhere in `app/` regardless of which file defines it.
@@ -1287,6 +1287,11 @@ bindings.
   frame; `pointer_over_shortcut_blocking_ui` (`src/app/ui/overlays.rs`) keeps shortcuts from
   firing under the pointer; the wheel guard (`MEDIA_SLIDER_WHEEL_GUARD_DURATION = 500 ms`) keeps
   a slider drag from being stolen by a zoom action.
+- `latch_bottom_overlays_hidden` (`src/app/ui/overlays.rs`) runs on every mode transition
+  (`mode_transition`) and on `toggle_strip_mode`: a switch must not reveal the overlays by itself,
+  so the pointer position that triggered it is remembered and `update_bottom_overlays_visibility`
+  keeps the seekbar, the layout-mode stack and the zoom HUD down until the pointer leaves that
+  spot. Video loads do not open the seekbar either — only hover and interaction do.
 - Audio/subtitle popups are in `src/app/video/tracks.rs`; external subtitle discovery matches the
   video stem (`external_subtitle_options_for_video`).
 - Solo Fullscreen / Floating Solo failure view (`src/app/ui/draw_image.rs::draw_solo_media_error`):

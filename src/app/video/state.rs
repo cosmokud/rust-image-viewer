@@ -154,8 +154,6 @@ impl ImageViewer {
             self.video_playback_unavailable_reason = Some(reason);
         }
 
-        self.show_video_controls = true;
-        self.touch_bottom_overlays();
         self.queue_video_playback_unavailable_popup();
     }
 

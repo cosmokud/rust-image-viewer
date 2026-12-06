@@ -111,18 +111,12 @@ impl ImageViewer {
             if media_playing
                 && self.config.video_priority_previous_file_binding.as_ref() == Some(&binding)
             {
-                if self.config.videos_only_navigation {
-                    self.suppress_video_controls_for_next_video_load = true;
-                }
                 self.navigate_prev_for_video_mode();
                 return true;
             }
             if media_playing
                 && self.config.video_priority_next_file_binding.as_ref() == Some(&binding)
             {
-                if self.config.videos_only_navigation {
-                    self.suppress_video_controls_for_next_video_load = true;
-                }
                 self.navigate_next_for_video_mode();
                 return true;
             }

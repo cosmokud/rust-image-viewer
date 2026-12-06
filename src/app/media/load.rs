@@ -290,10 +290,6 @@ impl ImageViewer {
                 self.gstreamer_initialized = true;
 
                 if let Some(mut handoff) = pending_solo_video_handoff {
-                    let suppress_controls_reveal = self.suppress_video_controls_for_next_video_load;
-                    self.suppress_video_controls_for_next_video_load = false;
-                    self.suppress_video_controls_for_request_id = None;
-
                     if handoff.should_resume_playing && !handoff.player.is_playing() {
                         handoff.player.play_async();
                     }
@@ -321,10 +317,6 @@ impl ImageViewer {
                     self.current_video_path = Some(path.clone());
                     self.error_message = None;
                     self.clear_video_playback_unavailable_state();
-                    if !suppress_controls_reveal {
-                        self.show_video_controls = true;
-                        self.touch_bottom_overlays();
-                    }
 
                     if self.defer_media_view_reset {
                         self.pending_media_layout = false;

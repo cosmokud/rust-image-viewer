@@ -54,6 +54,7 @@ impl ImageViewer {
 
         if self.mode().is_solo() {
             self.mode_state.set_layout(layout_mode);
+            self.latch_bottom_overlays_hidden();
             if (layout_mode).is_grid() {
                 self.mark_masonry_runtime_cache_resident();
             }
@@ -65,6 +66,8 @@ impl ImageViewer {
             self.toggle_manga_mode();
             return;
         }
+
+        self.latch_bottom_overlays_hidden();
 
         // Use the currently viewed file as the single source of truth when switching layouts.
         let target_index = self
