@@ -87,6 +87,41 @@ impl ImageViewer {
         children
     }
 
+    /// Label a child-folder list shows for `dir`.
+    pub(crate) fn breadcrumb_child_label(dir: &Path) -> String {
+        dir.file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| dir.display().to_string())
+    }
+
+    /// Width the child-folder list needs for `dirs`: its own longest label. The popup sets this
+    /// itself because egui keeps a popup area's width while it stays open, and a list that fits
+    /// its own names must not inherit another parent's width.
+    pub(crate) fn breadcrumb_child_popup_width(ui: &egui::Ui, dirs: &[PathBuf]) -> f32 {
+        let widest = if dirs.is_empty() {
+            Self::breadcrumb_label_width(ui, "No subfolders")
+        } else {
+            dirs.iter()
+                .map(|dir| Self::breadcrumb_child_label(dir))
+                .map(|label| Self::breadcrumb_label_width(ui, label.as_str()))
+                .fold(0.0, f32::max)
+        };
+
+        // Row padding. The list's scroll bar floats over the rows, so it needs no width.
+        widest + ui.spacing().button_padding.x * 2.0
+    }
+
+    fn breadcrumb_label_width(ui: &egui::Ui, label: &str) -> f32 {
+        let font_id = egui::TextStyle::Body.resolve(ui.style());
+        ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(label.to_owned(), font_id, egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    }
+
     pub(crate) fn trim_folder_navigation_history(&mut self) {
         if self.folder_navigation_history.len() <= Self::FOLDER_NAVIGATION_HISTORY_MAX_ENTRIES {
             return;

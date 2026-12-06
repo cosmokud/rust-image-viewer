@@ -4058,3 +4058,36 @@ pub(crate) fn chrome_menu_copies_only_the_dragged_part_of_a_segment() {
     let menu = chrome_bar_right_click(&ctx, &mut viewer, from).expect("menu opened");
     assert_eq!(menu.copy_text, "2.4");
 }
+
+#[test]
+pub(crate) fn breadcrumb_child_popup_width_uses_only_that_parent_longest_name() {
+    let ctx = egui::Context::default();
+    let mut widths = (0.0, 0.0, 0.0, 0.0);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let width = |names: &[&str]| {
+            let dirs: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+            ImageViewer::breadcrumb_child_popup_width(ui, &dirs)
+        };
+        widths = (
+            width(&["Cats", "Dogs", "Penguins"]),
+            width(&["Angora", "Cappucino", "Siamese Canola Industry Standard"]),
+            width(&["Penguins"]),
+            width(&[]),
+        );
+    });
+    out.textures_delta.clear();
+    let (images, cats, penguins, empty) = widths;
+
+    assert_eq!(
+        images, penguins,
+        "a parent's list must be sized by its own longest name"
+    );
+    assert!(
+        images < cats,
+        "another parent's long subfolder must not widen this list"
+    );
+    assert!(
+        empty > penguins,
+        "an empty list is sized by its 'No subfolders' row"
+    );
+}

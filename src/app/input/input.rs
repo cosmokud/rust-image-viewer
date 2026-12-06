@@ -1156,11 +1156,14 @@ impl ImageViewer {
                                         )
                                         .show(|ui| {
                                             breadcrumb_popup_active = true;
-                                            ui.set_min_width(240.0);
 
                                             let child_dirs = Self::breadcrumb_child_directories(
                                                 segment_path.as_path(),
                                             );
+                                            let popup_width =
+                                                Self::breadcrumb_child_popup_width(ui, &child_dirs);
+                                            ui.set_min_width(popup_width);
+                                            ui.set_max_width(popup_width);
                                             let mut close_popup = false;
 
                                             if child_dirs.is_empty() {
@@ -1183,16 +1186,10 @@ impl ImageViewer {
                                                     .min_scrolled_height(list_height)
                                                     .show(ui, |ui| {
                                                         for child in child_dirs {
-                                                            let child_name = child
-                                                                .file_name()
-                                                                .map(|name| {
-                                                                    name.to_string_lossy()
-                                                                        .to_string()
-                                                                })
-                                                                .filter(|name| !name.is_empty())
-                                                                .unwrap_or_else(|| {
-                                                                    child.display().to_string()
-                                                                });
+                                                            let child_name =
+                                                                Self::breadcrumb_child_label(
+                                                                    &child,
+                                                                );
 
                                                             let row = ui.selectable_label(
                                                                 false, child_name,
