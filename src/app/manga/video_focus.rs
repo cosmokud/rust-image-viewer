@@ -105,6 +105,17 @@ impl ImageViewer {
         }
     }
 
+    pub(crate) fn diag_video_pixel_format_label(fmt: &VideoPixelFormat) -> &'static str {
+        match fmt {
+            VideoPixelFormat::Rgba => "RGBA",
+            VideoPixelFormat::Nv12 { .. } => "NV12",
+            VideoPixelFormat::SharedGpu(shared) => match shared.backend {
+                SharedGpuBackend::D3D12 => "D3D12",
+                SharedGpuBackend::D3D11 => "D3D11",
+            },
+        }
+    }
+
     pub(crate) fn upload_manga_video_frame(
         &mut self,
         ctx: &egui::Context,
@@ -112,7 +123,7 @@ impl ImageViewer {
         frame: VideoFrame,
         upload_side: u32,
         downscale_filter: FilterType,
-    ) {
+    ) -> bool {
         let max_side = self.max_texture_side.max(1);
         let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
             .then(|| {
@@ -213,6 +224,8 @@ impl ImageViewer {
                 }
             }
         }
+
+        uploaded_gpu.is_some()
     }
 
     /// Poll video frames for manga mode and update textures.
@@ -232,6 +245,7 @@ impl ImageViewer {
             let mut video_dimensions_changed = false;
             let mut focused_position_to_record = None;
             let mut frame_to_upload = None;
+            let mut diag_is_playing = false;
 
             if let Some(player) = self.manga_video_players.get_mut(&focused_idx) {
                 // Detect a frozen decoder early and demote the AV1 hardware decoders so
@@ -252,6 +266,9 @@ impl ImageViewer {
                 // Get new frame if available
                 if let Some(frame) = player.get_frame() {
                     focused_position_to_record = frame.pts.or_else(|| player.position());
+                    if crate::diag::enabled() {
+                        diag_is_playing = player.is_playing();
+                    }
 
                     // Update layout dimensions from source/original video size (not decoded frame size).
                     // Decoded frames may be output-bounded/downscaled, which would otherwise shrink
@@ -276,18 +293,57 @@ impl ImageViewer {
             }
 
             if let Some(frame) = frame_to_upload {
+                let diag_frame_meta = crate::diag::enabled().then(|| {
+                    (
+                        frame.pts,
+                        Self::diag_video_pixel_format_label(&frame.pixel_format),
+                        frame.width,
+                        frame.height,
+                    )
+                });
                 let downscale_filter = if self.manga_should_force_triangle_filters() {
                     FilterType::Triangle
                 } else {
                     self.config.downscale_filter.to_image_filter()
                 };
-                self.upload_manga_video_frame(
+                let uploaded_gpu = self.upload_manga_video_frame(
                     ctx,
                     focused_idx,
                     frame,
                     upload_side,
                     downscale_filter,
                 );
+                if let Some((frame_pts, fmt, fw, fh)) = diag_frame_meta {
+                    if let Some((trace_idx, arrived_at, frames_logged, last_pts)) =
+                        self.diag_hover_trace.as_mut()
+                    {
+                        if *trace_idx == focused_idx && *frames_logged < 12 {
+                            *frames_logged += 1;
+                            let n = *frames_logged;
+                            let wall_ms = arrived_at.elapsed().as_millis();
+                            let dpts_ms = match (frame_pts, *last_pts) {
+                                (Some(cur), Some(prev)) => {
+                                    Some(cur.as_millis() as i128 - prev.as_millis() as i128)
+                                }
+                                _ => None,
+                            };
+                            *last_pts = frame_pts.or(*last_pts);
+                            crate::diag::trace_lazy("hover-frame", || {
+                                format!(
+                                    "idx={focused_idx} n={n} wall_ms={wall_ms} pts_ms={} dpts_ms={} fmt={fmt} dims={fw}x{fh} uploaded_gpu={uploaded_gpu} is_playing={diag_is_playing}",
+                                    frame_pts.map_or_else(
+                                        || "none".to_string(),
+                                        |d| d.as_millis().to_string(),
+                                    ),
+                                    dpts_ms.map_or_else(
+                                        || "none".to_string(),
+                                        |d| d.to_string(),
+                                    ),
+                                )
+                            });
+                        }
+                    }
+                }
             }
 
             if let Some(position) = focused_position_to_record {

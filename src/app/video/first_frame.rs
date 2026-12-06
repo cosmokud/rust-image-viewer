@@ -5,21 +5,79 @@
 use crate::app::*;
 use crate::prelude::*;
 
+#[derive(Clone, Copy, Default, Debug)]
+struct FirstFrameAttemptDiag {
+    wait_outcome: Option<WaitOutcome>,
+    seeked_zero: bool,
+}
+
+fn emit_thumb_extract_trace(
+    source: &'static str,
+    started: Option<Instant>,
+    path: &Path,
+    max_side: u32,
+    diag: FirstFrameAttemptDiag,
+    frame: Option<&FirstFrame>,
+) {
+    crate::diag::trace_lazy("thumb-extract", || {
+        let elapsed_ms = started.map_or(0, |t| t.elapsed().as_millis());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "none".to_string());
+        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let wait = diag.wait_outcome.map_or("none", |w| match w {
+            WaitOutcome::FrameReady => "frame_ready",
+            WaitOutcome::Error => "error",
+            WaitOutcome::NoVideoStream => "no_video",
+            WaitOutcome::TimedOut => "timed_out",
+        });
+        let (out_dims, orig_dims) = match frame {
+            Some(f) => (
+                format!("{}x{}", f.width, f.height),
+                format!("{}x{}", f.original_width, f.original_height),
+            ),
+            None => ("0x0".to_string(), "0x0".to_string()),
+        };
+        format!(
+            "source={source} ext={ext} bytes={bytes} elapsed_ms={elapsed_ms} wait_outcome={wait} seeked_zero={} out_dims={out_dims} orig_dims={orig_dims} max_side={max_side}",
+            diag.seeked_zero
+        )
+    });
+}
+
 pub(crate) fn extract_video_first_frame_thumbnail(
     path: &Path,
     max_texture_side: u32,
 ) -> Option<FirstFrame> {
-    if !gstreamer_runtime_available() {
-        let (pixels, width, height, original_width, original_height) =
-            extract_video_first_frame_without_gstreamer(path, max_texture_side)?;
+    let started = crate::diag::enabled().then(Instant::now);
 
-        return Some(FirstFrame::new(
-            pixels,
-            width,
-            height,
-            original_width,
-            original_height,
-        ));
+    if !gstreamer_runtime_available() {
+        let Some((pixels, width, height, original_width, original_height)) =
+            extract_video_first_frame_without_gstreamer(path, max_texture_side)
+        else {
+            emit_thumb_extract_trace(
+                "failed",
+                started,
+                path,
+                max_texture_side,
+                FirstFrameAttemptDiag::default(),
+                None,
+            );
+            return None;
+        };
+
+        let frame = FirstFrame::new(pixels, width, height, original_width, original_height);
+        emit_thumb_extract_trace(
+            "win_shell",
+            started,
+            path,
+            max_texture_side,
+            FirstFrameAttemptDiag::default(),
+            Some(&frame),
+        );
+        return Some(frame);
     }
 
     use gstreamer as gst;
@@ -34,6 +92,14 @@ pub(crate) fn extract_video_first_frame_thumbnail(
         result
     });
     if init_result.is_err() {
+        emit_thumb_extract_trace(
+            "failed",
+            started,
+            path,
+            max_texture_side,
+            FirstFrameAttemptDiag::default(),
+            None,
+        );
         return None;
     }
 
@@ -42,20 +108,48 @@ pub(crate) fn extract_video_first_frame_thumbnail(
     let fallback = crate::video_player::alpha_opaque_fallback_enabled();
     let memoized = crate::video_player::alpha_opaque_memoized(path);
     let mut alpha_error = None;
+    let mut sw_diag = FirstFrameAttemptDiag::default();
     let sw_frame = {
         let _guard = (memoized && fallback).then(crate::video_player::demote_alpha_decodebins);
-        extract_first_frame_attempt(path, max_texture_side, &mut alpha_error, true)
+        extract_first_frame_attempt(
+            path,
+            max_texture_side,
+            &mut alpha_error,
+            true,
+            Some(&mut sw_diag),
+        )
     };
-    if sw_frame.is_some() {
-        return sw_frame;
+    if let Some(frame) = sw_frame {
+        emit_thumb_extract_trace(
+            "gst_sw",
+            started,
+            path,
+            max_texture_side,
+            sw_diag,
+            Some(&frame),
+        );
+        return Some(frame);
     }
     if !memoized && fallback {
         if let Some(reason) = alpha_error.as_deref() {
             crate::video_player::note_alpha_opaque_fallback(path, reason);
             let _guard = crate::video_player::demote_alpha_decodebins();
-            if let Some(frame) =
-                extract_first_frame_attempt(path, max_texture_side, &mut None, true)
-            {
+            let mut retry_diag = FirstFrameAttemptDiag::default();
+            if let Some(frame) = extract_first_frame_attempt(
+                path,
+                max_texture_side,
+                &mut None,
+                true,
+                Some(&mut retry_diag),
+            ) {
+                emit_thumb_extract_trace(
+                    "gst_sw_alpha_retry",
+                    started,
+                    path,
+                    max_texture_side,
+                    retry_diag,
+                    Some(&frame),
+                );
                 return Some(frame);
             }
         }
@@ -67,17 +161,35 @@ pub(crate) fn extract_video_first_frame_thumbnail(
     if let Some((pixels, width, height, original_width, original_height)) =
         extract_video_first_frame_without_gstreamer(path, max_texture_side)
     {
-        return Some(FirstFrame::new(
-            pixels,
-            width,
-            height,
-            original_width,
-            original_height,
-        ));
+        let frame = FirstFrame::new(pixels, width, height, original_width, original_height);
+        emit_thumb_extract_trace(
+            "win_shell",
+            started,
+            path,
+            max_texture_side,
+            FirstFrameAttemptDiag::default(),
+            Some(&frame),
+        );
+        return Some(frame);
     }
 
     // Last resort when both software GStreamer and OS thumbnailer failed: allow hardware decoders.
-    extract_first_frame_attempt(path, max_texture_side, &mut None, false)
+    let mut hw_diag = FirstFrameAttemptDiag::default();
+    let hw_frame =
+        extract_first_frame_attempt(path, max_texture_side, &mut None, false, Some(&mut hw_diag));
+    emit_thumb_extract_trace(
+        if hw_frame.is_some() {
+            "gst_hw"
+        } else {
+            "failed"
+        },
+        started,
+        path,
+        max_texture_side,
+        hw_diag,
+        hw_frame.as_ref(),
+    );
+    hw_frame
 }
 
 /// The first queued alpha-path bus error, if that is what the pipeline failed with.
@@ -289,11 +401,12 @@ pub(crate) fn maybe_expand_limited_range_rgba(
 
 /// One first-frame attempt on a fresh `uridecodebin` pipeline. `alpha_error` receives the
 /// alpha-path failure when that is what broke it.
-pub(crate) fn extract_first_frame_attempt(
+fn extract_first_frame_attempt(
     path: &Path,
     max_texture_side: u32,
     alpha_error: &mut Option<String>,
     force_sw: bool,
+    mut diag: Option<&mut FirstFrameAttemptDiag>,
 ) -> Option<FirstFrame> {
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -667,6 +780,9 @@ pub(crate) fn extract_first_frame_attempt(
     };
 
     let initial_wait = wait_for_frame(alpha_error, 1500);
+    if let Some(diag) = diag.as_deref_mut() {
+        diag.wait_outcome = Some(initial_wait);
+    }
     let extracted_frame = match initial_wait {
         WaitOutcome::Error | WaitOutcome::NoVideoStream => None,
         WaitOutcome::FrameReady => {
@@ -683,6 +799,9 @@ pub(crate) fn extract_first_frame_attempt(
                         .is_ok()
                 })
                 .unwrap_or(false);
+            if let Some(diag) = diag.as_deref_mut() {
+                diag.seeked_zero = seeked_to_zero;
+            }
             if seeked_to_zero {
                 if wait_for_frame(alpha_error, 3000) == WaitOutcome::FrameReady {
                     frame_data.lock().clone().or(pre_seek_frame)

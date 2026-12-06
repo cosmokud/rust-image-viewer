@@ -69,7 +69,7 @@ impl ImageViewer {
         self.manga_poll_video_control_errors();
         if self.mode().is_solo() || self.image_list.is_empty() {
             self.manga_video_pending_play_after_paint = None;
-            self.clear_pending_manga_video_load();
+            self.clear_pending_manga_video_load_with_reason("solo_or_empty");
             return;
         }
 
@@ -83,7 +83,7 @@ impl ImageViewer {
             }
             self.manga_focused_video_index = None;
             self.manga_video_pending_play_after_paint = None;
-            self.clear_pending_manga_video_load();
+            self.clear_pending_manga_video_load_with_reason("no_gst");
             self.video_playback_unavailable_reason =
                 Some(Self::gstreamer_missing_video_error_text().to_string());
             return;
@@ -108,7 +108,7 @@ impl ImageViewer {
                     self.manga_focused_video_index = None;
                 }
                 self.manga_video_pending_play_after_paint = None;
-                self.clear_pending_manga_video_load();
+                self.clear_pending_manga_video_load_with_reason("unhover");
                 return;
             }
         } else {
@@ -148,7 +148,7 @@ impl ImageViewer {
             if self.manga_video_failed.contains_key(&focused_idx) {
                 self.manga_focused_video_index = None;
                 self.manga_video_pending_play_after_paint = None;
-                self.clear_pending_manga_video_load();
+                self.clear_pending_manga_video_load_with_reason("failed_memo");
                 return;
             }
 
@@ -162,7 +162,7 @@ impl ImageViewer {
                 self.pause_manga_video_players_and_record_resume(None);
                 self.manga_focused_video_index = None;
                 self.manga_video_pending_play_after_paint = None;
-                self.clear_pending_manga_video_load();
+                self.clear_pending_manga_video_load_with_reason("safety_gate");
                 return;
             }
 
@@ -196,28 +196,65 @@ impl ImageViewer {
             let mut play_refused = false;
             if let Some(player) = self.manga_video_players.get_mut(&focused_idx) {
                 if focus_changed {
-                    Self::seek_video_player_to_resume_position(player, resume_position);
+                    let seeked =
+                        Self::seek_video_player_to_resume_position(player, resume_position);
+                    if crate::diag::enabled() {
+                        let displayed_pts = player.displayed_position();
+                        crate::diag::trace_lazy("hover-resume", || {
+                            format!(
+                                "idx={focused_idx} resume_pos_ms={} displayed_pts_ms={} seeked={seeked}",
+                                resume_position.map_or_else(
+                                    || "none".to_string(),
+                                    |d| d.as_millis().to_string(),
+                                ),
+                                displayed_pts.map_or_else(
+                                    || "none".to_string(),
+                                    |d| d.as_millis().to_string(),
+                                ),
+                            )
+                        });
+                    }
                 }
 
                 // Enqueues only; a failed state change surfaces via the control-error poll.
-                if (focus_changed || pending_play_after_paint)
-                    && !player.is_playing()
-                    && !player.play_async()
-                {
-                    if pending_play_after_paint {
-                        self.manga_video_pending_play_after_paint = Some(focused_idx);
+                if (focus_changed || pending_play_after_paint) && !player.is_playing() {
+                    let played_ok = player.play_async();
+                    if pending_play_after_paint && crate::diag::enabled() {
+                        let since_arrived_ms = self
+                            .diag_hover_trace
+                            .filter(|(idx, _, _, _)| *idx == focused_idx)
+                            .map(|(_, arrived_at, _, _)| arrived_at.elapsed().as_millis());
+                        let current_pts = player.displayed_position();
+                        crate::diag::trace_lazy("hover-play", || {
+                            format!(
+                                "idx={focused_idx} since_arrived_ms={} played_ok={played_ok} current_pts_ms={}",
+                                since_arrived_ms.map_or_else(
+                                    || "none".to_string(),
+                                    |ms| ms.to_string(),
+                                ),
+                                current_pts.map_or_else(
+                                    || "none".to_string(),
+                                    |d| d.as_millis().to_string(),
+                                ),
+                            )
+                        });
                     }
-                    // Refused: keep focus unlatched so the next frame retries instead of
-                    // leaving this tile unable to play.
-                    play_refused = true;
-                    if self.last_video_play_refused_log.map_or(true, |at| {
-                        at.elapsed() >= Self::MANGA_VIDEO_PLAY_REFUSED_LOG_INTERVAL
-                    }) {
-                        self.last_video_play_refused_log = Some(Instant::now());
-                        crate::diag::trace(
-                            "video-control",
-                            "manga video control queue refused play; retrying next frame",
-                        );
+                    if !played_ok {
+                        if pending_play_after_paint {
+                            self.manga_video_pending_play_after_paint = Some(focused_idx);
+                        }
+                        // Refused: keep focus unlatched so the next frame retries instead of
+                        // leaving this tile unable to play.
+                        play_refused = true;
+                        if self.last_video_play_refused_log.map_or(true, |at| {
+                            at.elapsed() >= Self::MANGA_VIDEO_PLAY_REFUSED_LOG_INTERVAL
+                        }) {
+                            self.last_video_play_refused_log = Some(Instant::now());
+                            crate::diag::trace(
+                                "video-control",
+                                "manga video control queue refused play; retrying next frame",
+                            );
+                        }
                     }
                 }
             }
@@ -232,7 +269,7 @@ impl ImageViewer {
                     self.manga_focused_video_index = Some(focused_idx);
                 }
                 if !self.manga_video_load_pending_for_index(focused_idx) {
-                    self.clear_pending_manga_video_load();
+                    self.clear_pending_manga_video_load_with_reason("focus_changed_resident");
                 }
 
                 // Evict video players that are far from view.
@@ -247,7 +284,7 @@ impl ImageViewer {
 
             let Some(path) = self.image_list.get(focused_idx).cloned() else {
                 self.manga_focused_video_index = None;
-                self.clear_pending_manga_video_load();
+                self.clear_pending_manga_video_load_with_reason("missing_path");
                 return;
             };
 
@@ -262,7 +299,7 @@ impl ImageViewer {
                         && Self::manga_video_load_expired(pending.started_at, Instant::now())
                 })
             {
-                self.clear_pending_manga_video_load();
+                self.clear_pending_manga_video_load_with_reason("expired");
                 self.perf_metrics.count(Metric::MangaVideoAsyncStale, 1);
                 crate::diag::trace(
                     "video-control",
@@ -292,7 +329,7 @@ impl ImageViewer {
             self.manga_focused_video_index = None;
             self.manga_video_pending_play_after_paint = None;
 
-            self.clear_pending_manga_video_load();
+            self.clear_pending_manga_video_load_with_reason("focus_non_video");
         }
     }
 }

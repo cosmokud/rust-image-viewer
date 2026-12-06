@@ -10,6 +10,19 @@ impl ImageViewer {
         self.pending_manga_video_load = None;
     }
 
+    pub(crate) fn clear_pending_manga_video_load_with_reason(&mut self, reason: &'static str) {
+        if let Some(pending) = self.pending_manga_video_load.take() {
+            crate::diag::trace_lazy("hover-cancel", || {
+                format!(
+                    "idx={} req={} elapsed_ms={} reason={reason}",
+                    pending.index,
+                    pending.request_id,
+                    pending.started_at.elapsed().as_millis(),
+                )
+            });
+        }
+    }
+
     /// Drops failed-video memos that aged out or left the window: a re-entered tile retries
     /// instead of failing for the whole session.
     pub(crate) fn prune_manga_video_failed(&mut self, visible: Option<&HashSet<usize>>) {
@@ -157,6 +170,39 @@ impl ImageViewer {
 
         let saved_position = self.manga_video_preview_resume_by_path.get(&path).copied();
 
+        if crate::diag::enabled() {
+            let mode_label = match self.mode().layout() {
+                crate::viewer_mode::MangaLayoutMode::Masonry => "masonry",
+                crate::viewer_mode::MangaLayoutMode::Gallery => "gallery",
+                crate::viewer_mode::MangaLayoutMode::LongStrip => "strip",
+            };
+            let has_thumb_cached = self
+                .manga_texture_cache
+                .contains_for_path(index, path.as_path());
+            let has_live_tex = self.manga_video_textures.contains_key(&index);
+            let has_live_gpu = self.manga_video_gpu_surfaces.contains_key(&index);
+            let path_for_diag = path.as_path();
+            crate::diag::trace_lazy("hover-start", || {
+                let ext = path_for_diag
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_else(|| "none".to_string());
+                let bytes = std::fs::metadata(path_for_diag)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let bounds_str =
+                    output_bounds.map_or_else(|| "none".to_string(), |(w, h)| format!("{w}x{h}"));
+                let resume_ms = saved_position.map_or_else(
+                    || "none".to_string(),
+                    |s| ((s * 1000.0).round() as u64).to_string(),
+                );
+                format!(
+                    "idx={index} req_id={request_id} mode={mode_label} ext={ext} bytes={bytes} output_bounds={bounds_str} saved_resume_ms={resume_ms} muted={muted} has_thumb_cached={has_thumb_cached} has_live_tex={has_live_tex} has_live_gpu={has_live_gpu}"
+                )
+            });
+        }
+
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
         let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
@@ -202,6 +248,12 @@ impl ImageViewer {
             let Some(pending) = self.pending_manga_video_load.as_ref() else {
                 // Late result for an expired/cleared load: drop it, but never silently.
                 self.perf_metrics.count(Metric::MangaVideoAsyncStale, 1);
+                crate::diag::trace_lazy("hover-stale", || {
+                    format!(
+                        "idx={result_index} req={result_request_id} worker_ms={} reason=no_pending",
+                        worker_elapsed.as_millis()
+                    )
+                });
                 continue;
             };
 
@@ -210,6 +262,12 @@ impl ImageViewer {
                 || result_path != &pending.path
             {
                 self.perf_metrics.count(Metric::MangaVideoAsyncStale, 1);
+                crate::diag::trace_lazy("hover-stale", || {
+                    format!(
+                        "idx={result_index} req={result_request_id} worker_ms={} reason=mismatch",
+                        worker_elapsed.as_millis()
+                    )
+                });
                 continue;
             }
 
@@ -236,6 +294,12 @@ impl ImageViewer {
 
             if !still_targeted {
                 self.perf_metrics.count(Metric::MangaVideoAsyncStale, 1);
+                crate::diag::trace_lazy("hover-stale", || {
+                    format!(
+                        "idx={result_index} req={result_request_id} worker_ms={} reason=not_targeted",
+                        worker_elapsed.as_millis()
+                    )
+                });
                 continue;
             }
 
@@ -248,13 +312,14 @@ impl ImageViewer {
                     result: Ok(player),
                     ..
                 } => {
-                    if self.apply_loaded_manga_focused_video(
+                    if self.apply_loaded_manga_focused_video_with_timing(
                         ctx,
                         index,
                         path,
                         player,
                         autoplay,
                         seamless_lod_refresh,
+                        Some((worker_elapsed, total_elapsed)),
                     ) {
                         pending_dimension_updates.push(index);
                     }
@@ -307,7 +372,29 @@ impl ImageViewer {
     /// while the player is still paused, then transitions it to `play_async()` so playback
     /// starts from `t = 0` (or the resume timestamp) without skipping early frames.
     /// Returns `true` when video dimensions updated and need a Masonry layout flush.
+    #[cfg(test)]
     pub(crate) fn apply_loaded_manga_focused_video(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        path: PathBuf,
+        player: VideoPlayer,
+        autoplay: bool,
+        seamless_lod_refresh: bool,
+    ) -> bool {
+        self.apply_loaded_manga_focused_video_with_timing(
+            ctx,
+            index,
+            path,
+            player,
+            autoplay,
+            seamless_lod_refresh,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_loaded_manga_focused_video_with_timing(
         &mut self,
         ctx: &egui::Context,
         index: usize,
@@ -315,6 +402,7 @@ impl ImageViewer {
         mut player: VideoPlayer,
         autoplay: bool,
         seamless_lod_refresh: bool,
+        timing: Option<(Duration, Duration)>,
     ) -> bool {
         if self.manga_video_players.contains_key(&index) && !self.manga_video_player_matches(index)
         {
@@ -364,7 +452,9 @@ impl ImageViewer {
         // Re-check resume position at apply-time to cover races where
         // fullscreen/preview position was recorded after this async load started.
         let resume_position = self.manga_resume_position_for_index(index);
-        if Self::seek_video_player_to_resume_position(&mut player, resume_position) {
+        let seeked_on_apply =
+            Self::seek_video_player_to_resume_position(&mut player, resume_position);
+        if seeked_on_apply {
             initial_frame = player.get_frame();
         }
         if let Some(position) = player.displayed_position() {
@@ -381,7 +471,19 @@ impl ImageViewer {
             }
         }
 
+        let diag_init_meta = crate::diag::enabled().then(|| {
+            initial_frame.as_ref().map(|f| {
+                (
+                    f.pts,
+                    Self::diag_video_pixel_format_label(&f.pixel_format),
+                    f.width,
+                    f.height,
+                )
+            })
+        });
+
         let mut initial_frame_uploaded = false;
+        let mut initial_uploaded_gpu = false;
         if let Some(frame) = initial_frame {
             let displayed_position = frame.pts;
             let target_side =
@@ -391,7 +493,8 @@ impl ImageViewer {
             } else {
                 self.config.downscale_filter.to_image_filter()
             };
-            self.upload_manga_video_frame(ctx, index, frame, target_side, filter);
+            initial_uploaded_gpu =
+                self.upload_manga_video_frame(ctx, index, frame, target_side, filter);
             initial_frame_uploaded = true;
             if let Some(position) = displayed_position {
                 self.manga_record_video_preview_resume_secs(index, position);
@@ -421,6 +524,40 @@ impl ImageViewer {
             ctx.request_repaint();
         } else if self.manga_video_pending_play_after_paint == Some(index) {
             self.manga_video_pending_play_after_paint = None;
+        }
+
+        if let Some(init_meta) = diag_init_meta {
+            let (worker_ms, total_ms, queue_ms) = match timing {
+                Some((worker, total)) => (
+                    worker.as_millis(),
+                    total.as_millis(),
+                    total.saturating_sub(worker).as_millis(),
+                ),
+                None => (0, 0, 0),
+            };
+            let init_pts = init_meta.and_then(|(pts, _, _, _)| pts);
+            let pending_play = self.manga_video_pending_play_after_paint == Some(index);
+            let samples = player.samples_delivered();
+            let state_str = {
+                use gstreamer::prelude::ElementExt;
+                let (_, cur, pend) = player.pipeline().state(gstreamer::ClockTime::ZERO);
+                format!("{cur:?}/{pend:?}")
+            };
+            crate::diag::trace_lazy("hover-arrived", || {
+                let (init_pts_str, fmt, frame_dims) = match init_meta {
+                    Some((pts, fmt, fw, fh)) => (
+                        pts.map_or_else(|| "none".to_string(), |d| d.as_millis().to_string()),
+                        fmt,
+                        format!("{fw}x{fh}"),
+                    ),
+                    None => ("none".to_string(), "None", "0x0".to_string()),
+                };
+                format!(
+                    "idx={index} worker_ms={worker_ms} total_ms={total_ms} queue_ms={queue_ms} init_pts_ms={init_pts_str} fmt={fmt} frame_dims={frame_dims} player_dims={}x{} samples={samples} uploaded_gpu={initial_uploaded_gpu} pending_play={pending_play} seeked_on_apply={seeked_on_apply} state={state_str}",
+                    dims.0, dims.1
+                )
+            });
+            self.diag_hover_trace = Some((index, Instant::now(), 0, init_pts));
         }
 
         self.manga_video_player_paths.insert(index, path);
