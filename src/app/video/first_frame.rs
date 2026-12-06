@@ -107,6 +107,88 @@ enum WaitOutcome {
     TimedOut,
 }
 
+/// Computes even, aspect-preserving downscaled square-pixel dimensions for `videoscale`
+/// when a video exceeds `max_texture_side` or has non-square pixel aspect ratio (PAR != 1:1).
+///
+/// Returns `None` when the coded frame is already square-pixel and fits within
+/// `max_texture_side` (avoiding upscaling or rounding small/odd frames).
+pub(crate) fn compute_first_frame_scale_target(
+    coded_width: u32,
+    coded_height: u32,
+    display_width: u32,
+    display_height: u32,
+    max_texture_side: u32,
+) -> Option<(u32, u32)> {
+    if coded_width == 0 || coded_height == 0 || display_width == 0 || display_height == 0 {
+        return None;
+    }
+
+    if display_width <= max_texture_side
+        && display_height <= max_texture_side
+        && display_width == coded_width
+        && display_height == coded_height
+    {
+        return None;
+    }
+
+    let max_even = (max_texture_side & !1).max(2);
+    let max_side = max_even as f64;
+    let scale = (max_side / display_width as f64)
+        .min(max_side / display_height as f64)
+        .min(1.0);
+    let round_even = |value: f64| -> u32 {
+        let rounded = value.round().max(2.0) as u32;
+        (rounded & !1).max(2).min(max_even)
+    };
+    let target_w = round_even((display_width as f64) * scale);
+    let target_h = round_even((display_height as f64) * scale);
+    Some((target_w, target_h))
+}
+
+/// Reconciles pre-`videoflip` display dimensions with post-`videoflip` frame dimensions.
+///
+/// If `videoflip` rotated the stream by 90° or 270°, the output frame's landscape/portrait
+/// orientation flips relative to the pre-flip display dimensions, so we swap `(display_w,
+/// display_h)` to match the rotated display dimensions reported by `VideoPlayer`.
+pub(crate) fn resolve_original_display_dimensions(
+    pre_flip_display: Option<(u32, u32)>,
+    post_flip_coded: (u32, u32),
+    post_flip_display: (u32, u32),
+) -> (u32, u32) {
+    let Some((display_w, display_h)) = pre_flip_display else {
+        return post_flip_display;
+    };
+    if display_w == 0 || display_h == 0 {
+        return post_flip_display;
+    }
+    let (final_w, final_h) = post_flip_coded;
+    if display_w != display_h
+        && final_w != final_h
+        && (display_w > display_h) != (final_w > final_h)
+    {
+        (display_h, display_w)
+    } else {
+        (display_w, display_h)
+    }
+}
+
+/// Applies the same limited-range (16-235 -> 0-255) RGBA expansion policy as
+/// `VideoPlayer` (`process_video_sample` in `video_player/labels.rs`).
+pub(crate) fn maybe_expand_limited_range_rgba(
+    color_range: gstreamer_video::VideoColorRange,
+    pixels: &mut [u8],
+) -> bool {
+    let should_expand = match color_range {
+        gstreamer_video::VideoColorRange::Range16_235 => true,
+        gstreamer_video::VideoColorRange::Range0_255 => false,
+        _ => crate::video_player::guess_limited_range_rgba(pixels),
+    };
+    if should_expand {
+        crate::video_player::expand_limited_range_rgba_in_place(pixels);
+    }
+    should_expand
+}
+
 /// One first-frame attempt on a fresh `uridecodebin` pipeline. `alpha_error` receives the
 /// alpha-path failure when that is what broke it.
 pub(crate) fn extract_first_frame_attempt(
@@ -119,6 +201,9 @@ pub(crate) fn extract_first_frame_attempt(
     use gstreamer::prelude::*;
     use gstreamer_app as gst_app;
     use gstreamer_video as gst_video;
+    use gstreamer_video::prelude::*;
+    use std::str::FromStr;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     // Deeply nested boxes overflow qtdemux's streaming-thread stack; skip the
     // file rather than creating the pipeline that walks it.
@@ -127,28 +212,124 @@ pub(crate) fn extract_first_frame_attempt(
     }
 
     let uri = gst::glib::filename_to_uri(path, None).ok()?.to_string();
-    let pipeline_str = format!(
-        "uridecodebin uri=\"{}\" name=dec ! videoconvert ! videoscale ! \
-         video/x-raw,format=RGBA ! appsink name=sink max-buffers=1 drop=true",
-        uri.replace("\"", "\\\"")
-    );
-    let pipeline = gst::parse::launch(&pipeline_str).ok()?;
-    let pipeline = pipeline.downcast::<gst::Pipeline>().ok()?;
+
+    // Scale in native decoded YUV/alpha BEFORE `videoconvert` so 4K frames shrink to
+    // thumbnail size before RGBA conversion, then auto-rotate with `videoflip` (if
+    // available) and convert to full-range sRGB RGBA for parity with `VideoPlayer`.
+    let pipeline = gst::Pipeline::new();
+    let uridecodebin = gst::ElementFactory::make("uridecodebin")
+        .name("dec")
+        .property("uri", &uri)
+        .build()
+        .ok()?;
+    let videoscale = gst::ElementFactory::make("videoscale").build().ok()?;
+    let scale_capsfilter = gst::ElementFactory::make("capsfilter").build().ok()?;
+    let videoconvert = gst::ElementFactory::make("videoconvert").build().ok()?;
+    let videoflip = gst::ElementFactory::make("videoflip")
+        .build()
+        .ok()
+        .and_then(|flip| {
+            if flip.find_property("video-direction").is_some() {
+                flip.set_property_from_str("video-direction", "auto");
+                Some(flip)
+            } else {
+                None
+            }
+        });
+    let rgba_caps = gst::Caps::from_str("video/x-raw,format=RGBA,colorimetry=sRGB").ok()?;
+    let rgba_capsfilter = gst::ElementFactory::make("capsfilter")
+        .property("caps", &rgba_caps)
+        .build()
+        .ok()?;
+    let appsink = gst_app::AppSink::builder()
+        .name("sink")
+        .max_buffers(1)
+        .drop(true)
+        .build();
+
+    pipeline.add(&uridecodebin).ok()?;
+    let mut chain: Vec<&gst::Element> = vec![&videoscale, &scale_capsfilter, &videoconvert];
+    if let Some(ref flip) = videoflip {
+        chain.push(flip);
+    }
+    chain.push(&rgba_capsfilter);
+    chain.push(appsink.upcast_ref());
+
+    pipeline.add_many(&chain).ok()?;
+    gst::Element::link_many(&chain).ok()?;
+
     if force_sw {
         crate::video_thumbnail::force_software_decoding(&pipeline);
     }
-    let appsink = pipeline
-        .by_name("sink")?
-        .dynamic_cast::<gst_app::AppSink>()
-        .ok()?;
 
-    // Pixels, final size, original size. The downscale happens here, on the streaming thread,
-    // against the mapped buffer: a 4096x6216 frame is 97 MiB, and copying it whole first (as the
-    // tile path used to) costs that much resident memory per decode, with every video in a folder
-    // queued for one.
+    let original_display_dims: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
+    let original_display_dims_pad = Arc::clone(&original_display_dims);
+    let video_pad_linked = Arc::new(AtomicBool::new(false));
+    let videoscale_weak = videoscale.downgrade();
+    let scale_capsfilter_weak = scale_capsfilter.downgrade();
+
+    uridecodebin.connect_pad_added(move |_src, src_pad| {
+        let caps = src_pad
+            .current_caps()
+            .unwrap_or_else(|| src_pad.query_caps(None));
+        let Some(structure) = caps.structure(0) else {
+            return;
+        };
+        if !structure.name().starts_with("video/") {
+            return;
+        }
+        if video_pad_linked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (Some(videoscale), Some(scale_capsfilter)) =
+            (videoscale_weak.upgrade(), scale_capsfilter_weak.upgrade())
+        else {
+            return;
+        };
+        if let Ok(video_info) = gst_video::VideoInfo::from_caps(&caps) {
+            let coded_width = video_info.width();
+            let coded_height = video_info.height();
+            let par = video_info.par();
+            let (display_w, display_h) = crate::video_thumbnail::video_display_dimensions(
+                coded_width,
+                coded_height,
+                par.numer(),
+                par.denom(),
+                0,
+            );
+            if display_w > 0 && display_h > 0 {
+                *original_display_dims_pad.lock() = Some((display_w, display_h));
+                if let Some((target_w, target_h)) = compute_first_frame_scale_target(
+                    coded_width,
+                    coded_height,
+                    display_w,
+                    display_h,
+                    max_texture_side,
+                ) {
+                    let scale_caps_str = format!(
+                        "video/x-raw,width={},height={},pixel-aspect-ratio=1/1",
+                        target_w, target_h
+                    );
+                    if let Ok(scale_caps) = gst::Caps::from_str(&scale_caps_str) {
+                        scale_capsfilter.set_property("caps", &scale_caps);
+                    }
+                }
+            }
+        }
+        if let Some(sink_pad) = videoscale.static_pad("sink") {
+            if !sink_pad.is_linked() {
+                let _ = src_pad.link(&sink_pad);
+            }
+        }
+    });
+
+    // Pixels, final size, original size. When `pad-added` caps were unfixed, the fallback
+    // downscale still happens here on the streaming thread against the mapped buffer so a
+    // giant frame is never copied whole first.
     type ExtractedFrame = (Vec<u8>, u32, u32, u32, u32);
     let frame_data: Arc<Mutex<Option<ExtractedFrame>>> = Arc::new(Mutex::new(None));
     let frame_data_clone = Arc::clone(&frame_data);
+    let original_display_dims_preroll = Arc::clone(&original_display_dims);
 
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -159,7 +340,7 @@ pub(crate) fn extract_first_frame_attempt(
                             let coded_width = video_info.width();
                             let coded_height = video_info.height();
                             let par = video_info.par();
-                            let (display_width, display_height) =
+                            let post_flip_display =
                                 crate::video_thumbnail::video_display_dimensions(
                                     coded_width,
                                     coded_height,
@@ -167,58 +348,116 @@ pub(crate) fn extract_first_frame_attempt(
                                     par.denom(),
                                     0,
                                 );
-                            if let Ok(map) = buffer.map_readable() {
-                                let (final_width, final_height, final_pixels) = if display_width
-                                    != coded_width
-                                    || display_height != coded_height
+                            let (display_width, display_height) =
+                                resolve_original_display_dimensions(
+                                    *original_display_dims_preroll.lock(),
+                                    (coded_width, coded_height),
+                                    post_flip_display,
+                                );
+                            if let Ok(vframe) = gst_video::VideoFrameRef::from_buffer_ref_readable(
+                                buffer,
+                                &video_info,
+                            ) {
+                                let strides = vframe.plane_stride();
+                                if let (Some(&stride), Ok(plane)) =
+                                    (strides.first(), vframe.plane_data(0))
                                 {
-                                    // Anamorphic stream (PAR != 1:1): rescale the coded frame to
-                                    // square-pixel display dimensions capped to `max_texture_side`.
-                                    let max_side = max_texture_side.max(1) as f64;
-                                    let scale = (max_side / display_width.max(1) as f64)
-                                        .min(max_side / display_height.max(1) as f64)
-                                        .min(1.0);
-                                    let target_w =
-                                        ((display_width as f64) * scale).round().max(1.0) as u32;
-                                    let target_h =
-                                        ((display_height as f64) * scale).round().max(1.0) as u32;
-                                    match crate::image_resize::resize_rgba(
-                                        coded_width,
-                                        coded_height,
-                                        map.as_slice(),
-                                        target_w,
-                                        target_h,
-                                        FilterType::Triangle,
-                                    ) {
-                                        Ok(resized) => (target_w, target_h, resized),
-                                        Err(_) => {
-                                            let (w, h, px) = downscale_rgba_if_needed(
-                                                coded_width,
-                                                coded_height,
-                                                map.as_slice(),
-                                                max_texture_side,
-                                                FilterType::Triangle,
-                                            );
-                                            (w, h, px.into_owned())
+                                    let row_bytes = (coded_width as usize).saturating_mul(4);
+                                    let stride = stride.max(0) as usize;
+                                    let packed_len =
+                                        row_bytes.saturating_mul(coded_height as usize);
+                                    let repacked;
+                                    let src_rgba: Option<&[u8]> = if row_bytes > 0
+                                        && stride == row_bytes
+                                        && plane.len() >= packed_len
+                                    {
+                                        Some(&plane[..packed_len])
+                                    } else if row_bytes > 0
+                                        && stride >= row_bytes
+                                        && plane.len()
+                                            >= stride.saturating_mul(coded_height as usize)
+                                    {
+                                        let mut buf = Vec::with_capacity(packed_len);
+                                        for row in 0..(coded_height as usize) {
+                                            let start = row * stride;
+                                            buf.extend_from_slice(&plane[start..start + row_bytes]);
                                         }
+                                        repacked = buf;
+                                        Some(repacked.as_slice())
+                                    } else {
+                                        None
+                                    };
+
+                                    if let Some(src_rgba) = src_rgba {
+                                        let (final_width, final_height, mut final_pixels) =
+                                            if post_flip_display.0 != coded_width
+                                                || post_flip_display.1 != coded_height
+                                            {
+                                                // Fallback for anamorphic streams when `pad-added`
+                                                // caps were unfixed.
+                                                let max_side = max_texture_side.max(1) as f64;
+                                                let scale = (max_side
+                                                    / post_flip_display.0.max(1) as f64)
+                                                    .min(
+                                                        max_side
+                                                            / post_flip_display.1.max(1) as f64,
+                                                    )
+                                                    .min(1.0);
+                                                let target_w = ((post_flip_display.0 as f64)
+                                                    * scale)
+                                                    .round()
+                                                    .max(1.0)
+                                                    as u32;
+                                                let target_h = ((post_flip_display.1 as f64)
+                                                    * scale)
+                                                    .round()
+                                                    .max(1.0)
+                                                    as u32;
+                                                match crate::image_resize::resize_rgba(
+                                                    coded_width,
+                                                    coded_height,
+                                                    src_rgba,
+                                                    target_w,
+                                                    target_h,
+                                                    FilterType::Triangle,
+                                                ) {
+                                                    Ok(resized) => (target_w, target_h, resized),
+                                                    Err(_) => {
+                                                        let (w, h, px) = downscale_rgba_if_needed(
+                                                            coded_width,
+                                                            coded_height,
+                                                            src_rgba,
+                                                            max_texture_side,
+                                                            FilterType::Triangle,
+                                                        );
+                                                        (w, h, px.into_owned())
+                                                    }
+                                                }
+                                            } else {
+                                                let (w, h, px) = downscale_rgba_if_needed(
+                                                    coded_width,
+                                                    coded_height,
+                                                    src_rgba,
+                                                    max_texture_side,
+                                                    FilterType::Triangle,
+                                                );
+                                                (w, h, px.into_owned())
+                                            };
+
+                                        maybe_expand_limited_range_rgba(
+                                            video_info.colorimetry().range(),
+                                            &mut final_pixels,
+                                        );
+
+                                        *frame_data_clone.lock() = Some((
+                                            final_pixels,
+                                            final_width,
+                                            final_height,
+                                            display_width,
+                                            display_height,
+                                        ));
                                     }
-                                } else {
-                                    let (w, h, px) = downscale_rgba_if_needed(
-                                        coded_width,
-                                        coded_height,
-                                        map.as_slice(),
-                                        max_texture_side,
-                                        FilterType::Triangle,
-                                    );
-                                    (w, h, px.into_owned())
-                                };
-                                *frame_data_clone.lock() = Some((
-                                    final_pixels,
-                                    final_width,
-                                    final_height,
-                                    display_width,
-                                    display_height,
-                                ));
+                                }
                             }
                         }
                     }
@@ -286,7 +525,7 @@ pub(crate) fn extract_first_frame_attempt(
         }
     };
 
-    let initial_wait = wait_for_frame(alpha_error, 300);
+    let initial_wait = wait_for_frame(alpha_error, 600);
     let extracted_frame = match initial_wait {
         WaitOutcome::Error | WaitOutcome::NoVideoStream => None,
         WaitOutcome::FrameReady => {
@@ -338,4 +577,108 @@ pub(crate) fn extract_first_frame_attempt(
         width,
         height,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_target_downscales_4k_landscape_to_even_aspect_preserving_dims() {
+        assert_eq!(
+            compute_first_frame_scale_target(3840, 2160, 3840, 2160, 512),
+            Some((512, 288))
+        );
+        let (w, h) = compute_first_frame_scale_target(3840, 2160, 3840, 2160, 600).unwrap();
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w <= 600 && h <= 600);
+        assert_eq!((w, h), (600, 338));
+    }
+
+    #[test]
+    fn scale_target_preserves_portrait_orientation() {
+        let (w, h) = compute_first_frame_scale_target(2160, 3840, 2160, 3840, 512).unwrap();
+        assert_eq!((w, h), (288, 512));
+        assert!(h > w);
+    }
+
+    #[test]
+    fn scale_target_rescales_anamorphic_par_to_square_pixels() {
+        // 1440x1080 coded with 4:3 PAR -> 1920x1080 display
+        assert_eq!(
+            compute_first_frame_scale_target(1440, 1080, 1920, 1080, 2048),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            compute_first_frame_scale_target(1440, 1080, 1920, 1080, 512),
+            Some((512, 288))
+        );
+    }
+
+    #[test]
+    fn scale_target_does_not_upscale_or_round_small_square_pixel_frames() {
+        assert_eq!(
+            compute_first_frame_scale_target(320, 240, 320, 240, 512),
+            None
+        );
+        assert_eq!(
+            compute_first_frame_scale_target(319, 241, 319, 241, 512),
+            None
+        );
+        assert_eq!(
+            compute_first_frame_scale_target(512, 288, 512, 288, 512),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_original_display_dimensions_swaps_when_videoflip_rotates_90_or_270() {
+        // Pre-flip 4K landscape, post-flip portrait thumbnail -> swapped original dims.
+        assert_eq!(
+            resolve_original_display_dimensions(Some((3840, 2160)), (288, 512), (288, 512)),
+            (2160, 3840)
+        );
+        // No rotation (or 180°): orientation matches -> keep pre-flip original dims.
+        assert_eq!(
+            resolve_original_display_dimensions(Some((3840, 2160)), (512, 288), (512, 288)),
+            (3840, 2160)
+        );
+        // Fallback when pad-added caps were unfixed.
+        assert_eq!(
+            resolve_original_display_dimensions(None, (640, 360), (640, 360)),
+            (640, 360)
+        );
+    }
+
+    #[test]
+    fn maybe_expand_limited_range_rgba_matches_video_player_policy() {
+        // Explicit Range16_235 always expands [16..235] -> [0..255].
+        let mut limited = [16, 126, 235, 255].repeat(64);
+        assert!(maybe_expand_limited_range_rgba(
+            gstreamer_video::VideoColorRange::Range16_235,
+            &mut limited,
+        ));
+        assert_eq!(limited[0], 0);
+        assert_eq!(limited[2], 255);
+        assert_eq!(limited[3], 255);
+
+        // Explicit Range0_255 never expands.
+        let mut full = [16, 126, 235, 255].repeat(64);
+        let before = full.clone();
+        assert!(!maybe_expand_limited_range_rgba(
+            gstreamer_video::VideoColorRange::Range0_255,
+            &mut full,
+        ));
+        assert_eq!(full, before);
+
+        // Unknown range uses heuristic and expands confined [16..235] frame.
+        let mut unknown_limited = [16, 126, 235, 255].repeat(64);
+        assert!(maybe_expand_limited_range_rgba(
+            gstreamer_video::VideoColorRange::Unknown,
+            &mut unknown_limited,
+        ));
+        assert_eq!(unknown_limited[0], 0);
+        assert_eq!(unknown_limited[2], 255);
+    }
 }
