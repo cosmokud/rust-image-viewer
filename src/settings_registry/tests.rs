@@ -754,6 +754,18 @@ mod tests {
             assert!(rewritten
                 .contains("; gallery_pan = mouse_left   ; disabled: replaced by `masonry_pan`"));
         }
+
+        // When masonry_* is still default and gallery_* was customized, gallery_* wins.
+        let gallery_edited =
+            "[Shortcuts]\nmasonry_pan = mouse_left, shift+scroll_up, shift+scroll_down\ngallery_pan = mouse_middle\n";
+        let (values, warnings) = parse_preset(gallery_edited);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut config = Config::default();
+        assert!(apply_values(&mut config, &values).is_empty());
+        assert_eq!(
+            config.get_bindings(crate::config::Action::MasonryPan),
+            vec![crate::config::InputBinding::MouseMiddle]
+        );
     }
 
     #[test]
@@ -845,5 +857,94 @@ mod tests {
                 crate::config::InputBinding::KeyWithCtrl(egui::Key::Num0),
             ]
         );
+    }
+
+    #[test]
+    pub(crate) fn full_non_default_preset_roundtrip_preserves_every_setting() {
+        let defaults = Config::default();
+        let mut custom = Config::default();
+        // Set masonry_items_per_row_max first so masonry_items_per_row = 15 is allowed.
+        set(
+            &mut custom,
+            setting_index_for_key("masonry_items_per_row_max").unwrap(),
+            &SettingValue::Num(20.0),
+        )
+        .unwrap();
+        for setting in SETTINGS {
+            let def = get(&defaults, setting.id);
+            let next = match setting.key {
+                "masonry_items_per_row_max" => SettingValue::Num(20.0),
+                "masonry_items_per_row" => SettingValue::Num(15.0),
+                "default_volume" => SettingValue::Num(0.35),
+                "reset_zoom" => SettingValue::Text("ctrl+0".to_string()),
+                // Keep autoscroll min/max pairs ordered while moving both away from defaults.
+                "manga_autoscroll_min_speed_multiplier" => SettingValue::Num(1.2),
+                "manga_autoscroll_max_speed_multiplier" => SettingValue::Num(25.0),
+                "manga_autoscroll_min_speed_px_per_sec" => SettingValue::Num(120.0),
+                "manga_autoscroll_max_speed_px_per_sec" => SettingValue::Num(18000.0),
+                _ => match setting.kind {
+                    SettingKind::Bool => {
+                        SettingValue::Bool(!matches!(def, SettingValue::Bool(true)))
+                    }
+                    SettingKind::Int { min, max, .. } => {
+                        let cur = match def {
+                            SettingValue::Num(v) => v,
+                            _ => min as f64,
+                        };
+                        SettingValue::Num(if (cur - max as f64).abs() < 1e-6 {
+                            min as f64
+                        } else {
+                            max as f64
+                        })
+                    }
+                    SettingKind::Float { min, max, .. } => {
+                        let cur = match def {
+                            SettingValue::Num(v) => v,
+                            _ => min,
+                        };
+                        SettingValue::Num(if (cur - max).abs() < 1e-6 { min } else { max })
+                    }
+                    SettingKind::Enum { values } => {
+                        let alt = values
+                            .iter()
+                            .find(|v| SettingValue::Text((*v).to_string()) != def)
+                            .unwrap_or_else(|| panic!("no alt enum value for {}", setting.key));
+                        SettingValue::Text((*alt).to_string())
+                    }
+                    SettingKind::Rgb => SettingValue::Text("12, 34, 56".to_string()),
+                    SettingKind::Key => SettingValue::Text("k".to_string()),
+                    SettingKind::Modifier => SettingValue::Text("alt".to_string()),
+                    SettingKind::Binding => SettingValue::Text("f9".to_string()),
+                    SettingKind::BindingList => SettingValue::Text("alt+f9".to_string()),
+                },
+            };
+            set(&mut custom, setting.id, &next)
+                .unwrap_or_else(|e| panic!("failed setting {}: {e}", setting.key));
+            assert_ne!(
+                get(&custom, setting.id),
+                def,
+                "{} did not move away from default",
+                setting.key
+            );
+        }
+
+        let expected = capture(&custom);
+        let rendered = render_preset("custom", false, &expected);
+        for header in ["[Settings]", "[Video]", "[Performance]", "[Shortcuts]"] {
+            assert_eq!(rendered.matches(header).count(), 1, "duplicate {header}");
+        }
+
+        let (parsed, warnings) = parse_preset(&rendered);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed.len(), SETTINGS.len());
+
+        let mut roundtripped = Config::default();
+        let apply_warnings = apply_values(&mut roundtripped, &parsed);
+        assert!(apply_warnings.is_empty(), "{apply_warnings:?}");
+        assert_eq!(capture(&roundtripped), expected);
+
+        let (rewritten, rw_warnings) = rewrite_preset(&rendered, &capture(&roundtripped));
+        assert!(rw_warnings.is_empty(), "{rw_warnings:?}");
+        assert_eq!(rewritten, rendered);
     }
 }

@@ -5190,3 +5190,63 @@ pub(crate) fn mode_switch_holds_bottom_overlays_until_the_pointer_moves() {
         "a released latch must not re-arm when the pointer comes back"
     );
 }
+
+#[test]
+pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clobber() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    viewer.config.zoom_step = 1.5;
+    viewer.config.state_muted = false;
+    viewer.config.state_volume = 0.72;
+    viewer.config.state_last_update_check_unix = Some(1_777_000_000);
+    viewer.refresh_settings_presets();
+
+    // 1. Create updates active_preset immediately so subsequent edits save to the new preset.
+    let alpha = "phase3-alpha";
+    let partial = "phase3-partial";
+    let _ = crate::settings_registry::delete_preset(alpha);
+    let _ = crate::settings_registry::delete_preset(partial);
+
+    viewer.settings.new_name = alpha.to_string();
+    viewer.apply_settings_preset_action(&ctx, SettingsPresetAction::Create);
+    assert_eq!(viewer.config.active_preset.as_deref(), Some(alpha));
+    assert_eq!(viewer.settings.selected.as_deref(), Some(alpha));
+
+    // 2. Loading a partial preset resets omitted keys to defaults (no leak from alpha)
+    //    and preserves runtime state_* fields without rewriting the partial preset on disk.
+    let partial_path = crate::settings_registry::preset_path(partial);
+    std::fs::write(&partial_path, "[Settings]\ntheme = dark\n").unwrap();
+    viewer.refresh_settings_presets();
+    viewer.apply_settings_preset_action(&ctx, SettingsPresetAction::Load(partial.to_string()));
+    assert_eq!(viewer.config.active_preset.as_deref(), Some(partial));
+    assert_eq!(viewer.config.theme, crate::config::UiTheme::Dark);
+    assert!(
+        (viewer.config.zoom_step - Config::default().zoom_step).abs() < 1e-6,
+        "partial preset must reset omitted zoom_step to default instead of leaking 1.5"
+    );
+    assert!(!viewer.config.state_muted);
+    assert!((viewer.config.state_volume - 0.72).abs() < 1e-6);
+    assert_eq!(
+        viewer.config.state_last_update_check_unix,
+        Some(1_777_000_000)
+    );
+    let on_disk = std::fs::read_to_string(&partial_path).unwrap();
+    assert!(
+        !on_disk.contains("zoom_step = 1.5"),
+        "loading partial preset must not write leaked zoom_step back to disk"
+    );
+
+    // 3. Deleting the active preset actually loads the fallback preset into self.config.
+    viewer.apply_settings_preset_action(
+        &ctx,
+        SettingsPresetAction::ConfirmDelete(partial.to_string()),
+    );
+    assert_ne!(viewer.config.active_preset.as_deref(), Some(partial));
+    assert_ne!(
+        viewer.config.theme,
+        crate::config::UiTheme::Dark,
+        "deleting active preset must load fallback preset settings into config"
+    );
+
+    let _ = crate::settings_registry::delete_preset(alpha);
+}

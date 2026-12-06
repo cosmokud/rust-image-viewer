@@ -113,17 +113,3 @@ pub(crate) fn parse_rgb_triplet(value: &str) -> Option<[u8; 3]> {
     let b = parts[2].parse::<u8>().ok()?;
     Some([r, g, b])
 }
-
-pub(crate) fn parse_u8_clamped(value: &str) -> Option<u8> {
-    if let Ok(v) = value.trim().parse::<i32>() {
-        return Some(v.clamp(0, 255) as u8);
-    }
-
-    if let Ok(v) = value.trim().parse::<f32>() {
-        if v.is_finite() {
-            return Some(v.round().clamp(0.0, 255.0) as u8);
-        }
-    }
-
-    None
-}

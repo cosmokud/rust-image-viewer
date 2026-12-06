@@ -85,6 +85,14 @@ pub fn set(config: &mut Config, id: usize, value: &SettingValue) -> Result<(), S
     set_inner(config, id, value, true)
 }
 
+pub(crate) fn set_without_cross_guards(
+    config: &mut Config,
+    id: usize,
+    value: &SettingValue,
+) -> Result<(), String> {
+    set_inner(config, id, value, false)
+}
+
 pub fn set_num(config: &mut Config, id: usize, value: f64) -> Result<(), String> {
     set(config, id, &SettingValue::Num(value))
 }

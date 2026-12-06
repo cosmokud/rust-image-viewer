@@ -15,6 +15,13 @@ impl Config {
     /// Parse INI content into Config
     pub(crate) fn parse_ini(content: &str) -> Self {
         let mut config = Self::default_without_bindings();
+        let mut applied_registry_keys: Vec<&'static str> = Vec::new();
+        let mut masonry_actions_explicit: HashMap<Action, Vec<InputBinding>> = HashMap::new();
+        let mut gallery_actions_alias: HashMap<Action, Vec<InputBinding>> = HashMap::new();
+        let mut masonry_mark_explicit: Option<Option<egui::Key>> = None;
+        let mut gallery_mark_alias: Option<Option<egui::Key>> = None;
+        let mut masonry_toggle_explicit: Option<Option<ShortcutModifier>> = None;
+        let mut gallery_toggle_alias: Option<Option<ShortcutModifier>> = None;
 
         let mut section = IniSection::Other;
         for line in content.lines() {
@@ -35,11 +42,16 @@ impl Config {
             let key = key.trim().to_lowercase();
             let value = value.trim();
 
-            // Registry keys take the same parse/clamp/alias path as the preset files.
+            // Registry keys take the same parse/clamp/alias path as the preset files, with
+            // cross-setting guards deferred until after all lines are parsed.
             if let Some(target) = alias_target(section, &key) {
                 if let Some(id) = settings_registry::setting_index_for_key(target) {
                     if let Ok(parsed) = settings_registry::parse_value(&SETTINGS[id], value) {
-                        let _ = settings_registry::set(&mut config, id, &parsed);
+                        if settings_registry::set_without_cross_guards(&mut config, id, &parsed)
+                            .is_ok()
+                        {
+                            applied_registry_keys.push(SETTINGS[id].key);
+                        }
                     }
                 }
                 continue;
@@ -86,26 +98,43 @@ impl Config {
                         continue;
                     }
 
-                    if key.eq_ignore_ascii_case("masonry_mark_file")
-                        || key.eq_ignore_ascii_case("gallery_mark_file")
-                    {
+                    if key.eq_ignore_ascii_case("masonry_mark_file") {
                         if let Some(mark_key) = parse_optional_mark_key(value) {
-                            config.masonry_mark_file = mark_key;
+                            masonry_mark_explicit = Some(mark_key);
                         }
                         continue;
                     }
 
-                    if key.eq_ignore_ascii_case("masonry_toggle_mark_file")
-                        || key.eq_ignore_ascii_case("gallery_toggle_mark_file")
-                    {
+                    if key.eq_ignore_ascii_case("gallery_mark_file") {
+                        if let Some(mark_key) = parse_optional_mark_key(value) {
+                            gallery_mark_alias = Some(mark_key);
+                        }
+                        continue;
+                    }
+
+                    if key.eq_ignore_ascii_case("masonry_toggle_mark_file") {
                         if let Some(modifier) = parse_optional_shortcut_modifier(value) {
-                            config.masonry_toggle_mark_file = modifier;
+                            masonry_toggle_explicit = Some(modifier);
+                        }
+                        continue;
+                    }
+
+                    if key.eq_ignore_ascii_case("gallery_toggle_mark_file") {
+                        if let Some(modifier) = parse_optional_shortcut_modifier(value) {
+                            gallery_toggle_alias = Some(modifier);
                         }
                         continue;
                     }
 
                     if let Some(action) = Action::from_str(&key) {
-                        config.replace_action_bindings(action, &parse_binding_list(value));
+                        let bindings = parse_binding_list(value);
+                        if key.starts_with("gallery_") {
+                            gallery_actions_alias.insert(action, bindings);
+                        } else if key.starts_with("masonry_") || key.starts_with("masony_") {
+                            masonry_actions_explicit.insert(action, bindings);
+                        } else {
+                            config.replace_action_bindings(action, &bindings);
+                        }
                     }
                 }
                 IniSection::Settings | IniSection::Video | IniSection::Performance => {
@@ -219,18 +248,6 @@ impl Config {
                                 }
                             }
                         }
-                        "manga_autoscroll_circle_fill_alpha"
-                        | "manga_autoscroll_ball_fill_alpha"
-                        | "manga_autoscroll_fill_alpha" => {
-                            if let Some(v) = parse_u8_clamped(value) {
-                                config.manga_autoscroll_circle_fill_alpha = v;
-                            }
-                        }
-                        "manga_autoscroll_arrow_alpha" | "manga_autoscroll_arrow_opacity" => {
-                            if let Some(v) = parse_u8_clamped(value) {
-                                config.manga_autoscroll_arrow_alpha = v;
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -256,8 +273,82 @@ impl Config {
             }
         }
 
-        // Fill in defaults for any missing actions
+        // Resolve deferred cross-setting guards now that all keys have been parsed.
+        for key in applied_registry_keys {
+            settings_registry::enforce_cross_guards(&mut config, key);
+        }
+
+        // Resolve masonry_* vs deprecated gallery_* shortcuts: canonical masonry_* wins if
+        // customized; if masonry_* stayed default (or absent) and gallery_* was customized,
+        // gallery_* applies.
         let default_config = Config::default();
+        if let Some(mark) = match (masonry_mark_explicit, gallery_mark_alias) {
+            (Some(m), Some(g)) => {
+                if m != default_config.masonry_mark_file {
+                    Some(m)
+                } else if g != default_config.masonry_mark_file {
+                    Some(g)
+                } else {
+                    Some(m)
+                }
+            }
+            (Some(m), None) => Some(m),
+            (None, Some(g)) => Some(g),
+            (None, None) => None,
+        } {
+            config.masonry_mark_file = mark;
+        }
+        if let Some(modifier) = match (masonry_toggle_explicit, gallery_toggle_alias) {
+            (Some(m), Some(g)) => {
+                if m != default_config.masonry_toggle_mark_file {
+                    Some(m)
+                } else if g != default_config.masonry_toggle_mark_file {
+                    Some(g)
+                } else {
+                    Some(m)
+                }
+            }
+            (Some(m), None) => Some(m),
+            (None, Some(g)) => Some(g),
+            (None, None) => None,
+        } {
+            config.masonry_toggle_mark_file = modifier;
+        }
+        let mut merged_masonry_actions: Vec<Action> = masonry_actions_explicit
+            .keys()
+            .chain(gallery_actions_alias.keys())
+            .copied()
+            .collect();
+        merged_masonry_actions.sort_by_key(|a| *a as usize);
+        merged_masonry_actions.dedup();
+        for action in merged_masonry_actions {
+            let explicit = masonry_actions_explicit.get(&action);
+            let alias = gallery_actions_alias.get(&action);
+            let default_bindings = default_config
+                .action_bindings
+                .get(&action)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let chosen = match (explicit, alias) {
+                (Some(m), Some(g)) => {
+                    if !default_config.action_bindings_match_exact(action, m) {
+                        m
+                    } else if !default_config.action_bindings_match_exact(action, g) {
+                        g
+                    } else if m.as_slice() != default_bindings {
+                        m
+                    } else {
+                        m
+                    }
+                }
+                (Some(m), None) => m,
+                (None, Some(g)) => g,
+                (None, None) => continue,
+            };
+            config.replace_action_bindings(action, chosen);
+        }
+
+        // Fill in defaults for any missing actions
         for (action, default_bindings) in default_config.action_bindings.iter() {
             if !config.action_bindings.contains_key(action) {
                 for binding in default_bindings {

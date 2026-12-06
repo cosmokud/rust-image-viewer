@@ -169,12 +169,26 @@ pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) 
             .iter_mut()
             .find(|(existing_id, _, _)| *existing_id == id)
         {
+            let is_default_for_id = |val: &SettingValue| {
+                let mut probe = Config::default();
+                if set_without_cross_guards(&mut probe, id, val).is_err() {
+                    return false;
+                }
+                default_value(id).is_some_and(|def| get(&probe, id) == *def)
+            };
             if existing.2 && !is_alias {
-                // Explicit canonical key overrides an earlier deprecated alias.
-                existing.1 = value;
+                // Earlier entry was a deprecated alias; explicit canonical key wins unless the
+                // canonical key is still default while the deprecated alias was customized.
+                if !is_default_for_id(&value) || is_default_for_id(&existing.1) {
+                    existing.1 = value;
+                }
                 existing.2 = false;
             } else if !existing.2 && is_alias {
-                // Explicit canonical key already present: ignore deprecated alias silently.
+                // Earlier entry was explicit canonical key; deprecated alias only wins if the
+                // canonical key is still default while the alias was customized.
+                if is_default_for_id(&existing.1) && !is_default_for_id(&value) {
+                    existing.1 = value;
+                }
             } else {
                 warnings.push(format!("duplicate key `{key}` ignored"));
             }

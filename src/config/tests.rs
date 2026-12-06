@@ -310,11 +310,10 @@ pub(crate) fn tests_never_resolve_the_real_profile_directory() {
     );
 }
 
-/// `assets/config.ini` ships the legacy spellings, and `parse_ini` honours a key only through
-/// `INI_ALIASES` or one of its hardcoded enum arms. A registry key in the template's `[Settings]`
-/// block that has neither is silently ignored — which is what happened to
-/// `masonry_items_per_row_max`, listed there since 0.5.0 and never read. Probe every such key
-/// with a value that is not the default and keep the ones the reader drops.
+/// `assets/config.ini` ships the legacy spellings across `[Settings]`, `[Video]`,
+/// `[Performance]`, `[Shortcuts]`, and `[State]`. Probe every single key in the template with
+/// a non-default value (covering every setting kind, including RGB, keys, modifiers, bindings,
+/// binding lists, and `[State]` keys) to ensure `Config::parse_ini` drops none of them.
 #[test]
 pub(crate) fn every_settings_key_in_the_legacy_template_is_read() {
     use crate::settings_registry::capture;
@@ -322,6 +321,7 @@ pub(crate) fn every_settings_key_in_the_legacy_template_is_read() {
     let template = include_str!("../../assets/config.ini");
     let mut section = String::new();
     let mut ignored = Vec::new();
+    let mut checked = 0usize;
     for line in template.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
@@ -334,34 +334,168 @@ pub(crate) fn every_settings_key_in_the_legacy_template_is_read() {
             section = name.trim().to_string();
             continue;
         }
-        if !section.eq_ignore_ascii_case("settings") {
-            continue;
-        }
         let Some((key, _)) = line.split_once('=') else {
             continue;
         };
         let key = key.trim().to_lowercase();
+        if section.eq_ignore_ascii_case("state") {
+            let defaults = Config::default();
+            let probe = match key.as_str() {
+                "muted_state" => "false",
+                "volume_state" => "0.5",
+                "show_breadcrumb_bar" => "false",
+                _ => continue,
+            };
+            checked += 1;
+            let parsed = Config::parse_ini(&format!("[State]\n{key} = {probe}\n"));
+            let changed = match key.as_str() {
+                "muted_state" => parsed.state_muted != defaults.state_muted,
+                "volume_state" => (parsed.state_volume - defaults.state_volume).abs() > 1e-6,
+                "show_breadcrumb_bar" => {
+                    parsed.state_show_breadcrumb_bar != defaults.state_show_breadcrumb_bar
+                }
+                _ => false,
+            };
+            if !changed {
+                ignored.push(format!("[State] {key}"));
+            }
+            continue;
+        }
         let Some(id) = crate::settings_registry::setting_index_for_key(&key) else {
+            ignored.push(format!("[{section}] {key} (not in SETTINGS)"));
             continue;
         };
-        let Some(probe) = probe_text_for_template(id) else {
-            continue;
-        };
-        let parsed = Config::parse_ini(&format!("[Settings]\n{key} = {probe}\n"));
+        let probe = probe_text_for_template(id)
+            .unwrap_or_else(|| panic!("no probe value for [{section}] {key}"));
+        checked += 1;
+        let parsed = Config::parse_ini(&format!("[{section}]\n{key} = {probe}\n"));
         if capture(&parsed) == capture(&Config::default()) {
-            ignored.push(key);
+            ignored.push(format!("[{section}] {key}"));
         }
     }
 
+    assert!(checked > 100, "expected >100 template keys, got {checked}");
     assert!(
         ignored.is_empty(),
         "assets/config.ini ships keys the legacy reader drops: {ignored:?}"
     );
 }
 
-/// A value that is not `id`'s default and that the setting accepts, for the kinds a
-/// hand-edited `[Settings]` row can carry. `None` for the kinds that are spelled differently
-/// there (colours, shortcuts), which the hardcoded arms read.
+/// Every non-shortcut setting in `SETTINGS` must be shipped in `assets/config.ini` under its
+/// canonical section and parsed to a non-default value by `Config::parse_ini`.
+#[test]
+pub(crate) fn every_non_shortcut_setting_is_in_legacy_template_and_parsed() {
+    use crate::settings_registry::{capture, section_of, SettingsTab, SETTINGS};
+    use std::collections::HashSet;
+
+    let template = include_str!("../../assets/config.ini");
+    let mut shipped: HashSet<(String, String)> = HashSet::new();
+    let mut section = String::new();
+    for line in template.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            section = name.trim().to_ascii_lowercase();
+            continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            shipped.insert((section.clone(), key.trim().to_ascii_lowercase()));
+        }
+    }
+
+    let mut missing = Vec::new();
+    for setting in SETTINGS
+        .iter()
+        .filter(|setting| setting.tab != SettingsTab::Shortcuts)
+    {
+        let sec = section_of(setting);
+        if !shipped.contains(&(sec.to_ascii_lowercase(), setting.key.to_ascii_lowercase())) {
+            missing.push(format!("[{sec}] {}", setting.key));
+            continue;
+        }
+        let probe = probe_text_for_template(setting.id)
+            .unwrap_or_else(|| panic!("no probe for {}", setting.key));
+        let parsed = Config::parse_ini(&format!("[{sec}]\n{} = {probe}\n", setting.key));
+        assert_ne!(
+            capture(&parsed),
+            capture(&Config::default()),
+            "parse_ini dropped [{sec}] {}",
+            setting.key
+        );
+    }
+
+    assert!(
+        missing.is_empty(),
+        "non-shortcut SETTINGS missing from assets/config.ini: {missing:?}"
+    );
+}
+
+#[test]
+pub(crate) fn parse_ini_defers_masonry_max_clamp_and_preserves_background_rgb() {
+    // masonry_items_per_row appearing before masonry_items_per_row_max must survive > 10.
+    let parsed = Config::parse_ini(
+        "[Settings]\nmasonry_items_per_row = 15\nmasonry_items_per_row_max = 20\n",
+    );
+    assert_eq!(parsed.masonry_items_per_row_max, 20);
+    assert_eq!(parsed.masonry_items_per_row, 15);
+
+    // Editing background_rgb in the shipped assets/config.ini template must not be clobbered.
+    let edited = include_str!("../../assets/config.ini").replacen(
+        "background_rgb = 0, 0, 0",
+        "background_rgb = 12, 34, 56",
+        1,
+    );
+    let parsed = Config::parse_ini(&edited);
+    assert_eq!(parsed.background_rgb, [12, 34, 56]);
+}
+
+#[test]
+pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
+    // Customized masonry_pan beats default gallery_pan.
+    let edited_masonry = Config::parse_ini(
+        "[Shortcuts]\nmasonry_pan = mouse_middle\ngallery_pan = mouse_left, shift+scroll_up, shift+scroll_down\n",
+    );
+    assert_eq!(
+        edited_masonry.get_bindings(Action::MasonryPan),
+        vec![InputBinding::MouseMiddle]
+    );
+
+    // Default masonry_pan yields to customized gallery_pan.
+    let edited_gallery = Config::parse_ini(
+        "[Shortcuts]\nmasonry_pan = mouse_left, shift+scroll_up, shift+scroll_down\ngallery_pan = mouse_middle\n",
+    );
+    assert_eq!(
+        edited_gallery.get_bindings(Action::MasonryPan),
+        vec![InputBinding::MouseMiddle]
+    );
+
+    // Same smart precedence for mark_file.
+    let edited_mark =
+        Config::parse_ini("[Shortcuts]\nmasonry_mark_file = m\ngallery_mark_file = space\n");
+    assert_eq!(edited_mark.masonry_mark_file, Some(egui::Key::M));
+    let edited_gallery_mark =
+        Config::parse_ini("[Shortcuts]\nmasonry_mark_file = space\ngallery_mark_file = m\n");
+    assert_eq!(edited_gallery_mark.masonry_mark_file, Some(egui::Key::M));
+}
+
+#[test]
+pub(crate) fn parse_ini_accepts_legacy_enum_aliases() {
+    let parsed = Config::parse_ini(
+        "[Settings]\ntheme = auto\nfullscreen_mode = work_area\ncopy_path_separator = slash\n\n[Video]\nmuted_by_default = yes\n",
+    );
+    assert_eq!(parsed.theme, UiTheme::System);
+    assert_eq!(parsed.fullscreen_mode, FullscreenMode::Windowed);
+    assert_eq!(parsed.copy_path_separator, CopyPathSeparator::ForwardSlash);
+    assert!(!parsed.video_muted_remember);
+    assert!(parsed.video_muted_by_default);
+}
+
+/// A value that is not `id`'s default and that the setting accepts, covering every `SettingKind`.
 #[cfg(test)]
 fn probe_text_for_template(id: usize) -> Option<String> {
     use crate::settings_registry::{get, set, SettingKind, SettingValue, SETTINGS};
@@ -394,15 +528,24 @@ fn probe_text_for_template(id: usize) -> Option<String> {
                 format!("{max}")
             })
         }
-        SettingKind::Enum { values } => values
-            .iter()
-            .find(|value| {
-                let mut probe = Config::default();
-                set(&mut probe, id, &SettingValue::Text(value.to_string())).is_ok()
-                    && get(&probe, id) != default
-            })
-            .map(|value| value.to_string()),
-        _ => None,
+        SettingKind::Enum { values } => {
+            if SETTINGS[id].key == "default_volume" {
+                return Some("0.35".to_string());
+            }
+            values
+                .iter()
+                .find(|value| {
+                    let mut probe = Config::default();
+                    set(&mut probe, id, &SettingValue::Text(value.to_string())).is_ok()
+                        && get(&probe, id) != default
+                })
+                .map(|value| value.to_string())
+        }
+        SettingKind::Rgb => Some("12, 34, 56".to_string()),
+        SettingKind::Key => Some("k".to_string()),
+        SettingKind::Modifier => Some("alt".to_string()),
+        SettingKind::Binding => Some("f9".to_string()),
+        SettingKind::BindingList => Some("alt+f9".to_string()),
     }
 }
 
