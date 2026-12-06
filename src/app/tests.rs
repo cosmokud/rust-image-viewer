@@ -2550,6 +2550,145 @@ pub(crate) fn wheel_slow_tiny_scroll_on_huge_folder_glides_without_deadzone_or_u
     assert!(!viewer.manga_wheel_scroll_active);
 }
 
+/// Long Strip test folder whose `max_scroll` reaches `deep_max_scroll` (pages are 1080 px tall).
+fn deep_strip_scroll_test_viewer(deep_max_scroll: f32) -> ImageViewer {
+    let pages = ((deep_max_scroll + 1080.0) / 1080.0).ceil().max(2.0) as usize + 1;
+    let mut viewer = long_strip_scroll_test_viewer(pages);
+    let max_scroll = (viewer.manga_total_height() - viewer.screen_size.y).max(0.0);
+    assert!(
+        max_scroll >= deep_max_scroll,
+        "deep scroll test folder too short: {max_scroll} < {deep_max_scroll}"
+    );
+    viewer
+}
+
+#[test]
+pub(crate) fn wheel_scroll_up_from_end_settles_at_deep_offset_across_refresh_rates() {
+    for deep in [131_509.0_f32, 300_000.0, 3_838_920.0] {
+        for dt in [1.0 / 60.0, 1.0 / 144.0, 1.0 / 240.0, 1.0 / 360.0] {
+            let mut viewer = deep_strip_scroll_test_viewer(deep);
+            let max_scroll = (viewer.manga_total_height() - viewer.screen_size.y).max(0.0);
+            viewer.manga_scroll_offset = max_scroll;
+            viewer.manga_scroll_target = max_scroll;
+            viewer.manga_scroll_exact_offset = None;
+
+            // Scroll UP from End: `on_bottom_boundary` is false there, so only the flat interior
+            // epsilons may decide the settle (an f32 spring freezes one ULP away from the target).
+            assert!(viewer.manga_apply_wheel_scroll_input(2.0));
+            assert!(viewer.manga_scroll_target < max_scroll);
+
+            let mut settled = false;
+            for _ in 0..600 {
+                if !viewer.manga_tick_scroll_animation(dt) {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "deep={deep} dt={dt}: wheel spring never settled");
+            assert!(!viewer.manga_wheel_scroll_active);
+            assert_eq!(viewer.manga_scroll_offset, viewer.manga_scroll_target);
+            assert_eq!(viewer.manga_scroll_velocity, 0.0);
+            assert!(viewer.manga_scroll_offset < max_scroll);
+        }
+    }
+}
+
+#[test]
+pub(crate) fn wheel_tiny_subsequent_scrolls_at_deep_offset_settle_cleanly() {
+    for dt in [1.0 / 144.0, 1.0 / 240.0] {
+        let mut viewer = deep_strip_scroll_test_viewer(300_000.0);
+        viewer.manga_scroll_offset = 300_000.0;
+        viewer.manga_scroll_target = 300_000.0;
+        viewer.manga_scroll_exact_offset = None;
+
+        for steps in [0.05_f32, 0.15, 0.5, 1.0] {
+            assert!(viewer.manga_apply_wheel_scroll_input(steps));
+            let mut settled = false;
+            for _ in 0..600 {
+                if !viewer.manga_tick_scroll_animation(dt) {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(
+                settled,
+                "dt={dt} steps={steps}: tiny deep wheel gesture never settled"
+            );
+            assert!(!viewer.manga_wheel_scroll_active);
+            assert_eq!(viewer.manga_scroll_offset, viewer.manga_scroll_target);
+            assert_eq!(viewer.manga_scroll_velocity, 0.0);
+        }
+    }
+}
+
+#[test]
+pub(crate) fn wheel_settle_at_deep_offset_unblocks_masonry_quality_refine() {
+    let mut viewer = masonry_test_viewer(1920.0, 800);
+    viewer.masonry_items_per_row = 4;
+    viewer.zoom = 1.0;
+    let max_scroll = (viewer.manga_total_height() - viewer.screen_size.y).max(0.0);
+    assert!(
+        max_scroll >= 300_000.0,
+        "masonry test folder too short: {max_scroll}"
+    );
+
+    viewer.manga_scroll_offset = max_scroll;
+    viewer.manga_scroll_target = max_scroll;
+    viewer.manga_scroll_exact_offset = None;
+    assert!(viewer.manga_apply_wheel_scroll_input(2.0));
+
+    let dt = 1.0 / 144.0;
+    let mut settled = false;
+    for _ in 0..600 {
+        if !viewer.manga_tick_scroll_animation(dt) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "deep masonry wheel spring never settled");
+    assert_eq!(viewer.manga_scroll_offset, viewer.manga_scroll_target);
+    assert_eq!(viewer.manga_scroll_velocity, 0.0);
+
+    // A settled deep scroll must let the 150ms wheel grace and 600ms settle debounce expire.
+    let now = Instant::now();
+    viewer.last_manga_wheel_input_at = Some(now - Duration::from_millis(200));
+    viewer.last_manga_nav_active_at =
+        Some(now - Duration::from_millis(ImageViewer::MANGA_SETTLE_DEBOUNCE_MS + 100));
+    viewer.masonry_quality_refine_due_at = Some(now - Duration::from_millis(10));
+
+    assert!(!viewer.manga_navigation_active_for_heavy_work());
+    assert!(viewer.manga_settle_debounce_remaining().is_none());
+    assert!(viewer.masonry_begin_quality_refine_if_due(false));
+}
+
+#[test]
+pub(crate) fn lerp_scroll_settles_at_deep_offset_with_minimum_friction() {
+    let dt = 1.0 / 144.0;
+    for start in [300_000.0_f32, 10_000_000.0] {
+        let mut viewer = deep_strip_scroll_test_viewer(start + 1_000.0);
+        viewer.config.manga_inertial_friction = 0.01;
+        viewer.manga_scroll_offset = start;
+        viewer.manga_scroll_target = start;
+        viewer.manga_scroll_exact_offset = None;
+
+        assert!(viewer.manga_add_scroll_target_delta(500.0));
+        let target = viewer.manga_scroll_target;
+        assert!(target > start);
+
+        let mut settled = false;
+        for _ in 0..4000 {
+            if !viewer.manga_tick_scroll_animation(dt) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "lerp never settled at deep offset {start}");
+        assert_eq!(viewer.manga_scroll_offset, target);
+        assert_eq!(viewer.manga_scroll_velocity, 0.0);
+        assert!(!viewer.manga_navigation_active_for_heavy_work());
+    }
+}
+
 #[test]
 pub(crate) fn scroll_dt_vsync_stabilizes_wake_to_frame2_and_dwm_jitter() {
     let mut viewer = long_strip_scroll_test_viewer(8);

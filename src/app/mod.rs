@@ -714,6 +714,9 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_scroll_target: f32,
     /// Scroll velocity for momentum scrolling
     pub(crate) manga_scroll_velocity: f32,
+    /// `manga_scroll_offset` carried at f64 precision so the wheel spring can still settle at
+    /// deep offsets, where one f32 ULP is coarser than the settle epsilon. `None` means resync.
+    pub(crate) manga_scroll_exact_offset: Option<f64>,
     /// True while mouse-wheel momentum physics owns vertical strip scrolling.
     pub(crate) manga_wheel_scroll_active: bool,
     /// Monotonic wall-clock timestamp of the previous active scroll physics tick.
@@ -1403,6 +1406,7 @@ impl ImageViewer {
             manga_scroll_offset: 0.0,
             manga_scroll_target: 0.0,
             manga_scroll_velocity: 0.0,
+            manga_scroll_exact_offset: None,
             manga_wheel_scroll_active: false,
             last_manga_scroll_tick: None,
             manga_scroll_just_woke_from_idle: false,

@@ -188,11 +188,24 @@ impl ImageViewer {
         self.advance_manga_scroll_dt_at(Instant::now())
     }
 
-    pub(crate) fn manga_tick_wheel_scroll_animation(&mut self, dt: f32, max_scroll: f32) -> bool {
-        const INTERIOR_SNAP_POSITION_EPSILON: f32 = 0.05;
-        const INTERIOR_SNAP_VELOCITY_EPSILON: f32 = 0.5;
+    /// Scroll position integrated at f64 precision, resynced from `manga_scroll_offset`
+    /// whenever something else wrote that f32 field (layout clamp, scrollbar drag, tests).
+    #[inline]
+    fn manga_exact_scroll_offset(&self) -> f64 {
+        match self.manga_scroll_exact_offset {
+            Some(exact) if (exact as f32) == self.manga_scroll_offset => exact,
+            _ => self.manga_scroll_offset as f64,
+        }
+    }
 
-        let dt = dt.clamp(0.0, 1.0 / 30.0);
+    pub(crate) fn manga_tick_wheel_scroll_animation(&mut self, dt: f32, max_scroll: f32) -> bool {
+        const INTERIOR_SNAP_POSITION_EPSILON: f64 = 0.05;
+        const INTERIOR_SNAP_VELOCITY_EPSILON: f64 = 0.5;
+
+        // Everything below runs in f64: at deep offsets (f32 exponent octaves 2^16..2^19) one
+        // f32 ULP is coarser than the settle epsilon, so an f32 spring stalls one ULP away from
+        // the target with velocity `~omega * ULP / 2` and never settles.
+        let dt = dt.clamp(0.0, 1.0 / 30.0) as f64;
         let impulse_per_step = self
             .config
             .manga_wheel_impulse_per_step
@@ -201,19 +214,20 @@ impl ImageViewer {
         let max_v = self
             .config
             .manga_wheel_max_velocity
-            .clamp(impulse_per_step, 30000.0);
-        let omega = Self::manga_wheel_spring_omega(decay_rate);
-        let spring_hz = self.config.manga_wheel_edge_spring_hz.clamp(0.5, 20.0);
-        let omega_edge = 2.0 * std::f32::consts::PI * spring_hz;
-        let max_overscroll = self.manga_wheel_max_overscroll();
+            .clamp(impulse_per_step, 30000.0) as f64;
+        let omega = Self::manga_wheel_spring_omega(decay_rate) as f64;
+        let spring_hz = self.config.manga_wheel_edge_spring_hz.clamp(0.5, 20.0) as f64;
+        let omega_edge = 2.0 * std::f64::consts::PI * spring_hz;
+        let max_overscroll = self.manga_wheel_max_overscroll() as f64;
+        let max_scroll = max_scroll as f64;
         // ULP tolerance ONLY for boundaries (`max_scroll`), never for interior targets.
         let boundary_pos_epsilon =
-            (max_scroll * f32::EPSILON * 4.0).max(INTERIOR_SNAP_POSITION_EPSILON);
+            (max_scroll * f64::EPSILON * 4.0).max(INTERIOR_SNAP_POSITION_EPSILON);
 
-        let mut offset = self.manga_scroll_offset;
-        let mut velocity = self.manga_scroll_velocity;
-        let target = self.manga_scroll_target.clamp(0.0, max_scroll);
-        self.manga_scroll_target = target;
+        let mut offset = self.manga_exact_scroll_offset();
+        let mut velocity = self.manga_scroll_velocity as f64;
+        let target = (self.manga_scroll_target as f64).clamp(0.0, max_scroll);
+        self.manga_scroll_target = target as f32;
 
         if dt > 0.0 {
             let at_or_past_top =
@@ -283,14 +297,15 @@ impl ImageViewer {
             };
         }
 
-        self.manga_scroll_offset = offset;
-        self.manga_scroll_velocity = velocity;
+        self.manga_scroll_exact_offset = Some(offset);
+        self.manga_scroll_offset = offset as f32;
+        self.manga_scroll_velocity = velocity as f32;
 
         self.manga_update_current_index();
         self.manga_tick_scroll_cooldown();
 
-        let final_boundary = self.manga_scroll_offset.clamp(0.0, max_scroll);
-        let final_overscroll = self.manga_scroll_offset - final_boundary;
+        let final_boundary = offset.clamp(0.0, max_scroll);
+        let final_overscroll = offset - final_boundary;
         let on_bottom_boundary = target >= max_scroll && final_boundary > 0.0;
         let overscroll_eps = if final_boundary > 0.0 {
             boundary_pos_epsilon
@@ -302,14 +317,16 @@ impl ImageViewer {
         } else {
             INTERIOR_SNAP_POSITION_EPSILON
         };
-        if (self.manga_scroll_offset - target).abs() <= target_eps
+        if (offset - target).abs() <= target_eps
             && final_overscroll.abs() <= overscroll_eps
-            && self.manga_scroll_velocity.abs() <= INTERIOR_SNAP_VELOCITY_EPSILON
+            && velocity.abs() <= INTERIOR_SNAP_VELOCITY_EPSILON
         {
-            self.manga_scroll_offset = target;
-            self.manga_scroll_target = target;
+            let target_f32 = target as f32;
+            self.manga_scroll_offset = target_f32;
+            self.manga_scroll_target = target_f32;
             self.manga_scroll_velocity = 0.0;
             self.manga_wheel_scroll_active = false;
+            self.manga_scroll_exact_offset = None;
             self.last_manga_scroll_tick = None;
             self.manga_scroll_just_woke_from_idle = false;
             return false;
@@ -364,11 +381,15 @@ impl ImageViewer {
 
         self.manga_scroll_target = self.manga_scroll_target.clamp(0.0, max_scroll);
 
-        let diff = self.manga_scroll_target - self.manga_scroll_offset;
+        // f64 like the wheel spring, so deep offsets cannot stall one f32 ULP from the target.
+        let offset = self.manga_exact_scroll_offset();
+        let max_scroll = max_scroll as f64;
+        let diff = self.manga_scroll_target as f64 - offset;
 
-        const SNAP_THRESHOLD: f32 = 0.5;
+        const SNAP_THRESHOLD: f64 = 0.5;
         if diff.abs() <= SNAP_THRESHOLD {
             self.manga_scroll_offset = self.manga_scroll_target;
+            self.manga_scroll_exact_offset = None;
             self.manga_scroll_velocity = 0.0;
             return false;
         }
@@ -383,21 +404,21 @@ impl ImageViewer {
         // Premium feel: when the target is far away (big wheel flick / momentum),
         // temporarily boost the effective friction so we catch up quickly; when close,
         // fall back to the base friction for a gentle settle.
-        let base_friction = self.config.manga_inertial_friction.clamp(0.01, 0.5);
+        let base_friction = self.config.manga_inertial_friction.clamp(0.01, 0.5) as f64;
         let catchup_t = (diff.abs() / 800.0).clamp(0.0, 1.0);
         let friction = base_friction + (0.25 - base_friction) * catchup_t;
-        let dt_60 = (dt * 60.0).clamp(0.0, 10.0);
+        let dt_60 = (dt * 60.0).clamp(0.0, 10.0) as f64;
         let alpha = 1.0 - (1.0 - friction).powf(dt_60);
 
-        let prev_offset = self.manga_scroll_offset;
-        self.manga_scroll_offset += diff * alpha;
-        self.manga_scroll_offset = self.manga_scroll_offset.clamp(0.0, max_scroll);
+        let next_offset = (offset + diff * alpha).clamp(0.0, max_scroll);
 
         // Maintain a smoothed velocity estimate for momentum/idle detection.
-        let instant_velocity = (self.manga_scroll_offset - prev_offset) / dt.max(0.0005);
-        let velocity_alpha = 1.0 - (1.0 - 0.35_f32).powf(dt_60);
-        self.manga_scroll_velocity =
-            self.manga_scroll_velocity * (1.0 - velocity_alpha) + instant_velocity * velocity_alpha;
+        let instant_velocity = (next_offset - offset) / (dt as f64).max(0.0005);
+        let velocity_alpha = 1.0 - (1.0 - 0.35_f64).powf(dt_60);
+        self.manga_scroll_velocity = (self.manga_scroll_velocity as f64 * (1.0 - velocity_alpha)
+            + instant_velocity * velocity_alpha) as f32;
+        self.manga_scroll_exact_offset = Some(next_offset);
+        self.manga_scroll_offset = next_offset as f32;
 
         // Update current_index based on scroll position (lightweight, no I/O)
         self.manga_update_current_index();

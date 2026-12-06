@@ -973,7 +973,8 @@ impl ImageViewer {
             // long-strip focused video mode when hardware permits.
             repaint_reason = "video-playing";
             ctx.request_repaint_after(Duration::from_millis(7));
-        } else if self.video_player.is_some() {
+        } else if self.video_player.is_some() && !self.mode().is_manga() {
+            // A resident paused solo video player must never skip manga settle/spinner/demand wakes.
             if let Some(delay) = cursor_idle_repaint_after {
                 repaint_reason = "cursor-idle";
                 ctx.request_repaint_after(delay);

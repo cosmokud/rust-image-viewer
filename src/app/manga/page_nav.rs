@@ -333,6 +333,7 @@ impl ImageViewer {
     pub(crate) fn stop_manga_wheel_scroll(&mut self) {
         self.manga_wheel_scroll_active = false;
         self.manga_scroll_velocity = 0.0;
+        self.manga_scroll_exact_offset = None;
         self.manga_scroll_just_woke_from_idle = false;
         self.last_manga_wheel_input_at = None;
 
