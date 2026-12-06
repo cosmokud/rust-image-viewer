@@ -13,53 +13,57 @@ Bindings are context-aware — the same key can do different things in different
 
 ## Floating and solo fullscreen
 
-| Action                             | Default                           |
-| ---------------------------------- | --------------------------------- |
-| Pan                                | `mouse_left`                      |
-| Previous / next (side zones)       | `mouse_right`                     |
-| Freehand autoscroll                | `mouse_middle`                    |
-| Mark hovered file                  | `space`                           |
-| Toggle mark                        | `ctrl+mouse_left`                 |
-| Next item                          | `right`, `pagedown`, `mouse5`     |
-| Previous item                      | `left`, `pageup`, `mouse4`        |
-| Rotate clockwise                   | `up`                              |
-| Rotate counterclockwise            | `down`                            |
-| Precise rotation clockwise         | `ctrl+up`                         |
-| Precise rotation counterclockwise  | `ctrl+down`                       |
-| Zoom in                            | `scroll_up`, `ctrl+scroll_up`     |
-| Zoom out                           | `scroll_down`, `ctrl+scroll_down` |
-| Jump to first / last               | `home` / `end`                    |
+| Action                             | Default                                                                             |
+| ---------------------------------- | ----------------------------------------------------------------------------------- |
+| Pan                                | `mouse_left`, `ctrl+scroll_up`, `ctrl+scroll_down`, `shift+scroll_up`, `shift+scroll_down` |
+| Previous / next (side zones)       | `mouse_right`                                                                       |
+| Go to file (toggle fullscreen)     | `mouse_right`                                                                       |
+| Freehand autoscroll                | `mouse_middle`                                                                      |
+| Mark hovered file                  | `space`                                                                             |
+| Toggle mark                        | `ctrl+mouse_left`                                                                   |
+| Next item                          | `right`, `pagedown`, `mouse5`                                                       |
+| Previous item                      | `left`, `pageup`, `mouse4`                                                          |
+| Rotate clockwise                   | `up`                                                                                |
+| Rotate counterclockwise            | `down`                                                                              |
+| Precise rotation clockwise         | `ctrl+up`                                                                           |
+| Precise rotation counterclockwise  | `ctrl+down`                                                                         |
+| Flip vertically                    | `ctrl+left`                                                                         |
+| Flip horizontally                  | `ctrl+right`                                                                        |
+| Zoom in                            | `scroll_up`                                                                         |
+| Zoom out                           | `scroll_down`                                                                       |
+| Reset zoom                         | *(unbound by default; configurable via `reset_zoom`)*                               |
+| Jump to first / last               | `home` / `end`                                                                      |
 
 ## Long Strip
 
-| Action                               | Default                |
-| ------------------------------------ | ---------------------- |
-| Drag-pan                             | `mouse_left`           |
-| Open item in solo fullscreen         | `mouse_right`          |
-| Freehand autoscroll                  | `mouse_middle`         |
-| Mark hovered item                    | `space`                |
-| Toggle mark                          | `ctrl+mouse_left`      |
-| Pan up / down                        | `up`, `down`           |
-| Fit-aware next / previous page       | `right`, `left`        |
-| Jump to next / previous item         | `pagedown` / `pageup`  |
-| Scroll up / down                     | `scroll_up/down`       |
-| Zoom in / out                        | `ctrl+scroll_up/down`  |
-| Jump to start / end                  | `home`, `end`          |
+| Action                               | Default                                             |
+| ------------------------------------ | --------------------------------------------------- |
+| Drag-pan                             | `mouse_left`, `shift+scroll_up`, `shift+scroll_down` |
+| Open item in solo fullscreen         | `mouse_right`                                       |
+| Freehand autoscroll                  | `mouse_middle`                                      |
+| Mark hovered item                    | `space`                                             |
+| Toggle mark                          | `ctrl+mouse_left`                                   |
+| Pan up / down                        | `up`, `down`                                        |
+| Fit-aware next / previous page       | `right`, `left`                                     |
+| Jump to next / previous item         | `pagedown`, `mouse5` / `pageup`, `mouse4`           |
+| Scroll up / down                     | `scroll_up`, `scroll_down`                          |
+| Zoom in / out                        | `ctrl+scroll_up`, `ctrl+scroll_down`                |
+| Jump to start / end                  | `home`, `end`                                       |
 
-## Masonry
+## Masonry (and Gallery)
 
-| Action                               | Default                                  |
-| ------------------------------------ | ---------------------------------------- |
-| Drag-pan                             | `mouse_left`                             |
-| Open item in solo fullscreen         | `mouse_right`                            |
-| Freehand autoscroll                  | `mouse_middle`                           |
-| Mark hovered item                    | `space`                                  |
-| Toggle mark                          | `ctrl+mouse_left`                        |
-| Pan up / down                        | `up`, `down`                             |
-| Faster pan                           | `left`, `right`                          |
-| Jump pan                             | `pageup`, `pagedown`, `mouse4`, `mouse5` |
-| Scroll                               | `scroll_up`, `scroll_down`               |
-| Zoom in / out                        | `ctrl+scroll_up`, `ctrl+scroll_down`     |
+| Action                               | Default                                             |
+| ------------------------------------ | --------------------------------------------------- |
+| Drag-pan                             | `mouse_left`, `shift+scroll_up`, `shift+scroll_down` |
+| Open item in solo fullscreen         | `mouse_right`                                       |
+| Freehand autoscroll                  | `mouse_middle`                                      |
+| Mark hovered item                    | `space`                                             |
+| Toggle mark                          | `ctrl+mouse_left`                                   |
+| Pan up / down                        | `up`, `down`                                        |
+| Faster pan                           | `left`, `right`                                     |
+| Jump pan                             | `pageup`, `pagedown`, `mouse4`, `mouse5`            |
+| Scroll                               | `scroll_up`, `scroll_down`                          |
+| Zoom in / out                        | `ctrl+scroll_up`, `ctrl+scroll_down`                |
 
 ## Video
 
@@ -80,12 +84,13 @@ Bindings are context-aware — the same key can do different things in different
 
 ## Custom shortcuts
 
-Shortcuts live in `config.ini` under `[Shortcuts]`. Leave a value empty to disable the default binding.
+Shortcuts live in your active preset file (`presets/<name>.ini`, default `presets/user.ini`) under `[Shortcuts]` and can also be edited in Settings → Shortcuts. Leave a value empty to disable the default binding. Legacy `gallery_*` shortcut keys are accepted as deprecated aliases for the canonical `masonry_*` keys.
 
 ```ini
 [Shortcuts]
 toggle_fullscreen = q, enter
 video_play_pause = k, space
+reset_zoom = r, ctrl+0
 manga_goto_file = mouse_middle
 masonry_goto_file = enter
 ```

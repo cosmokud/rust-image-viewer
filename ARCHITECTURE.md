@@ -102,8 +102,8 @@ than one file.
 | `src/windows_env.rs` | Win32 glue: registry PATH refresh, maximize/restore, scale-change subclass, icon install, taskbar identity, DWM cloak, native frame theme (`set_window_dark_titlebar`), `main_hwnd` primary-mouse capture, synchronous cursor resync | Native window behaviour |
 | `src/windows_zoom_stage.rs` | `ZoomStageWindow`: reusable `WS_EX_LAYERED` window + capacity-bucketed DIB, `UpdateLayeredWindow` commits, wheel/interrupt/mouse queues, `dwm_flush` and composition-refresh pacing | The zero-flicker floating zoom stage |
 | `src/diag.rs` | Opt-in `env.local` forensics: stage timings, counters, hang watchdog, panic hook | The only way to see a real freeze after the fact |
-| `assets/config.ini` | Legacy `config.ini` template, copied beside the exe and migrated into `presets/User.ini` | Lists the legacy spellings; a registry key in it is read only through `INI_ALIASES` |
-| `build.rs` | Config-template sync, icon embedding, delay-loaded GStreamer DLLs | Smaller image-only startup |
+| `assets/config.ini` | Legacy `config.ini` reference and migration template (migrated into `presets/user.ini` or `presets/legacy*.ini`) | Lists legacy spellings; registry keys in it are read through `INI_ALIASES` |
+| `build.rs` | Build-commit/legacy-CPU stamping, icon embedding, delay-loaded GStreamer DLLs | Smaller image-only startup |
 | `build-installers.ps1` | AVX2 + legacy `-legacy` x86-64-v2 installers | Two binaries per release |
 | `packaging/nsis/installer.nsi` | NSIS template with legacy WiX/MSI migration | Upgrade safety across generations |
 | `.github/workflows/*.yml` | Tag-gated release + a test copy of the deploy guards | Releases stay reproducible |
@@ -1188,11 +1188,12 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 ### 12.3 Settings (`src/settings_registry/`)
 
-- `table.rs`: `SETTINGS` — 150 entries, each `Setting { id, key, tab, label, group, help, kind,
+- `table.rs`: `SETTINGS` — 136 entries (including 51 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
   applies, unused, action }`. This is the single declaration of every editable value; `id` equals the
   table index (a new entry renumbers the tail, so `api.rs` ids must move with it) and `group` is the
   card the row is drawn under (e.g. Performance holds `Hardware`, `Decode limits`, `Image scaling`,
-  `Caches`; Appearance holds `Theme` and `Masonry`).
+  `Caches`; Appearance holds `Theme` and `Masonry`). Deprecated `gallery_*` shortcut keys are
+  accepted as read/rewrite aliases for canonical `masonry_*` entries.
 - `SettingKind::Int { min, max, slider_only, hard_min }`: `slider_only` is the distinction that
   matters for the decode limits — the slider stops at the documented range, while the box beside it
   and a preset file accept anything above `hard_min`, so `10000` MP really is a 10000 MP limit.
@@ -1236,7 +1237,7 @@ Because the table and the accessors are separate, adding a setting means: one en
 `table.rs`, one arm in `value_of` and one in the matching `set_*` in `accessors.rs` — the settings
 window and the presets pick it up without further edits. The legacy `assets/config.ini` does not:
 `parse_ini` routes a key only through `INI_ALIASES`, so a setting that should also work from that
-file (and from a hand-edited legacy `config.ini` on the way into `presets/User.ini`) needs one more
+file (and from a hand-edited legacy `config.ini` on the way into `presets/user.ini`) needs one more
 row there. A key added to the template without that row is silently ignored, which is why the two
 are always edited together.
 
@@ -1630,10 +1631,10 @@ There is no `gstreamer-audio` dependency: audio is wired through `playbin`'s own
 | `windows` | Shell/COM interop (shortcut resolution, reveal in Explorer), `GlobalMemoryStatusEx` for the decode RAM guard, `WinHttp` for the release check and installer download |
 | `clipboard-win` | Cut/copy/paste file lists |
 | `raw-window-handle` | Same version as eframe/winit, for `HasWindowHandle` |
-| `winres`, `directories` (build-deps) | Icon embedding and the `riv_legacy_build` cfg for the legacy installer variant |
+| `winres` (build-dep) | Icon embedding, build-commit stamping, and the `riv_legacy_build` cfg for the legacy installer variant |
 
-`fs_extra` is no longer a build dependency: the config-template copy in `build.rs` uses `std::fs`,
-which is what the unused-dependency warning was pointing at.
+`fs_extra` and `directories` are no longer build dependencies: `build.rs` no longer copies
+`assets/config.ini` beside the exe or syncs AppData config at build time.
 
 ---
 
