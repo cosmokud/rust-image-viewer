@@ -577,6 +577,7 @@ impl ImageViewer {
                 if directory_changed {
                     self.clear_manga_video_textures();
                     self.manga_video_preview_resume_secs.clear();
+                    self.manga_video_preview_resume_by_path.clear();
                 }
             }
         }

@@ -4390,13 +4390,18 @@ pub(crate) fn folder_reset_and_directory_change_clear_manga_video_surfaces() {
     assert!(viewer.manga_video_texture_paths.is_empty());
     assert!(viewer.manga_video_texture_last_used.is_empty());
 
-    // Switching to another directory in Solo Fullscreen must also clear old-folder surfaces.
+    // Switching to another directory in Solo Fullscreen must also clear old-folder surfaces and resume state.
     viewer.manga_video_gpu_surfaces.insert(
         0,
         (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080),
     );
-    viewer.manga_video_texture_paths.insert(0, folder_a_clip);
+    viewer
+        .manga_video_texture_paths
+        .insert(0, folder_a_clip.clone());
     viewer.touch_manga_video_texture(0);
+    viewer
+        .manga_video_preview_resume_by_path
+        .insert(folder_a_clip, 25.0);
 
     viewer.set_image_list_raw(vec![PathBuf::from("folder_b/other.mp4")]);
     assert!(
@@ -4405,6 +4410,10 @@ pub(crate) fn folder_reset_and_directory_change_clear_manga_video_surfaces() {
     );
     assert!(viewer.manga_video_texture_paths.is_empty());
     assert!(viewer.manga_video_texture_last_used.is_empty());
+    assert!(
+        viewer.manga_video_preview_resume_by_path.is_empty(),
+        "directory change must clear old-folder resume timestamps so revisiting never desyncs from frame-0 posters"
+    );
 }
 
 #[test]
