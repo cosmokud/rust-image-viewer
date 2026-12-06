@@ -4,13 +4,7 @@
 
 ### Changed
 
-- **An update comes back on the file you had open**: the copy the installer restarts is started
-  with the media that was on screen, so updating no longer drops the viewer back to an empty window.
-  `run_installer` passes the path raw as `/R="<path>"` — only the value is quoted, because the
-  installer's `${GetOptions}` ignores an option that sits inside a quoted argument — and
-  `.onInstSuccess` in `packaging/nsis/installer.nsi` hands that value to the new exe as its path
-  argument. A bare `/R` still restarts with no path. Layout, zoom and folder position are not carried:
-  the relaunched copy opens the file the way any single-file launch does, from the user's settings.
+- **An update comes back on the file you had open**: the copy the installer restarts is started with the media that was on screen, so updating no longer drops the viewer back to an empty window. `run_installer` passes the path raw as `/R="<path>"` — only the value is quoted, because the installer's `${GetOptions}` ignores an option that sits inside a quoted argument — and `.onInstSuccess` in `packaging/nsis/installer.nsi` hands that value to the new exe as its path argument. A bare `/R` still restarts with no path. Layout, zoom and folder position are not carried: the relaunched copy opens the file the way any single-file launch does, from the user's settings.
 
 ## [0.5.4] - 2026-12-07
 
