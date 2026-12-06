@@ -199,6 +199,9 @@ pub(crate) struct ImageViewer {
     pub(crate) file_action_menu: Option<FileContextMenuState>,
     /// Pointer-anchored menu for the text on the chrome bar (title and breadcrumbs).
     pub(crate) chrome_text_menu: Option<ChromeTextMenuState>,
+    /// Chrome text selection as it stood when the right button went down, which is what `Copy`
+    /// takes: the press itself settles the label under it as if it were selected whole.
+    pub(crate) chrome_selection_under_press: Option<String>,
     /// File whose "Open with" picker waits for the fullscreen exit that precedes it, and the
     /// frames it may still wait before being shown anyway.
     pub(crate) pending_open_with_path: Option<(PathBuf, u8)>,
@@ -1156,6 +1159,7 @@ impl ImageViewer {
             prepared_clipboard_paths: HashMap::new(),
             file_action_menu: None,
             chrome_text_menu: None,
+            chrome_selection_under_press: None,
             pending_open_with_path: None,
             rename_overlay: None,
             delete_dialog_place_frames: 0,

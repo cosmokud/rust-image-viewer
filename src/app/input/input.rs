@@ -20,6 +20,7 @@ impl ImageViewer {
 
         // Keep title-text drag-selection state sticky until the primary button is released.
         // This prevents the main view from stealing the drag if the pointer leaves the title bar.
+        let dragging_title_text = self.title_text_dragging;
         if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
             self.title_text_dragging = false;
         }
@@ -405,6 +406,35 @@ impl ImageViewer {
                                             &detail.text,
                                         );
                                     }
+                                }
+                            }
+
+                            // A drag that runs past the last segment leaves every label behind, and
+                            // egui then settles only the label it started in. A strip of invisible
+                            // spaces keeps the pointer inside a selectable label, so the selection —
+                            // and with it Copy — still covers the segments the drag crossed.
+                            if dragging_title_text {
+                                let spare = ui.available_width();
+                                if spare > 8.0 {
+                                    let space_width = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            " ".to_string(),
+                                            body_font.clone(),
+                                            chrome.title_text,
+                                        )
+                                        .rect
+                                        .width()
+                                        .max(1.0);
+                                    let spaces =
+                                        ((spare / space_width).floor() as usize).clamp(1, 512);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(" ".repeat(spaces))
+                                                .color(chrome.title_text),
+                                        )
+                                        .selectable(true),
+                                    );
                                 }
                             }
 

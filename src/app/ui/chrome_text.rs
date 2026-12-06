@@ -111,7 +111,7 @@ impl ImageViewer {
         };
         let copy_text = match target {
             ChromeTextTarget::Folder(_) => String::new(),
-            _ => self.chrome_copy_text(ctx, full_text),
+            _ => self.chrome_copy_text(full_text),
         };
         self.chrome_text_menu = Some(ChromeTextMenuState {
             screen_pos,
@@ -120,36 +120,67 @@ impl ImageViewer {
         });
     }
 
-    /// The live label selection when it covers `full_text` or sits inside it, else the whole
-    /// text.
+    /// The live label selection when it touched `full_text`, else the whole text.
     ///
     /// A drag across the title bar settles one string holding every segment it crossed, joined
-    /// the way egui joins adjacent labels, so the clicked segment is a piece of that string — or
-    /// covers it whole when the drag started inside this label. A selection of something else
-    /// (another label, another window's text) never stands in for this one's whole text.
-    pub(crate) fn chrome_copy_text(&self, ctx: &egui::Context, full_text: &str) -> String {
-        let selected = ctx
-            .plugin_opt::<ChromeTextSelection>()
-            .and_then(|plugin| plugin.lock().last_settled.clone());
-        match selected {
+    /// the way egui joins adjacent labels. The drag may start and end *inside* a label, so
+    /// neither string contains the other — they only share a run of characters. A selection
+    /// that shares nothing with this label came from somewhere else and never stands in for its
+    /// whole text.
+    pub(crate) fn chrome_copy_text(&self, full_text: &str) -> String {
+        match &self.chrome_selection_under_press {
             Some(selected)
-                if !full_text.is_empty()
-                    && (selected.contains(full_text) || full_text.contains(&selected)) =>
+                if !full_text.is_empty() && Self::selection_touched(selected, full_text) =>
             {
-                selected
+                selected.clone()
             }
             _ => full_text.to_string(),
         }
     }
 
+    /// Did the settled selection cover this chrome text? Either string holding the other is the
+    /// clean case; a drag that starts or ends inside a label shares only a run of characters,
+    /// which is what tells a selection made here from one made elsewhere in the app.
+    fn selection_touched(selected: &str, full_text: &str) -> bool {
+        const SHARED_RUN: usize = 4;
+        let shares_a_run = |haystack: &str, needle: &str| {
+            let needle: Vec<char> = needle.chars().collect();
+            needle
+                .windows(SHARED_RUN)
+                .any(|run| haystack.contains(&run.iter().collect::<String>()))
+        };
+        full_text.contains(selected)
+            || selected.contains(full_text)
+            || shares_a_run(selected, full_text)
+            || shares_a_run(full_text, selected)
+    }
+
     /// egui drops a label selection as soon as a press lands off the text, so the mirrored one
-    /// goes too: a highlight that is gone must not stand in for the whole text.
+    /// goes too: a highlight that is gone must not stand in for the whole text. The right press
+    /// is read first, before egui settles the label under it as if it were selected whole.
     pub(crate) fn track_chrome_text_selection(&mut self, ctx: &egui::Context) {
-        if ctx.input(|input| input.pointer.any_pressed()) && !self.mouse_over_title_text {
+        let (any_pressed, right_pressed) = ctx.input(|input| {
+            (
+                input.pointer.any_pressed(),
+                input.pointer.button_pressed(egui::PointerButton::Secondary),
+            )
+        });
+        if right_pressed {
+            self.chrome_selection_under_press = self.live_chrome_selection(ctx);
+        } else if any_pressed && !self.mouse_over_title_text {
+            self.chrome_selection_under_press = None;
             if let Some(plugin) = ctx.plugin_opt::<ChromeTextSelection>() {
                 plugin.lock().last_settled = None;
             }
         }
+    }
+
+    /// The settled selection, trimmed: the filler label a drag ends on puts its spaces in it.
+    fn live_chrome_selection(&self, ctx: &egui::Context) -> Option<String> {
+        ctx.plugin_opt::<ChromeTextSelection>()
+            .and_then(|plugin| plugin.lock().last_settled.clone())
+            .map(|selected| selected.trim().to_string())
+            .filter(|selected| !selected.is_empty())
     }
 
     /// A path as `Copy Path` writes it, per the `copy_path_separator` setting.
@@ -176,18 +207,32 @@ impl ImageViewer {
             .iter()
             .map(|action| action.label())
             .collect();
+        // Drop it below the chrome bar it belongs to, so it never covers the very text that was
+        // right-clicked and any click on that text is a click outside the menu.
+        let chrome_bottom = if self.show_breadcrumb_bar && self.folder_navigation_ui_enabled() {
+            Self::TITLE_BAR_HEIGHT + Self::BREADCRUMB_BAR_HEIGHT
+        } else {
+            Self::TITLE_BAR_HEIGHT
+        };
+        let menu_pos = egui::pos2(
+            menu.screen_pos.x,
+            menu.screen_pos
+                .y
+                .max(ctx.content_rect().min.y + chrome_bottom),
+        );
+
         let mut chosen = None;
+        let mut row_pressed = false;
         let close_menu = Self::pointer_menu(
             ctx,
             "chrome_text_menu",
-            menu.screen_pos,
+            menu_pos,
             Self::menu_labels_content_width(ctx, &labels).clamp(128.0, 240.0),
             |ui| {
                 for action in menu.target.actions() {
-                    if self
-                        .menu_action_row(ui, action.label(), action.icon())
-                        .clicked()
-                    {
+                    let row = self.menu_action_row(ui, action.label(), action.icon());
+                    row_pressed |= row.is_pointer_button_down_on();
+                    if row.clicked() {
                         chosen = Some(*action);
                         return true;
                     }
@@ -212,8 +257,25 @@ impl ImageViewer {
             }
         }
 
-        if close_menu || chosen.is_some() {
+        if close_menu || chosen.is_some() || self.chrome_menu_dismissed(ctx, row_pressed) {
             self.chrome_text_menu = None;
         }
+    }
+
+    /// Any input other than a press on a row dismisses the menu: a click anywhere (the frame's
+    /// padding included), a right-click, a wheel turn, or a key. Returns `false` on the press
+    /// that a row already took, so the row can still be activated and picked.
+    fn chrome_menu_dismissed(&self, ctx: &egui::Context, row_pressed: bool) -> bool {
+        if row_pressed {
+            return false;
+        }
+        ctx.input(|input| {
+            input.pointer.any_pressed()
+                || input.smooth_scroll_delta != egui::Vec2::ZERO
+                || input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+        })
     }
 }
