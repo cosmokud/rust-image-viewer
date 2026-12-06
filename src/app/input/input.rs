@@ -10,6 +10,7 @@ impl ImageViewer {
     pub(crate) fn draw_controls(&mut self, ctx: &egui::Context) {
         let screen_rect = ctx.content_rect();
         let title_bar_menu_was_active = self.title_bar_menu_active;
+        self.track_chrome_text_selection(ctx);
 
         // Default to false each frame; updated below when the bar is visible.
         self.mouse_over_window_buttons = false;
@@ -318,15 +319,19 @@ impl ImageViewer {
                                     .map(|name| name.to_string_lossy().to_string())
                                     .unwrap_or_else(|| "Unknown".to_string());
                                 let mut title_text = filename.clone();
+                                // What `Copy` takes when nothing is selected: the label's whole
+                                // text, before the budget truncates it for display.
+                                let mut full_title_text = filename.clone();
                                 if self.should_show_full_path_in_window_title() {
                                     let full_path = path.to_string_lossy().to_string();
                                     if !full_path.is_empty() && full_path != filename {
                                         // The metadata's width is already reserved; the path
                                         // keeps whatever the name's share leaves it.
                                         title_text = self.truncate_window_title_for_ui_width(
-                                            full_path,
+                                            full_path.clone(),
                                             filename_budget,
                                         );
+                                        full_title_text = full_path;
                                     }
                                 }
 
@@ -364,6 +369,13 @@ impl ImageViewer {
                                     .inner;
                                 over_title_text |= resp.contains_pointer();
                                 started_title_text_drag |= resp.drag_started() || resp.dragged();
+                                if resp.secondary_clicked() {
+                                    self.open_chrome_text_menu(
+                                        ui.ctx(),
+                                        ChromeTextTarget::File(path.clone()),
+                                        &full_title_text,
+                                    );
+                                }
                             }
 
                             // The metadata that still fits, in drawing order. Truncated rather than
@@ -386,6 +398,13 @@ impl ImageViewer {
                                     over_title_text |= resp.contains_pointer();
                                     started_title_text_drag |=
                                         resp.drag_started() || resp.dragged();
+                                    if resp.secondary_clicked() {
+                                        self.open_chrome_text_menu(
+                                            ui.ctx(),
+                                            ChromeTextTarget::Text,
+                                            &detail.text,
+                                        );
+                                    }
                                 }
                             }
 
@@ -984,10 +1003,22 @@ impl ImageViewer {
                             let segments = Self::breadcrumb_segments_for_path(current_directory);
 
                             if segments.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(current_directory.display().to_string())
+                                let path_response = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            current_directory.display().to_string(),
+                                        )
                                         .color(chrome.breadcrumb_parent),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 );
+                                if path_response.secondary_clicked() {
+                                    self.open_chrome_text_menu(
+                                        ui.ctx(),
+                                        ChromeTextTarget::Folder(current_directory.to_path_buf()),
+                                        "",
+                                    );
+                                }
                                 return;
                             }
 
@@ -1011,8 +1042,16 @@ impl ImageViewer {
                                 if segment_response.contains_pointer() {
                                     breadcrumb_ui_hovered = true;
                                 }
-                                let segment_clicked = segment_response.clicked()
-                                    || segment_response.secondary_clicked();
+                                // The crumb's right-click menu copies or opens its path; jumping
+                                // to the folder stays on the left button.
+                                if segment_response.secondary_clicked() {
+                                    self.open_chrome_text_menu(
+                                        ui.ctx(),
+                                        ChromeTextTarget::Folder(segment_path.clone()),
+                                        "",
+                                    );
+                                }
+                                let segment_clicked = segment_response.clicked();
 
                                 let popup_frame_margin_x =
                                     egui::Frame::popup(ui.style()).total_margin().sum().x;

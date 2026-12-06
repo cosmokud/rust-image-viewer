@@ -563,7 +563,7 @@ impl ImageViewer {
                     let static_ui_blocked = title_ui_blocking
                         || current_item_is_folder_card
                         || self.any_modal_dialog_open()
-                        || self.file_action_menu.is_some()
+                        || self.viewer_menu_open()
                         || self.is_seeking
                         || self.is_volume_dragging
                         || self.gif_seeking

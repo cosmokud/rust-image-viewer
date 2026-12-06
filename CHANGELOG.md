@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Right-click `Copy` on the chrome text**: the title bar's file name opens a menu with `Copy` (the selected text, or the whole name/path when nothing is selected), `Copy Path`, and `Open Path`; the metadata segments (resolution, file size, zoom, position, `VIDEO`) copy their own text; and a breadcrumb segment now opens `Copy Path` / `Open Path` for its folder on right-click instead of jumping to it, while left-click still navigates. `Copy Path` writes `Photos/Cats/Angora.jpg` by default; the new `copy_path_separator` setting (**Clipboard** in Settings → Files) switches it to the native `Photos\Cats\Angora.jpg`.
+
 ## [0.5.1] - 2026-12-06
 
 ### Fixed

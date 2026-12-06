@@ -155,7 +155,7 @@ impl ImageViewer {
             && !self.is_seeking
             && !self.manga_autoscroll_active
             && !self.title_bar_menu_active
-            && self.file_action_menu.is_none()
+            && !self.viewer_menu_open()
             && !self.any_modal_dialog_open()
             && !self.retained_media_placeholder_visible
             && self.startup_window_shown
@@ -297,7 +297,7 @@ impl ImageViewer {
         if self.mode().is_fullscreen()
             || !self.mode().is_solo()
             || self.any_modal_dialog_open()
-            || self.file_action_menu.is_some()
+            || self.viewer_menu_open()
         {
             self.pending_zoom_stage_secondary_press = None;
             return;
@@ -534,7 +534,7 @@ impl ImageViewer {
             || self.is_resizing
             || self.is_panning
             || self.any_modal_dialog_open()
-            || self.file_action_menu.is_some()
+            || self.viewer_menu_open()
             || crate::windows_env::shell_owns_window_rect()
             || !self.has_floating_zoom_source_pixels();
         if hard_abort {

@@ -181,6 +181,8 @@ pub struct Config {
     pub check_for_updates: bool,
     /// Native window title path mode: auto, full path, or filename only.
     pub window_title_show_full_path: WindowTitlePathMode,
+    /// Separator `Copy Path` writes: `forward_slash` (default) or `native`.
+    pub copy_path_separator: CopyPathSeparator,
 
     /// Enable VSync for swapchain presentation to reduce screen tearing.
     pub vsync: bool,

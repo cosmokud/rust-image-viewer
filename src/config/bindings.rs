@@ -173,6 +173,15 @@ impl WindowTitlePathMode {
     }
 }
 
+impl CopyPathSeparator {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ForwardSlash => "forward_slash",
+            Self::Native => "native",
+        }
+    }
+}
+
 impl UiTheme {
     pub fn as_str(&self) -> &'static str {
         match self {

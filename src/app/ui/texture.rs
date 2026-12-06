@@ -98,8 +98,7 @@ impl ImageViewer {
         &mut self,
         binding: InputBinding,
     ) -> bool {
-        if !self.mode().is_solo() || self.any_modal_dialog_open() || self.file_action_menu.is_some()
-        {
+        if !self.mode().is_solo() || self.any_modal_dialog_open() || self.viewer_menu_open() {
             return false;
         }
 
@@ -228,7 +227,7 @@ impl ImageViewer {
             return;
         }
 
-        if self.any_modal_dialog_open() || self.file_action_menu.is_some() {
+        if self.any_modal_dialog_open() || self.viewer_menu_open() {
             return;
         }
 

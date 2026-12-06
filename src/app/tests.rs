@@ -3596,3 +3596,47 @@ pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
         "the paste row must fit"
     );
 }
+
+#[test]
+pub(crate) fn copy_path_follows_the_separator_setting() {
+    let mut viewer = ImageViewer::default();
+    let path: std::path::PathBuf = ["Images", "Cats", "Angora.jpg"].iter().collect();
+
+    // Forward slashes by default, so a copied path pastes into URLs and markdown as it stands.
+    assert_eq!(viewer.copy_path_text(&path), "Images/Cats/Angora.jpg");
+
+    viewer.config.copy_path_separator = CopyPathSeparator::Native;
+    assert_eq!(viewer.copy_path_text(&path), path.display().to_string());
+}
+
+#[test]
+pub(crate) fn chrome_text_menu_rows_match_what_the_text_is() {
+    use ChromeTextMenuAction::{Copy, CopyPath, OpenPath};
+
+    let path = std::path::PathBuf::from("sample.png");
+    assert_eq!(ChromeTextTarget::Text.actions(), &[Copy]);
+    assert_eq!(
+        ChromeTextTarget::File(path.clone()).actions(),
+        &[Copy, CopyPath, OpenPath]
+    );
+    // A breadcrumb crumb has no text of its own to copy, only its folder.
+    assert_eq!(
+        ChromeTextTarget::Folder(path).actions(),
+        &[CopyPath, OpenPath]
+    );
+}
+
+#[test]
+pub(crate) fn chrome_copy_takes_the_selection_only_when_it_belongs_to_the_label() {
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    ctx.add_plugin(ChromeTextSelection {
+        last_settled: Some("Angora".to_string()),
+    });
+
+    let viewer = ImageViewer::default();
+    assert_eq!(viewer.chrome_copy_text(&ctx, "Angora.jpg"), "Angora");
+    // A selection of another label never stands in for this one's whole text.
+    assert_eq!(viewer.chrome_copy_text(&ctx, "1280x720"), "1280x720");
+}

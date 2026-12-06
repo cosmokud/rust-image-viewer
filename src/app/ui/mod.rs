@@ -4,6 +4,7 @@
 
 pub(crate) mod animation;
 pub(crate) mod app_icon;
+pub(crate) mod chrome_text;
 pub(crate) mod controls;
 pub(crate) mod draw_image;
 pub(crate) mod fab;
@@ -22,6 +23,7 @@ pub(crate) mod zoom_steps;
 
 pub(crate) use animation::*;
 pub(crate) use app_icon::*;
+pub(crate) use chrome_text::*;
 pub(crate) use controls::*;
 pub(crate) use draw_image::*;
 pub(crate) use fab::*;

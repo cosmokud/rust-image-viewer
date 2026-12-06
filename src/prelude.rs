@@ -4,8 +4,8 @@
 #![allow(unused_imports)]
 
 pub(crate) use crate::config::{
-    Action, Config, InputBinding, MangaVirtualizationBackend, ShortcutModifier, StartupWindowMode,
-    VideoSeekPolicy, WindowTitlePathMode,
+    Action, Config, CopyPathSeparator, InputBinding, MangaVirtualizationBackend, ShortcutModifier,
+    StartupWindowMode, VideoSeekPolicy, WindowTitlePathMode,
 };
 
 pub(crate) use crate::first_frame::FirstFrame;

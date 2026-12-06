@@ -707,6 +707,7 @@ impl eframe::App for ImageViewer {
         if !skip_drawing {
             self.draw_fps_overlay(ctx);
             self.draw_file_action_context_menu(ctx);
+            self.draw_chrome_text_menu(ctx);
             self.draw_update_dialog(ctx);
         }
         let detached_modals_after = (

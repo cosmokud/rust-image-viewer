@@ -89,6 +89,7 @@ impl Config {
             single_instance: true,
             check_for_updates: true,
             window_title_show_full_path: WindowTitlePathMode::Auto,
+            copy_path_separator: CopyPathSeparator::ForwardSlash,
             vsync: true,
             use_hardware_acceleration: true,
             enable_d3d12: true,

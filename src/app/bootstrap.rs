@@ -287,6 +287,10 @@ pub(crate) fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            // Mirrors settled text selections out of each frame's output, so the chrome text
+            // menu can still copy a selection after the click that dismisses it.
+            cc.egui_ctx
+                .add_plugin(crate::app::ChromeTextSelection::default());
             #[cfg(target_os = "windows")]
             {
                 Ok(Box::new(ImageViewer::new(
