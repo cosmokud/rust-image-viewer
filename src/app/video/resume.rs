@@ -275,14 +275,16 @@ impl ImageViewer {
     pub(crate) fn seek_video_player_to_resume_position(
         player: &mut VideoPlayer,
         resume_position: Option<Duration>,
-    ) {
+    ) -> bool {
         let Some(position) = resume_position else {
-            return;
+            return false;
         };
 
         if Self::video_resume_seek_needed(player.displayed_position(), position) {
             let _ = player.seek_to_time_with_mode(position.as_secs_f64(), VideoSeekMode::Accurate);
+            return true;
         }
+        false
     }
 
     pub(crate) fn manga_record_video_preview_resume_secs(

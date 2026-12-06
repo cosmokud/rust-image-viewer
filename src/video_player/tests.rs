@@ -768,4 +768,71 @@ mod tests {
         };
         assert_eq!(legacy.display_dimensions(), (1080, 1080));
     }
+
+    #[test]
+    pub(crate) fn pipeline_targets_preroll_or_playback_covers_paused_and_playing() {
+        assert!(!pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Null,
+            gst::State::VoidPending
+        ));
+        assert!(!pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Ready,
+            gst::State::VoidPending
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Ready,
+            gst::State::Paused
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Paused,
+            gst::State::VoidPending
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Playing,
+            gst::State::VoidPending
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            true,
+            gst::State::Null,
+            gst::State::VoidPending
+        ));
+    }
+
+    #[test]
+    pub(crate) fn delivers_no_frames_catches_silent_paused_pipeline_and_accepts_prerolled() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), true, false, None) else {
+            return;
+        };
+
+        // Null pipeline that never started must not trigger silent-decoder fallback.
+        assert!(!delivers_no_frames_with_timeout(
+            &mut player,
+            Duration::from_millis(25)
+        ));
+
+        // Once transitioned to PAUSED (preroll), 0 delivered samples must trigger fallback even
+        // though `is_playing()` is false.
+        player
+            .pipeline()
+            .set_state(gst::State::Paused)
+            .expect("empty test pipeline must transition to PAUSED");
+        assert!(delivers_no_frames_with_timeout(
+            &mut player,
+            Duration::from_millis(25)
+        ));
+
+        // Once a preroll sample arrives, `delivers_no_frames` must pass immediately.
+        player.push_test_frame(640, 360, Some(Duration::ZERO));
+        assert!(!delivers_no_frames_with_timeout(
+            &mut player,
+            Duration::from_millis(25)
+        ));
+
+        let _ = player.pipeline().set_state(gst::State::Null);
+    }
 }

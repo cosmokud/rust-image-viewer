@@ -478,16 +478,15 @@ pub(crate) fn process_manga_focused_video_load_request(
         source_dimensions,
         output_dimensions,
         |player| {
+            // Preroll in PAUSED so GStreamer decodes and queues the exact initial frame (frame 0
+            // or the resume timestamp) with the playback clock frozen. The UI thread uploads that
+            // prerolled frame and calls `play_async()` on arrival so playback starts cleanly from
+            // t=0 without jumping past early frames.
+            player.pause()?;
             if let Some(seconds) = request.resume_position_secs {
-                let _ = player.pause();
                 let _ = player.seek_to_time_with_mode(seconds, VideoSeekMode::Accurate);
             }
-            if request.resume_position_secs.is_some() || request.autoplay {
-                player.play()?;
-            }
-            if !request.autoplay && player.is_playing() {
-                let _ = player.pause();
-            }
+            player.update_duration();
             Ok(())
         },
     );

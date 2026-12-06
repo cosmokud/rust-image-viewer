@@ -231,103 +231,19 @@ impl ImageViewer {
                     path,
                     autoplay,
                     seamless_lod_refresh,
-                    result: Ok(mut player),
+                    result: Ok(player),
                     ..
                 } => {
-                    if self.manga_video_players.contains_key(&index)
-                        && !self.manga_video_player_matches(index)
-                    {
-                        self.remove_manga_video_player(index);
-                        self.remove_manga_video_texture(index);
+                    if self.apply_loaded_manga_focused_video(
+                        ctx,
+                        index,
+                        path,
+                        player,
+                        autoplay,
+                        seamless_lod_refresh,
+                    ) {
+                        pending_dimension_updates.push(index);
                     }
-
-                    let mut synchronized_state = false;
-                    if seamless_lod_refresh && self.manga_video_player_matches(index) {
-                        if let Some(current_player) = self.manga_video_players.get_mut(&index) {
-                            let current_position = current_player.displayed_position();
-                            let current_was_playing = current_player.is_playing();
-                            let current_muted = current_player.is_muted();
-                            let current_volume = current_player.volume();
-
-                            if let Some(position) = current_position {
-                                let _ = player.seek_to_time_with_mode(
-                                    position.as_secs_f64(),
-                                    VideoSeekMode::Accurate,
-                                );
-                            }
-
-                            if current_was_playing {
-                                if !player.is_playing() {
-                                    player.play_async();
-                                }
-                            } else if player.is_playing() {
-                                player.pause_async();
-                            }
-
-                            player.set_muted(current_muted);
-                            player.set_volume(current_volume);
-                            synchronized_state = true;
-                        }
-                    }
-
-                    if !synchronized_state {
-                        Self::apply_video_audio_overrides(
-                            &mut player,
-                            self.manga_video_user_muted,
-                            self.manga_video_user_volume,
-                        );
-
-                        if autoplay && !player.is_playing() {
-                            // Keep the single-playing-video invariant before starting the newly
-                            // loaded focused player.
-                            for (&other_idx, other_player) in self.manga_video_players.iter_mut() {
-                                if other_idx != index && other_player.is_playing() {
-                                    other_player.pause_async();
-                                }
-                            }
-                            // Enqueues only; a failure surfaces via `take_control_error` later.
-                            player.play_async();
-                        }
-                    }
-
-                    // Re-check resume position at apply-time to cover races where
-                    // fullscreen/preview position was recorded after this async load started.
-                    let resume_position = self.manga_resume_position_for_index(index);
-                    Self::seek_video_player_to_resume_position(&mut player, resume_position);
-                    if let Some(position) = player.displayed_position() {
-                        self.manga_record_video_preview_resume_secs(index, position);
-                    }
-
-                    let dims = player.dimensions();
-                    if dims.0 > 0 && dims.1 > 0 {
-                        if !self.masonry_authoritative_dimension_lock_active() {
-                            if let Some(ref mut loader) = self.manga_loader {
-                                if loader.update_video_dimensions(index, dims.0, dims.1) {
-                                    pending_dimension_updates.push(index);
-                                }
-                            }
-                        }
-                    }
-
-                    if !self.mode().is_masonry() {
-                        if let Some(frame) = player.get_frame() {
-                            let displayed_position = frame.pts;
-                            let target_side = self.manga_target_texture_side_for_dynamic_media(
-                                index,
-                                MangaMediaType::Video,
-                            );
-                            let filter = self.config.downscale_filter.to_image_filter();
-                            self.upload_manga_video_frame(ctx, index, frame, target_side, filter);
-                            if let Some(position) = displayed_position {
-                                self.manga_record_video_preview_resume_secs(index, position);
-                            }
-                        }
-                    }
-
-                    self.manga_video_player_paths.insert(index, path);
-                    self.manga_video_players.insert(index, player);
-                    self.error_message = None;
-                    self.manga_evict_distant_video_players(index, None);
                     applied_any = true;
                 }
                 MangaFocusedVideoLoadResult {
@@ -369,6 +285,120 @@ impl ImageViewer {
         if applied_any {
             ctx.request_repaint();
         }
+    }
+
+    /// Apply a completed focused-video load on the UI thread.
+    ///
+    /// Uploads the prerolled initial frame in all manga modes (LongStrip, Masonry, Gallery)
+    /// while the player is still paused, then transitions it to `play_async()` so playback
+    /// starts from `t = 0` (or the resume timestamp) without skipping early frames.
+    /// Returns `true` when video dimensions updated and need a Masonry layout flush.
+    pub(crate) fn apply_loaded_manga_focused_video(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        path: PathBuf,
+        mut player: VideoPlayer,
+        autoplay: bool,
+        seamless_lod_refresh: bool,
+    ) -> bool {
+        if self.manga_video_players.contains_key(&index) && !self.manga_video_player_matches(index)
+        {
+            self.remove_manga_video_player(index);
+            self.remove_manga_video_texture(index);
+        }
+
+        let mut should_start_playback = false;
+        let mut synchronized_state = false;
+        if seamless_lod_refresh && self.manga_video_player_matches(index) {
+            if let Some(current_player) = self.manga_video_players.get_mut(&index) {
+                let current_position = current_player.displayed_position();
+                let current_was_playing = current_player.is_playing();
+                let current_muted = current_player.is_muted();
+                let current_volume = current_player.volume();
+
+                if let Some(position) = current_position {
+                    let _ = player
+                        .seek_to_time_with_mode(position.as_secs_f64(), VideoSeekMode::Accurate);
+                }
+
+                should_start_playback = current_was_playing;
+                if !current_was_playing && player.is_playing() {
+                    player.pause_async();
+                }
+
+                player.set_muted(current_muted);
+                player.set_volume(current_volume);
+                synchronized_state = true;
+            }
+        }
+
+        if !synchronized_state {
+            Self::apply_video_audio_overrides(
+                &mut player,
+                self.manga_video_user_muted,
+                self.manga_video_user_volume,
+            );
+            should_start_playback = autoplay;
+        }
+
+        // Pull the prerolled frame while the player is still paused so `displayed_position()`
+        // reflects the prerolled PTS (avoiding a redundant seek when the worker already seeked)
+        // and so starting playback cannot overwrite frame 0 before we upload it.
+        let mut initial_frame = player.get_frame();
+
+        // Re-check resume position at apply-time to cover races where
+        // fullscreen/preview position was recorded after this async load started.
+        let resume_position = self.manga_resume_position_for_index(index);
+        if Self::seek_video_player_to_resume_position(&mut player, resume_position) {
+            initial_frame = player.get_frame();
+        }
+        if let Some(position) = player.displayed_position() {
+            self.manga_record_video_preview_resume_secs(index, position);
+        }
+
+        let mut dimensions_updated = false;
+        let dims = player.dimensions();
+        if dims.0 > 0 && dims.1 > 0 && !self.masonry_authoritative_dimension_lock_active() {
+            if let Some(ref mut loader) = self.manga_loader {
+                if loader.update_video_dimensions(index, dims.0, dims.1) {
+                    dimensions_updated = true;
+                }
+            }
+        }
+
+        if let Some(frame) = initial_frame {
+            let displayed_position = frame.pts;
+            let target_side =
+                self.manga_target_texture_side_for_dynamic_media(index, MangaMediaType::Video);
+            let filter = if self.manga_should_force_triangle_filters() {
+                FilterType::Triangle
+            } else {
+                self.config.downscale_filter.to_image_filter()
+            };
+            self.upload_manga_video_frame(ctx, index, frame, target_side, filter);
+            if let Some(position) = displayed_position {
+                self.manga_record_video_preview_resume_secs(index, position);
+            }
+        }
+
+        if should_start_playback && !player.is_playing() {
+            // Keep the single-playing-video invariant before starting the newly
+            // loaded focused player.
+            for (&other_idx, other_player) in self.manga_video_players.iter_mut() {
+                if other_idx != index && other_player.is_playing() {
+                    other_player.pause_async();
+                }
+            }
+            // Enqueues only; a failure surfaces via `take_control_error` later.
+            player.play_async();
+        }
+
+        self.manga_video_player_paths.insert(index, path);
+        self.manga_video_players.insert(index, player);
+        self.error_message = None;
+        self.manga_evict_distant_video_players(index, None);
+        dimensions_updated
     }
 
     pub(crate) fn start_async_image_load(

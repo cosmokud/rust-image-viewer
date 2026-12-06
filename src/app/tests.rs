@@ -4085,3 +4085,67 @@ pub(crate) fn manga_prune_hidden_video_preview_state_skips_when_viewport_uniniti
         "uninitialized viewport must not prematurely prune handed-off video surface on frame 1"
     );
 }
+
+#[test]
+pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_starts_play_in_masonry_and_gallery(
+) {
+    let ctx = egui::Context::default();
+    for layout in [MangaLayoutMode::Masonry, MangaLayoutMode::Gallery] {
+        let Some(mut player) = VideoPlayer::new_test_stub((320, 180), true, false, None) else {
+            return;
+        };
+        let _wake_rx = player.attach_test_control_queue();
+        player.push_test_frame(320, 180, Some(Duration::ZERO));
+
+        let Some(mut other_player) =
+            VideoPlayer::new_test_stub((320, 180), true, true, Some(Duration::from_secs(3)))
+        else {
+            return;
+        };
+        let _other_wake_rx = other_player.attach_test_control_queue();
+
+        let mut viewer = ImageViewer::default();
+        let path_0 = PathBuf::from("clip_0.mp4");
+        let path_1 = PathBuf::from("clip_1.mp4");
+        viewer.set_image_list_raw(vec![path_0.clone(), path_1.clone()]);
+        viewer.mode_transition(ModeEvent::EnterFullscreen);
+        viewer.mode_transition(ModeEvent::EnterStrip);
+        viewer.mode_state.set_layout(layout);
+        viewer.manga_video_players.insert(1, other_player);
+        viewer.manga_video_player_paths.insert(1, path_1);
+        viewer.manga_focused_video_index = Some(0);
+
+        viewer.apply_loaded_manga_focused_video(&ctx, 0, path_0.clone(), player, true, false);
+
+        assert!(
+            viewer.manga_video_textures.contains_key(&0),
+            "prerolled frame 0 must be uploaded immediately on arrival in {:?}",
+            layout
+        );
+        assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&path_0));
+        let applied = viewer
+            .manga_video_players
+            .get(&0)
+            .expect("loaded player must be stored");
+        assert!(
+            applied.is_playing(),
+            "UI thread must start playback via play_async after uploading frame 0 in {:?}",
+            layout
+        );
+        assert_eq!(
+            applied.displayed_position(),
+            Some(Duration::ZERO),
+            "uploaded prerolled frame must remain at t=0 without jumping forward in {:?}",
+            layout
+        );
+        assert!(
+            !viewer
+                .manga_video_players
+                .get(&1)
+                .expect("other player kept in map")
+                .is_playing(),
+            "starting newly loaded focused player must pause any other playing player in {:?}",
+            layout
+        );
+    }
+}

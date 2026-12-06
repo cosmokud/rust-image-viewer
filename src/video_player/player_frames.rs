@@ -172,6 +172,32 @@ impl VideoPlayer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_test_control_queue(&mut self) -> crossbeam_channel::Receiver<()> {
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        self.control_queue = Some(ControlQueue {
+            commands: Arc::new(Mutex::new(VecDeque::new())),
+            wake_tx,
+        });
+        wake_rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_frame(&self, width: u32, height: u32, pts: Option<Duration>) {
+        let pixel_count = (width as usize).saturating_mul(height as usize);
+        let frame = VideoFrame {
+            pixels: Bytes::from(vec![255u8; pixel_count.saturating_mul(4)]),
+            width,
+            height,
+            display_width: width,
+            display_height: height,
+            pixel_format: VideoPixelFormat::Rgba,
+            pts,
+        };
+        self.state.frame_queue.lock().push_back(frame);
+        self.state.samples.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Check if video has ended
     pub fn is_eos(&mut self) -> bool {
         const EOS_BUS_MESSAGES_PER_TICK: usize = 64;

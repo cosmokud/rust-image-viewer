@@ -123,7 +123,16 @@ impl VideoPlayer {
                 );
             }
         };
-        result.map_err(|e| format!("Failed to pause playback: {}", e))?;
+        if let Err(err) = result {
+            // Mirror `play()`: surface the real GStreamer bus error (and any alpha-path error)
+            // so zero-copy and alpha-opaque fallback retries see the underlying reason.
+            let details = self.drain_bus_error_string();
+            let message = match details {
+                Some(d) => format!("Failed to pause playback: {} ({})", err, d),
+                None => format!("Failed to pause playback: {}", err),
+            };
+            return Err(message);
+        }
         self.is_playing = false;
         self.buffering_paused = false;
         self.buffering_pause_suppressed_until = None;
