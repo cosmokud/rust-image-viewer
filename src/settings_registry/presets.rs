@@ -247,7 +247,11 @@ pub fn default_preset_path() -> PathBuf {
 /// Built-ins are immutable by regeneration: any edit or deletion on disk is overwritten
 /// with the embedded template.
 pub fn ensure_builtin_presets() -> io::Result<()> {
-    let dir = presets_dir();
+    ensure_builtin_presets_in(&presets_dir())
+}
+
+pub(crate) fn ensure_builtin_presets_in(dir: &std::path::Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
     for (name, template) in BUILTIN_PRESETS {
         let path = dir.join(format!("{name}.ini"));
         if fs::read(&path).ok().as_deref() != Some(template.as_bytes()) {
@@ -270,9 +274,12 @@ pub(crate) fn builtin_rank(name: &str) -> u8 {
 }
 
 pub fn list_presets() -> Vec<PresetEntry> {
-    let dir = presets_dir();
+    list_presets_in(&presets_dir())
+}
+
+pub(crate) fn list_presets_in(dir: &std::path::Path) -> Vec<PresetEntry> {
     let mut entries = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(&dir) {
+    if let Ok(read_dir) = fs::read_dir(dir) {
         for entry in read_dir.flatten() {
             let path = entry.path();
             let is_ini = path
@@ -343,16 +350,23 @@ pub fn reset_preset(name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Creates `User.ini` with the exact bytes of `default.ini` when no user preset exists yet.
+/// Creates `user.ini` with the exact bytes of `default.ini` when no user preset exists yet.
 /// Returns the name of the preset that should become active.
 pub fn ensure_user_preset() -> io::Result<String> {
-    ensure_builtin_presets()?;
-    if let Some(entry) = list_presets().into_iter().find(|entry| !entry.builtin) {
+    ensure_user_preset_in(&presets_dir())
+}
+
+pub(crate) fn ensure_user_preset_in(dir: &std::path::Path) -> io::Result<String> {
+    ensure_builtin_presets_in(dir)?;
+    if let Some(entry) = list_presets_in(dir)
+        .into_iter()
+        .find(|entry| !entry.builtin)
+    {
         return Ok(entry.name);
     }
-    let default_bytes = fs::read(default_preset_path())
+    let default_bytes = fs::read(dir.join("default.ini"))
         .unwrap_or_else(|_| BUILTIN_PRESETS[0].1.as_bytes().to_vec());
-    fs::write(preset_path("user"), default_bytes)?;
+    fs::write(dir.join("user.ini"), default_bytes)?;
     Ok("user".to_string())
 }
 

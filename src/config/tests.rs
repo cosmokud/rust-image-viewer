@@ -405,3 +405,187 @@ fn probe_text_for_template(id: usize) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+fn make_temp_test_dir(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join("riv-test-config")
+        .join(format!("phase1-{}-{tag}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+pub(crate) fn exe_dir_config_migrates_once_and_never_wipes_state_on_relaunch() {
+    let root = make_temp_test_dir("exe-migrate");
+    let config_dir = root.join("appdata");
+    let presets_dir = config_dir.join("presets");
+    let exe_dir = root.join("exe");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+
+    // First launch with a legacy config.ini beside the exe.
+    std::fs::write(
+        exe_dir.join("config.ini"),
+        "[Settings]\nzoom_step = 1.25\n\n[State]\nmuted_state = false\nvolume_state = 0.65\nshow_breadcrumb_bar = false\n",
+    )
+    .unwrap();
+
+    let first = Config::load_from_dirs(&config_dir, &presets_dir, Some(&exe_dir));
+    assert!((first.zoom_step - 1.25).abs() < 1e-6);
+    assert_eq!(first.active_preset.as_deref(), Some("user"));
+    assert!(!first.state_muted);
+    assert!((first.state_volume - 0.65).abs() < 1e-6);
+    assert!(!first.state_show_breadcrumb_bar);
+    assert!(presets_dir.join("user.ini").exists());
+    assert!(!config_dir.join("config.ini").exists());
+
+    // Simulate a read-only / still-present exe_dir/config.ini AND updated runtime state on disk.
+    std::fs::write(
+        exe_dir.join("config.ini"),
+        "[Settings]\nzoom_step = 1.02\n\n[State]\nmuted_state = true\nvolume_state = 0.0\nshow_breadcrumb_bar = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        presets_dir.join("custom.ini"),
+        "[Settings]\nzoom_step = 1.5\n",
+    )
+    .unwrap();
+    Config::write_state_file_to_path(
+        &config_dir.join("state.ini"),
+        Some("custom"),
+        false,
+        0.8,
+        false,
+        Some(1_777_777_777),
+    )
+    .unwrap();
+
+    // Second launch must NOT re-migrate exe_dir/config.ini or wipe state.ini.
+    let second = Config::load_from_dirs(&config_dir, &presets_dir, Some(&exe_dir));
+    assert_eq!(second.active_preset.as_deref(), Some("custom"));
+    assert!((second.zoom_step - 1.5).abs() < 1e-6);
+    assert!(!second.state_muted);
+    assert!((second.state_volume - 0.8).abs() < 1e-6);
+    assert!(!second.state_show_breadcrumb_bar);
+    assert_eq!(second.state_last_update_check_unix, Some(1_777_777_777));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn appdata_legacy_config_preserves_existing_user_preset_and_state() {
+    let root = make_temp_test_dir("appdata-nonclobber");
+    let config_dir = root.join("appdata");
+    let presets_dir = config_dir.join("presets");
+    std::fs::create_dir_all(&presets_dir).unwrap();
+
+    std::fs::write(
+        presets_dir.join("user.ini"),
+        "[Settings]\nzoom_step = 1.4\n",
+    )
+    .unwrap();
+    Config::write_state_file_to_path(
+        &config_dir.join("state.ini"),
+        Some("user"),
+        false,
+        0.75,
+        false,
+        Some(1_700_000_000),
+    )
+    .unwrap();
+
+    // Drop a custom legacy config.ini into AppData after presets already exist.
+    std::fs::write(
+        config_dir.join("config.ini"),
+        "[Settings]\nzoom_step = 1.15\n\n[State]\nmuted_state = true\nvolume_state = 0.0\n",
+    )
+    .unwrap();
+
+    let loaded = Config::load_from_dirs(&config_dir, &presets_dir, None);
+    // Existing user.ini and state.ini must stay intact.
+    assert_eq!(loaded.active_preset.as_deref(), Some("user"));
+    assert!((loaded.zoom_step - 1.4).abs() < 1e-6);
+    assert!(!loaded.state_muted);
+    assert!((loaded.state_volume - 0.75).abs() < 1e-6);
+    assert!(!loaded.state_show_breadcrumb_bar);
+    assert_eq!(loaded.state_last_update_check_unix, Some(1_700_000_000));
+    assert!(!config_dir.join("config.ini").exists());
+    // Legacy values are saved to a non-clobbering legacy.ini preset.
+    let legacy_content = std::fs::read_to_string(presets_dir.join("legacy.ini")).unwrap();
+    assert!(legacy_content.contains("zoom_step = 1.15"));
+
+    // A second legacy drop creates legacy-2.ini instead of clobbering legacy.ini.
+    std::fs::write(
+        config_dir.join("config.ini"),
+        "[Settings]\nzoom_step = 1.35\n",
+    )
+    .unwrap();
+    let _ = Config::load_from_dirs(&config_dir, &presets_dir, None);
+    assert!(presets_dir.join("legacy-2.ini").exists());
+    assert!(!config_dir.join("config.ini").exists());
+
+    // A default-only legacy drop is removed without creating legacy-3.ini.
+    std::fs::write(config_dir.join("config.ini"), "[Settings]\n").unwrap();
+    let _ = Config::load_from_dirs(&config_dir, &presets_dir, None);
+    assert!(!presets_dir.join("legacy-3.ini").exists());
+    assert!(!config_dir.join("config.ini").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn state_file_strips_utf8_bom_and_guards_non_finite_volume() {
+    let root = make_temp_test_dir("state-bom");
+    let state_path = root.join("state.ini");
+
+    std::fs::write(
+        &state_path,
+        "\u{feff}active_preset = night\nmuted_state = false\nvolume_state = NaN\nshow_breadcrumb_bar = false\nlast_update_check_unix = 123456\n",
+    )
+    .unwrap();
+
+    let state = Config::read_state_file_from_path(&state_path);
+    assert_eq!(state.active_preset.as_deref(), Some("night"));
+    assert_eq!(state.muted, Some(false));
+    assert_eq!(state.volume, None);
+    assert_eq!(state.show_breadcrumb_bar, Some(false));
+    assert_eq!(state.last_update_check_unix, Some(123_456));
+
+    // Writing a non-finite volume falls back to 0.0 instead of writing NaN.
+    Config::write_state_file_to_path(&state_path, Some("user"), false, f64::NAN, true, None)
+        .unwrap();
+    let written = std::fs::read_to_string(&state_path).unwrap();
+    assert!(written.contains("volume_state = 0.0"), "{written}");
+
+    let mut cfg = Config::default();
+    cfg.update_video_state(false, 0.5);
+    cfg.update_video_state(false, f64::NAN);
+    assert!((cfg.state_volume - 0.5).abs() < 1e-6);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn unreadable_legacy_config_is_not_deleted() {
+    let root = make_temp_test_dir("unreadable");
+    let config_dir = root.join("appdata");
+    let presets_dir = config_dir.join("presets");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let legacy_path = config_dir.join("config.ini");
+    // Invalid UTF-8 causes fs::read_to_string to return Err.
+    std::fs::write(&legacy_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+
+    Config::migrate_legacy_config_in_dirs(&config_dir, &presets_dir, None);
+    assert!(
+        legacy_path.exists(),
+        "unreadable legacy config.ini must not be deleted"
+    );
+    assert!(!config_dir.join("state.ini").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
