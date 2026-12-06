@@ -54,6 +54,10 @@ impl MetadataCache {
             return None;
         }
 
+        if !record.dimensions_are_current(expected_kind) {
+            return None;
+        }
+
         if record.width == 0 || record.height == 0 {
             return None;
         }
@@ -106,6 +110,7 @@ impl MetadataCache {
             .map(|((_, expected_kind), record)| {
                 let record = record?;
                 if !expected_kind.matches_file_type(record.file_type)
+                    || !record.dimensions_are_current(*expected_kind)
                     || record.width == 0
                     || record.height == 0
                 {

@@ -41,6 +41,7 @@ pub(crate) fn test_record(width: u32, height: u32) -> CachedRecord {
         height,
         file_type: CachedFileType::Png,
         animated: false,
+        epoch: DIMENSION_RECORD_EPOCH,
     }
 }
 
@@ -172,18 +173,96 @@ pub(crate) fn dimension_store_defers_file_reads_to_the_writer() {
 }
 
 #[test]
-pub(crate) fn metadata_record_encodes_only_placeholder_columns() {
+pub(crate) fn metadata_record_encodes_dimensions_type_animation_and_epoch() {
     let record = CachedRecord {
         width: 320,
         height: 240,
         file_type: CachedFileType::Png,
         animated: false,
+        epoch: DIMENSION_RECORD_EPOCH,
     };
 
     let encoded = encode_record(record);
 
-    assert_eq!(encoded, "320,240,2,0");
+    assert_eq!(encoded, "320,240,2,0,2");
     assert_eq!(decode_record(&encoded).unwrap(), record);
+}
+
+#[test]
+pub(crate) fn legacy_video_dimensions_are_reprobed_while_images_keep_theirs() {
+    let _guard = BATCH_TEST_LOCK.lock().unwrap();
+    let cache = test_cache("legacy-epoch-dims");
+    let video = std::env::temp_dir().join("riv-metadata-legacy-epoch.mp4");
+    let image = std::env::temp_dir().join("riv-metadata-legacy-epoch.png");
+    let video_key =
+        crate::cache_key::key(video.as_path(), crate::cache_key::KeyScope::Bare).unwrap();
+    let image_key =
+        crate::cache_key::key(image.as_path(), crate::cache_key::KeyScope::Bare).unwrap();
+
+    // Pre-epoch builds stored a video's coded size: an anamorphic 1080x1080 clip (PAR 9:16)
+    // was cached square and laid out square from then on.
+    assert_eq!(
+        decode_record("1080,1080,100,1"),
+        Some(CachedRecord {
+            width: 1080,
+            height: 1080,
+            file_type: CachedFileType::Mp4,
+            animated: true,
+            epoch: 0,
+        })
+    );
+    cache.insert_mirror(
+        video_key.clone(),
+        CachedRecord {
+            width: 1080,
+            height: 1080,
+            file_type: CachedFileType::Mp4,
+            animated: false,
+            epoch: 0,
+        },
+    );
+    cache.insert_mirror(
+        image_key.clone(),
+        CachedRecord {
+            width: 640,
+            height: 480,
+            file_type: CachedFileType::Png,
+            animated: false,
+            epoch: 0,
+        },
+    );
+
+    assert_eq!(
+        cache.lookup_dimensions(&video, CachedMediaKind::Video),
+        None
+    );
+    assert_eq!(
+        cache.lookup_dimensions_batch(&[(video.clone(), CachedMediaKind::Video)]),
+        vec![None]
+    );
+    assert_eq!(
+        cache.lookup_dimensions(&image, CachedMediaKind::Image),
+        Some((640, 480))
+    );
+
+    // The re-probe's display size is served from then on.
+    assert_eq!(
+        cache.apply_batch(&[(
+            video_key,
+            CachedRecord {
+                width: 1080,
+                height: 1920,
+                file_type: CachedFileType::Mp4,
+                animated: false,
+                epoch: DIMENSION_RECORD_EPOCH,
+            },
+        )]),
+        1
+    );
+    assert_eq!(
+        cache.lookup_dimensions(&video, CachedMediaKind::Video),
+        Some((1080, 1920))
+    );
 }
 
 #[test]
