@@ -6346,3 +6346,34 @@ pub(crate) fn external_subtitle_cache_scans_only_when_the_popup_opens() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+pub(crate) fn video_notice_panel_survives_a_viewport_smaller_than_its_inset() {
+    let ctx = egui::Context::default();
+    // A video rect this small is what a tiny window (or a thin manga tile) hands the panel; the
+    // `clamp(min, max)` it used to do panics as soon as `max` is under the panel's minimum.
+    for (size, painted) in [
+        (egui::vec2(30.0, 30.0), false),
+        (egui::vec2(120.0, 80.0), true),
+        (egui::vec2(0.0, 0.0), false),
+    ] {
+        let frame_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ImageViewer::paint_video_notice_panel(
+                ui.painter(),
+                frame_rect,
+                4.0,
+                "Playback error",
+                "Pipeline refused the stream",
+                Some("Detail line"),
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            !out.shapes.is_empty(),
+            painted,
+            "panel drawn inside {size:?}: {:?}",
+            out.shapes.len()
+        );
+    }
+}

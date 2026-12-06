@@ -205,13 +205,13 @@ impl VideoPlayer {
     /// Everything [`VideoPlayer::new`] was called with, so a new subtitle sidecar (which
     /// `playbin` only honours before the first preroll) can rebuild the same pipeline shape.
     ///
-    /// Position, play/pause, volume, mute and the audio track come along. The pipeline is built
-    /// on a helper thread: preroll and the seek block for as long as the decoder needs, and none
-    /// of that belongs on the UI thread. The displayed frame stays up until the new pipeline
-    /// delivers one.
+    /// Position, play/pause, the live volume and mute, and the audio track come along. Pipeline
+    /// creation, preroll and the seek run on a helper thread, which is joined before this player
+    /// is swapped out: the UI thread never blocks on the decoder, and the previous frame stays
+    /// visible until the replacement has one to deliver.
     pub fn rebuild_with_initial_subtitle(&mut self, subri: Option<&Path>) -> Result<(), String> {
-        let params = self.create_params.clone();
-        if params.initial_subri.as_deref() == subri {
+        let params = self.rebuild_create_params();
+        if params.initial_suburi.as_deref() == subri {
             return Ok(());
         }
         let position = self.displayed_position();
@@ -268,9 +268,19 @@ impl VideoPlayer {
         Ok(())
     }
 
+    /// [`VideoPlayer::create_params`] with the volume and mute this player is at now, so a
+    /// rebuild does not reset them to what this pipeline started with (a sidecar switch or a
+    /// migration right after `set_volume`/`set_muted` would otherwise lose both).
+    pub(crate) fn rebuild_create_params(&self) -> VideoCreateParams {
+        let mut params = self.create_params.clone();
+        params.muted = self.is_muted;
+        params.initial_volume = self.volume;
+        params
+    }
+
     /// Create a new video player for the given file.
     ///
-    /// `initial_subri` is an external subtitle sidecar: `playbin` 1.28 only honours `suburi`
+    /// `initial_suburi` is an external subtitle sidecar: `playbin` 1.28 only honours `suburi`
     /// when it is set before the first preroll, so it cannot be attached to a live player.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -283,7 +293,7 @@ impl VideoPlayer {
         prefer_zero_copy_gpu: bool,
         source_dimensions: Option<(u32, u32)>,
         output_dimensions: Option<(u32, u32)>,
-        initial_subri: Option<&Path>,
+        initial_suburi: Option<&Path>,
     ) -> Result<Self, String> {
         // Deeply nested boxes overflow qtdemux's streaming-thread stack before
         // a bus error can be delivered, so refuse the file before any pipeline exists.
@@ -332,7 +342,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
         configure_local_file_source_read_behavior(&playbin, uri.as_str());
 
         // Must be set before the first preroll: playbin 1.28 ignores a later `suburi`.
-        if let Some(subri) = initial_subri {
+        if let Some(subri) = initial_suburi {
             let subtitle_uri = gst::glib::filename_to_uri(subri, None)
                 .map_err(|err| format!("Failed to build subtitle URI: {}", err))?;
             set_optional_string_property(
@@ -538,9 +548,10 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             last_polled_at: Cell::new(None),
             eos_seen: false,
             audio_selection: VideoAudioSelection::Track(0),
+            audio_selection_is_default: true,
             subtitle_selection: VideoSubtitleSelection::Off,
             subtitle_selection_is_default: false,
-            loaded_external_subtitle: initial_subri.map(Path::to_path_buf),
+            loaded_external_subtitle: initial_suburi.map(Path::to_path_buf),
             audio_track_cache: RefCell::default(),
             subtitle_track_cache: RefCell::default(),
             stream_collection_generation: 0,
@@ -554,7 +565,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
                 prefer_zero_copy_gpu,
                 source_dimensions,
                 output_dimensions,
-                initial_subri: initial_subri.map(Path::to_path_buf),
+                initial_suburi: initial_suburi.map(Path::to_path_buf),
             },
             stream_collection: None,
             selected_stream_ids: Vec::new(),

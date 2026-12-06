@@ -59,6 +59,10 @@ pub struct VideoPlayer {
     pub(crate) eos_seen: bool,
     /// Audio selection: the single source of truth for `Off` vs a real track index.
     pub(crate) audio_selection: VideoAudioSelection,
+    /// True until the user (or a migration) picks an audio track: `playbin`'s own default is
+    /// then adopted once the stream is known, so a container that marks track 1 as default is
+    /// not reported (and migrated) as `Track(0)`.
+    pub(crate) audio_selection_is_default: bool,
     /// Subtitle selection: the single source of truth for `Off`/`Embedded`/`External`.
     pub(crate) subtitle_selection: VideoSubtitleSelection,
     /// True until the user (or a migration) picks subtitles: the first embedded track is then
@@ -103,5 +107,5 @@ pub(crate) struct VideoCreateParams {
     pub(crate) prefer_zero_copy_gpu: bool,
     pub(crate) source_dimensions: Option<(u32, u32)>,
     pub(crate) output_dimensions: Option<(u32, u32)>,
-    pub(crate) initial_subri: Option<PathBuf>,
+    pub(crate) initial_suburi: Option<PathBuf>,
 }

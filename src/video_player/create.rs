@@ -254,7 +254,7 @@ pub fn create_video_player_with_fallback<F>(
     prefer_zero_copy_gpu: bool,
     source_dimensions: Option<(u32, u32)>,
     output_dimensions: Option<(u32, u32)>,
-    initial_subri: Option<&Path>,
+    initial_suburi: Option<&Path>,
     start: F,
 ) -> Result<VideoPlayer, String>
 where
@@ -313,7 +313,7 @@ where
                 zero_copy_gpu,
                 source_dimensions,
                 output_dimensions,
-                initial_subri,
+                initial_suburi,
                 start,
                 &mut alpha_error,
             )

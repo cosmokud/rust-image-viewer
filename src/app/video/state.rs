@@ -178,8 +178,9 @@ impl ImageViewer {
     }
 
     /// Show a failed track switch or a runtime bus error for a few seconds instead of losing it
-    /// to the log.
+    /// to the log. Logged as well: the notice is gone after four seconds, the line is not.
     pub(crate) fn queue_video_notice(&mut self, title: &str, detail: String) {
+        tracing::warn!("{title}: {detail}");
         self.video_notice = Some((
             title.to_string(),
             Self::first_line_cut(&detail),
@@ -260,7 +261,7 @@ impl ImageViewer {
         );
     }
 
-    fn paint_video_notice_panel(
+    pub(crate) fn paint_video_notice_panel(
         painter: &egui::Painter,
         frame_rect: egui::Rect,
         remaining_seconds: f32,
@@ -270,10 +271,16 @@ impl ImageViewer {
     ) {
         let fade = (remaining_seconds / 0.35).clamp(0.0, 1.0);
         let max_rect = frame_rect.shrink2(egui::vec2(16.0, 16.0));
+        // A viewport smaller than the inset leaves no room at all: `clamp(min, max)` panics
+        // when min > max, so nothing is painted instead.
+        let max_size = max_rect.size().max(egui::Vec2::ZERO);
+        if max_size.x <= 0.0 || max_size.y <= 0.0 {
+            return;
+        }
         let panel_width = (frame_rect.width() * 0.82)
-            .clamp(340.0, 760.0)
-            .min(max_rect.width());
-        let text_width = (panel_width - 36.0).max(180.0);
+            .clamp(340.0_f32.min(max_size.x), 760.0)
+            .min(max_size.x);
+        let text_width = (panel_width - 36.0).max(1.0);
 
         let title_color =
             egui::Color32::from_rgba_unmultiplied(255, 196, 150, (255.0 * fade) as u8);
@@ -311,7 +318,7 @@ impl ImageViewer {
 
         let panel_height =
             (14.0 + title_height + 8.0 + detail_height + 14.0 + footer_height.unwrap_or(0.0))
-                .clamp(108.0, max_rect.height());
+                .clamp(108.0_f32.min(max_size.y), max_size.y);
         let panel_rect =
             egui::Rect::from_center_size(max_rect.center(), egui::vec2(panel_width, panel_height))
                 .intersect(max_rect);
@@ -383,6 +390,16 @@ impl ImageViewer {
             }
             self.video_playback_unavailable_reason = Some(err);
             self.queue_video_playback_unavailable_popup();
+        }
+
+        // A bus error during playback is a transient notice here too, not a teardown.
+        let runtime_errors: Vec<String> = self
+            .manga_video_players
+            .values_mut()
+            .filter_map(|player| player.take_runtime_error())
+            .collect();
+        for err in runtime_errors {
+            self.queue_video_notice("Playback error", err);
         }
     }
 

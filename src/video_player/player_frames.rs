@@ -29,6 +29,7 @@ impl VideoPlayer {
     pub fn get_frame(&mut self) -> Option<VideoFrame> {
         self.drain_control_events();
         self.adopt_default_subtitle_selection();
+        self.adopt_default_audio_selection();
         self.last_polled_at.set(Some(Instant::now()));
         let latest = self.state.pop_latest_frame();
 
@@ -162,6 +163,7 @@ impl VideoPlayer {
             last_polled_at: Cell::new(None),
             eos_seen: false,
             audio_selection: VideoAudioSelection::Track(0),
+            audio_selection_is_default: true,
             subtitle_selection: VideoSubtitleSelection::Off,
             subtitle_selection_is_default: false,
             loaded_external_subtitle: None,
@@ -178,7 +180,7 @@ impl VideoPlayer {
                 prefer_zero_copy_gpu: false,
                 source_dimensions: Some(original_dims),
                 output_dimensions: None,
-                initial_subri: None,
+                initial_suburi: None,
             },
             stream_collection: None,
             selected_stream_ids: Vec::new(),
@@ -302,6 +304,9 @@ impl VideoPlayer {
             // must not arm a pause for the moment playback goes live. An error this early means
             // the preroll failed, which the caller still treats as a broken pipeline.
             if let DrainedBusMessage::Error(text) = self.drain_one_bus_message(&msg) {
+                // The teardown path owns this error: leaving it in `runtime_error` as well would
+                // raise the transient notice for the same message.
+                self.runtime_error = None;
                 self.control_error = Some(text);
             }
         }

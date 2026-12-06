@@ -273,10 +273,8 @@ fn format_track_label(
         push_language_label_parts(&mut parts, tags);
         push_unique_label_part(&mut parts, tag_string_from_list::<gst::tags::Title>(tags));
     }
-    if parts.len() == 1 {
-        return parts.remove(0);
-    }
 
+    // An untagged row keeps its codec: `Subtitle 1 (ASS)` says more than `Subtitle 1`.
     let codec = tags.and_then(|tags| {
         codec_tag(tags).or_else(|| tag_string_from_list::<gst::tags::Codec>(tags))
     });

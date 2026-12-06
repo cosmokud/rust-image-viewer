@@ -215,7 +215,7 @@ impl ImageViewer {
         });
         self.pending_solo_video_upgrade_sync = upgrade_sync.clone();
 
-        let initial_subri = self
+        let initial_suburi = self
             .video_player
             .as_ref()
             .filter(|_| self.current_video_path.as_deref() == Some(path.as_path()))
@@ -236,7 +236,7 @@ impl ImageViewer {
             upgrade_sync,
             video_loop: self.config.video_loop,
             // A reload/upgrade of the same file keeps the sidecar the live player already has.
-            initial_subri,
+            initial_suburi,
         });
     }
 

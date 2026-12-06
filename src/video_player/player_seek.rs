@@ -134,7 +134,9 @@ impl VideoPlayer {
         {
             self.eos_seen = false;
             self.last_frame_at.set(None);
-            self.play_started_at.set(None);
+            // The flush seek restarts the grace window; clearing it instead would leave the
+            // player without stall detection until the next explicit play.
+            self.play_started_at.set(Some(Instant::now()));
             return;
         }
 

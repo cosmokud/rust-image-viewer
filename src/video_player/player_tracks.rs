@@ -82,6 +82,19 @@ pub(crate) fn raw_index_for_embedded(index: i32, offset: i32) -> i32 {
     index + offset
 }
 
+/// The default audio selection: playbin's own active track when it names one of the enumerated
+/// tracks, otherwise the selection already in place.
+pub(crate) fn adopted_audio_selection(
+    selection: VideoAudioSelection,
+    pipeline_default: Option<i32>,
+    tracks: &[VideoTrackInfo],
+) -> VideoAudioSelection {
+    pipeline_default
+        .filter(|index| tracks.iter().any(|track| track.index == *index))
+        .map(VideoAudioSelection::Track)
+        .unwrap_or(selection)
+}
+
 impl VideoPlayer {
     /// `playbin` exposes `n-audio`/`n-text`/`current-audio`/`current-text`; `playbin3` does not
     /// and takes `select-streams` events instead.
@@ -154,6 +167,34 @@ impl VideoPlayer {
 
     fn current_raw_text_index(&self) -> Option<i32> {
         get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-text")
+    }
+
+    /// `playbin`'s own active audio track (`current-audio`); `playbin3` has no such property.
+    fn current_raw_audio_index(&self) -> Option<i32> {
+        get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-audio")
+    }
+
+    /// Adopt playbin's own default audio track once the stream is known.
+    ///
+    /// `audio_selection` starts as `Track(0)`, but a container can mark another track as the
+    /// default, and `current-audio` is then the only place that says so. Without this the
+    /// selection lies about `Track(0)` (making it unselectable) and a migration forces it onto
+    /// the replacement player. A user's `Off` or explicit pick clears the flag first, so their
+    /// choice is never overridden here.
+    pub(crate) fn adopt_default_audio_selection(&mut self) {
+        if !self.audio_selection_is_default {
+            return;
+        }
+        let tracks = self.audio_tracks();
+        if tracks.is_empty() {
+            return;
+        }
+        self.audio_selection = adopted_audio_selection(
+            self.audio_selection,
+            self.current_raw_audio_index(),
+            &tracks,
+        );
+        self.audio_selection_is_default = false;
     }
 
     /// Adopt playbin's own auto-selected embedded subtitle once the stream is known.
@@ -362,6 +403,7 @@ impl VideoPlayer {
 
     /// Select an audio track, or silence audio without tearing the audio path down.
     pub fn set_audio_selection(&mut self, selection: VideoAudioSelection) -> Result<(), String> {
+        self.audio_selection_is_default = false;
         match selection {
             VideoAudioSelection::Off => {
                 // The custom `audio-sink` bin owns the volume element: zeroing it silences the

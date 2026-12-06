@@ -108,7 +108,12 @@ impl VideoPlayer {
                 break;
             };
             match self.drain_one_bus_message(&msg) {
-                DrainedBusMessage::Error(text) => return Some(text),
+                DrainedBusMessage::Error(text) => {
+                    // The caller turns this into a fatal start/seek error, so the copy must not
+                    // also stay queued as the transient notice for the same message.
+                    self.runtime_error = None;
+                    return Some(text);
+                }
                 DrainedBusMessage::Warning(text) => last_warning = Some(text),
                 _ => {}
             }

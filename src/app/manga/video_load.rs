@@ -206,7 +206,7 @@ impl ImageViewer {
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
         let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
-        let initial_subri = self
+        let initial_suburi = self
             .manga_video_players
             .get(&index)
             .filter(|_| self.manga_video_player_matches(index))
@@ -214,7 +214,7 @@ impl ImageViewer {
         self.manga_video_load_coordinator
             .submit(MangaFocusedVideoLoadRequest {
                 request_id,
-                initial_subri,
+                initial_suburi,
                 index,
                 path,
                 muted,

@@ -1345,7 +1345,7 @@ pub(crate) enum MediaLoadRequest {
         /// The video loops, so a lead past the end parks HQ at the loop start instead.
         video_loop: bool,
         /// External subtitle sidecar to preroll with (`playbin` ignores `suburi` after preroll).
-        initial_subri: Option<PathBuf>,
+        initial_suburi: Option<PathBuf>,
     },
 }
 

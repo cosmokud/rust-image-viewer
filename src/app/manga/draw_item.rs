@@ -200,6 +200,21 @@ impl ImageViewer {
                         navigation_active_for_visible_retry,
                     );
                 }
+
+                // The transient notice (failed track switch, bus error) of this tile's player,
+                // in the same panel the solo surface uses and sized to the tile.
+                if self.manga_focused_video_index == Some(idx) {
+                    if let Some((title, detail, remaining_seconds)) = self.active_video_notice() {
+                        self.paint_transient_video_notice(
+                            ui.painter(),
+                            image_rect,
+                            remaining_seconds,
+                            &title,
+                            &detail,
+                        );
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    }
+                }
             } else if self.strip_entry_placeholder_matches(idx) {
                 // Immediate fallback when entering strip mode from solo-video fullscreen.
                 // Keeps only the strip-entry frame visible until manga cache catches up.

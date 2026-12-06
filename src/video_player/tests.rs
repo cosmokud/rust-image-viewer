@@ -1036,6 +1036,22 @@ mod tests {
             "Audio 2 / English (AAC)"
         );
         assert_eq!(format_audio_track_label(0, None), "Audio 1");
+
+        // An untagged row keeps its codec: it is the only thing that says what it is.
+        let Some(untagged_subtitle) = tag_list(None, None, None, Some(("ASS", true))) else {
+            return;
+        };
+        assert_eq!(
+            format_subtitle_track_label(0, Some(&untagged_subtitle)),
+            "Subtitle 1 (ASS)"
+        );
+        let Some(untagged_audio) = tag_list(None, None, None, Some(("OPUS", false))) else {
+            return;
+        };
+        assert_eq!(
+            format_audio_track_label(2, Some(&untagged_audio)),
+            "Audio 3 (OPUS)"
+        );
     }
 
     #[test]
@@ -1167,6 +1183,90 @@ mod tests {
             player.current_subtitle_selection(),
             VideoSubtitleSelection::Off
         );
+    }
+
+    fn audio_track_infos(indices: &[i32]) -> Vec<VideoTrackInfo> {
+        indices
+            .iter()
+            .map(|&index| VideoTrackInfo {
+                index,
+                label: format!("Audio {}", index + 1),
+                stream_id: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    pub(crate) fn default_audio_selection_adopts_the_pipelines_own_track() {
+        let tracks = audio_track_infos(&[0, 1]);
+        // A container that marks the second track as default is not reported as `Track(0)`.
+        assert_eq!(
+            adopted_audio_selection(VideoAudioSelection::Track(0), Some(1), &tracks),
+            VideoAudioSelection::Track(1)
+        );
+        // An index the track list does not have is never invented.
+        assert_eq!(
+            adopted_audio_selection(VideoAudioSelection::Track(0), Some(7), &tracks),
+            VideoAudioSelection::Track(0)
+        );
+        // No `current-audio` at all (playbin3, or no audio stream): keep what is selected.
+        assert_eq!(
+            adopted_audio_selection(VideoAudioSelection::Track(0), None, &tracks),
+            VideoAudioSelection::Track(0)
+        );
+    }
+
+    #[test]
+    pub(crate) fn default_audio_selection_never_overrides_the_user() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+
+        // A fresh player has not been chosen for yet; with no track list there is nothing to
+        // adopt, so it stays the default.
+        assert!(player.audio_selection_is_default);
+        player.adopt_default_audio_selection();
+        assert!(player.audio_selection_is_default);
+        assert_eq!(
+            player.current_audio_selection(),
+            VideoAudioSelection::Track(0)
+        );
+
+        // An explicit Off, and an explicit Track(0), are both the user's choice.
+        player
+            .set_audio_selection(VideoAudioSelection::Off)
+            .expect("off");
+        player.adopt_default_audio_selection();
+        assert_eq!(player.current_audio_selection(), VideoAudioSelection::Off);
+
+        player
+            .set_audio_selection(VideoAudioSelection::Track(0))
+            .expect("track 0");
+        assert!(!player.audio_selection_is_default);
+        player.adopt_default_audio_selection();
+        assert_eq!(
+            player.current_audio_selection(),
+            VideoAudioSelection::Track(0)
+        );
+    }
+
+    #[test]
+    pub(crate) fn rebuild_keeps_the_live_volume_and_mute() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        // What this pipeline started with.
+        assert_eq!(player.create_params.initial_volume, 1.0);
+        assert!(!player.create_params.muted);
+
+        player.set_volume(0.3);
+        player.set_muted(true);
+        let params = player.rebuild_create_params();
+        assert_eq!(params.initial_volume, 0.3);
+        assert!(params.muted);
+        // The rest is still the pipeline shape `new` was called with.
+        assert_eq!(params.source_dimensions, Some((640, 360)));
+        assert!(params.disable_hardware_decode);
     }
 
     #[test]
