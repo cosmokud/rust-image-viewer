@@ -1067,11 +1067,16 @@ impl ImageViewer {
                                 return;
                             }
 
-                            let child_popup_id =
-                                ui.make_persistent_id("breadcrumb_segment_children_popup");
                             for (index, (segment_label, segment_path)) in
                                 segments.iter().enumerate()
                             {
+                                // One popup per parent: egui sizes a popup once per id and keeps
+                                // that width while it stays open, so a shared id would give one
+                                // parent's width to every other parent.
+                                let child_popup_id = ui.make_persistent_id((
+                                    "breadcrumb_segment_children_popup",
+                                    segment_path.as_path(),
+                                ));
                                 let is_leaf = index + 1 == segments.len();
                                 let segment_response = ui.add(
                                     egui::Button::new(egui::RichText::new(segment_label).color(

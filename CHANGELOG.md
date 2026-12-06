@@ -6,6 +6,10 @@
 
 - **Right-click `Copy` on the chrome text**: the title bar's file name opens a menu with `Copy`, `Copy Path`, and `Open Path`. `Copy` takes the selected text: the bar owns text selection itself — a drag copies exactly the characters between press and release, across segments or inside one, a double-click the word under the pointer (egui's own click detection, so it is the same word egui would pick) and a triple-click the whole segment — and falls back to the segment's whole text when nothing is selected. The title bar's text is deliberately not egui-selectable any more: the bar paints its own highlight from the character ranges it keeps, so there is exactly one highlight, it looks the same while dragging, after release and while the menu is open, and its extent matches the copied characters; the metadata segments (resolution, file size, zoom, position, `VIDEO`) copy their own text; and a breadcrumb segment now opens `Copy Path` / `Open Path` for its folder on right-click instead of jumping to it, while left-click still navigates. The menu opens below the chrome bar it belongs to and closes on the next click, right-click, wheel turn or keypress (the click that opened it never counts), so a click on the very text it came from dismisses it. `Copy Path` writes `Photos/Cats/Angora.jpg` by default; the new `copy_path_separator` setting (**Clipboard** in Settings → Files) switches it to the native `Photos\Cats\Angora.jpg`.
 
+### Fixed
+
+- The fullscreen breadcrumb chevron menu now takes its width from the parent it was opened on. Every crumb shared one popup id, and egui sizes a popup's area once per id and then keeps that width while the popup stays open, so a subfolder list opened straight from another crumb kept the earlier parent's width — list of short names stayed as wide as a folder with one long name. Each crumb's child-folder popup has its own persistent id now, so it is measured from its own longest subfolder name (and its own 240 px floor) whenever it opens.
+
 ## [0.5.1] - 2026-12-06
 
 ### Fixed
