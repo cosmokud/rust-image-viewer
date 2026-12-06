@@ -172,6 +172,104 @@ pub(crate) fn resolve_original_display_dimensions(
     }
 }
 
+/// Resolves the YUV->RGB color matrix for a first-frame thumbnail, using the pre-scale
+/// display dimensions for the HD (>=720p) BT.709 heuristic so downscaling to <=512px before
+/// `appsink` never demotes an untagged HD stream to BT.601.
+pub(crate) fn resolve_first_frame_color_matrix(
+    matrix: gstreamer_video::VideoColorMatrix,
+    original_width: u32,
+    original_height: u32,
+) -> crate::video_player::VideoColorMatrix {
+    match matrix {
+        gstreamer_video::VideoColorMatrix::Bt601 | gstreamer_video::VideoColorMatrix::Fcc => {
+            crate::video_player::VideoColorMatrix::Bt601
+        }
+        gstreamer_video::VideoColorMatrix::Bt709 | gstreamer_video::VideoColorMatrix::Smpte240m => {
+            crate::video_player::VideoColorMatrix::Bt709
+        }
+        gstreamer_video::VideoColorMatrix::Bt2020 => crate::video_player::VideoColorMatrix::Bt2020,
+        _ => {
+            if original_width >= 1280 || original_height >= 720 {
+                crate::video_player::VideoColorMatrix::Bt709
+            } else {
+                crate::video_player::VideoColorMatrix::Bt601
+            }
+        }
+    }
+}
+
+/// Converts strided NV12 `Y` and interleaved `UV` planes to tightly packed full-range RGBA
+/// using the exact BT.601/BT.709/BT.2020 coefficients shared with `VideoPlayer`'s GPU NV12
+/// shader and `d3d12convert` (avoiding GStreamer CPU `videoconvert`'s BT.601 darkening bug).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nv12_planes_to_rgba(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    width: u32,
+    height: u32,
+    matrix: crate::video_player::VideoColorMatrix,
+    range: crate::video_player::VideoColorRange,
+) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || y_stride < w {
+        return None;
+    }
+    let uv_h = h.div_ceil(2);
+    let uv_row_bytes = w.div_ceil(2).checked_mul(2)?;
+    if uv_stride < uv_row_bytes {
+        return None;
+    }
+    let y_needed = (h - 1).checked_mul(y_stride)?.checked_add(w)?;
+    let uv_needed = (uv_h - 1)
+        .checked_mul(uv_stride)?
+        .checked_add(uv_row_bytes)?;
+    if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
+        return None;
+    }
+
+    let (kr, kb) = match matrix {
+        crate::video_player::VideoColorMatrix::Bt601 => (0.299f32, 0.114f32),
+        crate::video_player::VideoColorMatrix::Bt709 => (0.2126f32, 0.0722f32),
+        crate::video_player::VideoColorMatrix::Bt2020 => (0.2627f32, 0.0593f32),
+    };
+    let kg = 1.0 - kr - kb;
+    let c_rv = 2.0 * (1.0 - kr);
+    let c_gu = -2.0 * kb * (1.0 - kb) / kg;
+    let c_gv = -2.0 * kr * (1.0 - kr) / kg;
+    let c_bu = 2.0 * (1.0 - kb);
+
+    let (y_off, y_scale, uv_scale) = match range {
+        crate::video_player::VideoColorRange::Limited => (16.0f32, 255.0 / 219.0, 255.0 / 224.0),
+        crate::video_player::VideoColorRange::Full => (0.0f32, 1.0f32, 1.0f32),
+    };
+
+    let mut out = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
+    for row in 0..h {
+        let y_row = &y_plane[row * y_stride..row * y_stride + w];
+        let uv_row = &uv_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_row_bytes];
+        let dst_row = &mut out[row * w * 4..(row + 1) * w * 4];
+        for col in 0..w {
+            let y = (y_row[col] as f32 - y_off) * y_scale;
+            let uv_idx = (col / 2) * 2;
+            let u = (uv_row[uv_idx] as f32 - 128.0) * uv_scale;
+            let v = (uv_row[uv_idx + 1] as f32 - 128.0) * uv_scale;
+
+            let r = (y + c_rv * v).clamp(0.0, 255.0).round() as u8;
+            let g = (y + c_gu * u + c_gv * v).clamp(0.0, 255.0).round() as u8;
+            let b = (y + c_bu * u).clamp(0.0, 255.0).round() as u8;
+            let idx = col * 4;
+            dst_row[idx] = r;
+            dst_row[idx + 1] = g;
+            dst_row[idx + 2] = b;
+            dst_row[idx + 3] = 255;
+        }
+    }
+    Some(out)
+}
+
 /// Applies the same limited-range (16-235 -> 0-255) RGBA expansion policy as
 /// `VideoPlayer` (`process_video_sample` in `video_player/labels.rs`).
 pub(crate) fn maybe_expand_limited_range_rgba(
@@ -237,9 +335,12 @@ pub(crate) fn extract_first_frame_attempt(
                 None
             }
         });
-    let rgba_caps = gst::Caps::from_str("video/x-raw,format=RGBA").ok()?;
-    let rgba_capsfilter = gst::ElementFactory::make("capsfilter")
-        .property("caps", &rgba_caps)
+    // Prefer NV12 for opaque YUV streams so Rust converts YUV->RGBA with exact BT.709/BT.601
+    // parity against `VideoPlayer`'s GPU NV12 shader and `d3d12convert` (bypassing GStreamer
+    // CPU `videoconvert`'s BT.601 darkening on BT.709 streams), while keeping RGBA for alpha.
+    let output_caps = gst::Caps::from_str("video/x-raw,format=(string){ NV12, RGBA }").ok()?;
+    let output_capsfilter = gst::ElementFactory::make("capsfilter")
+        .property("caps", &output_caps)
         .build()
         .ok()?;
     let appsink = gst_app::AppSink::builder()
@@ -253,7 +354,7 @@ pub(crate) fn extract_first_frame_attempt(
     if let Some(ref flip) = videoflip {
         chain.push(flip);
     }
-    chain.push(&rgba_capsfilter);
+    chain.push(&output_capsfilter);
     chain.push(appsink.upcast_ref());
 
     pipeline.add_many(&chain).ok()?;
@@ -360,15 +461,55 @@ pub(crate) fn extract_first_frame_attempt(
                                 &video_info,
                             ) {
                                 let strides = vframe.plane_stride();
-                                if let (Some(&stride), Ok(plane)) =
+                                let is_nv12 = video_info.format() == gst_video::VideoFormat::Nv12;
+                                let repacked: Vec<u8>;
+                                let src_rgba: Option<&[u8]> = if is_nv12 {
+                                    if let (
+                                        Some(&y_stride),
+                                        Some(&uv_stride),
+                                        Ok(y_plane),
+                                        Ok(uv_plane),
+                                    ) = (
+                                        strides.first(),
+                                        strides.get(1),
+                                        vframe.plane_data(0),
+                                        vframe.plane_data(1),
+                                    ) {
+                                        let matrix = resolve_first_frame_color_matrix(
+                                            video_info.colorimetry().matrix(),
+                                            display_width,
+                                            display_height,
+                                        );
+                                        let range =
+                                            crate::video_player::color_range_from_video_info(
+                                                &video_info,
+                                            );
+                                        if let Some(converted) = nv12_planes_to_rgba(
+                                            y_plane,
+                                            y_stride.max(0) as usize,
+                                            uv_plane,
+                                            uv_stride.max(0) as usize,
+                                            coded_width,
+                                            coded_height,
+                                            matrix,
+                                            range,
+                                        ) {
+                                            repacked = converted;
+                                            Some(repacked.as_slice())
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else if let (Some(&stride), Ok(plane)) =
                                     (strides.first(), vframe.plane_data(0))
                                 {
                                     let row_bytes = (coded_width as usize).saturating_mul(4);
                                     let stride = stride.max(0) as usize;
                                     let packed_len =
                                         row_bytes.saturating_mul(coded_height as usize);
-                                    let repacked;
-                                    let src_rgba: Option<&[u8]> = if row_bytes > 0
+                                    if row_bytes > 0
                                         && stride == row_bytes
                                         && plane.len() >= packed_len
                                     {
@@ -387,77 +528,76 @@ pub(crate) fn extract_first_frame_attempt(
                                         Some(repacked.as_slice())
                                     } else {
                                         None
-                                    };
+                                    }
+                                } else {
+                                    None
+                                };
 
-                                    if let Some(src_rgba) = src_rgba {
-                                        let (final_width, final_height, mut final_pixels) =
-                                            if post_flip_display.0 != coded_width
-                                                || post_flip_display.1 != coded_height
-                                            {
-                                                // Fallback for anamorphic streams when `pad-added`
-                                                // caps were unfixed.
-                                                let max_side = max_texture_side.max(1) as f64;
-                                                let scale = (max_side
-                                                    / post_flip_display.0.max(1) as f64)
-                                                    .min(
-                                                        max_side
-                                                            / post_flip_display.1.max(1) as f64,
-                                                    )
-                                                    .min(1.0);
-                                                let target_w = ((post_flip_display.0 as f64)
-                                                    * scale)
-                                                    .round()
-                                                    .max(1.0)
-                                                    as u32;
-                                                let target_h = ((post_flip_display.1 as f64)
-                                                    * scale)
-                                                    .round()
-                                                    .max(1.0)
-                                                    as u32;
-                                                match crate::image_resize::resize_rgba(
-                                                    coded_width,
-                                                    coded_height,
-                                                    src_rgba,
-                                                    target_w,
-                                                    target_h,
-                                                    FilterType::Triangle,
-                                                ) {
-                                                    Ok(resized) => (target_w, target_h, resized),
-                                                    Err(_) => {
-                                                        let (w, h, px) = downscale_rgba_if_needed(
-                                                            coded_width,
-                                                            coded_height,
-                                                            src_rgba,
-                                                            max_texture_side,
-                                                            FilterType::Triangle,
-                                                        );
-                                                        (w, h, px.into_owned())
-                                                    }
+                                if let Some(src_rgba) = src_rgba {
+                                    let (final_width, final_height, mut final_pixels) =
+                                        if post_flip_display.0 != coded_width
+                                            || post_flip_display.1 != coded_height
+                                        {
+                                            // Fallback for anamorphic streams when `pad-added`
+                                            // caps were unfixed.
+                                            let max_side = max_texture_side.max(1) as f64;
+                                            let scale = (max_side
+                                                / post_flip_display.0.max(1) as f64)
+                                                .min(max_side / post_flip_display.1.max(1) as f64)
+                                                .min(1.0);
+                                            let target_w = ((post_flip_display.0 as f64) * scale)
+                                                .round()
+                                                .max(1.0)
+                                                as u32;
+                                            let target_h = ((post_flip_display.1 as f64) * scale)
+                                                .round()
+                                                .max(1.0)
+                                                as u32;
+                                            match crate::image_resize::resize_rgba(
+                                                coded_width,
+                                                coded_height,
+                                                src_rgba,
+                                                target_w,
+                                                target_h,
+                                                FilterType::Triangle,
+                                            ) {
+                                                Ok(resized) => (target_w, target_h, resized),
+                                                Err(_) => {
+                                                    let (w, h, px) = downscale_rgba_if_needed(
+                                                        coded_width,
+                                                        coded_height,
+                                                        src_rgba,
+                                                        max_texture_side,
+                                                        FilterType::Triangle,
+                                                    );
+                                                    (w, h, px.into_owned())
                                                 }
-                                            } else {
-                                                let (w, h, px) = downscale_rgba_if_needed(
-                                                    coded_width,
-                                                    coded_height,
-                                                    src_rgba,
-                                                    max_texture_side,
-                                                    FilterType::Triangle,
-                                                );
-                                                (w, h, px.into_owned())
-                                            };
+                                            }
+                                        } else {
+                                            let (w, h, px) = downscale_rgba_if_needed(
+                                                coded_width,
+                                                coded_height,
+                                                src_rgba,
+                                                max_texture_side,
+                                                FilterType::Triangle,
+                                            );
+                                            (w, h, px.into_owned())
+                                        };
 
+                                    if !is_nv12 {
                                         maybe_expand_limited_range_rgba(
                                             video_info.colorimetry().range(),
                                             &mut final_pixels,
                                         );
-
-                                        *frame_data_clone.lock() = Some((
-                                            final_pixels,
-                                            final_width,
-                                            final_height,
-                                            display_width,
-                                            display_height,
-                                        ));
                                     }
+
+                                    *frame_data_clone.lock() = Some((
+                                        final_pixels,
+                                        final_width,
+                                        final_height,
+                                        display_width,
+                                        display_height,
+                                    ));
                                 }
                             }
                         }
@@ -681,5 +821,72 @@ mod tests {
         ));
         assert_eq!(unknown_limited[0], 0);
         assert_eq!(unknown_limited[2], 255);
+    }
+
+    #[test]
+    fn resolve_first_frame_color_matrix_uses_original_hd_dimensions() {
+        // Untagged 1080p stream downscaled to 512x288 must still select BT.709.
+        assert_eq!(
+            resolve_first_frame_color_matrix(
+                gstreamer_video::VideoColorMatrix::Unknown,
+                1920,
+                1080,
+            ),
+            crate::video_player::VideoColorMatrix::Bt709
+        );
+        // Untagged SD stream selects BT.601.
+        assert_eq!(
+            resolve_first_frame_color_matrix(gstreamer_video::VideoColorMatrix::Unknown, 640, 480),
+            crate::video_player::VideoColorMatrix::Bt601
+        );
+        // Explicit matrix always wins over dimensions.
+        assert_eq!(
+            resolve_first_frame_color_matrix(gstreamer_video::VideoColorMatrix::Bt601, 3840, 2160),
+            crate::video_player::VideoColorMatrix::Bt601
+        );
+    }
+
+    #[test]
+    fn nv12_planes_to_rgba_respects_stride_and_bt709_vs_bt601() {
+        // 2x2 warm pixel with padded strides (Y stride=4, UV stride=4): Y=90, U=110, V=160.
+        let y_plane = [90, 90, 0, 0, 90, 90, 0, 0];
+        let uv_plane = [110, 160, 0, 0];
+        let bt709 = nv12_planes_to_rgba(
+            &y_plane,
+            4,
+            &uv_plane,
+            4,
+            2,
+            2,
+            crate::video_player::VideoColorMatrix::Bt709,
+            crate::video_player::VideoColorRange::Limited,
+        )
+        .expect("BT.709 NV12 conversion must succeed");
+        let bt601 = nv12_planes_to_rgba(
+            &y_plane,
+            4,
+            &uv_plane,
+            4,
+            2,
+            2,
+            crate::video_player::VideoColorMatrix::Bt601,
+            crate::video_player::VideoColorRange::Limited,
+        )
+        .expect("BT.601 NV12 conversion must succeed");
+        assert_eq!(bt709.len(), 16);
+        assert_eq!(bt709[3], 255);
+        // For warm Cr>0 pixels, BT.709 preserves brighter R & G than BT.601.
+        assert!(
+            bt709[0] > bt601[0],
+            "BT.709 R={} vs BT.601 R={}",
+            bt709[0],
+            bt601[0]
+        );
+        assert!(
+            bt709[1] > bt601[1],
+            "BT.709 G={} vs BT.601 G={}",
+            bt709[1],
+            bt601[1]
+        );
     }
 }
