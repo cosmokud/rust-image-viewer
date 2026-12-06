@@ -110,8 +110,8 @@ than one file.
 
 ### 2.3 `src/app/` — the application module
 
-`app/mod.rs` holds the `ImageViewer` struct (378 fields), the `impl ImageViewer` header, all of
-its associated constants (88 of them), and `Default`/`Drop`. Every method of `ImageViewer` lives
+`app/mod.rs` holds the `ImageViewer` struct (391 fields), the `impl ImageViewer` header, all of
+its associated constants (89 of them), and `Default`/`Drop`. Every method of `ImageViewer` lives
 in a child module as its own `impl ImageViewer` block, and `app/mod.rs` re-exports each child, so
 a method is callable from anywhere in `app/` regardless of which file defines it.
 
@@ -144,7 +144,7 @@ src/app/
 
 | Sub-module | Files | Owns |
 | --- | --- | --- |
-| `ui/` | 18 | palette-driven widgets, overlays, icons, title bar, pointer/autohide, the solo draw, zoom math, floating resize |
+| `ui/` | 19 | palette-driven widgets, overlays, icons, title bar, pointer/autohide, the solo draw, zoom math, floating resize, chrome text selection + Copy menus |
 | `input/` | 5 | `draw_controls` (the whole top/bottom chrome), `handle_input`, action dispatch, binding evaluation, priority shortcuts |
 | `folder/` | 6 | media list mutation, folder placeholder cards, breadcrumbs, back/forward history, scan polling |
 | `files/` | 9 | mark selection, file action menu, rename, clipboard/cut/copy/paste/delete, context menu, file-size probes, global file shortcuts |
@@ -373,7 +373,19 @@ Fullscreen manga modes can show a breadcrumb bar under the title bar: back/forwa
 path segments, child-folder popups, and drive roots. History is bounded (256 entries, 10 entries
 in the hover popup, labels trimmed to 3 segments, a hover grace of 220 ms). Visibility persists
 as `show_breadcrumb_bar`. A folder jump stores the travel position (and a masonry metadata
-snapshot) so returning restores scroll context.
+snapshot) so returning restores scroll context. Each crumb's child-folder popup carries its own
+persistent id and sets its own width from that parent's longest label: egui measures a popup area
+once per id and then keeps that width while it stays open, so a shared id let one folder's long
+name size every other folder's list.
+
+The same bar text answers a right-click with a Copy menu (`src/app/ui/chrome_text.rs`): `Copy` on
+a title-bar text segment, `Copy Path` / `Open Path` on the file name and on a crumb's folder. The
+title bar deliberately is not egui-selectable — egui drops its label highlight on the next press
+and its settled report does not survive the right-click that opens the menu — so the bar records
+each segment's rect and text as it draws them, runs click/drag detection itself (double- and
+triple-click still come from egui's gestures) and keeps character ranges, which is what both the
+painted highlight and `Copy` read. `copy_path_separator` decides whether `Copy Path` writes `/`
+or the native separator.
 
 Code: `src/app/folder/list.rs` (list + travel), `src/app/folder/browse.rs` (cards, placeholders,
 drive roots), `src/app/folder/breadcrumbs.rs`, `src/app/folder/history.rs`,
@@ -902,6 +914,10 @@ guards the dimension probe and the thumbnail path as well as playback.
   decoder deliberately below D3D11 AV1 (it has hung pipelines on some NVIDIA drivers). Ranks are
   applied before any `gst::init` and re-applied on live features afterwards, because probe
   workers may initialize GStreamer first.
+- The same string keeps the software `avdec_*` decoders at `MARGINAL` (64) instead of `NONE`:
+  hardware (1024/512) still wins every autoplug, but a `force-sw-decoders` pipeline — every
+  first-frame extraction — can still pick `avdec_h265` instead of walking away from the file.
+  That is what returns a real thumbnail for HEVC/H.265 before the chain falls back to the shell.
 - Hardware tiers demote under pressure — `d3d12 → d3d11 → software` — for the rest of the
   session, with a 60 s cooldown before a demoted factory can be reinstated.
 
@@ -948,6 +964,16 @@ extractor, and `VideoPlayer` (`process_video_sample`, `VideoFrame::display_dimen
 PAR and rotation, so masonry slots, thumbnail bitmaps and live playback agree. `draw_manga_item()`
 also fits a texture whose aspect ratio diverges from a transient slot rect rather than stretching
 it.
+
+Colour is the other half of that parity. The first-frame pipeline downscales **before**
+`videoconvert` (a 4K frame is converted once, at thumbnail size), applies `videoflip` from the
+container rotation before the frame is measured, and converts NV12 with the exact
+BT.601/BT.709/BT.2020 matrix in `first_frame.rs` — the coefficients the `nv12_video` shader and
+`d3d12convert` use — instead of GStreamer's CPU `videoconvert`, which reads an untagged HD stream
+as BT.601 and darkens it. The HD heuristic is read from the pre-scale dimensions so downscaling to
+the tile's side cannot demote a 1080p clip, limited-range (16-235) expansion matches the player's,
+and the RGBA caps no longer force `colorimetry=sRGB`, which had added a BT.709→sRGB transfer curve
+on top. A thumbnail and the first played frame of the same clip now agree.
 
 ### 10.5 Frame queue and reuse (`state.rs`, `player_frames.rs`)
 
@@ -1016,6 +1042,24 @@ down — the "crash" was the driver, not the player, and a demotion after the fa
 The gate runs before the first pipeline is built, is scoped to the load by `RestoreDecoderRanks`,
 and leaves every source at or below 4096 (4096×2160 included) on its hardware decoder.
 
+Handoffs do not restart decoders. A Long Strip tile's live `VideoPlayer` is moved into Solo and
+moved back when Solo exits (`prepare_solo_video_handoff_from_longstrip`,
+`capture_solo_video_player_for_longstrip_entry`, `install_manga_video_player_for_path` in
+`src/app/video/resume.rs`), keeping position, mute, volume and play state. Masonry and Gallery
+cannot hand their pipeline over — its output bounds are the tile's — so they hand over their last
+frame and GPU surface and Solo upgrades behind it (`start_async_video_load_for_upgrade`,
+`src/app/media/solo_load.rs`): the old texture stays up until the first full-resolution frame
+arrives, the new player is told the live position, play state, mute and volume, and
+`rescale_zoom_for_video_dimension_upgrade` keeps the framing. A grid → Long Strip switch evicts
+tile-scaled players so the strip rebuilds them at source size while their frames stay visible.
+
+A focused tile load prerolls **paused**. Its first frame is pulled and uploaded while the player
+is still paused, and `play_async()` is deferred to the next frame
+(`manga_video_pending_play_after_paint`) so GStreamer's live clock cannot advance past the opening
+frames during the GPU upload and the vsync wait — otherwise a hovered clip appeared to start a
+few frames in, and the play glyph was painted over a video that was already starting. Masonry and
+Gallery also repaint every 7 ms like Long Strip, rather than 16 ms.
+
 A retry only counts as progress when it retires a decoder this load has not already tried. Two
 software decoders are the case that does not: demoting `openh264dec` forces `avdec_h264` ahead of
 it, and demoting `avdec_h264` forces `openh264dec` back, so the pair re-ranks each other forever
@@ -1031,6 +1075,12 @@ all, which turns into a silent preview and a full retry chain; the same file dec
 and stash previews therefore cap their native-resolution bound at `MAX_VIDEO_GPU_SIDE` (4096):
 anything that fits keeps zero-copy at native resolution, anything larger is scaled down for the
 GPU. The same bound is what keeps a 25 MP frame from becoming a 101 MiB texture per buffer.
+
+Tile previews reach zero-copy too. `d3d12convert` / `d3d11convert` produce a `BGRA` D3D surface
+at the tile's scaled size (`select_zero_copy_backend` no longer refuses an `output_dimensions`
+pipeline), so a hovered preview is scaled on the GPU instead of downloaded and re-uploaded; the
+system-memory caps stay as the fallback branch. The appsink runs with `qos(false)` — adaptive QoS
+let a preview drop frames behind a clock that was already skimming.
 
 A cached D3D shared handle pins the decoder-pool buffer it was opened from, so the handle cache
 also evicts by bytes (`MAX_CACHED_HANDLE_BYTES`, 192 MiB per surface) on top of its count ceiling.
@@ -1138,7 +1188,7 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 ### 12.3 Settings (`src/settings_registry/`)
 
-- `table.rs`: `SETTINGS` — 148 entries, each `Setting { id, key, tab, label, group, help, kind,
+- `table.rs`: `SETTINGS` — 150 entries, each `Setting { id, key, tab, label, group, help, kind,
   applies, unused, action }`. This is the single declaration of every editable value; `id` equals the
   table index (a new entry renumbers the tail, so `api.rs` ids must move with it) and `group` is the
   card the row is drawn under (e.g. Performance holds `Hardware`, `Decode limits`, `Image scaling`,
@@ -1418,6 +1468,13 @@ ProbeTimeouts, DimAttempts, DimChunks, DimParked, DimFlushed, DimDropped, AlphaF
 1-Hz summary, a watchdog that dumps a hang snapshot (`RIV_DIAG_HANG_MS`, tick 250 ms, repeat
 2 s), a 32 MiB log file with the last 3 kept, and the panic report hook
 (`%TEMP%\rust-image-viewer\panic.log`).
+
+Video work has its own traces under the same switch, written through `trace_lazy` so a disabled
+session pays nothing for the formatting: which source answered a thumbnail (shell, software,
+hardware) and how long each attempt took, the preroll/seek/first-sample timings of a hover
+player, frames delivered versus frames imported, and the rule that blocked or deferred a tile's
+playback. That is the trail that separates "the decoder is slow" from "the gate never let it
+start" in a folder of mixed codecs.
 
 A GPU death gets its own trail even with diagnostics off (`src/app/device_loss.rs`): the first
 uncaptured error of kind `DeviceLost` or `OutOfMemory` writes `%TEMP%\rust-image-viewer\device-loss.log`

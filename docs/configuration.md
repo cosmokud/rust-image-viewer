@@ -16,7 +16,7 @@ The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delet
 | `check_for_updates`                             | `true`     | Check GitHub for a newer release at launch and every `update_check_interval_hours` hours. An update found this way only adds a chip beside the title-bar buttons until it is clicked. |
 | `update_check_interval_hours`                   | `6`        | Hours between automatic update checks (`1`-`720`, i.e. up to 30 days). The stamp of the last check is kept in `state.ini`, so relaunching inside the interval asks GitHub nothing. |
 | `window_title_show_full_path`                   | `auto`     | `auto` = filename in floating, full path in fullscreen. `true` = always full path. `false` = filename only. |
-| `copy_path_separator`                           | `forward_slash` | Separator the `Copy Path` rows on the title bar and breadcrumb bar write: `forward_slash` (`Photos/Cats/Angora.jpg`) or `native` (as Windows prints it). |
+| `copy_path_separator`                           | `forward_slash` | Separator the `Copy Path` rows on the title bar and breadcrumb bar write: `forward_slash` (`Photos/Trips/Harbor.jpg`) or `native` (as Windows prints it). |
 | `vsync`                                         | `true`     | Enable vsync to reduce tearing.                                                                    |
 | `metadata_cache_max_size_mb`                    | `1024`     | Max on-disk size of the metadata cache in MiB. `0` disables the cap.                              |
 | `theme`                                         | `system`   | UI color theme: `system` (follow Windows), `light`, or `dark`.                                     |
