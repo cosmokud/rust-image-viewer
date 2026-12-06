@@ -1,16 +1,11 @@
 # Changelog
 
-## [Unreleased]
-
-### Changed
-
-- **An update comes back on the file you had open**: the copy the installer restarts is started with the media that was on screen, so updating no longer drops the viewer back to an empty window. `run_installer` passes the path raw as `/R="<path>"` — only the value is quoted, because the installer's `${GetOptions}` ignores an option that sits inside a quoted argument — and `.onInstSuccess` in `packaging/nsis/installer.nsi` hands that value to the new exe as its path argument. A bare `/R` still restarts with no path. Layout, zoom and folder position are not carried: the relaunched copy opens the file the way any single-file launch does, from the user's settings.
-
 ## [0.5.4] - 2026-12-07
 
 ### Changed
 
 - **Solo video upgrade without a stutter**: a Masonry or Gallery tile opened in Solo keeps its tile-scaled LQ pipeline playing while a full-resolution HQ pipeline warms off screen, then swaps picture and audio in a single frame. The UI publishes the live LQ playhead into `SoloVideoUpgradeSync` and the worker prerolls HQ paused, muted and `0.75` s ahead of it, so a 4K pipeline that takes seconds to build still lands ahead of LQ; HQ is never seeked on the UI thread — it is only started, once the lead is down to `45` ms — and is swapped in only after it has proven live motion, sits within `0.18` s of LQ and is not buffering. A paused LQ swaps on a matching frame, a lead that would run past the end waits at the loop start for LQ to wrap there, and a user seek re-prepares HQ on the worker. An upgrade that cannot be installed leaves the view on LQ instead of installing a paused player: leaving Solo, navigating away, a wedged or errored HQ, no live frame within `3.5` s, end of stream on a non-looping video, or three failed re-seeks all discard it. The warmed GPU surface moves onto the Solo key with a re-upload fallback, and a seek-time `BUFFERING` message can no longer pause a pipeline that just went live.
+- **An update comes back on the file you had open**: the copy the installer restarts is started with the media that was on screen, so updating no longer drops the viewer back to an empty window. `run_installer` passes the path raw as `/R="<path>"` — only the value is quoted, because the installer's `${GetOptions}` ignores an option that sits inside a quoted argument — and `.onInstSuccess` in `packaging/nsis/installer.nsi` hands that value to the new exe as its path argument. A bare `/R` still restarts with no path. Layout, zoom and folder position are not carried: the relaunched copy opens the file the way any single-file launch does, from the user's settings.
 
 ### Fixed
 
