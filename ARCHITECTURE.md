@@ -1455,8 +1455,12 @@ parse and no rate limit to spend. `WinHTTP` does the request (`WINHTTP_ACCESS_TY
   or error-page response is refused instead of executed (`finish_download`).
 - No process is spawned from a worker: a finished download lands in `READY`, and `poll_updates` on
   the UI thread starts it and closes the viewer so the installer can replace it.
-- The chip is drawn as `UPDATE_CHIP_WIDTH = 136` pt by the title-bar cluster, which reserves that
-  width before layout, so an offer appearing never reflows the window buttons.
+- The chip is sized from its own label (`update_chip_size`: the dot's inset, its gap and the
+  same `UPDATE_CHIP_PAD = 11` pt on both ends), and the title-bar cluster reserves exactly that
+  width before layout, so an offer appearing never reflows the window buttons and the pill never
+  carries dead space. `update_chip_rect` centres it on the bar rather than on the cluster, which
+  is laid out from a rect inset below the bar's top edge, and the label's glyphs are centred on
+  the dot instead of on the galley box's descender space.
 
 ---
 
