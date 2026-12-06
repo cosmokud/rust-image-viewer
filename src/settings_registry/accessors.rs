@@ -64,7 +64,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         43 => SettingValue::Bool(config.maximize_to_borderless_fullscreen),
         44 => SettingValue::Num(config.metadata_cache_max_size_mb as f64),
         45 => SettingValue::Num(config.masonry_metadata_ram_cache_limit_mb as f64),
-        145 => SettingValue::Num(config.texture_cache_vram_limit_mb as f64),
+        130 => SettingValue::Num(config.texture_cache_vram_limit_mb as f64),
         49 => SettingValue::Num(config.masonry_items_per_row_max as f64),
         46 => SettingValue::Bool(config.confirm_delete_to_recycle_bin),
         47 => SettingValue::Bool(config.auto_unmark_after_paste),
@@ -173,33 +173,15 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         123 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollDown)),
         124 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomIn)),
         125 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomOut)),
-        126 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPan)),
-        127 => SettingValue::Text(config.action_bindings_csv(Action::MasonryGotoFile)),
-        128 => SettingValue::Text(config.action_bindings_csv(Action::MasonryFreehandAutoscroll)),
-        129 => SettingValue::Text(optional_mark_key_to_string(
-            config.masonry_mark_file.as_ref(),
-        )),
-        130 => SettingValue::Text(optional_shortcut_modifier_to_string(
-            config.masonry_toggle_mark_file.as_ref(),
-        )),
-        131 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp)),
-        132 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown)),
-        133 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp2)),
-        134 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown2)),
-        135 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanUp3)),
-        136 => SettingValue::Text(config.action_bindings_csv(Action::MasonryPanDown3)),
-        137 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollUp)),
-        138 => SettingValue::Text(config.action_bindings_csv(Action::MasonryScrollDown)),
-        139 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomIn)),
-        140 => SettingValue::Text(config.action_bindings_csv(Action::MasonryZoomOut)),
-        141 => SettingValue::Text(config.action_bindings_csv(Action::VideoPlayPause)),
-        142 => SettingValue::Text(config.action_bindings_csv(Action::VideoMute)),
-        143 => SettingValue::Bool(config.video_alpha_opaque_fallback),
-        144 => SettingValue::Bool(config.floating_mode_remember_position),
-        146 => SettingValue::Bool(config.check_for_updates),
-        147 => SettingValue::Text(config.theme.as_str().to_string()),
-        148 => SettingValue::Num(config.update_check_interval_hours as f64),
-        149 => SettingValue::Text(config.copy_path_separator.as_str().to_string()),
+        126 => SettingValue::Text(config.action_bindings_csv(Action::VideoPlayPause)),
+        127 => SettingValue::Text(config.action_bindings_csv(Action::VideoMute)),
+        128 => SettingValue::Bool(config.video_alpha_opaque_fallback),
+        129 => SettingValue::Bool(config.floating_mode_remember_position),
+        131 => SettingValue::Bool(config.check_for_updates),
+        132 => SettingValue::Text(config.theme.as_str().to_string()),
+        133 => SettingValue::Num(config.update_check_interval_hours as f64),
+        134 => SettingValue::Text(config.copy_path_separator.as_str().to_string()),
+        135 => SettingValue::Text(config.action_bindings_csv(Action::ResetZoom)),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -225,10 +207,10 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         65 => config.enable_d3d12 = value,
         75 => config.manga_mipmap_static = value,
         76 => config.manga_mipmap_video_thumbnails = value,
-        143 => config.video_alpha_opaque_fallback = value,
+        128 => config.video_alpha_opaque_fallback = value,
         69 => config.decode_memory_guard = value,
-        144 => config.floating_mode_remember_position = value,
-        146 => config.check_for_updates = value,
+        129 => config.floating_mode_remember_position = value,
+        131 => config.check_for_updates = value,
         _ => {}
     }
 }
@@ -268,8 +250,8 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         33 => config.manga_autoscroll_arrow_alpha = value as u8,
         44 => config.metadata_cache_max_size_mb = value as u64,
         45 => config.masonry_metadata_ram_cache_limit_mb = value as u64,
-        145 => config.texture_cache_vram_limit_mb = value.max(32.0) as u64,
-        148 => config.update_check_interval_hours = value.max(1.0) as u64,
+        130 => config.texture_cache_vram_limit_mb = value.max(32.0) as u64,
+        133 => config.update_check_interval_hours = value.max(1.0) as u64,
         49 => config.masonry_items_per_row_max = value as usize,
         48 => config.masonry_items_per_row = value as usize,
         62 => config.show_fps_update_interval_ms = value as u64,
@@ -282,17 +264,23 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
 }
 
 pub(crate) fn set_text(config: &mut Config, setting: &Setting, text: &str) -> Result<(), String> {
-    if let SettingKind::Enum { values } = setting.kind {
-        let number = setting.key == "default_volume" && text.parse::<f64>().is_ok();
-        if !number && !values.iter().any(|value| value.eq_ignore_ascii_case(text)) {
-            return Err(format!("`{text}` is not one of: {}", values.join(", ")));
-        }
-    }
     if let SettingKind::BindingList = setting.kind {
         let action = setting
             .action
             .ok_or_else(|| format!("`{}` has no action", setting.key))?;
-        config.replace_action_bindings(action, &parse_binding_list(text));
+        let mut bindings = Vec::new();
+        for token in text.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let binding = crate::config::parse_input_binding(trimmed)
+                .ok_or_else(|| format!("unknown binding `{trimmed}`"))?;
+            if !bindings.contains(&binding) {
+                bindings.push(binding);
+            }
+        }
+        config.replace_action_bindings(action, &bindings);
         return Ok(());
     }
     match setting.id {
@@ -341,13 +329,8 @@ pub(crate) fn set_text(config: &mut Config, setting: &Setting, text: &str) -> Re
             config.masonry_toggle_mark_file =
                 parse_or_err(text, parse_optional_shortcut_modifier(text))?
         }
-        129 => config.masonry_mark_file = parse_or_err(text, parse_optional_mark_key(text))?,
-        130 => {
-            config.masonry_toggle_mark_file =
-                parse_or_err(text, parse_optional_shortcut_modifier(text))?
-        }
-        147 => config.theme = parse_or_err(text, UiTheme::from_str(text))?,
-        149 => config.copy_path_separator = parse_or_err(text, CopyPathSeparator::from_str(text))?,
+        132 => config.theme = parse_or_err(text, UiTheme::from_str(text))?,
+        134 => config.copy_path_separator = parse_or_err(text, CopyPathSeparator::from_str(text))?,
         _ => return Err(format!("`{}` has no text form", setting.key)),
     }
     Ok(())

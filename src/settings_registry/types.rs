@@ -81,6 +81,7 @@ pub enum RowControl {
 /// App-side effects a registry write must trigger; the only place `main` inspects ids for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppConsequence {
+    FullscreenMode,
     MasonryItemsPerRow,
     MasonryItemsPerRowMax,
     AlphaOpaqueFallback,
@@ -136,6 +137,9 @@ impl Setting {
 
     /// Digits shown for numeric rows; `0` renders integer text.
     pub fn decimals(&self) -> usize {
+        if self.key == "default_volume" {
+            return 2;
+        }
         match self.kind {
             SettingKind::Float { decimals, .. } => decimals,
             _ => 0,

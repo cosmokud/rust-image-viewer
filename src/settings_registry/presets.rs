@@ -16,6 +16,46 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+const CANONICAL_SECTIONS: [&str; 4] = ["Settings", "Video", "Performance", "Shortcuts"];
+
+/// Maps a deprecated `gallery_*` preset key to its canonical `masonry_*` setting key.
+pub(crate) fn deprecated_gallery_alias(key: &str) -> Option<&'static str> {
+    match key.to_ascii_lowercase().as_str() {
+        "gallery_pan" => Some("masonry_pan"),
+        "gallery_goto_file" => Some("masonry_goto_file"),
+        "gallery_freehand_autoscroll" => Some("masonry_freehand_autoscroll"),
+        "gallery_mark_file" => Some("masonry_mark_file"),
+        "gallery_toggle_mark_file" => Some("masonry_toggle_mark_file"),
+        "gallery_pan_up" => Some("masonry_pan_up"),
+        "gallery_pan_down" => Some("masonry_pan_down"),
+        "gallery_pan_up_2" => Some("masonry_pan_up_2"),
+        "gallery_pan_down_2" => Some("masonry_pan_down_2"),
+        "gallery_pan_up_3" => Some("masonry_pan_up_3"),
+        "gallery_pan_down_3" => Some("masonry_pan_down_3"),
+        "gallery_scroll_up" => Some("masonry_scroll_up"),
+        "gallery_scroll_down" => Some("masonry_scroll_down"),
+        "gallery_zoom_in" => Some("masonry_zoom_in"),
+        "gallery_zoom_out" => Some("masonry_zoom_out"),
+        _ => None,
+    }
+}
+
+/// Resolves a preset key to `(setting_id, is_deprecated_alias)`.
+pub(crate) fn resolve_preset_key(key: &str) -> Option<(usize, bool)> {
+    if let Some(id) = setting_index_for_key(key) {
+        return Some((id, false));
+    }
+    let canonical = deprecated_gallery_alias(key)?;
+    setting_index_for_key(canonical).map(|id| (id, true))
+}
+
+fn canonical_section_header(name: &str) -> Option<&'static str> {
+    CANONICAL_SECTIONS
+        .iter()
+        .copied()
+        .find(|section| section.eq_ignore_ascii_case(name.trim()))
+}
+
 pub fn render_preset(name: &str, builtin: bool, values: &[(usize, SettingValue)]) -> String {
     let kind = if builtin {
         "builtin (read-only)"
@@ -30,33 +70,36 @@ pub fn render_preset(name: &str, builtin: bool, values: &[(usize, SettingValue)]
     out.push_str("; [State] is never stored here; it lives in state.ini.\n");
     out.push_str("; Hand-editing is safe: bad values are clamped and unknown keys disabled.\n");
 
-    let mut section = "";
-    let mut group = "";
-    for setting in SETTINGS {
-        let Some((_, value)) = values.iter().find(|(id, _)| *id == setting.id) else {
-            continue;
-        };
-        let target = section_of(setting);
-        if section != target {
-            out.push_str(&format!("\n[{target}]\n"));
-            section = target;
-            group = "";
-        }
-        if group != setting.group {
-            if !group.is_empty() {
+    for target_section in CANONICAL_SECTIONS {
+        let mut section_written = false;
+        let mut group = "";
+        for setting in SETTINGS
+            .iter()
+            .filter(|setting| section_of(setting) == target_section)
+        {
+            let Some((_, value)) = values.iter().find(|(id, _)| *id == setting.id) else {
+                continue;
+            };
+            if !section_written {
+                out.push_str(&format!("\n[{target_section}]\n"));
+                section_written = true;
+            }
+            if group != setting.group {
+                if !group.is_empty() {
+                    out.push('\n');
+                }
+                group = setting.group;
+            }
+            out.push_str(setting.key);
+            let text = value_text(setting, value);
+            if text.is_empty() {
+                // Empty binding list stays `key =` so it parses back to an empty list, not defaults.
+                out.push_str(" =\n");
+            } else {
+                out.push_str(" = ");
+                out.push_str(&text);
                 out.push('\n');
             }
-            group = setting.group;
-        }
-        out.push_str(setting.key);
-        let text = value_text(setting, value);
-        if text.is_empty() {
-            // Empty binding list stays `key =` so it parses back to an empty list, not defaults.
-            out.push_str(" =\n");
-        } else {
-            out.push_str(" = ");
-            out.push_str(&text);
-            out.push('\n');
         }
     }
     out
@@ -64,6 +107,21 @@ pub fn render_preset(name: &str, builtin: bool, values: &[(usize, SettingValue)]
 
 /// One raw INI token -> typed value. The error text is what `parse_preset` warns with.
 pub fn parse_value(setting: &Setting, raw: &str) -> Result<SettingValue, String> {
+    if setting.key == "default_volume" {
+        if raw.eq_ignore_ascii_case("remember") {
+            return Ok(SettingValue::Text("remember".to_string()));
+        }
+        return match raw.parse::<f64>() {
+            Ok(value) if value.is_finite() => {
+                let clamped = (value.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+                Ok(SettingValue::Num(clamped))
+            }
+            _ => Err(format!(
+                "`{}` needs `remember` or a number (0.0-1.0), got `{raw}`",
+                setting.key
+            )),
+        };
+    }
     match setting.kind {
         SettingKind::Bool => parse_bool(raw)
             .map(SettingValue::Bool)
@@ -79,7 +137,9 @@ pub fn parse_value(setting: &Setting, raw: &str) -> Result<SettingValue, String>
 /// Accepts `key = value` lines anywhere, `;`/`#` comments and `[Section]` headers; unknown or
 /// unparsable keys come back as warnings so a partially broken preset still loads.
 pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) {
-    let mut values: Vec<(usize, SettingValue)> = Vec::with_capacity(SETTINGS.len());
+    let content = content.trim_start_matches('\u{feff}');
+    // Track `(id, value, is_alias)` so an explicit canonical key always beats a deprecated alias.
+    let mut entries: Vec<(usize, SettingValue, bool)> = Vec::with_capacity(SETTINGS.len());
     let mut warnings = Vec::new();
     for line in content.lines() {
         let line = line.trim();
@@ -94,14 +154,10 @@ pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) 
             continue;
         };
         let (key, raw) = (key.trim(), raw.trim());
-        let Some(id) = setting_index_for_key(key) else {
+        let Some((id, is_alias)) = resolve_preset_key(key) else {
             warnings.push(format!("unknown key `{key}` ignored"));
             continue;
         };
-        if values.iter().any(|(existing, _)| *existing == id) {
-            warnings.push(format!("duplicate key `{key}` ignored"));
-            continue;
-        }
         let value = match parse_value(&SETTINGS[id], raw) {
             Ok(value) => value,
             Err(warning) => {
@@ -109,9 +165,28 @@ pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) 
                 continue;
             }
         };
-        values.push((id, value));
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|(existing_id, _, _)| *existing_id == id)
+        {
+            if existing.2 && !is_alias {
+                // Explicit canonical key overrides an earlier deprecated alias.
+                existing.1 = value;
+                existing.2 = false;
+            } else if !existing.2 && is_alias {
+                // Explicit canonical key already present: ignore deprecated alias silently.
+            } else {
+                warnings.push(format!("duplicate key `{key}` ignored"));
+            }
+            continue;
+        }
+        entries.push((id, value, is_alias));
     }
-    values.sort_by_key(|(id, _)| *id);
+    entries.sort_by_key(|(id, _, _)| *id);
+    let values = entries
+        .into_iter()
+        .map(|(id, value, _)| (id, value))
+        .collect();
     (values, warnings)
 }
 
@@ -127,98 +202,219 @@ pub(crate) fn split_line_ending(line: &str) -> (&str, &str) {
 
 /// Rewrites only what is wrong: a known key whose text differs from the canonical value gets that
 /// value back (this is what clamps `zoom_step = 999`), unknown or duplicate keys are commented out
-/// with the reason instead of deleted, and keys missing from the file are appended under their
-/// section. Comments, blank lines and ordering are kept byte-for-byte.
+/// with the reason instead of deleted, and keys missing from the file are inserted under their
+/// existing section (or appended if the section is absent). Comments, blank lines and ordering
+/// are kept byte-for-byte.
 pub fn rewrite_preset(content: &str, values: &[(usize, SettingValue)]) -> (String, Vec<String>) {
+    let content = content.trim_start_matches('\u{feff}');
     let mut wanted: Vec<Option<String>> = SETTINGS.iter().map(|_| None).collect();
     for (id, value) in values {
         if let Some(slot) = wanted.get_mut(*id) {
             *slot = Some(value_text(&SETTINGS[*id], value));
         }
     }
-    let mut seen = vec![false; SETTINGS.len()];
-    let mut warnings = Vec::new();
-    let mut out = String::with_capacity(content.len() + 256);
 
-    for line in content.split_inclusive('\n') {
-        let (body, ending) = split_line_ending(line);
-        let trimmed = body.trim();
+    // Pre-scan explicit (non-alias) keys so deprecated `gallery_*` lines can be commented out
+    // when their canonical `masonry_*` key is already present in the file.
+    let mut has_explicit = vec![false; SETTINGS.len()];
+    for line in content.lines() {
+        let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with(';')
             || trimmed.starts_with('#')
             || (trimmed.starts_with('[') && trimmed.ends_with(']'))
         {
-            out.push_str(body);
-            out.push_str(ending);
             continue;
         }
+        if let Some((lhs, _)) = trimmed.split_once('=') {
+            if let Some((id, false)) = resolve_preset_key(lhs.trim()) {
+                has_explicit[id] = true;
+            }
+        }
+    }
+
+    let mut seen = vec![false; SETTINGS.len()];
+    let mut warnings = Vec::new();
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut current_section: Option<&'static str> = None;
+    let mut section_insert_pos: Vec<(&'static str, usize)> = Vec::new();
+
+    let update_section_pos =
+        |positions: &mut Vec<(&'static str, usize)>, sec: &'static str, pos: usize| {
+            if let Some((_, existing)) = positions.iter_mut().find(|(s, _)| *s == sec) {
+                *existing = pos;
+            } else {
+                positions.push((sec, pos));
+            }
+        };
+
+    for line in content.split_inclusive('\n') {
+        let (body, ending) = split_line_ending(line);
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            lines_out.push(format!("{body}{ending}"));
+            continue;
+        }
+        if trimmed.starts_with(';') || trimmed.starts_with('#') {
+            lines_out.push(format!("{body}{ending}"));
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current_section = canonical_section_header(&trimmed[1..trimmed.len() - 1]);
+            lines_out.push(format!("{body}{ending}"));
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
+            continue;
+        }
+
         let Some((lhs, rhs)) = body.split_once('=') else {
             warnings.push(format!(
                 "disabled a line that is not `key = value`: {trimmed}"
             ));
-            out.push_str(&format!("; {body}   ; disabled: not a key = value line"));
-            out.push_str(ending);
+            lines_out.push(format!(
+                "; {body}   ; disabled: not a key = value line{ending}"
+            ));
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
             continue;
         };
         let key = lhs.trim();
-        let Some(id) = setting_index_for_key(key) else {
+        let Some((id, is_alias)) = resolve_preset_key(key) else {
             warnings.push(format!("disabled unknown setting key `{key}`"));
-            out.push_str(&format!(
-                "; {body}   ; disabled: unknown setting key `{key}`"
+            lines_out.push(format!(
+                "; {body}   ; disabled: unknown setting key `{key}`{ending}"
             ));
-            out.push_str(ending);
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
             continue;
         };
+        if is_alias && (has_explicit[id] || seen[id]) {
+            let canonical = SETTINGS[id].key;
+            warnings.push(format!(
+                "disabled deprecated alias `{key}` (use `{canonical}`)"
+            ));
+            lines_out.push(format!(
+                "; {body}   ; disabled: replaced by `{canonical}`{ending}"
+            ));
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
+            continue;
+        }
         if seen[id] {
             warnings.push(format!("disabled duplicate setting key `{key}`"));
-            out.push_str(&format!(
-                "; {body}   ; disabled: duplicate setting key `{key}`"
+            lines_out.push(format!(
+                "; {body}   ; disabled: duplicate setting key `{key}`{ending}"
             ));
-            out.push_str(ending);
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
             continue;
         }
         seen[id] = true;
         let Some(want) = wanted[id].as_deref() else {
-            out.push_str(body);
-            out.push_str(ending);
+            lines_out.push(format!("{body}{ending}"));
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
             continue;
         };
+        if is_alias {
+            let canonical = SETTINGS[id].key;
+            warnings.push(format!("renamed deprecated alias `{key}` to `{canonical}`"));
+            if want.is_empty() {
+                lines_out.push(format!("{canonical} ={ending}"));
+            } else {
+                lines_out.push(format!("{canonical} = {want}{ending}"));
+            }
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
+            continue;
+        }
         if rhs.trim() == want {
-            out.push_str(body);
-            out.push_str(ending);
+            lines_out.push(format!("{body}{ending}"));
+            if let Some(sec) = current_section {
+                update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+            }
             continue;
         }
         warnings.push(format!("`{key}` set to `{want}`"));
-        out.push_str(lhs);
-        out.push('=');
+        let mut rewritten_line = String::with_capacity(body.len() + want.len() + 4);
+        rewritten_line.push_str(lhs);
+        rewritten_line.push('=');
         let spacing = &rhs[..rhs.len() - rhs.trim_start().len()];
         if spacing.is_empty() && !want.is_empty() {
-            out.push(' ');
+            rewritten_line.push(' ');
         } else {
-            out.push_str(spacing);
+            rewritten_line.push_str(spacing);
         }
-        out.push_str(want);
-        out.push_str(ending);
+        rewritten_line.push_str(want);
+        rewritten_line.push_str(ending);
+        lines_out.push(rewritten_line);
+        if let Some(sec) = current_section {
+            update_section_pos(&mut section_insert_pos, sec, lines_out.len());
+        }
     }
 
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    let mut section = "";
-    for setting in SETTINGS {
-        if seen[setting.id] || wanted[setting.id].is_none() {
+    // Collect missing keys grouped by canonical section.
+    let mut insertions: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut appended_sections: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for target_section in CANONICAL_SECTIONS {
+        let mut missing_lines = Vec::new();
+        for setting in SETTINGS
+            .iter()
+            .filter(|setting| section_of(setting) == target_section)
+        {
+            if seen[setting.id] || wanted[setting.id].is_none() {
+                continue;
+            }
+            let text = wanted[setting.id].as_deref().unwrap_or_default();
+            if text.is_empty() {
+                missing_lines.push(format!("{} =\n", setting.key));
+            } else {
+                missing_lines.push(format!("{} = {text}\n", setting.key));
+            }
+        }
+        if missing_lines.is_empty() {
             continue;
         }
-        let target = section_of(setting);
-        if section != target {
-            out.push_str(&format!("\n[{target}]\n"));
-            section = target;
-        }
-        let text = wanted[setting.id].as_deref().unwrap_or_default();
-        if text.is_empty() {
-            out.push_str(&format!("{} =\n", setting.key));
+        if let Some(&(_, pos)) = section_insert_pos
+            .iter()
+            .find(|(s, _)| *s == target_section)
+        {
+            insertions.push((pos, missing_lines));
         } else {
-            out.push_str(&format!("{} = {text}\n", setting.key));
+            appended_sections.push((target_section, missing_lines));
+        }
+    }
+
+    // Insert into existing sections from bottom to top so earlier indices stay valid.
+    insertions.sort_by(|a, b| b.0.cmp(&a.0));
+    for (pos, missing_lines) in insertions {
+        if pos > 0 && !lines_out[pos - 1].ends_with('\n') {
+            lines_out[pos - 1].push('\n');
+        }
+        lines_out.splice(pos..pos, missing_lines);
+    }
+
+    let mut out = String::with_capacity(content.len() + 256);
+    for line in lines_out {
+        out.push_str(&line);
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for (target_section, missing_lines) in appended_sections {
+        out.push_str(&format!("\n[{target_section}]\n"));
+        for line in missing_lines {
+            out.push_str(&line);
         }
     }
     (out, warnings)

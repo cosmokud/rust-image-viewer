@@ -69,6 +69,12 @@ impl ImageViewer {
             .filter_map(crate::settings_registry::app_consequence)
         {
             match consequence {
+                crate::settings_registry::AppConsequence::FullscreenMode => {
+                    if self.mode().is_fullscreen() {
+                        #[cfg(target_os = "windows")]
+                        self.request_borderless_fullscreen_rect(ctx);
+                    }
+                }
                 crate::settings_registry::AppConsequence::MasonryItemsPerRow
                 | crate::settings_registry::AppConsequence::MasonryItemsPerRowMax => {
                     self.set_masonry_items_per_row(self.config.masonry_items_per_row)
@@ -128,6 +134,42 @@ impl ImageViewer {
         }
     }
 
+    /// Loads a preset file into `self.config` starting from clean defaults (preserving runtime
+    /// `state_*` fields), applies live app consequences, updates UI mirrors, and persists only
+    /// `state.ini` (never overwriting the preset file with leaked values from the previous preset).
+    pub(crate) fn load_preset_into_config(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        path: &std::path::Path,
+    ) -> Result<Vec<String>, String> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|err| format!("Could not load '{}': {err}", path.display()))?;
+        let (values, mut warnings) = crate::settings_registry::parse_preset(&content);
+
+        let mut next = Config::default();
+        next.state_muted = self.config.state_muted;
+        next.state_volume = self.config.state_volume;
+        next.state_show_breadcrumb_bar = self.config.state_show_breadcrumb_bar;
+        next.state_last_update_check_unix = self.config.state_last_update_check_unix;
+        warnings.extend(crate::settings_registry::apply_values(&mut next, &values));
+        next.active_preset = Some(name.to_string());
+        self.config = next;
+
+        self.apply_app_consequences(
+            ctx,
+            crate::settings_registry::SETTINGS
+                .iter()
+                .map(|setting| setting.id),
+        );
+        self.refresh_settings_mirrors();
+        self.settings.selected = Some(name.to_string());
+        self.load_selected_preset_values();
+        self.config.save_state();
+        self.settings.save_due_at = None;
+        Ok(warnings)
+    }
+
     pub(crate) fn apply_settings_preset_action(
         &mut self,
         ctx: &egui::Context,
@@ -144,42 +186,22 @@ impl ImageViewer {
                 else {
                     return;
                 };
-                let content = match std::fs::read_to_string(&path) {
-                    Ok(content) => content,
-                    Err(err) => {
-                        self.set_settings_status(
-                            format!("Could not load '{}': {err}", path.display()),
-                            true,
-                        );
-                        return;
+                match self.load_preset_into_config(ctx, &name, &path) {
+                    Ok(warnings) => {
+                        if warnings.is_empty() {
+                            self.set_settings_status(format!("Loaded preset '{name}'"), false);
+                        } else {
+                            self.set_settings_status(
+                                format!(
+                                    "Loaded '{name}' with {} warning(s): {}",
+                                    warnings.len(),
+                                    warnings.join("; ")
+                                ),
+                                true,
+                            );
+                        }
                     }
-                };
-                let (values, mut warnings) = crate::settings_registry::parse_preset(&content);
-                warnings.extend(crate::settings_registry::apply_values(
-                    &mut self.config,
-                    &values,
-                ));
-                // A registry key may own an app-side setter (layout cache invalidation).
-                self.apply_app_consequences(ctx, values.iter().map(|(id, _)| *id));
-                self.refresh_settings_mirrors();
-                self.settings.selected = Some(name.clone());
-                self.load_selected_preset_values();
-                // The last loaded preset *is* the live config: point it at this file and let
-                // `save` persist values plus the remembered active name.
-                self.config.active_preset = Some(name.clone());
-                self.config.save();
-                self.settings.save_due_at = None;
-                if warnings.is_empty() {
-                    self.set_settings_status(format!("Loaded preset '{name}'"), false);
-                } else {
-                    self.set_settings_status(
-                        format!(
-                            "Loaded '{name}' with {} warning(s): {}",
-                            warnings.len(),
-                            warnings.join("; ")
-                        ),
-                        true,
-                    );
+                    Err(err) => self.set_settings_status(err, true),
                 }
             }
             SettingsPresetAction::BeginRename(name) => {
@@ -224,20 +246,30 @@ impl ImageViewer {
                         let selected_was_deleted =
                             self.settings.selected.as_deref() == Some(name.as_str());
                         self.refresh_settings_presets();
-                        // Deleting the preset that backs the live config must not resurrect it on
-                        // the next save: fall back to any remaining user preset, else Default.
+                        // Deleting the preset that backs the live config must not resurrect it or
+                        // overwrite the fallback preset with the deleted preset's values: actually
+                        // load the fallback preset into `self.config`.
                         if self.config.active_preset.as_deref() == Some(name.as_str()) {
                             let fallback = self
                                 .settings
                                 .presets
                                 .iter()
                                 .find(|entry| !entry.builtin)
-                                .map(|entry| entry.name.clone())
-                                .unwrap_or_else(|| "default".to_string());
-                            self.config.active_preset = Some(fallback);
-                            self.config.save_state();
-                        }
-                        if selected_was_deleted {
+                                .cloned()
+                                .or_else(|| {
+                                    self.settings
+                                        .presets
+                                        .iter()
+                                        .find(|entry| entry.builtin)
+                                        .cloned()
+                                });
+                            if let Some(entry) = fallback {
+                                let _ = self.load_preset_into_config(ctx, &entry.name, &entry.path);
+                            } else {
+                                self.config.active_preset = Some("default".to_string());
+                                self.config.save_state();
+                            }
+                        } else if selected_was_deleted {
                             self.settings.selected = self.config.active_preset.clone();
                             self.load_selected_preset_values();
                         }
@@ -283,6 +315,9 @@ impl ImageViewer {
                         match crate::settings_registry::save_preset(&name, &values) {
                             Ok(_) => {
                                 self.settings.new_name.clear();
+                                self.config.active_preset = Some(name.clone());
+                                self.config.save_state();
+                                self.settings.save_due_at = None;
                                 self.settings.selected = Some(name.clone());
                                 self.refresh_settings_presets();
                                 self.set_settings_status(format!("Created preset '{name}'"), false);

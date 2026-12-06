@@ -1848,6 +1848,9 @@ impl Drop for ImageViewer {
             self.zoom_stage_window = None;
             crate::windows_zoom_stage::clear_egui_ctx();
         }
+        if self.settings.save_due_at.take().is_some() {
+            self.config.save();
+        }
         if self.pending_idle_config_sync {
             self.pending_idle_config_sync = false;
             self.config.sync_disk_file_with_template();

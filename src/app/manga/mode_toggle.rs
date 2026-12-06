@@ -34,6 +34,9 @@ impl ImageViewer {
         self.masonry_items_per_row = items_per_row;
         self.config.masonry_items_per_row = items_per_row;
         self.config.save();
+        if self.settings.open {
+            self.refresh_settings_mirrors();
+        }
         self.invalidate_manga_layout_cache();
 
         if let Some(anchor) = center_anchor {

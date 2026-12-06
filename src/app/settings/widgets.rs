@@ -284,44 +284,162 @@ impl ImageViewer {
                             }
                         }
                         crate::settings_registry::RowControl::Choice(values) => {
-                            let current = Self::settings_text_value(&self.config, id);
-                            let mut draft = current.clone();
-                            let current_label =
-                                crate::settings_registry::format_enum_option(setting.key, &current);
-                            egui::ComboBox::from_id_salt(("settings_enum", id))
-                                .width(196.0_f32.min(controls.max(90.0)))
-                                .selected_text(
-                                    egui::RichText::new(current_label)
-                                        .size(12.0)
-                                        .color(palette.text),
-                                )
-                                .show_ui(ui, |ui| {
-                                    for entry in values {
-                                        let label = crate::settings_registry::format_enum_option(
-                                            setting.key,
-                                            entry,
-                                        );
-                                        ui.selectable_value(
-                                            &mut draft,
-                                            (*entry).to_string(),
-                                            label,
-                                        );
+                            if setting.key == "default_volume" {
+                                let is_remember = self.config.video_volume_remember;
+                                let current_mode = if is_remember { "remember" } else { "number" };
+                                let mut draft_mode = current_mode.to_string();
+                                let current_label = crate::settings_registry::format_enum_option(
+                                    setting.key,
+                                    current_mode,
+                                );
+                                // Right-to-left layout: render the numeric control first when in
+                                // fixed-level mode so it sits beside the mode selector.
+                                if !is_remember {
+                                    let mut vol = self.config.video_default_volume;
+                                    let number_width = 72.0_f32.min((controls * 0.35).max(52.0));
+                                    let drag_response = ui
+                                        .scope(|ui| {
+                                            ui.style_mut().text_styles.insert(
+                                                egui::TextStyle::Button,
+                                                egui::FontId::monospace(12.0),
+                                            );
+                                            ui.add_sized(
+                                                [number_width, SETTINGS_INPUT_HEIGHT],
+                                                egui::DragValue::new(&mut vol)
+                                                    .fixed_decimals(2)
+                                                    .range(0.0..=1.0)
+                                                    .speed(0.01),
+                                            )
+                                        })
+                                        .inner;
+                                    if drag_response.changed() {
+                                        let row_write_now = drag_response.drag_stopped()
+                                            || !ui.input(|i| i.pointer.any_down());
+                                        match crate::settings_registry::set(
+                                            &mut self.config,
+                                            id,
+                                            &crate::settings_registry::SettingValue::Num(vol),
+                                        ) {
+                                            Ok(()) => {
+                                                self.settings.values[id] =
+                                                    crate::settings_registry::get_num(
+                                                        &self.config,
+                                                        id,
+                                                    );
+                                                self.settings.texts[id] =
+                                                    Self::settings_text_value(&self.config, id);
+                                                changed = true;
+                                                write_now |= row_write_now;
+                                            }
+                                            Err(err) => self.set_settings_status(err, true),
+                                        }
                                     }
-                                });
-                            if draft != current {
-                                match crate::settings_registry::set(
-                                    &mut self.config,
-                                    id,
-                                    &crate::settings_registry::SettingValue::Text(draft),
-                                ) {
-                                    Ok(()) => {
-                                        self.settings.texts[id] =
-                                            Self::settings_text_value(&self.config, id);
-                                        self.apply_app_consequences(ui.ctx(), std::iter::once(id));
-                                        changed = true;
-                                        write_now = true;
+                                    ui.add_space(8.0);
+                                }
+                                let combo_max_w = if is_remember {
+                                    196.0_f32
+                                } else {
+                                    (controls - 84.0).clamp(90.0, 140.0)
+                                };
+                                egui::ComboBox::from_id_salt(("settings_enum", id))
+                                    .width(combo_max_w.min(controls.max(90.0)))
+                                    .selected_text(
+                                        egui::RichText::new(current_label)
+                                            .size(12.0)
+                                            .color(palette.text),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for entry in values {
+                                            let label =
+                                                crate::settings_registry::format_enum_option(
+                                                    setting.key,
+                                                    entry,
+                                                );
+                                            ui.selectable_value(
+                                                &mut draft_mode,
+                                                (*entry).to_string(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                if draft_mode != current_mode {
+                                    let next_value = if draft_mode == "remember" {
+                                        crate::settings_registry::SettingValue::Text(
+                                            "remember".to_string(),
+                                        )
+                                    } else {
+                                        let initial =
+                                            if self.config.video_default_volume.is_finite()
+                                                && self.config.video_default_volume > 0.0
+                                            {
+                                                self.config.video_default_volume.clamp(0.0, 1.0)
+                                            } else {
+                                                0.5
+                                            };
+                                        crate::settings_registry::SettingValue::Num(initial)
+                                    };
+                                    match crate::settings_registry::set(
+                                        &mut self.config,
+                                        id,
+                                        &next_value,
+                                    ) {
+                                        Ok(()) => {
+                                            self.settings.values[id] =
+                                                crate::settings_registry::get_num(&self.config, id);
+                                            self.settings.texts[id] =
+                                                Self::settings_text_value(&self.config, id);
+                                            changed = true;
+                                            write_now = true;
+                                        }
+                                        Err(err) => self.set_settings_status(err, true),
                                     }
-                                    Err(err) => self.set_settings_status(err, true),
+                                }
+                            } else {
+                                let current = Self::settings_text_value(&self.config, id);
+                                let mut draft = current.clone();
+                                let current_label = crate::settings_registry::format_enum_option(
+                                    setting.key,
+                                    &current,
+                                );
+                                egui::ComboBox::from_id_salt(("settings_enum", id))
+                                    .width(196.0_f32.min(controls.max(90.0)))
+                                    .selected_text(
+                                        egui::RichText::new(current_label)
+                                            .size(12.0)
+                                            .color(palette.text),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for entry in values {
+                                            let label =
+                                                crate::settings_registry::format_enum_option(
+                                                    setting.key,
+                                                    entry,
+                                                );
+                                            ui.selectable_value(
+                                                &mut draft,
+                                                (*entry).to_string(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                if draft != current {
+                                    match crate::settings_registry::set(
+                                        &mut self.config,
+                                        id,
+                                        &crate::settings_registry::SettingValue::Text(draft),
+                                    ) {
+                                        Ok(()) => {
+                                            self.settings.texts[id] =
+                                                Self::settings_text_value(&self.config, id);
+                                            self.apply_app_consequences(
+                                                ui.ctx(),
+                                                std::iter::once(id),
+                                            );
+                                            changed = true;
+                                            write_now = true;
+                                        }
+                                        Err(err) => self.set_settings_status(err, true),
+                                    }
                                 }
                             }
                         }

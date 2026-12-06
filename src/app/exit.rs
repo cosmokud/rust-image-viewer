@@ -283,6 +283,9 @@ impl ImageViewer {
         if self.settings.geometry_save_due.take().is_some() {
             self.save_settings_window_geometry();
         }
+        if self.settings.save_due_at.take().is_some() {
+            self.config.save();
+        }
 
         self.discard_runtime_work_for_exit();
         #[cfg(not(test))]

@@ -63,14 +63,6 @@ impl ImageViewer {
                                 {
                                     changed = true;
                                     write_now |= row_write_now;
-                                    // The fullscreen rect is written when fullscreen is entered,
-                                    // so a mode change while already fullscreen re-applies it.
-                                    if setting.key == "fullscreen_mode"
-                                        && self.mode().is_fullscreen()
-                                    {
-                                        #[cfg(target_os = "windows")]
-                                        self.request_borderless_fullscreen_rect(ui.ctx());
-                                    }
                                 }
                             }
                             // The Updates card also carries the manual check: an action, not a

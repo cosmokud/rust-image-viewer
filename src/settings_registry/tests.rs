@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 150);
+        assert_eq!(SETTINGS.len(), 136);
         for (tab, expected) in [
             (SettingsTab::General, 6),
             (SettingsTab::Appearance, 6),
@@ -90,7 +90,7 @@ mod tests {
             (SettingsTab::Files, 3),
             (SettingsTab::Video, 11),
             (SettingsTab::Performance, 21),
-            (SettingsTab::Shortcuts, 65),
+            (SettingsTab::Shortcuts, 51),
         ] {
             assert_eq!(tab_count(tab), expected, "{tab:?}");
         }
@@ -183,17 +183,14 @@ mod tests {
             .unwrap();
         assert_eq!(volume, &SettingValue::Text("remember".to_string()));
 
-        // Both alias rows render the shared action, and an empty list stays `key =`.
+        // Deprecated gallery_* alias normalizes to canonical masonry_*, and empty list stays `key =`.
         let rendered = render_preset("aliases", false, &captured);
         assert!(rendered.contains("\nvideo_play_pause =\n"), "{rendered}");
         assert!(
             rendered.contains("\nmasonry_zoom_in = alt+z\n"),
             "{rendered}"
         );
-        assert!(
-            rendered.contains("\ngallery_zoom_in = alt+z\n"),
-            "{rendered}"
-        );
+        assert!(!rendered.contains("\ngallery_zoom_in"), "{rendered}");
         assert!(
             rendered.contains("\nbackground_rgb = 12, 34, 56\n"),
             "{rendered}"
@@ -240,13 +237,18 @@ mod tests {
                 _ => continue,
             };
             let mut config = Config::default();
+            let expected_high = if setting.key == "masonry_items_per_row" {
+                config.masonry_items_per_row_max as f64
+            } else {
+                max
+            };
             set(&mut config, setting.id, &SettingValue::Num(min - 1.0)).unwrap();
             let low = get_num(&config, setting.id);
             assert!((low - min).abs() < 1e-6, "{} low clamp: {low}", setting.key);
             set(&mut config, setting.id, &SettingValue::Num(max + 1.0)).unwrap();
             let high = get_num(&config, setting.id);
             assert!(
-                (high - max).abs() < 1e-6,
+                (high - expected_high).abs() < 1e-6,
                 "{} high clamp: {high}",
                 setting.key
             );
@@ -320,6 +322,7 @@ mod tests {
 
         for setting in SETTINGS {
             let expected = match setting.key {
+                "fullscreen_mode" => Some(AppConsequence::FullscreenMode),
                 "masonry_items_per_row" => Some(AppConsequence::MasonryItemsPerRow),
                 "masonry_items_per_row_max" => Some(AppConsequence::MasonryItemsPerRowMax),
                 "video_alpha_opaque_fallback" => Some(AppConsequence::AlphaOpaqueFallback),
@@ -472,9 +475,14 @@ mod tests {
                 _ => continue,
             };
             let mut config = Config::default();
+            let expected_high = if setting.key == "masonry_items_per_row" {
+                config.masonry_items_per_row_max as f64
+            } else {
+                max
+            };
             set(&mut config, setting.id, &SettingValue::Num(max + 1.0)).unwrap();
             assert!(
-                (get_num(&config, setting.id) - max).abs() < 1e-6,
+                (get_num(&config, setting.id) - expected_high).abs() < 1e-6,
                 "{}",
                 setting.key
             );
@@ -653,7 +661,7 @@ mod tests {
         use super::format_enum_option;
 
         let id = setting_index_for_key("theme").unwrap();
-        assert_eq!(id, 147);
+        assert_eq!(id, 132);
         assert_eq!(SETTINGS[id].tab, SettingsTab::Appearance);
         assert_eq!(SETTINGS[id].group, "Theme");
 
@@ -669,5 +677,173 @@ mod tests {
             set(&mut config, id, &SettingValue::Text(raw.to_string())).unwrap();
             assert_eq!(get(&config, id), SettingValue::Text(raw.to_string()));
         }
+    }
+
+    #[test]
+    pub(crate) fn default_volume_fractional_values_roundtrip_and_match_get() {
+        let id = setting_index_for_key("default_volume").unwrap();
+        for (raw, expected_num, expected_text) in [
+            ("0.3", 0.3, "0.3"),
+            ("0.35", 0.35, "0.35"),
+            ("0.7", 0.7, "0.7"),
+            ("1.0", 1.0, "1"),
+            ("0.0", 0.0, "0"),
+        ] {
+            let preset = format!("[Video]\ndefault_volume = {raw}\n");
+            let (values, warnings) = parse_preset(&preset);
+            assert!(warnings.is_empty(), "{raw}: {warnings:?}");
+            let mut config = Config::default();
+            assert!(apply_values(&mut config, &values).is_empty());
+            assert!(!config.video_volume_remember);
+            assert!((config.video_default_volume - expected_num).abs() < 1e-6);
+            // `parse_preset` value matches `get()` so the Modified badge stays clear.
+            assert_eq!(values[0].1, get(&config, id));
+
+            let rendered = render_preset("vol", false, &capture(&config));
+            assert!(
+                rendered.contains(&format!("\ndefault_volume = {expected_text}\n")),
+                "{rendered}"
+            );
+            let (rewritten, _) = rewrite_preset(&preset, &capture(&config));
+            assert!(
+                rewritten.contains(&format!("default_volume = {expected_text}\n")),
+                "{rewritten}"
+            );
+        }
+
+        let mut config = Config::default();
+        assert!(set(&mut config, id, &SettingValue::Text("number".to_string())).is_err());
+    }
+
+    #[test]
+    pub(crate) fn masonry_items_per_row_above_default_max_roundtrips_through_preset() {
+        let preset = "[Settings]\nmasonry_items_per_row = 15\nmasonry_items_per_row_max = 20\n";
+        let (values, warnings) = parse_preset(preset);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut config = Config::default();
+        assert!(apply_values(&mut config, &values).is_empty());
+        assert_eq!(config.masonry_items_per_row_max, 20);
+        assert_eq!(config.masonry_items_per_row, 15);
+
+        let rendered = render_preset("masonry", false, &capture(&config));
+        let (reparsed, warnings) = parse_preset(&rendered);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut roundtripped = Config::default();
+        assert!(apply_values(&mut roundtripped, &reparsed).is_empty());
+        assert_eq!(roundtripped.masonry_items_per_row_max, 20);
+        assert_eq!(roundtripped.masonry_items_per_row, 15);
+    }
+
+    #[test]
+    pub(crate) fn gallery_alias_maps_to_masonry_and_explicit_masonry_wins() {
+        // Explicit masonry_* wins over gallery_* regardless of line order.
+        for content in [
+            "[Shortcuts]\nmasonry_pan = mouse_middle\ngallery_pan = mouse_left\n",
+            "[Shortcuts]\ngallery_pan = mouse_left\nmasonry_pan = mouse_middle\n",
+        ] {
+            let (values, warnings) = parse_preset(content);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut config = Config::default();
+            assert!(apply_values(&mut config, &values).is_empty());
+            assert_eq!(
+                config.get_bindings(crate::config::Action::MasonryPan),
+                vec![crate::config::InputBinding::MouseMiddle]
+            );
+            let (rewritten, _) = rewrite_preset(content, &capture(&config));
+            assert!(rewritten.contains("masonry_pan = mouse_middle\n"));
+            assert!(rewritten
+                .contains("; gallery_pan = mouse_left   ; disabled: replaced by `masonry_pan`"));
+        }
+    }
+
+    #[test]
+    pub(crate) fn enum_legacy_aliases_normalize_through_set() {
+        let mut config = Config::default();
+        for (key, alias, expected) in [
+            ("theme", "auto", "system"),
+            ("fullscreen_mode", "work_area", "windowed"),
+            ("fullscreen_mode", "borderless_fullscreen", "borderless"),
+            ("copy_path_separator", "slash", "forward_slash"),
+            ("copy_path_separator", "\\", "native"),
+            ("muted_by_default", "yes", "true"),
+            ("muted_by_default", "0", "false"),
+        ] {
+            let id = setting_index_for_key(key).unwrap();
+            set(&mut config, id, &SettingValue::Text(alias.to_string()))
+                .unwrap_or_else(|e| panic!("{key} = {alias} failed: {e}"));
+            assert_eq!(
+                get(&config, id),
+                SettingValue::Text(expected.to_string()),
+                "{key} = {alias}"
+            );
+        }
+    }
+
+    #[test]
+    pub(crate) fn preset_sections_are_unique_and_bom_is_stripped() {
+        let rendered = render_preset("clean", false, &capture(&Config::default()));
+        for header in ["[Settings]", "[Video]", "[Performance]", "[Shortcuts]"] {
+            assert_eq!(
+                rendered.matches(header).count(),
+                1,
+                "expected exactly one {header} in:\n{rendered}"
+            );
+        }
+
+        let with_bom = format!("\u{feff}; comment\n[Settings]\nzoom_step = 1.5\n");
+        let (parsed, warnings) = parse_preset(&with_bom);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut config = Config::default();
+        assert!(apply_values(&mut config, &parsed).is_empty());
+        assert!((config.zoom_step - 1.5).abs() < 1e-6);
+
+        let (rewritten, rw_warnings) = rewrite_preset(&with_bom, &capture(&config));
+        assert!(rw_warnings.is_empty(), "{rw_warnings:?}");
+        assert!(rewritten.starts_with("; comment\n[Settings]\n"));
+        for header in ["[Settings]", "[Video]", "[Performance]", "[Shortcuts]"] {
+            assert_eq!(
+                rewritten.matches(header).count(),
+                1,
+                "rewrite duplicated {header} in:\n{rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    pub(crate) fn binding_list_rejects_invalid_tokens_and_reset_zoom_roundtrips() {
+        let mut config = Config::default();
+        let exit_id = setting_index_for_key("exit").unwrap();
+        let before = get(&config, exit_id);
+        assert!(set(
+            &mut config,
+            exit_id,
+            &SettingValue::Text("ctrl+boguskey".to_string())
+        )
+        .is_err());
+        assert_eq!(get(&config, exit_id), before);
+
+        // Empty binding list is still valid (unbound).
+        set(&mut config, exit_id, &SettingValue::Text(String::new())).unwrap();
+        assert_eq!(get(&config, exit_id), SettingValue::Text(String::new()));
+
+        let reset_id = setting_index_for_key("reset_zoom").unwrap();
+        set(
+            &mut config,
+            reset_id,
+            &SettingValue::Text("r, ctrl+0".to_string()),
+        )
+        .unwrap();
+        let rendered = render_preset("rz", false, &capture(&config));
+        let (parsed, warnings) = parse_preset(&rendered);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut roundtripped = Config::default();
+        assert!(apply_values(&mut roundtripped, &parsed).is_empty());
+        assert_eq!(
+            roundtripped.get_bindings(crate::config::Action::ResetZoom),
+            vec![
+                crate::config::InputBinding::Key(egui::Key::R),
+                crate::config::InputBinding::KeyWithCtrl(egui::Key::Num0),
+            ]
+        );
     }
 }

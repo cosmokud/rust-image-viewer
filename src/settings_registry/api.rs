@@ -45,7 +45,12 @@ pub fn get_num(config: &Config, id: usize) -> f64 {
     }
 }
 
-pub fn set(config: &mut Config, id: usize, value: &SettingValue) -> Result<(), String> {
+fn set_inner(
+    config: &mut Config,
+    id: usize,
+    value: &SettingValue,
+    run_guards: bool,
+) -> Result<(), String> {
     let Some(setting) = SETTINGS.get(id) else {
         return Err(format!("unknown setting id {id}"));
     };
@@ -62,11 +67,22 @@ pub fn set(config: &mut Config, id: usize, value: &SettingValue) -> Result<(), S
             quantized = SettingValue::Num((raw * factor).round() / factor);
             &quantized
         }
+        (_, SettingValue::Num(raw)) if setting.key == "default_volume" => {
+            let factor = 10f64.powi(setting.decimals() as i32);
+            quantized = SettingValue::Num((raw * factor).round() / factor);
+            &quantized
+        }
         _ => value,
     };
     set_value(config, setting, value).map_err(|err| format!("{}: {err}", setting.key))?;
-    enforce_cross_guards(config, setting.key);
+    if run_guards {
+        enforce_cross_guards(config, setting.key);
+    }
     Ok(())
+}
+
+pub fn set(config: &mut Config, id: usize, value: &SettingValue) -> Result<(), String> {
+    set_inner(config, id, value, true)
 }
 
 pub fn set_num(config: &mut Config, id: usize, value: f64) -> Result<(), String> {
@@ -95,12 +111,23 @@ pub fn capture(config: &Config) -> Vec<(usize, SettingValue)> {
 }
 
 /// Applies what parsed, and returns one warning per rejected key instead of failing the load.
+/// Cross-setting guards run only after the full batch is applied so paired keys (such as
+/// `masonry_items_per_row` and `masonry_items_per_row_max`) cannot clamp each other in id order.
 pub fn apply_values(config: &mut Config, values: &[(usize, SettingValue)]) -> Vec<String> {
     let mut warnings = Vec::new();
+    let mut applied_keys = Vec::with_capacity(values.len());
     for (id, value) in values {
-        if let Err(err) = set(config, *id, value) {
-            warnings.push(err);
+        match set_inner(config, *id, value, false) {
+            Ok(()) => {
+                if let Some(setting) = SETTINGS.get(*id) {
+                    applied_keys.push(setting.key);
+                }
+            }
+            Err(err) => warnings.push(err),
         }
+    }
+    for key in applied_keys {
+        enforce_cross_guards(config, key);
     }
     warnings
 }
@@ -109,15 +136,16 @@ pub fn apply_values(config: &mut Config, values: &[(usize, SettingValue)]) -> Ve
 /// knowing which keys have app-side setters.
 pub fn app_consequence(id: usize) -> Option<AppConsequence> {
     match id {
+        38 => Some(AppConsequence::FullscreenMode),
         48 => Some(AppConsequence::MasonryItemsPerRow),
         49 => Some(AppConsequence::MasonryItemsPerRowMax),
-        143 => Some(AppConsequence::AlphaOpaqueFallback),
         66 => Some(AppConsequence::DecodeMegapixels),
         67 => Some(AppConsequence::LargeDecodeThreshold),
         68 => Some(AppConsequence::ParallelLargeDecodes),
         69 => Some(AppConsequence::DecodeMemoryGuard),
-        145 => Some(AppConsequence::TextureCacheBudget),
-        147 => Some(AppConsequence::Theme),
+        128 => Some(AppConsequence::AlphaOpaqueFallback),
+        130 => Some(AppConsequence::TextureCacheBudget),
+        132 => Some(AppConsequence::Theme),
         _ => None,
     }
 }
