@@ -86,6 +86,7 @@ impl ImageViewer {
         let mut file_navigation_requested: Option<VideoFileNavigation> = None;
         let mut audio_track_requested: Option<i32> = None;
         let mut subtitle_selection_requested: Option<VideoSubtitleSelection> = None;
+        let mut seek_committed = false;
         let resume_error: Option<String> = None;
 
         ui.vertical(|ui| {
@@ -193,6 +194,7 @@ impl ImageViewer {
                         );
                         let _ =
                             player.seek_with_mode(seek_fraction as f64, effective_drag_seek_mode);
+                        seek_committed = true;
                         self.seek_last_requested_fraction = Some(seek_fraction);
                         self.last_seek_sent_at = Instant::now();
                     }
@@ -206,6 +208,7 @@ impl ImageViewer {
                     let seek_fraction =
                         ((pos.x - bar_inner.min.x) / bar_inner.width()).clamp(0.0, 1.0);
                     let _ = player.seek_with_mode(seek_fraction as f64, commit_seek_mode);
+                    seek_committed = true;
                     ctx.request_repaint();
                 }
             }
@@ -217,6 +220,7 @@ impl ImageViewer {
                     .or(self.seek_last_requested_fraction);
                 if let Some(final_fraction) = final_fraction {
                     let _ = player.seek_with_mode(final_fraction as f64, commit_seek_mode);
+                    seek_committed = true;
                 }
                 self.is_seeking = false;
                 self.seek_preview_fraction = None;
@@ -498,6 +502,11 @@ impl ImageViewer {
                 });
             });
         });
+
+        if seek_committed {
+            // A user seek invalidates the lead a background HQ upgrade prepared off-thread.
+            self.bump_solo_video_upgrade_epoch();
+        }
 
         if let Some(err) = resume_error {
             self.set_video_playback_unavailable_runtime(err);

@@ -5,6 +5,8 @@
 use crate::app::*;
 use crate::prelude::*;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileClipboardOperation {
     Copy,
@@ -1052,6 +1054,108 @@ pub(crate) struct PendingSoloVideoHandoff {
     pub(crate) needs_full_res_upgrade: bool,
 }
 
+/// Live playhead the solo (LQ) player shares with its background HQ upgrade worker.
+///
+/// Lock-free: the UI thread stores once per frame, the worker reads it off-thread while it picks
+/// the lead seek, so the HQ pipeline lands ahead of where LQ is when its seek finishes.
+pub(crate) struct SoloVideoUpgradeSync {
+    /// Microseconds of the newest LQ frame; `UNKNOWN_POSITION` = not known yet.
+    position_us: AtomicU64,
+    playing: AtomicBool,
+    /// Bumped by an explicit user seek, so a worker that seeked for the old playhead retries.
+    epoch: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+impl SoloVideoUpgradeSync {
+    const UNKNOWN_POSITION: u64 = u64::MAX;
+
+    pub(crate) fn new(position: Option<Duration>, playing: bool) -> Self {
+        Self {
+            position_us: AtomicU64::new(Self::position_us(position)),
+            playing: AtomicBool::new(playing),
+            epoch: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn position_us(position: Option<Duration>) -> u64 {
+        position
+            .and_then(|position| u64::try_from(position.as_micros()).ok())
+            .unwrap_or(Self::UNKNOWN_POSITION)
+    }
+
+    pub(crate) fn update_position(&self, position: Duration) {
+        self.position_us
+            .store(Self::position_us(Some(position)), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_playing(&self, playing: bool) {
+        self.playing.store(playing, Ordering::Relaxed);
+    }
+
+    pub(crate) fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn snapshot(&self) -> (Option<Duration>, bool, u64) {
+        let position_us = self.position_us.load(Ordering::Relaxed);
+        (
+            (position_us != Self::UNKNOWN_POSITION).then(|| Duration::from_micros(position_us)),
+            self.playing.load(Ordering::Relaxed),
+            self.epoch.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// What the worker's off-thread lead seek prepared, for the UI side of the upgrade.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SoloVideoUpgradePrepMeta {
+    /// HQ was parked at the loop start because LQ was about to reach the end of the stream.
+    pub(crate) wrapped_to_loop_start: bool,
+    /// Where the paused HQ pipeline waits for LQ to catch up.
+    pub(crate) target_pts: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SoloUpgradePhase {
+    /// HQ is prerolled and paused ahead of LQ, waiting for the playhead to arrive.
+    WaitingForTrigger,
+    /// HQ is playing behind the still-painted LQ frames, proving motion before the swap.
+    WarmingLive,
+}
+
+/// A full-resolution solo video player warmed off screen until it can replace the LQ player in a
+/// single frame: no UI-thread seek, no state change on the swap frame, no visible gap.
+pub(crate) struct StagedSoloVideoUpgrade {
+    pub(crate) request_id: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) player: VideoPlayer,
+    pub(crate) phase: SoloUpgradePhase,
+    pub(crate) staged_gpu_surface: Option<(crate::wgpu_shaders::GpuVideoSurfaceKind, u32, u32)>,
+    pub(crate) staged_cpu_texture: Option<(egui::TextureHandle, u32, u32)>,
+    pub(crate) last_staged_frame: Option<VideoFrame>,
+    pub(crate) target_pts: Option<Duration>,
+    pub(crate) wrapped_to_loop_start: bool,
+    /// LQ has been seen near the end of the stream, so its next drop to ~0 is a loop wrap.
+    pub(crate) saw_lq_near_eof_for_wrap: bool,
+    pub(crate) last_lq_pts: Option<Duration>,
+    pub(crate) staged_at: Instant,
+    pub(crate) play_started_at: Option<Instant>,
+    pub(crate) live_frames_after_play: u32,
+    pub(crate) last_live_frame_pts: Option<Duration>,
+    pub(crate) last_live_samples: u64,
+    pub(crate) last_seen_lq_epoch: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingMediaLoadKind {
     Image,
@@ -1191,6 +1295,12 @@ pub(crate) enum MediaLoadRequest {
         prefer_zero_copy_gpu: bool,
         output_bounds: Option<(u32, u32)>,
         resume_position_secs: Option<f64>,
+        /// Leave the pipeline paused and prerolled: the caller starts it when it can go live.
+        defer_play: bool,
+        /// Live LQ playhead for a deferred solo upgrade, `None` for every ordinary load.
+        upgrade_sync: Option<Arc<SoloVideoUpgradeSync>>,
+        /// The video loops, so a lead past the end parks HQ at the loop start instead.
+        video_loop: bool,
     },
 }
 
@@ -1206,6 +1316,8 @@ pub(crate) enum MediaLoadResult {
         path: PathBuf,
         result: Result<VideoPlayer, String>,
         worker_elapsed: Duration,
+        /// Set for a deferred solo upgrade: where the worker left the paused HQ pipeline.
+        upgrade_meta: Option<SoloVideoUpgradePrepMeta>,
     },
 }
 
@@ -1213,6 +1325,9 @@ pub(crate) struct MediaLoadCoordinator {
     pub(crate) latest_request: Arc<Mutex<Option<MediaLoadRequest>>>,
     pub(crate) wake_tx: crossbeam_channel::Sender<()>,
     pub(crate) result_rx: crossbeam_channel::Receiver<MediaLoadResult>,
+    /// Lets a test deliver a worker result without decoding a file.
+    #[cfg(test)]
+    pub(crate) test_result_tx: crossbeam_channel::Sender<MediaLoadResult>,
 }
 
 pub(crate) struct SoloProbeCoordinator {
@@ -1228,6 +1343,8 @@ impl MediaLoadCoordinator {
         let (result_tx, result_rx) = crossbeam_channel::bounded::<MediaLoadResult>(8);
 
         let latest_request_worker = Arc::clone(&latest_request);
+        #[cfg(test)]
+        let test_result_tx = result_tx.clone();
         crate::async_runtime::spawn_blocking_or_thread("media-load-coordinator", move || {
             run_media_load_coordinator(latest_request_worker, wake_rx, result_tx);
         });
@@ -1236,6 +1353,8 @@ impl MediaLoadCoordinator {
             latest_request,
             wake_tx,
             result_rx,
+            #[cfg(test)]
+            test_result_tx,
         }
     }
 
@@ -1250,6 +1369,11 @@ impl MediaLoadCoordinator {
 
     pub(crate) fn try_recv(&self) -> Result<MediaLoadResult, crossbeam_channel::TryRecvError> {
         self.result_rx.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_result(&self, result: MediaLoadResult) {
+        let _ = self.test_result_tx.send(result);
     }
 }
 

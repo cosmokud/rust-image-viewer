@@ -212,6 +212,11 @@ impl VideoPlayer {
         self.is_playing
     }
 
+    /// True once a blocking GStreamer call timed out on this pipeline: it will not recover.
+    pub fn is_wedged(&self) -> bool {
+        self.wedged.load(Ordering::Acquire)
+    }
+
     /// Frames the appsink delivered since the player was created (`--probe-video` counter).
     pub fn samples_delivered(&self) -> u64 {
         self.state.samples.load(Ordering::Relaxed)
@@ -229,6 +234,17 @@ impl VideoPlayer {
 
         self.buffering_pause_suppressed_until = Some(Instant::now() + Duration::from_secs(1));
         // Queued: the unpause used to block the UI thread for its full 1 s timeout.
+        if self.buffering_paused && self.queue_state_change(ControlCommand::Play) {
+            self.buffering_paused = false;
+        }
+    }
+
+    /// Keep `BUFFERING < 100` messages from pausing playback for `duration`.
+    ///
+    /// Applies whether or not the player is playing yet: a seek-time `BUFFERING` can land a frame
+    /// after `play_async()`, and pausing there freezes a pipeline that just went live.
+    pub fn suppress_buffering_pause_for(&mut self, duration: Duration) {
+        self.buffering_pause_suppressed_until = Some(Instant::now() + duration);
         if self.buffering_paused && self.queue_state_change(ControlCommand::Play) {
             self.buffering_paused = false;
         }

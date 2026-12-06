@@ -505,6 +505,12 @@ pub(crate) struct ImageViewer {
     /// Request ID of a silent background full-res solo video upgrade (when a tile-scaled grid
     /// player was handed off immediately to solo mode).
     pub(crate) pending_solo_video_upgrade_request_id: Option<u64>,
+    /// Live playhead shared with the worker preparing that upgrade.
+    pub(crate) pending_solo_video_upgrade_sync: Option<Arc<SoloVideoUpgradeSync>>,
+    /// Full-resolution player warmed off screen until it can replace the LQ one in a single frame.
+    pub(crate) staged_solo_video_upgrade: Option<StagedSoloVideoUpgrade>,
+    /// Re-dispatch budget for a staged upgrade whose lead the LQ playhead outran.
+    pub(crate) solo_video_upgrade_reseek_attempts: u8,
     /// True while a previous solo-media texture is intentionally kept visible
     /// until a replacement load finishes.
     pub(crate) retained_media_placeholder_visible: bool,
@@ -1311,6 +1317,9 @@ impl ImageViewer {
             pending_mode_switch_placeholder: None,
             pending_solo_video_handoff: None,
             pending_solo_video_upgrade_request_id: None,
+            pending_solo_video_upgrade_sync: None,
+            staged_solo_video_upgrade: None,
+            solo_video_upgrade_reseek_attempts: 0,
             retained_media_placeholder_visible: false,
             defer_media_view_reset: false,
             strip_entry_placeholder_index: None,

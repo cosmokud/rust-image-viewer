@@ -5389,3 +5389,666 @@ pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clob
 
     let _ = crate::settings_registry::delete_preset(alpha);
 }
+
+fn solo_upgrade_test_viewer(
+    lq_dims: (u32, u32),
+    lq_scaled: bool,
+    lq_playing: bool,
+    lq_pts: Duration,
+) -> Option<(
+    ImageViewer,
+    std::path::PathBuf,
+    crossbeam_channel::Receiver<()>,
+)> {
+    let mut lq = VideoPlayer::new_test_stub(lq_dims, lq_scaled, lq_playing, Some(lq_pts))?;
+    let wake_rx = lq.attach_test_control_queue();
+    let path = std::path::PathBuf::from("clip_0.mp4");
+    let mut viewer = ImageViewer::default();
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(path.clone());
+    viewer.video_player = Some(lq);
+    viewer.pending_solo_video_upgrade_request_id = Some(7);
+    viewer.pending_solo_video_upgrade_sync = Some(Arc::new(SoloVideoUpgradeSync::new(
+        Some(lq_pts),
+        lq_playing,
+    )));
+    Some((viewer, path, wake_rx))
+}
+
+fn solo_upgrade_test_player(
+    dims: (u32, u32),
+    playing: bool,
+    pts: Duration,
+) -> Option<(VideoPlayer, crossbeam_channel::Receiver<()>)> {
+    let mut player = VideoPlayer::new_test_stub(dims, false, playing, Some(pts))?;
+    let wake_rx = player.attach_test_control_queue();
+    player.push_test_frame(dims.0, dims.1, Some(pts));
+    Some((player, wake_rx))
+}
+
+#[test]
+pub(crate) fn staged_solo_upgrade_keeps_lq_and_waits_for_its_lead() {
+    let ctx = egui::Context::default();
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(1000))
+    else {
+        return;
+    };
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: Some(Duration::from_millis(2000)),
+        }),
+        Instant::now(),
+    );
+
+    let staged = viewer
+        .staged_solo_video_upgrade
+        .as_ref()
+        .expect("HQ must be staged, never swapped while LQ has not reached its lead");
+    assert_eq!(staged.phase, SoloUpgradePhase::WaitingForTrigger);
+    assert!(
+        staged.player.is_muted(),
+        "a warming HQ must never play audio next to LQ"
+    );
+    assert!(
+        !staged.player.is_playing(),
+        "HQ must stay paused until its lead arrives"
+    );
+    assert!(staged.last_staged_frame.is_some());
+    assert!(
+        staged.staged_cpu_texture.is_some(),
+        "without wgpu the warmed frame lives in a CPU texture"
+    );
+    assert_eq!(staged.target_pts, Some(Duration::from_millis(2000)));
+
+    let lq = viewer
+        .video_player
+        .as_ref()
+        .expect("the LQ player must survive staging");
+    assert!(lq.is_playing(), "LQ must keep playing while HQ warms");
+    assert_eq!(lq.dimensions(), (640, 360));
+}
+
+#[test]
+pub(crate) fn staged_solo_upgrade_goes_live_when_lq_reaches_the_lead() {
+    let ctx = egui::Context::default();
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(1970))
+    else {
+        return;
+    };
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: Some(Duration::from_millis(2000)),
+        }),
+        Instant::now(),
+    );
+
+    let staged = viewer
+        .staged_solo_video_upgrade
+        .as_ref()
+        .expect("HQ must still be staged until the swap gate opens");
+    assert_eq!(staged.phase, SoloUpgradePhase::WarmingLive);
+    assert!(staged.player.is_playing(), "HQ must be started by the lead");
+    assert!(
+        staged.player.is_muted(),
+        "HQ must stay silent until the swap hands it the audio"
+    );
+    assert!(staged.play_started_at.is_some());
+    assert_eq!(staged.live_frames_after_play, 0);
+    assert!(
+        viewer
+            .video_player
+            .as_ref()
+            .is_some_and(|lq| lq.is_playing()),
+        "LQ keeps playing and painting while HQ starts behind it"
+    );
+}
+
+#[test]
+pub(crate) fn staged_solo_upgrade_swaps_only_after_live_hq_frames() {
+    let ctx = egui::Context::default();
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    viewer.zoom = 3.0;
+    viewer.zoom_target = 3.0;
+
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path.clone(),
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: Some(Duration::from_millis(2000)),
+        }),
+        Instant::now(),
+    );
+    assert_eq!(
+        viewer
+            .staged_solo_video_upgrade
+            .as_ref()
+            .map(|staged| staged.phase),
+        Some(SoloUpgradePhase::WarmingLive),
+        "a lead of zero must start HQ immediately"
+    );
+
+    // Two advancing HQ frames are not enough: the swap must not show a still picture.
+    for pts in [2050_u64, 2100] {
+        if let Some(staged) = viewer.staged_solo_video_upgrade.as_ref() {
+            staged
+                .player
+                .push_test_frame(1920, 1080, Some(Duration::from_millis(pts)));
+        }
+        viewer.poll_staged_solo_video_upgrade(&ctx);
+        assert!(
+            viewer.staged_solo_video_upgrade.is_some(),
+            "the swap must wait for a proven live HQ"
+        );
+    }
+
+    if let Some(staged) = viewer.staged_solo_video_upgrade.as_ref() {
+        staged
+            .player
+            .push_test_frame(1920, 1080, Some(Duration::from_millis(2150)));
+    }
+    viewer.poll_staged_solo_video_upgrade(&ctx);
+
+    assert!(
+        viewer.staged_solo_video_upgrade.is_none(),
+        "three advancing HQ frames must swap"
+    );
+    assert!(viewer.pending_solo_video_upgrade_sync.is_none());
+    assert!(viewer.pending_solo_video_upgrade_request_id.is_none());
+    let hq = viewer
+        .video_player
+        .as_ref()
+        .expect("the staged HQ player must be installed");
+    assert_eq!(hq.dimensions(), (1920, 1080));
+    assert_eq!(viewer.solo_video_gpu_surface, None);
+    assert!(viewer.video_texture.is_some());
+    assert_eq!(viewer.video_texture_source_path, Some(path));
+    assert!(
+        !hq.is_muted(),
+        "the swap must hand the live mute state to HQ"
+    );
+    assert!(
+        (viewer.zoom - 1.0).abs() < 0.001,
+        "zoom must be rescaled from the LQ dimensions, zoom={}",
+        viewer.zoom
+    );
+}
+
+#[test]
+pub(crate) fn paused_solo_upgrade_swaps_at_matching_pts_without_starting_playback() {
+    let ctx = egui::Context::default();
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, false, Duration::from_millis(1500))
+    else {
+        return;
+    };
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(1500))
+    else {
+        return;
+    };
+
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: Some(Duration::from_millis(1500)),
+        }),
+        Instant::now(),
+    );
+
+    assert!(
+        viewer.staged_solo_video_upgrade.is_none(),
+        "a paused LQ already sitting on the HQ frame must swap immediately"
+    );
+    let hq = viewer
+        .video_player
+        .as_ref()
+        .expect("the staged HQ player must be installed");
+    assert!(
+        !hq.is_playing(),
+        "the paused upgrade must not start a paused solo video"
+    );
+    assert_eq!(hq.dimensions(), (1920, 1080));
+}
+
+#[test]
+pub(crate) fn leaving_solo_video_cancels_the_staged_upgrade() {
+    let ctx = egui::Context::default();
+
+    // Navigation replaces the media: the staged player and its worker are both retired.
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(1000))
+    else {
+        return;
+    };
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    let sync = viewer
+        .pending_solo_video_upgrade_sync
+        .clone()
+        .expect("an upgrade dispatch publishes its sync handle");
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: Some(Duration::from_millis(2000)),
+        }),
+        Instant::now(),
+    );
+    assert!(viewer.staged_solo_video_upgrade.is_some());
+
+    viewer.stop_fullscreen_video_playback();
+    assert!(viewer.staged_solo_video_upgrade.is_none());
+    assert!(viewer.pending_solo_video_upgrade_request_id.is_none());
+    assert!(sync.is_cancelled(), "the worker must be told to stop");
+
+    // The view moved to another file: the tick abandons and cancels instead of swapping.
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(1000))
+    else {
+        return;
+    };
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    let sync = viewer
+        .pending_solo_video_upgrade_sync
+        .clone()
+        .expect("an upgrade dispatch publishes its sync handle");
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: Some(Duration::from_millis(2000)),
+        }),
+        Instant::now(),
+    );
+    viewer.current_video_path = Some(std::path::PathBuf::from("other_clip.mp4"));
+    viewer.poll_staged_solo_video_upgrade(&ctx);
+    assert!(viewer.staged_solo_video_upgrade.is_none());
+    assert!(sync.is_cancelled());
+}
+
+#[test]
+pub(crate) fn draining_the_bus_while_paused_never_pauses_playback() {
+    use gstreamer::prelude::ElementExt as _;
+
+    let Some(mut player) = VideoPlayer::new_test_stub((320, 180), false, false, None) else {
+        return;
+    };
+    let _wake_rx = player.attach_test_control_queue();
+
+    // A flush seek on the paused upgrade pipeline posts `BUFFERING < 100`.
+    let pipeline = player.pipeline().clone();
+    let bus = pipeline.bus().expect("a test pipeline exposes a bus");
+    bus.post(
+        gstreamer::message::Buffering::builder(40)
+            .src(&pipeline)
+            .build(),
+    )
+    .expect("the bus accepts a buffering message");
+
+    player.drain_bus_messages_while_paused();
+    assert!(!player.is_buffering_paused());
+    assert!(!player.is_playing());
+    assert!(
+        player
+            .control_queue
+            .as_ref()
+            .expect("test queue")
+            .commands
+            .lock()
+            .is_empty(),
+        "draining a paused pipeline must never queue a state change"
+    );
+
+    // The stale message is gone, so going live cannot be paused by it a frame later.
+    player.play_async();
+    assert!(!player.is_eos());
+    assert!(
+        !player.is_buffering_paused(),
+        "a drained seek-time BUFFERING must not pause the pipeline that just went live"
+    );
+}
+
+fn pending_solo_upgrade_test_load(path: &std::path::Path, request_id: u64) -> PendingMediaLoad {
+    PendingMediaLoad {
+        request_id,
+        path: path.to_path_buf(),
+        kind: PendingMediaLoadKind::Video,
+        max_texture_side: None,
+        preserve_view_on_complete: true,
+        started_at: Instant::now(),
+    }
+}
+
+fn deliver_test_video_result(
+    viewer: &mut ImageViewer,
+    request_id: u64,
+    path: std::path::PathBuf,
+    player: VideoPlayer,
+) {
+    viewer
+        .media_load_coordinator
+        .push_test_result(MediaLoadResult::Video {
+            request_id,
+            path,
+            result: Ok(player),
+            worker_elapsed: Duration::from_millis(1),
+            upgrade_meta: Some(SoloVideoUpgradePrepMeta::default()),
+        });
+}
+
+#[test]
+pub(crate) fn late_deferred_upgrade_result_after_leaving_solo_is_discarded() {
+    let ctx = egui::Context::default();
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(1000))
+    else {
+        return;
+    };
+    viewer.pending_media_load = Some(pending_solo_upgrade_test_load(&path, 7));
+
+    // Leaving solo retires the upgrade worker along with the staged player.
+    viewer.stop_fullscreen_video_playback();
+    assert!(
+        viewer.pending_media_load.is_none(),
+        "an abandoned upgrade load must not stay pending after leaving solo"
+    );
+    assert!(viewer.pending_solo_video_upgrade_request_id.is_none());
+
+    // The worker still finishes: its deferred HQ player must be dropped, never installed.
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    deliver_test_video_result(&mut viewer, 7, path.clone(), hq);
+    viewer.poll_pending_media_load(&ctx);
+
+    assert!(
+        viewer.video_player.is_none(),
+        "a late deferred upgrade must never become the live solo player"
+    );
+    assert!(viewer.staged_solo_video_upgrade.is_none());
+    assert_eq!(viewer.current_video_path.as_deref(), Some(path.as_path()));
+    assert!(
+        !viewer.image_changed,
+        "a discarded upgrade must not relayout the view"
+    );
+}
+
+#[test]
+pub(crate) fn deferred_upgrade_result_without_an_active_upgrade_is_dropped() {
+    let ctx = egui::Context::default();
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(1000))
+    else {
+        return;
+    };
+    // The load is still pending, but its upgrade is no longer the one this view waits for.
+    viewer.pending_media_load = Some(pending_solo_upgrade_test_load(&path, 7));
+    viewer.pending_solo_video_upgrade_request_id = None;
+
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    deliver_test_video_result(&mut viewer, 7, path, hq);
+    viewer.poll_pending_media_load(&ctx);
+
+    assert!(viewer.staged_solo_video_upgrade.is_none());
+    let lq = viewer
+        .video_player
+        .as_ref()
+        .expect("LQ must stay the live solo player");
+    assert_eq!(
+        lq.dimensions(),
+        (640, 360),
+        "the paused deferred HQ must never replace LQ"
+    );
+    assert!(lq.is_playing(), "LQ must keep playing");
+    assert!(!viewer.image_changed);
+}
+
+#[test]
+pub(crate) fn staged_solo_upgrade_parked_at_loop_start_goes_live_after_the_wrap() {
+    let ctx = egui::Context::default();
+    let lq_pts = Duration::from_secs(59) + Duration::from_millis(800);
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, lq_pts)
+    else {
+        return;
+    };
+    viewer.config.video_loop = true;
+    let Some((hq, _hq_wake)) = solo_upgrade_test_player((1920, 1080), false, Duration::ZERO) else {
+        return;
+    };
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: true,
+            target_pts: Some(Duration::ZERO),
+        }),
+        Instant::now(),
+    );
+
+    let staged = viewer
+        .staged_solo_video_upgrade
+        .as_ref()
+        .expect("LQ near EOF still has to wrap, so HQ stays parked");
+    assert!(staged.wrapped_to_loop_start);
+    assert!(
+        !staged.player.is_playing(),
+        "a parked HQ must not play before LQ reaches the loop start"
+    );
+
+    // LQ wraps back to the start of the loop: HQ is released there and goes live.
+    if let Some(lq) = viewer.video_player.as_mut() {
+        lq.last_frame_pts = Some(Duration::from_millis(120));
+    }
+    viewer.poll_staged_solo_video_upgrade(&ctx);
+
+    let staged = viewer
+        .staged_solo_video_upgrade
+        .as_ref()
+        .expect("HQ is released, not swapped, on the wrap tick");
+    assert!(!staged.wrapped_to_loop_start);
+    assert_eq!(staged.target_pts, Some(Duration::ZERO));
+    assert_eq!(staged.phase, SoloUpgradePhase::WarmingLive);
+    assert!(staged.player.is_playing());
+}
+
+#[test]
+pub(crate) fn staged_solo_upgrade_loop_park_gives_up_instead_of_waiting_forever() {
+    let ctx = egui::Context::default();
+
+    // A known playhead that never approaches EOF: the bounded wait must end the park.
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_secs(1))
+    else {
+        return;
+    };
+    viewer.config.video_loop = true;
+    // At the re-dispatch cap the park falls back to LQ instead of loading again.
+    viewer.solo_video_upgrade_reseek_attempts = 3;
+    let Some((hq, _hq_wake)) = solo_upgrade_test_player((1920, 1080), false, Duration::ZERO) else {
+        return;
+    };
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: true,
+            target_pts: Some(Duration::ZERO),
+        }),
+        // Staged long enough ago that the loop-length bound has expired.
+        Instant::now() - Duration::from_secs(10),
+    );
+
+    assert!(
+        viewer.staged_solo_video_upgrade.is_none(),
+        "a park that cannot observe its wrap must be abandoned"
+    );
+    let lq = viewer
+        .video_player
+        .as_ref()
+        .expect("LQ keeps the screen after the park is abandoned");
+    assert!(lq.is_playing());
+    assert_eq!(lq.dimensions(), (640, 360));
+
+    // An unknown playhead is equally unbounded: it also gives up.
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_secs(1))
+    else {
+        return;
+    };
+    viewer.config.video_loop = true;
+    viewer.solo_video_upgrade_reseek_attempts = 3;
+    if let Some(lq) = viewer.video_player.as_mut() {
+        lq.last_frame_pts = None;
+        lq.duration = None;
+    }
+    let Some((hq, _hq_wake)) = solo_upgrade_test_player((1920, 1080), false, Duration::ZERO) else {
+        return;
+    };
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: true,
+            target_pts: Some(Duration::ZERO),
+        }),
+        Instant::now() - Duration::from_secs(2),
+    );
+
+    assert!(
+        viewer.staged_solo_video_upgrade.is_none(),
+        "a park with no playhead or length must not wait forever"
+    );
+    assert!(viewer
+        .video_player
+        .as_ref()
+        .is_some_and(|lq| lq.is_playing()));
+}
+
+#[test]
+pub(crate) fn non_looping_eos_while_warming_keeps_lq_on_screen() {
+    use gstreamer::prelude::ElementExt as _;
+
+    let ctx = egui::Context::default();
+    let Some((mut viewer, path, _lq_wake)) =
+        solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    viewer.config.video_loop = false;
+    let Some((hq, _hq_wake)) =
+        solo_upgrade_test_player((1920, 1080), false, Duration::from_millis(2000))
+    else {
+        return;
+    };
+    viewer.stage_solo_video_upgrade(
+        &ctx,
+        7,
+        path,
+        hq,
+        Some(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: Some(Duration::from_millis(2000)),
+        }),
+        Instant::now(),
+    );
+    assert_eq!(
+        viewer
+            .staged_solo_video_upgrade
+            .as_ref()
+            .map(|staged| staged.phase),
+        Some(SoloUpgradePhase::WarmingLive)
+    );
+
+    // HQ runs off the end of the stream while LQ still has picture left to play.
+    let pipeline = viewer
+        .staged_solo_video_upgrade
+        .as_ref()
+        .expect("HQ is warming")
+        .player
+        .pipeline()
+        .clone();
+    let bus = pipeline.bus().expect("a test pipeline exposes a bus");
+    bus.post(gstreamer::message::Eos::builder().src(&pipeline).build())
+        .expect("the bus accepts an EOS message");
+    viewer.poll_staged_solo_video_upgrade(&ctx);
+
+    assert!(
+        viewer.staged_solo_video_upgrade.is_none(),
+        "an HQ that already ended must never be swapped in"
+    );
+    assert!(viewer.pending_solo_video_upgrade_request_id.is_none());
+    let lq = viewer
+        .video_player
+        .as_ref()
+        .expect("LQ keeps the screen to its own end");
+    assert!(lq.is_playing());
+    assert_eq!(lq.dimensions(), (640, 360));
+}

@@ -13,6 +13,8 @@ use crate::video_player::{VideoFrame, VideoPixelFormat};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VideoSurfaceKey {
     Solo,
+    /// Full-resolution solo upgrade warming off screen; moved onto `Solo` in one draw on swap.
+    SoloUpgrade,
     Manga(usize),
     Stash,
     Transition,

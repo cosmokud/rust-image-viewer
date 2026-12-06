@@ -35,6 +35,8 @@ impl ImageViewer {
         self.solo_video_gpu_surface = None;
         self.video_texture_source_path = None;
         self.video_texture_dims = None;
+        // A staged HQ surface only ever exists for a live solo video: it must not outlive it.
+        self.clear_staged_solo_video_upgrade();
         if let Some(ref rs) = self.wgpu_render_state {
             crate::wgpu_shaders::remove_gpu_video_surface(
                 rs,

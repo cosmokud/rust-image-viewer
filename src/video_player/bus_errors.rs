@@ -46,22 +46,7 @@ impl VideoPlayer {
                         .filter_map(|stream| stream.stream_id().map(|id| id.to_string()))
                         .collect();
                 }
-                gst::MessageView::Error(err) => {
-                    let debug = err.debug().unwrap_or_else(|| gst::glib::GString::from(""));
-                    let error = format!("{}", err.error());
-                    let src_factory = message_src_factory(&msg);
-                    if is_alpha_decode_error(src_factory.as_deref(), &error, Some(&debug)) {
-                        self.alpha_decode_error = Some(format!(
-                            "{} src={}",
-                            error,
-                            src_factory.unwrap_or_else(|| "?".to_string())
-                        ));
-                    }
-                    if debug.is_empty() {
-                        return Some(error);
-                    }
-                    return Some(format!("{}: {}", error, debug));
-                }
+                gst::MessageView::Error(err) => return Some(self.record_bus_error(&msg, err)),
                 gst::MessageView::Warning(warn) => {
                     let debug = warn.debug().unwrap_or_else(|| gst::glib::GString::from(""));
                     if debug.is_empty() {
@@ -75,5 +60,28 @@ impl VideoPlayer {
         }
 
         last_warning
+    }
+
+    /// Record an `Error` bus message (alpha-path failures included) and return its text.
+    pub(crate) fn record_bus_error(
+        &mut self,
+        msg: &gst::Message,
+        err: &gst::message::Error,
+    ) -> String {
+        let debug = err.debug().unwrap_or_else(|| gst::glib::GString::from(""));
+        let error = format!("{}", err.error());
+        let src_factory = message_src_factory(msg);
+        if is_alpha_decode_error(src_factory.as_deref(), &error, Some(&debug)) {
+            self.alpha_decode_error = Some(format!(
+                "{} src={}",
+                error,
+                src_factory.unwrap_or_else(|| "?".to_string())
+            ));
+        }
+        if debug.is_empty() {
+            error
+        } else {
+            format!("{}: {}", error, debug)
+        }
     }
 }

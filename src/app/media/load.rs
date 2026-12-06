@@ -431,7 +431,7 @@ impl ImageViewer {
 
     pub(crate) fn clear_pending_media_load(&mut self) {
         self.pending_media_load = None;
-        self.pending_solo_video_upgrade_request_id = None;
+        self.clear_staged_solo_video_upgrade();
         self.retained_media_placeholder_visible = false;
         self.defer_media_view_reset = false;
     }

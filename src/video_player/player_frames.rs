@@ -227,6 +227,13 @@ impl VideoPlayer {
                     }
                     gst::MessageView::Buffering(buffering) => {
                         let percent = buffering.percent();
+                        let suppressed = self.buffering_pause_suppressed();
+                        crate::diag::trace_lazy("buffering", || {
+                            format!(
+                                "percent={percent} buffering_paused={} suppressed={suppressed} is_playing={}",
+                                self.buffering_paused, self.is_playing
+                            )
+                        });
                         // Queued, not inline: this runs from the per-frame poll, and a 1 s blocking
                         // state change here is a visible frame stall.
                         if percent >= 100 {
@@ -237,7 +244,7 @@ impl VideoPlayer {
                             {
                                 self.buffering_paused = false;
                             }
-                        } else if self.buffering_pause_suppressed() {
+                        } else if suppressed {
                             if self.buffering_paused
                                 && self.queue_state_change(ControlCommand::Play)
                             {
@@ -255,6 +262,53 @@ impl VideoPlayer {
             }
         }
         false
+    }
+
+    /// True while a `BUFFERING < 100` bus message paused playback (not a user pause).
+    pub fn is_buffering_paused(&self) -> bool {
+        self.buffering_paused
+    }
+
+    /// Drop the bus messages a flush seek posted while this pipeline was paused.
+    ///
+    /// Unlike `is_eos()` this never queues a state change: the pipeline is not playing, so a
+    /// seek-time `BUFFERING` here must not arm a pause for the moment `play_async()` goes live.
+    /// Stream metadata still lands, `EOS` still marks the pipeline ended, and a pipeline `Error`
+    /// is recorded instead of being silently consumed.
+    pub fn drain_bus_messages_while_paused(&mut self) {
+        if self.is_playing {
+            return;
+        }
+        const PAUSED_BUS_MESSAGES_PER_TICK: usize = 64;
+
+        let Some(bus) = self.pipeline.bus() else {
+            return;
+        };
+        for _ in 0..PAUSED_BUS_MESSAGES_PER_TICK {
+            let Some(msg) = bus.pop() else {
+                break;
+            };
+            match msg.view() {
+                gst::MessageView::Eos(_) => self.eos_seen = true,
+                gst::MessageView::StreamCollection(collection) => {
+                    self.stream_collection = Some(collection.stream_collection());
+                }
+                gst::MessageView::StreamsSelected(selected) => {
+                    self.stream_collection = Some(selected.stream_collection());
+                    self.selected_stream_ids = selected
+                        .streams()
+                        .into_iter()
+                        .filter_map(|stream| stream.stream_id().map(|id| id.to_string()))
+                        .collect();
+                }
+                gst::MessageView::Error(err) => {
+                    let text = self.record_bus_error(&msg, err);
+                    crate::diag::trace("video-bus-error-paused", &text);
+                    self.control_error = Some(text);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Restart playback from the beginning without blocking the calling (UI) thread.

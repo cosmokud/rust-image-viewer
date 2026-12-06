@@ -152,7 +152,7 @@ impl ImageViewer {
             .clone()
             .or_else(|| self.current_media_path())?;
         let player = self.video_player.take()?;
-        self.pending_solo_video_upgrade_request_id = None;
+        self.clear_staged_solo_video_upgrade();
         if self.video_texture_dims.is_none() {
             let dims = player.dimensions();
             if dims.0 > 0 && dims.1 > 0 {

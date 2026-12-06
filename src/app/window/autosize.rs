@@ -370,6 +370,14 @@ impl ImageViewer {
             self.pending_media_layout = true;
         }
 
+        // Shadow warmup runs after the LQ poll so it sees this frame's playhead, and the swap
+        // lands before this frame paints.
+        if self.pending_solo_video_upgrade_sync.is_some()
+            || self.staged_solo_video_upgrade.is_some()
+        {
+            self.poll_staged_solo_video_upgrade(ctx);
+        }
+
         // If we are waiting on video dimensions (e.g. right after switching videos),
         // we need a repaint to get the first decoded frame ASAP.
         if self.pending_media_layout {

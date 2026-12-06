@@ -5,6 +5,40 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Lead at which the live LQ playhead has effectively caught up with the paused HQ pipeline.
+const SOLO_UPGRADE_STARTUP_LEAD_SECS: f64 = 0.045;
+
+/// LQ further behind HQ's target than this means the prepared lead was eaten by the decode.
+const SOLO_UPGRADE_FAR_BEHIND_SECS: f64 = 0.45;
+
+/// Re-dispatch budget: past this, LQ playback wins and the upgrade stops chasing the playhead.
+const SOLO_UPGRADE_MAX_RESEEKS: u8 = 3;
+
+/// Frame-distance tolerance that still counts as the same picture while LQ is paused.
+const SOLO_UPGRADE_PAUSED_MATCH_SECS: f64 = 0.08;
+
+/// Largest HQ/LQ drift a swap may show on screen.
+const SOLO_UPGRADE_MAX_DRIFT_SECS: f64 = 0.18;
+
+/// A staged HQ that delivered no live frame this long after starting never will: stay on LQ.
+const SOLO_UPGRADE_LIVE_START_TIMEOUT: Duration = Duration::from_millis(3500);
+
+/// Whether an HQ parked at the loop start has waited long enough for LQ to wrap: an unknown
+/// playhead or length can never prove the wrap, and a known one only gets a little past its loop.
+fn solo_upgrade_wrap_wait_expired(
+    staged_at: Instant,
+    lq_pts: Option<Duration>,
+    duration: Option<Duration>,
+) -> bool {
+    let (Some(_), Some(duration)) = (lq_pts, duration) else {
+        // A just-staged pipeline may not report a playhead yet: give it a moment, never forever.
+        return staged_at.elapsed() >= Duration::from_millis(600);
+    };
+    let wait = (duration + Duration::from_millis(1500))
+        .clamp(Duration::from_secs(3), Duration::from_secs(8));
+    staged_at.elapsed() >= wait
+}
+
 impl ImageViewer {
     pub(crate) fn start_async_image_load_with_view_policy(
         &mut self,
@@ -93,7 +127,7 @@ impl ImageViewer {
     fn start_async_video_load_internal(&mut self, path: PathBuf, is_upgrade: bool) {
         if !gstreamer_runtime_available() {
             if is_upgrade {
-                self.pending_solo_video_upgrade_request_id = None;
+                self.clear_staged_solo_video_upgrade();
                 return;
             }
             self.pending_media_load = None;
@@ -106,32 +140,27 @@ impl ImageViewer {
             return;
         }
 
+        // A newer request supersedes the player the previous one staged (and cancels its worker).
+        if is_upgrade {
+            self.cancel_staged_solo_video_upgrade();
+        } else {
+            self.clear_staged_solo_video_upgrade();
+        }
+
         let request_id = self.next_media_load_request_id;
         self.next_media_load_request_id = self.next_media_load_request_id.saturating_add(1).max(1);
 
         if is_upgrade {
             self.pending_solo_video_upgrade_request_id = Some(request_id);
-        } else {
-            self.pending_solo_video_upgrade_request_id = None;
         }
 
         let (muted, initial_volume) = if is_upgrade {
-            self.video_player.as_ref().map_or_else(
-                || {
-                    let muted = if self.config.video_muted_remember {
-                        self.config.state_muted
-                    } else {
-                        self.config.video_muted_by_default
-                    };
-                    let volume = if self.config.video_volume_remember {
-                        self.config.state_volume
-                    } else {
-                        self.config.video_default_volume
-                    };
-                    (muted, volume)
-                },
-                |player| (player.is_muted(), player.volume()),
-            )
+            // HQ decodes silently: LQ keeps the audio until the swap hands it over.
+            let volume = self
+                .video_player
+                .as_ref()
+                .map_or(self.config.video_default_volume, |player| player.volume());
+            (true, volume)
         } else {
             let muted = if self.config.video_muted_remember {
                 self.config.state_muted
@@ -176,6 +205,16 @@ impl ImageViewer {
             self.pending_video_thumbnail_placeholder = None;
         }
 
+        // The worker picks its lead seek from the live playhead, so HQ lands ahead of LQ even
+        // though creating a pipeline takes seconds.
+        let upgrade_sync = is_upgrade.then(|| {
+            let (position, playing) = self.video_player.as_ref().map_or((None, false), |player| {
+                (player.displayed_position(), player.is_playing())
+            });
+            Arc::new(SoloVideoUpgradeSync::new(position, playing))
+        });
+        self.pending_solo_video_upgrade_sync = upgrade_sync.clone();
+
         self.media_load_coordinator.submit(MediaLoadRequest::Video {
             request_id,
             path,
@@ -187,6 +226,9 @@ impl ImageViewer {
             prefer_zero_copy_gpu,
             output_bounds,
             resume_position_secs: saved_position,
+            defer_play: is_upgrade,
+            upgrade_sync,
+            video_loop: self.config.video_loop,
         });
     }
 
@@ -302,106 +344,50 @@ impl ImageViewer {
                         self.error_message = Some(err);
                     }
                 },
-                MediaLoadResult::Video { path, result, .. } => {
+                MediaLoadResult::Video {
+                    path,
+                    result,
+                    upgrade_meta,
+                    ..
+                } => {
+                    // A deferred upgrade (the only video load that preserves the view) may only
+                    // ever be staged into its own live solo view: it is never a user load, so any
+                    // other outcome drops it instead of installing a paused, muted HQ player.
+                    let is_upgrade_load = pending.preserve_view_on_complete;
                     let is_silent_upgrade =
                         self.pending_solo_video_upgrade_request_id == Some(result_request_id);
-                    if is_silent_upgrade {
+                    if is_upgrade_load {
                         self.pending_solo_video_upgrade_request_id = None;
-                    }
 
-                    if is_silent_upgrade {
-                        if !self.mode().is_solo()
+                        if !is_silent_upgrade
+                            || !self.mode().is_solo()
                             || self.current_video_path.as_ref() != Some(&path)
                             || self.video_player.is_none()
                         {
                             self.perf_metrics.count(Metric::LoadMediaAsyncStale, 1);
+                            self.clear_staged_solo_video_upgrade();
                             continue;
                         }
 
-                        if let Ok(mut new_player) = result {
-                            let old_dims = self.media_display_dimensions();
-                            let (live_playing, live_muted, live_volume, live_pos) = {
-                                let outgoing = self
-                                    .video_player
-                                    .as_mut()
-                                    .expect("checked video_player.is_some() above");
-                                let pos = outgoing
-                                    .displayed_position()
-                                    .or_else(|| outgoing.position());
-                                (
-                                    outgoing.is_playing(),
-                                    outgoing.is_muted(),
-                                    outgoing.volume(),
-                                    pos,
-                                )
-                            };
-
-                            new_player.set_muted(live_muted);
-                            new_player.set_volume(live_volume);
-
-                            let new_pos = new_player
-                                .displayed_position()
-                                .or_else(|| new_player.position());
-                            if live_playing {
-                                if let Some(target_pos) = live_pos {
-                                    let diff = new_pos
-                                        .map(|p| (p.as_secs_f64() - target_pos.as_secs_f64()).abs())
-                                        .unwrap_or(f64::INFINITY);
-                                    if diff > 0.05 {
-                                        let _ = new_player.seek_to_time_with_mode(
-                                            target_pos.as_secs_f64(),
-                                            VideoSeekMode::Accurate,
-                                        );
-                                    }
-                                }
-                                if !new_player.is_playing() {
-                                    new_player.play_async();
-                                }
-                            } else {
-                                if new_player.is_playing() {
-                                    new_player.pause_async();
-                                }
-                                if let Some(target_pos) = live_pos {
-                                    let diff = new_pos
-                                        .map(|p| (p.as_secs_f64() - target_pos.as_secs_f64()).abs())
-                                        .unwrap_or(f64::INFINITY);
-                                    if diff > 0.03 {
-                                        let _ = new_player.seek_to_time_with_mode(
-                                            target_pos.as_secs_f64(),
-                                            VideoSeekMode::Accurate,
-                                        );
-                                    }
-                                }
-                            }
-
-                            let new_dims = new_player.dimensions();
-                            if new_dims.0 > 0 && new_dims.1 > 0 {
-                                store_cached_dimensions(
-                                    &path,
-                                    CachedMediaKind::Video,
-                                    new_dims.0,
-                                    new_dims.1,
+                        match result {
+                            Ok(player) => {
+                                self.stage_solo_video_upgrade(
+                                    ctx,
+                                    result_request_id,
+                                    path,
+                                    player,
+                                    upgrade_meta,
+                                    pending.started_at,
                                 );
+                                applied_any = true;
                             }
-
-                            // Hot-swap the player while leaving `video_texture` / `solo_video_gpu_surface`
-                            // intact on screen until the first full-res frame arrives (zero black flash).
-                            self.video_player = Some(new_player);
-                            self.last_video_frame = None;
-
-                            if let Some(old_dims) = old_dims {
-                                let effective_new_dims =
-                                    self.media_display_dimensions().unwrap_or(new_dims);
-                                self.rescale_zoom_for_video_dimension_upgrade(
-                                    old_dims,
-                                    effective_new_dims,
+                            Err(err) => {
+                                crate::diag::trace(
+                                    "solo-upgrade",
+                                    &format!("prep failed staying on LQ: {err}"),
                                 );
+                                self.clear_staged_solo_video_upgrade();
                             }
-
-                            if !self.defer_directory_work_for_fast_startup() {
-                                self.schedule_solo_probe_window(&path, Some(MediaType::Video));
-                            }
-                            applied_any = true;
                         }
                         continue;
                     }
@@ -479,5 +465,658 @@ impl ImageViewer {
 
     pub(crate) fn load_image_retaining_visible_media(&mut self, path: &PathBuf) {
         self.load_media_internal(path, true);
+    }
+
+    /// Keep the upgrade worker's view of the live playhead current: it picks the lead seek from
+    /// it, so a pipeline that took seconds to build still lands ahead of where LQ is now.
+    fn sync_solo_video_upgrade_playhead(&self) {
+        let Some(sync) = self.pending_solo_video_upgrade_sync.as_ref() else {
+            return;
+        };
+        let Some(player) = self.video_player.as_ref() else {
+            return;
+        };
+        if let Some(position) = player.displayed_position() {
+            sync.update_position(position);
+        }
+        sync.set_playing(player.is_playing());
+    }
+
+    fn solo_video_upgrade_epoch(&self) -> u64 {
+        self.pending_solo_video_upgrade_sync
+            .as_ref()
+            .map_or(0, |sync| sync.snapshot().2)
+    }
+
+    /// An explicit user seek invalidates the lead the worker prepared off-thread.
+    pub(crate) fn bump_solo_video_upgrade_epoch(&self) {
+        if let Some(sync) = self.pending_solo_video_upgrade_sync.as_ref() {
+            sync.bump_epoch();
+        }
+    }
+
+    /// Install a worker-prepared HQ player as `staged`: nothing on screen changes yet and LQ keeps
+    /// playing. The swap happens later, in one frame, once HQ visibly moves and is not buffering.
+    pub(crate) fn stage_solo_video_upgrade(
+        &mut self,
+        ctx: &egui::Context,
+        request_id: u64,
+        path: PathBuf,
+        mut player: VideoPlayer,
+        meta: Option<SoloVideoUpgradePrepMeta>,
+        staged_at: Instant,
+    ) {
+        // The worker never unmutes a deferred player; enforce it here so a swap can hand over
+        // audio on its own terms and LQ stays the only audible pipeline.
+        player.set_muted(true);
+        player.drain_bus_messages_while_paused();
+
+        let mut staged = StagedSoloVideoUpgrade {
+            request_id,
+            path,
+            player,
+            phase: SoloUpgradePhase::WaitingForTrigger,
+            staged_gpu_surface: None,
+            staged_cpu_texture: None,
+            last_staged_frame: None,
+            target_pts: meta.and_then(|meta| meta.target_pts),
+            wrapped_to_loop_start: meta.is_some_and(|meta| meta.wrapped_to_loop_start),
+            saw_lq_near_eof_for_wrap: false,
+            last_lq_pts: None,
+            staged_at,
+            play_started_at: None,
+            live_frames_after_play: 0,
+            last_live_frame_pts: None,
+            last_live_samples: 0,
+            last_seen_lq_epoch: self.solo_video_upgrade_epoch(),
+        };
+
+        // The prerolled frame the worker left behind is uploaded now: the swap itself then only
+        // moves an already-populated GPU surface, so its first painted frame reallocates nothing.
+        self.stage_next_solo_upgrade_frame(&mut staged, ctx);
+        if staged.target_pts.is_none() {
+            staged.target_pts = staged
+                .last_staged_frame
+                .as_ref()
+                .and_then(|frame| frame.pts);
+        }
+
+        crate::diag::trace_lazy("solo-upgrade-staged", || {
+            format!(
+                "request={} target_ms={:.1} wrapped={} gpu_staged={}",
+                staged.request_id,
+                staged
+                    .target_pts
+                    .map_or(-1.0, |target| target.as_secs_f64() * 1000.0),
+                staged.wrapped_to_loop_start,
+                staged.staged_gpu_surface.is_some(),
+            )
+        });
+
+        self.staged_solo_video_upgrade = Some(staged);
+        self.poll_staged_solo_video_upgrade(ctx);
+    }
+
+    /// Move the newest HQ frame onto the staged GPU surface, or a CPU texture when the frame
+    /// cannot be imported. Returns `false` when the player had no new frame.
+    fn stage_next_solo_upgrade_frame(
+        &mut self,
+        staged: &mut StagedSoloVideoUpgrade,
+        ctx: &egui::Context,
+    ) -> bool {
+        let Some(frame) = staged.player.get_frame() else {
+            return false;
+        };
+
+        let max_side = self.max_texture_side.max(1);
+        let uploaded = (frame.width <= max_side && frame.height <= max_side)
+            .then(|| {
+                self.wgpu_render_state.as_ref().and_then(|render_state| {
+                    crate::wgpu_shaders::upload_gpu_video_frame(
+                        render_state,
+                        crate::wgpu_shaders::VideoSurfaceKey::SoloUpgrade,
+                        &frame,
+                    )
+                })
+            })
+            .flatten();
+
+        let (disp_w, disp_h) = frame.display_dimensions();
+        if let Some(surface_kind) = uploaded {
+            staged.staged_gpu_surface = Some((surface_kind, disp_w, disp_h));
+            if let Some((texture, _, _)) = staged.staged_cpu_texture.take() {
+                drop(texture);
+            }
+        } else {
+            if staged.staged_gpu_surface.take().is_some() {
+                if let Some(render_state) = self.wgpu_render_state.as_ref() {
+                    crate::wgpu_shaders::remove_gpu_video_surface(
+                        render_state,
+                        crate::wgpu_shaders::VideoSurfaceKey::SoloUpgrade,
+                    );
+                }
+            }
+            let target_side =
+                self.solo_target_texture_side_for_path(&staged.path, MediaType::Video, false);
+            let policy = base_upload_policy_inputs(self)
+                .policy(crate::texture_upload::UploadKind::VideoFrame);
+            let (handle, w, h) = upload_video_frame_rgba_fallback(
+                ctx,
+                "video_frame_solo_upgrade",
+                staged
+                    .staged_cpu_texture
+                    .as_mut()
+                    .map(|(texture, _, _)| texture),
+                &frame,
+                target_side,
+                self.config.downscale_filter.to_image_filter(),
+                &policy,
+            );
+            staged.staged_cpu_texture = Some((handle, w, h));
+        }
+
+        staged.last_staged_frame = Some(frame);
+        true
+    }
+
+    /// One per-frame step of the shadow-warmup handoff: keep LQ playing, start the staged HQ at
+    /// the right moment, and swap in a single frame once HQ is genuinely moving.
+    pub(crate) fn poll_staged_solo_video_upgrade(&mut self, ctx: &egui::Context) {
+        self.sync_solo_video_upgrade_playhead();
+
+        let Some(mut staged) = self.staged_solo_video_upgrade.take() else {
+            return;
+        };
+
+        // Ownership guards: any of these means the staged player no longer belongs to the view.
+        let abandoned = !self.mode().is_solo()
+            || self.current_video_path.as_ref() != Some(&staged.path)
+            || self.video_player.is_none()
+            || staged.player.is_wedged()
+            || staged.player.take_control_error().is_some();
+        if abandoned {
+            self.discard_staged_solo_video_upgrade(staged);
+            self.clear_pending_solo_video_upgrade_sync();
+            ctx.request_repaint();
+            return;
+        }
+
+        let video_loop = self.config.video_loop;
+        // End of stream ends the handoff: a looping HQ restarts, a non-looping one is never
+        // swapped in (playback would end early and go silent while LQ is still fine).
+        if staged.player.is_eos() {
+            if !video_loop {
+                crate::diag::trace(
+                    "solo-upgrade",
+                    "HQ reached end of stream before the swap; staying on LQ",
+                );
+                self.discard_staged_solo_video_upgrade(staged);
+                self.clear_staged_solo_video_upgrade();
+                ctx.request_repaint();
+                return;
+            }
+            if staged.phase == SoloUpgradePhase::WarmingLive {
+                staged.player.restart_async();
+                staged.live_frames_after_play = 0;
+                staged.last_live_frame_pts = None;
+                staged.last_live_samples = 0;
+                staged.play_started_at = Some(Instant::now());
+            }
+            self.staged_solo_video_upgrade = Some(staged);
+            ctx.request_repaint();
+            return;
+        }
+
+        let (lq_playing, lq_pts, duration) = {
+            let live = self
+                .video_player
+                .as_ref()
+                .expect("checked video_player.is_some() above");
+            (
+                live.is_playing(),
+                live.displayed_position(),
+                live.duration(),
+            )
+        };
+
+        if self.solo_video_upgrade_epoch() != staged.last_seen_lq_epoch {
+            if self.is_seeking {
+                // The playhead is still moving under the user's finger: re-decide on release.
+                self.staged_solo_video_upgrade = Some(staged);
+                ctx.request_repaint();
+                return;
+            }
+            self.reseek_staged_solo_video_upgrade(ctx, staged);
+            return;
+        }
+
+        if !lq_playing {
+            self.poll_staged_solo_video_upgrade_paused(ctx, staged, lq_pts);
+            return;
+        }
+
+        if staged.phase == SoloUpgradePhase::WaitingForTrigger {
+            self.poll_staged_solo_video_upgrade_trigger(ctx, staged, lq_pts, duration, video_loop);
+            return;
+        }
+
+        self.poll_staged_solo_video_upgrade_warming(ctx, staged, lq_pts);
+    }
+
+    /// LQ is paused: HQ only needs a frame on the same picture, then the swap is instant and
+    /// silent (no state change on either pipeline).
+    fn poll_staged_solo_video_upgrade_paused(
+        &mut self,
+        ctx: &egui::Context,
+        mut staged: StagedSoloVideoUpgrade,
+        lq_pts: Option<Duration>,
+    ) {
+        if staged.phase == SoloUpgradePhase::WarmingLive {
+            staged.player.pause_async();
+            staged.phase = SoloUpgradePhase::WaitingForTrigger;
+            staged.play_started_at = None;
+        }
+        self.stage_next_solo_upgrade_frame(&mut staged, ctx);
+        staged.player.drain_bus_messages_while_paused();
+
+        let staged_pts = staged
+            .last_staged_frame
+            .as_ref()
+            .and_then(|frame| frame.pts)
+            .or(staged.target_pts);
+        let same_picture = match (staged_pts, lq_pts) {
+            (Some(staged_pts), Some(lq_pts)) => {
+                (staged_pts.as_secs_f64() - lq_pts.as_secs_f64()).abs()
+                    <= SOLO_UPGRADE_PAUSED_MATCH_SECS
+            }
+            _ => true,
+        };
+        let has_staged_visual =
+            staged.staged_gpu_surface.is_some() || staged.staged_cpu_texture.is_some();
+
+        if has_staged_visual && (same_picture || self.solo_video_upgrade_reseek_attempts >= 2) {
+            self.commit_staged_solo_video_upgrade(ctx, staged);
+        } else {
+            // The user paused before reaching HQ's lead target: let the worker preroll the exact
+            // paused frame off-thread instead of seeking here.
+            self.reseek_staged_solo_video_upgrade(ctx, staged);
+        }
+    }
+
+    /// LQ is playing and HQ is prerolled ahead of it: wait for the playhead to arrive, then start
+    /// HQ (still muted) and let the next ticks prove it is really moving.
+    fn poll_staged_solo_video_upgrade_trigger(
+        &mut self,
+        ctx: &egui::Context,
+        mut staged: StagedSoloVideoUpgrade,
+        lq_pts: Option<Duration>,
+        duration: Option<Duration>,
+        video_loop: bool,
+    ) {
+        self.stage_next_solo_upgrade_frame(&mut staged, ctx);
+        staged.player.drain_bus_messages_while_paused();
+
+        if staged.wrapped_to_loop_start {
+            // HQ is parked at the loop start, which LQ only reaches after it wraps.
+            if let (Some(lq_pts), Some(duration)) = (lq_pts, duration) {
+                if lq_pts + Duration::from_millis(500) >= duration {
+                    staged.saw_lq_near_eof_for_wrap = true;
+                }
+            }
+            if staged.saw_lq_near_eof_for_wrap
+                && lq_pts.is_some_and(|lq_pts| lq_pts < Duration::from_millis(500))
+            {
+                staged.wrapped_to_loop_start = false;
+                staged.saw_lq_near_eof_for_wrap = false;
+                staged.target_pts = Some(Duration::ZERO);
+            } else if solo_upgrade_wrap_wait_expired(staged.staged_at, lq_pts, duration) {
+                // LQ's playhead or length stayed unknown, or the wrap never came: a park has to
+                // give up rather than wait for a loop that may never be detectable.
+                crate::diag::trace("solo-upgrade", "loop-start park expired; re-preparing HQ");
+                self.reseek_staged_solo_video_upgrade(ctx, staged);
+                return;
+            } else {
+                staged.last_lq_pts = lq_pts;
+                self.staged_solo_video_upgrade = Some(staged);
+                ctx.request_repaint();
+                return;
+            }
+        } else if video_loop {
+            // LQ looped before reaching the lead target: that target belongs to the previous pass.
+            let looped_early = match (lq_pts, staged.last_lq_pts) {
+                (Some(lq_pts), Some(previous)) => lq_pts + Duration::from_millis(400) < previous,
+                _ => false,
+            };
+            if looped_early {
+                self.reseek_staged_solo_video_upgrade(ctx, staged);
+                return;
+            }
+        }
+        staged.last_lq_pts = lq_pts;
+
+        let lead_remaining = match (staged.target_pts, lq_pts) {
+            (Some(target), Some(lq_pts)) => target.as_secs_f64() - lq_pts.as_secs_f64(),
+            // No known target: start now rather than stall the upgrade.
+            _ => f64::NEG_INFINITY,
+        };
+        if lead_remaining > SOLO_UPGRADE_STARTUP_LEAD_SECS {
+            self.staged_solo_video_upgrade = Some(staged);
+            ctx.request_repaint();
+            return;
+        }
+
+        if lead_remaining < -SOLO_UPGRADE_FAR_BEHIND_SECS
+            && self.solo_video_upgrade_reseek_attempts < 2
+        {
+            // LQ already ran past the prepared lead: starting HQ here would show an old frame.
+            self.reseek_staged_solo_video_upgrade(ctx, staged);
+            return;
+        }
+
+        staged.player.set_muted(true);
+        staged.player.drain_bus_messages_while_paused();
+        staged.player.play_async();
+        // A seek-time BUFFERING can land a frame after going live; it must not pause the HQ that
+        // was just started.
+        staged
+            .player
+            .suppress_buffering_pause_for(Duration::from_millis(1200));
+        staged.phase = SoloUpgradePhase::WarmingLive;
+        staged.play_started_at = Some(Instant::now());
+        staged.live_frames_after_play = 0;
+        staged.last_live_frame_pts = staged
+            .last_staged_frame
+            .as_ref()
+            .and_then(|frame| frame.pts)
+            .or(staged.target_pts);
+        staged.last_live_samples = staged.player.samples_delivered();
+        crate::diag::trace(
+            "solo-upgrade-play",
+            &format!(
+                "lq_ms={:.1} target_ms={:.1} lead_ms={:.1}",
+                lq_pts.map_or(-1.0, |lq_pts| lq_pts.as_secs_f64() * 1000.0),
+                staged
+                    .target_pts
+                    .map_or(-1.0, |target| target.as_secs_f64() * 1000.0),
+                lead_remaining * 1000.0,
+            ),
+        );
+
+        self.staged_solo_video_upgrade = Some(staged);
+        ctx.request_repaint();
+    }
+
+    /// LQ is playing and HQ is playing behind it: swap as soon as HQ has proven motion, is not
+    /// buffering, and sits close enough to LQ's picture to be invisible.
+    fn poll_staged_solo_video_upgrade_warming(
+        &mut self,
+        ctx: &egui::Context,
+        mut staged: StagedSoloVideoUpgrade,
+        lq_pts: Option<Duration>,
+    ) {
+        if self.stage_next_solo_upgrade_frame(&mut staged, ctx) {
+            let frame_pts = staged
+                .last_staged_frame
+                .as_ref()
+                .and_then(|frame| frame.pts);
+            let samples_now = staged.player.samples_delivered();
+            let pts_advanced = match (frame_pts, staged.last_live_frame_pts) {
+                (Some(pts), Some(previous)) => pts > previous + Duration::from_millis(5),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if pts_advanced || (frame_pts.is_none() && samples_now > staged.last_live_samples) {
+                staged.live_frames_after_play = staged.live_frames_after_play.saturating_add(1);
+                if frame_pts.is_some() {
+                    staged.last_live_frame_pts = frame_pts;
+                }
+                staged.last_live_samples = samples_now;
+            }
+        }
+
+        // A decoder that froze after going live must never be swapped in: it would freeze LQ's
+        // motion on screen, which is the stutter this whole handoff exists to avoid.
+        staged.player.mark_wedged_if_stalled();
+        let play_elapsed = staged
+            .play_started_at
+            .map_or(Duration::ZERO, |started_at| started_at.elapsed());
+        if staged.player.is_wedged()
+            || (staged.live_frames_after_play == 0
+                && play_elapsed >= SOLO_UPGRADE_LIVE_START_TIMEOUT)
+        {
+            crate::diag::trace(
+                "solo-upgrade",
+                &format!(
+                    "HQ never came live after {}ms; staying on LQ",
+                    play_elapsed.as_millis()
+                ),
+            );
+            self.discard_staged_solo_video_upgrade(staged);
+            self.clear_pending_solo_video_upgrade_sync();
+            self.solo_video_upgrade_reseek_attempts = 0;
+            ctx.request_repaint();
+            return;
+        }
+
+        let has_staged_visual =
+            staged.staged_gpu_surface.is_some() || staged.staged_cpu_texture.is_some();
+        let not_buffering = !staged.player.is_buffering_paused();
+        // A decoder that starts slowly still swaps, but only after it has proven one live frame.
+        let motion_proven = staged.live_frames_after_play >= 3
+            || (staged.live_frames_after_play >= 1 && play_elapsed >= Duration::from_millis(900));
+
+        if has_staged_visual && not_buffering && motion_proven {
+            let hq_pts = staged.player.displayed_position();
+            let drift = match (hq_pts, lq_pts) {
+                (Some(hq_pts), Some(lq_pts)) => (hq_pts.as_secs_f64() - lq_pts.as_secs_f64()).abs(),
+                _ => 0.0,
+            };
+            if drift <= SOLO_UPGRADE_MAX_DRIFT_SECS
+                || self.solo_video_upgrade_reseek_attempts >= 2
+                || play_elapsed >= Duration::from_millis(1200)
+            {
+                self.commit_staged_solo_video_upgrade(ctx, staged);
+                return;
+            }
+            self.reseek_staged_solo_video_upgrade(ctx, staged);
+            return;
+        }
+
+        self.staged_solo_video_upgrade = Some(staged);
+        ctx.request_repaint();
+    }
+
+    /// Hand the frame over to the staged HQ player: mute LQ first so the two audio sinks never
+    /// overlap, then move the warmed surface onto `Solo` in the same frame.
+    fn commit_staged_solo_video_upgrade(
+        &mut self,
+        ctx: &egui::Context,
+        mut staged: StagedSoloVideoUpgrade,
+    ) {
+        let old_dims = self.media_display_dimensions();
+        let Some(lq) = self.video_player.as_mut() else {
+            self.discard_staged_solo_video_upgrade(staged);
+            self.clear_pending_solo_video_upgrade_sync();
+            return;
+        };
+
+        let live_muted = lq.is_muted();
+        let live_volume = lq.volume();
+        let live_playing = lq.is_playing();
+        let lq_ms = lq.displayed_position();
+
+        // Audio: silence the outgoing pipeline before the incoming one can make a sound.
+        lq.set_muted(true);
+        staged.player.set_volume(live_volume);
+        staged.player.set_muted(live_muted);
+        if !live_playing && staged.player.is_playing() {
+            staged.player.pause_async();
+        }
+
+        // Visual: the warmed surface becomes the drawn one without a reallocation.
+        let moved_surface =
+            staged
+                .staged_gpu_surface
+                .take()
+                .and_then(|(surface_kind, width, height)| {
+                    let render_state = self.wgpu_render_state.as_ref()?;
+                    if crate::wgpu_shaders::move_gpu_video_surface(
+                        render_state,
+                        surface_kind,
+                        crate::wgpu_shaders::VideoSurfaceKey::SoloUpgrade,
+                        crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                    ) {
+                        return Some((surface_kind, width, height));
+                    }
+                    // The warmed surface vanished before the swap: re-upload the newest staged frame
+                    // so `Solo` is never claimed without a surface behind it.
+                    crate::wgpu_shaders::remove_gpu_video_surface(
+                        render_state,
+                        crate::wgpu_shaders::VideoSurfaceKey::SoloUpgrade,
+                    );
+                    let frame = staged.last_staged_frame.as_ref()?;
+                    let surface_kind = crate::wgpu_shaders::upload_gpu_video_frame(
+                        render_state,
+                        crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                        frame,
+                    )?;
+                    let (disp_w, disp_h) = frame.display_dimensions();
+                    Some((surface_kind, disp_w, disp_h))
+                });
+        if let Some((surface_kind, width, height)) = moved_surface {
+            if let Some(texture) = self.video_texture.take() {
+                drop(texture);
+            }
+            self.solo_video_gpu_surface = Some((surface_kind, width, height));
+            self.video_texture_source_path = Some(staged.path.clone());
+            self.video_texture_dims = Some((width, height));
+        } else if let Some((texture, width, height)) = staged.staged_cpu_texture.take() {
+            self.solo_video_gpu_surface = None;
+            if let Some(render_state) = self.wgpu_render_state.as_ref() {
+                crate::wgpu_shaders::remove_gpu_video_surface(
+                    render_state,
+                    crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                );
+            }
+            self.video_texture = Some(texture);
+            self.video_texture_source_path = Some(staged.path.clone());
+            self.video_texture_dims = Some((width, height));
+        }
+        self.last_video_frame = staged.last_staged_frame.take();
+
+        let new_dims = staged.player.dimensions();
+        if new_dims.0 > 0 && new_dims.1 > 0 {
+            store_cached_dimensions(&staged.path, CachedMediaKind::Video, new_dims.0, new_dims.1);
+        }
+
+        let path = staged.path.clone();
+        let hq_ms = staged.player.displayed_position();
+        let live_frames = staged.live_frames_after_play;
+        let total_ms = staged.staged_at.elapsed();
+
+        // The outgoing player tears its pipeline down on its own background thread.
+        self.video_player = Some(staged.player);
+        if let Some(old_dims) = old_dims {
+            let effective_new_dims = self.media_display_dimensions().unwrap_or(new_dims);
+            self.rescale_zoom_for_video_dimension_upgrade(old_dims, effective_new_dims);
+        }
+
+        self.pending_solo_video_upgrade_request_id = None;
+        self.clear_pending_solo_video_upgrade_sync();
+        self.solo_video_upgrade_reseek_attempts = 0;
+
+        if !self.defer_directory_work_for_fast_startup() {
+            self.schedule_solo_probe_window(&path, Some(MediaType::Video));
+        }
+
+        crate::diag::trace_lazy("solo-upgrade-swap", || {
+            let drift_ms = match (hq_ms, lq_ms) {
+                (Some(hq_ms), Some(lq_ms)) => {
+                    (hq_ms.as_secs_f64() - lq_ms.as_secs_f64()).abs() * 1000.0
+                }
+                _ => -1.0,
+            };
+            format!(
+                "lq_ms={:.1} hq_ms={:.1} drift_ms={drift_ms:.1} live_frames={live_frames} total_ms={} gpu_staged={}",
+                lq_ms.map_or(-1.0, |lq_ms| lq_ms.as_secs_f64() * 1000.0),
+                hq_ms.map_or(-1.0, |hq_ms| hq_ms.as_secs_f64() * 1000.0),
+                total_ms.as_millis(),
+                self.solo_video_gpu_surface.is_some(),
+            )
+        });
+        ctx.request_repaint();
+    }
+
+    /// Throw the staged player away and prepare a new one from where LQ is now. The seek happens
+    /// on the worker, never here, so LQ keeps painting throughout.
+    fn reseek_staged_solo_video_upgrade(
+        &mut self,
+        ctx: &egui::Context,
+        staged: StagedSoloVideoUpgrade,
+    ) {
+        let path = staged.path.clone();
+        self.discard_staged_solo_video_upgrade(staged);
+        self.clear_pending_solo_video_upgrade_sync();
+
+        if self.solo_video_upgrade_reseek_attempts >= SOLO_UPGRADE_MAX_RESEEKS {
+            // Staying on LQ is the approved fallback; do not spend frames chasing forever.
+            self.solo_video_upgrade_reseek_attempts = 0;
+            crate::diag::trace(
+                "solo-upgrade",
+                "giving up after repeated re-seeks; staying on LQ",
+            );
+            ctx.request_repaint();
+            return;
+        }
+        self.solo_video_upgrade_reseek_attempts =
+            self.solo_video_upgrade_reseek_attempts.saturating_add(1);
+        self.start_async_video_load_for_upgrade(path);
+        ctx.request_repaint();
+    }
+
+    fn discard_staged_solo_video_upgrade(&mut self, staged: StagedSoloVideoUpgrade) {
+        if let Some(render_state) = self.wgpu_render_state.as_ref() {
+            crate::wgpu_shaders::remove_gpu_video_surface(
+                render_state,
+                crate::wgpu_shaders::VideoSurfaceKey::SoloUpgrade,
+            );
+        }
+        // Dropping the player hands its pipeline teardown to its own background thread.
+        drop(staged);
+    }
+
+    fn clear_pending_solo_video_upgrade_sync(&mut self) {
+        if let Some(sync) = self.pending_solo_video_upgrade_sync.take() {
+            sync.cancel();
+        }
+    }
+
+    /// Drop the staged HQ player and its surface, cancelling the worker that is preparing one.
+    fn cancel_staged_solo_video_upgrade(&mut self) {
+        self.clear_pending_solo_video_upgrade_sync();
+        if let Some(staged) = self.staged_solo_video_upgrade.take() {
+            self.discard_staged_solo_video_upgrade(staged);
+        } else if let Some(render_state) = self.wgpu_render_state.as_ref() {
+            crate::wgpu_shaders::remove_gpu_video_surface(
+                render_state,
+                crate::wgpu_shaders::VideoSurfaceKey::SoloUpgrade,
+            );
+        }
+    }
+
+    /// Every path that leaves, replaces, or stops the solo video lands here.
+    pub(crate) fn clear_staged_solo_video_upgrade(&mut self) {
+        self.cancel_staged_solo_video_upgrade();
+        let abandoned_request_id = self.pending_solo_video_upgrade_request_id.take();
+        // A worker that already finished its upgrade would otherwise deliver a deferred HQ player
+        // with no upgrade left to own it, and the ordinary solo load path would install it live.
+        if self.pending_media_load.as_ref().is_some_and(|pending| {
+            pending.kind == PendingMediaLoadKind::Video
+                && (pending.preserve_view_on_complete
+                    || Some(pending.request_id) == abandoned_request_id)
+        }) {
+            self.pending_media_load = None;
+        }
+        self.solo_video_upgrade_reseek_attempts = 0;
     }
 }

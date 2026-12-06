@@ -73,10 +73,14 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             prefer_zero_copy_gpu,
             output_bounds,
             resume_position_secs,
+            defer_play,
+            upgrade_sync,
+            video_loop,
         } => {
             let source_dimensions = cached_or_probe_video_dimensions(&path);
             let output_dimensions =
                 video_output_dimensions_for_bounds(source_dimensions, output_bounds);
+            let prep_meta = Cell::new(None::<SoloVideoUpgradePrepMeta>);
             let result = create_video_player_with_fallback(
                 &path,
                 muted,
@@ -88,6 +92,16 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
                 source_dimensions,
                 output_dimensions,
                 |player| {
+                    if defer_play {
+                        let meta = prepare_deferred_solo_video_upgrade(
+                            player,
+                            resume_position_secs,
+                            upgrade_sync.as_ref(),
+                            video_loop,
+                        )?;
+                        prep_meta.set(Some(meta));
+                        return Ok(());
+                    }
                     if let Some(seconds) = resume_position_secs {
                         let _ = player.pause();
                         let _ = player.seek_to_time_with_mode(seconds, VideoSeekMode::Accurate);
@@ -102,9 +116,160 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
                 path,
                 result,
                 worker_elapsed: started_at.elapsed(),
+                upgrade_meta: prep_meta.get(),
             }
         }
     }
+}
+
+/// How far ahead of the live LQ playhead the paused HQ pipeline is prerolled.
+const SOLO_UPGRADE_INITIAL_LEAD_SECS: f64 = 0.75;
+
+/// Room the lead seek must leave before the end of the stream before it is treated as EOF.
+const SOLO_UPGRADE_MIN_EOF_HEADROOM_SECS: f64 = 0.25;
+
+/// Where the paused HQ pipeline waits when the lead would run past the end and the video loops.
+const SOLO_UPGRADE_LOOP_START_SECS: f64 = 0.0;
+
+/// Picks the lead seek target, parking at the loop start instead of running past the end.
+fn solo_upgrade_target(
+    duration_secs: Option<f64>,
+    live_secs: f64,
+    lead_secs: f64,
+    video_loop: bool,
+) -> (f64, bool) {
+    let target = live_secs.max(0.0) + lead_secs;
+    let Some(duration) = duration_secs.filter(|duration| *duration > 0.8) else {
+        return (target.max(0.0), false);
+    };
+    if target < duration - SOLO_UPGRADE_MIN_EOF_HEADROOM_SECS {
+        return (target.max(0.0), false);
+    }
+    if video_loop {
+        (SOLO_UPGRADE_LOOP_START_SECS, true)
+    } else {
+        ((duration - 0.15).max(0.0), false)
+    }
+}
+
+/// Preroll the upgrade pipeline on the worker thread: paused, muted, and seeked to a lead ahead of
+/// the live LQ playhead, so the UI only ever has to start it, never seek it.
+///
+/// An adaptive retry runs when the seek (or a user scrub during it) left HQ too close to where LQ
+/// is now: on a slow 4K GOP the seek itself eats most of the lead.
+fn prepare_deferred_solo_video_upgrade(
+    player: &mut VideoPlayer,
+    resume_position_secs: Option<f64>,
+    sync: Option<&Arc<SoloVideoUpgradeSync>>,
+    video_loop: bool,
+) -> Result<SoloVideoUpgradePrepMeta, String> {
+    let cancelled = || sync.is_some_and(|sync| sync.is_cancelled());
+
+    player.pause()?;
+    let _ = player.wait_for_paused_preroll(Duration::from_millis(500));
+    player.update_duration();
+    if cancelled() {
+        return Err(SOLO_UPGRADE_CANCELLED.to_string());
+    }
+
+    let (mut live_pos, live_playing, epoch_0) =
+        sync.map(|sync| sync.snapshot()).unwrap_or((None, false, 0));
+    // The shared playhead is authoritative; the resume timestamp only fills its gap.
+    if live_pos.is_none() {
+        live_pos = resume_position_secs
+            .filter(|secs| secs.is_finite() && *secs >= 0.0)
+            .map(Duration::from_secs_f64);
+    };
+    let duration_secs = player.duration().map(|duration| duration.as_secs_f64());
+    let live_secs = live_pos.map_or(0.0, |position| position.as_secs_f64());
+
+    if !live_playing {
+        if live_secs > 0.05 {
+            let _ = player.seek_to_time_with_mode(live_secs, VideoSeekMode::Accurate);
+        }
+        let _ = player.wait_for_paused_preroll(Duration::from_millis(150));
+        log_solo_upgrade_prep("paused", 0, 0.0, live_pos, None, false, 0);
+        return Ok(SoloVideoUpgradePrepMeta {
+            wrapped_to_loop_start: false,
+            target_pts: live_pos,
+        });
+    }
+
+    let (mut target, mut wrapped) = solo_upgrade_target(
+        duration_secs,
+        live_secs,
+        SOLO_UPGRADE_INITIAL_LEAD_SECS,
+        video_loop,
+    );
+    let seek_started = Instant::now();
+    let _ = player.seek_to_time_with_mode(target, VideoSeekMode::Accurate);
+    let mut seek_elapsed = seek_started.elapsed();
+    let mut seeks = 1usize;
+    if cancelled() {
+        return Err(SOLO_UPGRADE_CANCELLED.to_string());
+    }
+
+    let (live_pos_1, live_playing_1, epoch_1) = sync
+        .map(|sync| sync.snapshot())
+        .unwrap_or((None, false, epoch_0));
+    let live_secs_1 = live_pos_1.map_or(live_secs, |position| position.as_secs_f64());
+    if !live_playing_1 {
+        // The user paused while the seek ran: park HQ on their exact frame instead.
+        let _ = player.seek_to_time_with_mode(live_secs_1, VideoSeekMode::Accurate);
+        seeks += 1;
+        target = live_secs_1;
+        wrapped = false;
+    } else if !wrapped && (epoch_1 != epoch_0 || target < live_secs_1 + 0.25) {
+        // One adaptive retry: the seek spent most of the lead, or the user scrubbed LQ away.
+        let lead = (seek_elapsed.as_secs_f64() * 1.4 + 0.55).clamp(0.75, 2.5);
+        let (retry_target, retry_wrapped) =
+            solo_upgrade_target(duration_secs, live_secs_1, lead, video_loop);
+        let retry_started = Instant::now();
+        let _ = player.seek_to_time_with_mode(retry_target, VideoSeekMode::Accurate);
+        seek_elapsed += retry_started.elapsed();
+        seeks += 1;
+        target = retry_target;
+        wrapped = retry_wrapped;
+    }
+
+    // A flushing seek primes the paused pipeline; wait once more only when it delivered nothing.
+    if player.samples_delivered() == 0 {
+        let _ = player.wait_for_paused_preroll(Duration::from_millis(150));
+    }
+    log_solo_upgrade_prep(
+        "playing",
+        seeks,
+        seek_elapsed.as_secs_f64() * 1000.0,
+        live_pos_1.or(live_pos),
+        Some(target),
+        wrapped,
+        player.samples_delivered(),
+    );
+    Ok(SoloVideoUpgradePrepMeta {
+        wrapped_to_loop_start: wrapped,
+        target_pts: Some(Duration::from_secs_f64(target.max(0.0))),
+    })
+}
+
+const SOLO_UPGRADE_CANCELLED: &str = "solo video upgrade cancelled";
+
+#[allow(clippy::too_many_arguments)]
+fn log_solo_upgrade_prep(
+    mode: &str,
+    seeks: usize,
+    seek_ms: f64,
+    live_pos: Option<Duration>,
+    target: Option<f64>,
+    wrapped: bool,
+    samples: u64,
+) {
+    crate::diag::trace_lazy("solo-upgrade-worker", || {
+        format!(
+            "mode={mode} seeks={seeks} seek_ms={seek_ms:.1} live_ms={:.1} target_ms={:.1} wrapped={wrapped} samples={samples}",
+            live_pos.map_or(-1.0, |position| position.as_secs_f64() * 1000.0),
+            target.map_or(-1.0, |target| target * 1000.0),
+        )
+    });
 }
 
 pub(crate) fn run_solo_probe_coordinator(
