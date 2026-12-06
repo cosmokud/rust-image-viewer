@@ -79,7 +79,7 @@ It is not a bloated photo editor, cloud-synced cataloger, or heavy DAM. It focus
 - **Safe File Management with Full Undo & Redo:** Use `Ctrl+Z` / `Ctrl+Y` to undo or redo Recycle Bin deletions, file renames, and Stash changes behind detached confirmation dialogs that verify the file is still restorable.
 - **Copy From the Title Bar:** Right-click the file name, a metadata segment, or a breadcrumb folder to copy the selection, the name, or the whole path, or to open its folder; `copy_path_separator` picks `/` or `\` for the copied path.
 - **Searchable Settings UI & Plain `.ini` Config:** Manage live presets, reset individual options to defaults, or edit every parameter directly in a human-readable `.ini` file.
-- **Optional Update Check:** One small request at launch and then every few hours (1 h to 30 days, default 6 h; a relaunch inside the interval asks nothing); a newer release only adds a chip to the title bar, and nothing is downloaded until you click it. **Check now** in Settings asks immediately.
+- **Optional Update Check:** One small request at launch and then every few hours (1 h to 30 days, default 6 h; a relaunch inside the interval asks nothing); a newer release only adds a chip to the title bar, and nothing is downloaded until you click it. **Check now** in Settings asks immediately. An install restarts the viewer on the file you had open.
 - **Very Large Photos:** Stills up to a configurable 256 MP open in full quality; a Decode limits card in Settings bounds how many oversized images decode at once and refuses one that would not fit in free RAM.
 - **Portable & Installer Builds (AVX2 + Legacy SSE4.2):** Choose between standard AVX2 (`x86-64-v3`) builds for modern PCs and SSE4.2 (`-legacy`) builds for older CPUs, available as standalone portable `.exe` binaries or installers with GStreamer bundled.
 
@@ -222,7 +222,7 @@ Need help fixing GStreamer video playback, resetting configuration files, cleari
 
 ## Updates
 
-A check reads the `version.txt` of the newest GitHub release at launch and every `update_check_interval_hours` hours (default 6, 1-720 allowed); disable it with `check_for_updates = false`, or ask right away with **Check now** in Settings → General → Updates. The time of the last check is remembered, so relaunching inside the interval sends no request. When a newer release exists, a chip appears beside the title-bar buttons — clicking it offers the installer this copy was installed from (AVX2 or legacy, with or without the bundled GStreamer runtime) or opens the release page. Nothing is downloaded until then.
+A check reads the `version.txt` of the newest GitHub release at launch and every `update_check_interval_hours` hours (default 6, 1-720 allowed); disable it with `check_for_updates = false`, or ask right away with **Check now** in Settings → General → Updates. The time of the last check is remembered, so relaunching inside the interval sends no request. When a newer release exists, a chip appears beside the title-bar buttons — clicking it offers the installer this copy was installed from (AVX2 or legacy, with or without the bundled GStreamer runtime) or opens the release page. Nothing is downloaded until then. Updating restarts the viewer on the file that was on screen; the layout, zoom and folder position start fresh from your settings.
 
 ---
 
