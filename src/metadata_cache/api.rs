@@ -116,5 +116,6 @@ pub(crate) fn resolve_record(
         height,
         file_type,
         animated: detect_animated(path, file_type),
+        epoch: DIMENSION_RECORD_EPOCH,
     })
 }

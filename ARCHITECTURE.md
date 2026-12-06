@@ -801,6 +801,10 @@ Backend from config `manga_virtualization_backend`: `linear`, `rtree`, or `auto`
 
 - Backed by `redb` at `%LOCALAPPDATA%\rust-image-viewer\metadata_cache.redb`, temp fallback.
 - One table: dimensions + file-type code + animated flag. Thumbnails are gone.
+- Each record names the epoch that wrote it (`DIMENSION_RECORD_EPOCH`); a record from before the
+  epoch column decodes as epoch 0. A **video** dimension below the current epoch describes the
+  coded frame rather than the displayed one (pre-PAR/rotation probes), so the lookup reports a
+  miss and the file is re-probed; image dimensions were never affected and stay cached.
 - `SizeLimitedFileBackend` enforces `metadata_cache_max_size_mb`; the schema check deletes and
   rebuilds an old store.
 - Lookups hit the RAM mirror first and fall back to disk; dimension-record reads are deferred to

@@ -22,6 +22,17 @@ pub(crate) struct CachedRecord {
     pub(crate) height: u32,
     pub(crate) file_type: CachedFileType,
     pub(crate) animated: bool,
+    /// Epoch of the build that wrote this dimension; see [`DIMENSION_RECORD_EPOCH`].
+    pub(crate) epoch: u8,
+}
+
+impl CachedRecord {
+    /// Video dimensions from before the pixel-aspect-ratio/rotation-aware probes describe the
+    /// coded frame, not the displayed one: trusting them lays the tile out at the wrong aspect
+    /// ratio and sizes the hover player to it. Image dimensions were never affected.
+    pub(crate) fn dimensions_are_current(&self, expected_kind: CachedMediaKind) -> bool {
+        expected_kind != CachedMediaKind::Video || self.epoch >= DIMENSION_RECORD_EPOCH
+    }
 }
 
 pub(crate) enum CacheWriteOp {

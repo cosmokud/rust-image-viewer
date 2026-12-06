@@ -31,7 +31,7 @@ pub(crate) const CACHE_WRITE_QUEUE_CAPACITY: usize = 512;
 
 pub(crate) const CACHE_WRITE_BATCH_MAX: usize = 64;
 
-/// Encoded record is `w,h,type,animated` at ~20 bytes; the rest is redb btree overhead.
+/// Encoded record is `w,h,type,animated,epoch` at ~22 bytes; the rest is redb btree overhead.
 pub(crate) const RECORD_DISK_BYTES_ESTIMATE: u64 = 512;
 
 /// Writer wakeup that doubles as the idle prune tick.
