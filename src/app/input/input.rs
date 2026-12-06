@@ -165,6 +165,9 @@ impl ImageViewer {
                             // Track whether the pointer is interacting with title text so we can
                             // suppress drag/pan/double-click gestures while selecting/copying.
                             let mut over_title_text = false;
+                            // Labels only: the folder toggle shares `over_title_text` but is a
+                            // button, and must keep its own cursor.
+                            let mut over_title_bar_text = false;
                             let mut started_title_text_drag = false;
 
                             let breadcrumb_toggle_enabled = self.folder_navigation_ui_enabled();
@@ -365,23 +368,32 @@ impl ImageViewer {
                                     .scope_builder(
                                         egui::UiBuilder::new().max_rect(title_rect),
                                         |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(title_text)
-                                                        .color(chrome.title_text),
-                                                )
-                                                .selectable(true)
-                                                .truncate(),
-                                            )
+                                            ui.add(Self::title_bar_text_label(
+                                                egui::RichText::new(title_text)
+                                                    .color(chrome.title_text),
+                                            ))
                                         },
                                     )
                                     .inner;
+                                let segment_index = title_bar_segments.len();
                                 title_bar_segments.push(ChromeTextSegment {
                                     rect: resp.rect,
                                     text: title_bar_text.clone(),
                                 });
                                 over_title_text |= resp.contains_pointer();
+                                over_title_bar_text |= resp.contains_pointer();
                                 started_title_text_drag |= resp.drag_started() || resp.dragged();
+                                if resp.double_clicked() || resp.triple_clicked() {
+                                    if let Some(position) = resp.interact_pointer_pos() {
+                                        self.select_title_bar_click(
+                                            ui.ctx(),
+                                            &title_bar_segments,
+                                            segment_index,
+                                            resp.triple_clicked(),
+                                            position,
+                                        );
+                                    }
+                                }
                                 if resp.secondary_clicked() {
                                     self.open_chrome_text_menu(
                                         ui.ctx(),
@@ -400,21 +412,30 @@ impl ImageViewer {
 
                                 for detail_index in left_strip_layout.details.iter() {
                                     let detail = &detail_entries[*detail_index];
-                                    let resp = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(detail.text.clone())
-                                                .color(detail.color),
-                                        )
-                                        .selectable(true)
-                                        .truncate(),
-                                    );
+                                    let resp = ui.add(Self::title_bar_text_label(
+                                        egui::RichText::new(detail.text.clone())
+                                            .color(detail.color),
+                                    ));
+                                    let segment_index = title_bar_segments.len();
                                     title_bar_segments.push(ChromeTextSegment {
                                         rect: resp.rect,
                                         text: detail.text.clone(),
                                     });
                                     over_title_text |= resp.contains_pointer();
+                                    over_title_bar_text |= resp.contains_pointer();
                                     started_title_text_drag |=
                                         resp.drag_started() || resp.dragged();
+                                    if resp.double_clicked() || resp.triple_clicked() {
+                                        if let Some(position) = resp.interact_pointer_pos() {
+                                            self.select_title_bar_click(
+                                                ui.ctx(),
+                                                &title_bar_segments,
+                                                segment_index,
+                                                resp.triple_clicked(),
+                                                position,
+                                            );
+                                        }
+                                    }
                                     if resp.secondary_clicked() {
                                         self.open_chrome_text_menu(
                                             ui.ctx(),
@@ -425,6 +446,10 @@ impl ImageViewer {
                                 }
                             }
 
+                            // egui no longer selects this text, so the I-beam is ours too.
+                            if over_title_bar_text {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                            }
                             self.title_bar_font = Some(body_font.clone());
                             self.title_bar_text_segments = title_bar_segments;
 

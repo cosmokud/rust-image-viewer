@@ -204,10 +204,6 @@ pub(crate) struct ImageViewer {
     pub(crate) title_bar_selection: Option<ChromeTextSelection>,
     /// Position of the primary press in flight on bar text, if one is down.
     pub(crate) title_bar_press: Option<egui::Pos2>,
-    /// The last click (press without drag): its position and time, with how many clicks in a row
-    /// landed there. Two select a word, three the whole segment.
-    pub(crate) title_bar_last_click: Option<(egui::Pos2, f64)>,
-    pub(crate) title_bar_clicks: u32,
     /// Font the bar draws its text in, for turning pointer positions into character indices.
     pub(crate) title_bar_font: Option<egui::FontId>,
     /// Title bar text as last drawn, so a selection can be measured and repainted under it.
@@ -1171,8 +1167,6 @@ impl ImageViewer {
             chrome_text_menu: None,
             title_bar_selection: None,
             title_bar_press: None,
-            title_bar_last_click: None,
-            title_bar_clicks: 0,
             title_bar_font: None,
             title_bar_text_segments: Vec::new(),
             pending_open_with_path: None,
