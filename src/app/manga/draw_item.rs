@@ -113,11 +113,14 @@ impl ImageViewer {
 
         // Grid tiles autoplay on hover only when the safety gate clears them. A blocked tile
         // keeps its poster and says why on the X card instead of offering a play glyph.
-        let playback_block = if is_video && self.mode().is_masonry() {
-            self.masonry_video_playback_block(idx)
-        } else {
-            None
-        };
+        // Tiles that already own a resident player (e.g. handed off from solo) are never gated.
+        let playback_block =
+            if is_video && self.mode().is_masonry() && !self.manga_video_players.contains_key(&idx)
+            {
+                self.masonry_video_playback_block(idx)
+            } else {
+                None
+            };
 
         if self.manga_media_is_unloadable(idx) {
             // The file already failed to produce a drawable texture: X card, no request, no
@@ -163,11 +166,12 @@ impl ImageViewer {
 
             if live_video_drawn {
                 self.manga_texture_missing_since.remove(&idx);
-                // Draw play indicator only when not actively playing.
-                let is_playing = self
-                    .manga_video_players
-                    .get(&idx)
-                    .map_or(false, |p| p.is_playing());
+                // Draw play indicator only when not actively playing (or about to start on next frame).
+                let is_playing = self.manga_video_pending_play_after_paint == Some(idx)
+                    || self
+                        .manga_video_players
+                        .get(&idx)
+                        .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
                     if let Some(block) = playback_block {

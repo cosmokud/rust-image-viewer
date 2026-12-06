@@ -122,8 +122,12 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    static RANK_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "windows")]
     #[test]
     pub(crate) fn decoder_rank_env_appends_av1_stability_override_last() {
+        let _guard = RANK_ENV_TEST_LOCK.lock();
         // GST_PLUGIN_FEATURE_RANK is applied in order with later entries winning, so the
         // d3d12av1dec stability demotion must come after the D3D12 ranks.
         let d3d12_available = detect_video_acceleration_capabilities().d3d12_available;
@@ -138,6 +142,39 @@ mod tests {
             ranks.ends_with("d3d12av1dec:256"),
             "stability override must be last: {ranks}"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    pub(crate) fn decoder_rank_env_keeps_software_avdec_marginal_for_sw_thumbnails() {
+        let _guard = RANK_ENV_TEST_LOCK.lock();
+        // Hardware-preferred mode must keep avdec_h265/avdec_h264 at positive MARGINAL rank (64)
+        // below D3D11 (512) and D3D12 (1024) so `force-sw-decoders=true` (first-frame thumbnails)
+        // can still autoplug software HEVC/H.264 decoders instead of falling back to Windows Shell.
+        std::env::remove_var("GST_PLUGIN_FEATURE_RANK");
+        apply_decoder_preference_windows(true, false, true);
+        let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
+            .expect("ranks must be set in hardware-preferred mode");
+        for sw in [
+            "avdec_h264",
+            "avdec_h265",
+            "avdec_hevc",
+            "avdec_vp8",
+            "avdec_vp9",
+            "avdec_av1",
+            "avdec_mpeg2video",
+        ] {
+            assert!(
+                ranks.contains(&format!("{sw}:64")),
+                "expected {sw}:64 in ranks: {ranks}"
+            );
+            assert!(
+                !ranks.contains(&format!("{sw}:0")),
+                "{sw}:0 disables autoplugging under force-sw-decoders=true: {ranks}"
+            );
+        }
+        assert!(ranks.contains("d3d11h265dec:512"), "ranks: {ranks}");
+        assert!(ranks.contains("d3d11h264dec:512"), "ranks: {ranks}");
     }
 
     pub(crate) fn test_control_queue(wake_tx: crossbeam_channel::Sender<()>) -> ControlQueue {
@@ -437,7 +474,11 @@ mod tests {
         let fixed_caps = build_video_appsink_caps_string(Some((640, 360)));
         assert_eq!(
             fixed_caps,
-            "video/x-raw,format=RGBA,colorimetry=sRGB,width=640,height=360,pixel-aspect-ratio=1/1"
+            "video/x-raw,format=RGBA,width=640,height=360,pixel-aspect-ratio=1/1"
+        );
+        assert!(
+            !fixed_caps.contains("colorimetry=sRGB"),
+            "RGBA caps must not constrain colorimetry=sRGB: {fixed_caps}"
         );
 
         if VideoPlayer::ensure_init().is_ok() {
@@ -541,21 +582,71 @@ mod tests {
         let sw_caps = build_video_appsink_caps_string_with_zero_copy(None, None);
         assert_eq!(sw_caps, "video/x-raw,format=(string){ NV12, RGBA }");
 
-        let fixed_caps = build_video_appsink_caps_string_with_zero_copy(
+        let fixed_d3d12_caps = build_video_appsink_caps_string_with_zero_copy(
             Some((320, 180)),
             Some(SharedGpuBackend::D3D12),
         );
         assert_eq!(
-            fixed_caps,
-            "video/x-raw,format=RGBA,colorimetry=sRGB,width=320,height=180,pixel-aspect-ratio=1/1"
+            fixed_d3d12_caps,
+            "video/x-raw(memory:D3D12Memory),format=(string)BGRA,width=320,height=180,pixel-aspect-ratio=1/1;video/x-raw,format=RGBA,width=320,height=180,pixel-aspect-ratio=1/1"
+        );
+        assert!(!fixed_d3d12_caps.contains("colorimetry=sRGB"));
+
+        let fixed_d3d11_caps = build_video_appsink_caps_string_with_zero_copy(
+            Some((320, 180)),
+            Some(SharedGpuBackend::D3D11),
+        );
+        assert_eq!(
+            fixed_d3d11_caps,
+            "video/x-raw(memory:D3D11Memory),format=(string)BGRA,width=320,height=180,pixel-aspect-ratio=1/1;video/x-raw,format=RGBA,width=320,height=180,pixel-aspect-ratio=1/1"
+        );
+        assert!(!fixed_d3d11_caps.contains("colorimetry=sRGB"));
+
+        let fixed_cpu_caps = build_video_appsink_caps_string_with_zero_copy(Some((320, 180)), None);
+        assert_eq!(
+            fixed_cpu_caps,
+            "video/x-raw,format=RGBA,width=320,height=180,pixel-aspect-ratio=1/1"
         );
 
         assert_eq!(select_zero_copy_backend(false, None, false, true), None);
         assert_eq!(
-            select_zero_copy_backend(true, Some((320, 180)), false, true),
+            select_zero_copy_backend(false, Some((320, 180)), false, true),
             None
         );
         assert_eq!(select_zero_copy_backend(true, None, true, true), None);
+        assert_eq!(
+            select_zero_copy_backend(true, Some((320, 180)), true, true),
+            None
+        );
+        // When zero-copy is enabled and HW decode is not disabled, bounded tile sizes
+        // select the same GPU backend as native-resolution playback.
+        assert_eq!(
+            select_zero_copy_backend(true, Some((320, 180)), false, true),
+            select_zero_copy_backend(true, None, false, true)
+        );
+
+        assert!(
+            !crate::app::ImageViewer::should_start_loaded_manga_playback(
+                true, false, 0, false, false
+            )
+        );
+        assert!(crate::app::ImageViewer::should_start_loaded_manga_playback(
+            true, true, 0, false, false
+        ));
+        assert!(crate::app::ImageViewer::should_start_loaded_manga_playback(
+            true, false, 1, false, false
+        ));
+        assert!(crate::app::ImageViewer::should_start_loaded_manga_playback(
+            true, false, 0, true, false
+        ));
+        assert!(
+            !crate::app::ImageViewer::should_start_loaded_manga_playback(true, true, 1, true, true)
+        );
+        assert!(
+            !crate::app::ImageViewer::should_start_loaded_manga_playback(
+                false, true, 1, true, false
+            )
+        );
 
         if VideoPlayer::ensure_init().is_ok() {
             let parsed_d3d12 =
@@ -767,5 +858,72 @@ mod tests {
             ..frame
         };
         assert_eq!(legacy.display_dimensions(), (1080, 1080));
+    }
+
+    #[test]
+    pub(crate) fn pipeline_targets_preroll_or_playback_covers_paused_and_playing() {
+        assert!(!pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Null,
+            gst::State::VoidPending
+        ));
+        assert!(!pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Ready,
+            gst::State::VoidPending
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Ready,
+            gst::State::Paused
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Paused,
+            gst::State::VoidPending
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            false,
+            gst::State::Playing,
+            gst::State::VoidPending
+        ));
+        assert!(pipeline_targets_preroll_or_playback(
+            true,
+            gst::State::Null,
+            gst::State::VoidPending
+        ));
+    }
+
+    #[test]
+    pub(crate) fn delivers_no_frames_catches_silent_paused_pipeline_and_accepts_prerolled() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), true, false, None) else {
+            return;
+        };
+
+        // Null pipeline that never started must not trigger silent-decoder fallback.
+        assert!(!delivers_no_frames_with_timeout(
+            &mut player,
+            Duration::from_millis(25)
+        ));
+
+        // Once transitioned to PAUSED (preroll), 0 delivered samples must trigger fallback even
+        // though `is_playing()` is false.
+        player
+            .pipeline()
+            .set_state(gst::State::Paused)
+            .expect("empty test pipeline must transition to PAUSED");
+        assert!(delivers_no_frames_with_timeout(
+            &mut player,
+            Duration::from_millis(25)
+        ));
+
+        // Once a preroll sample arrives, `delivers_no_frames` must pass immediately.
+        player.push_test_frame(640, 360, Some(Duration::ZERO));
+        assert!(!delivers_no_frames_with_timeout(
+            &mut player,
+            Duration::from_millis(25)
+        ));
+
+        let _ = player.pipeline().set_state(gst::State::Null);
     }
 }

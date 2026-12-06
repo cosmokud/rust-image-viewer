@@ -462,6 +462,16 @@ pub fn trace(tag: &str, message: &str) -> bool {
     true
 }
 
+/// Tagged load-path line with lazy formatting; no-op (and closure skipped) when diag is off.
+pub fn trace_lazy(tag: &str, line: impl FnOnce() -> String) -> bool {
+    if !enabled() {
+        return false;
+    }
+
+    write_line(&format!("[{tag}] {}", line()));
+    true
+}
+
 /// Per-file decode/upload forensics: names the file (and its numbers) behind a slow or failed
 /// decode. Gated by `RIV_MANGA_TRACE`, rate-limited to two lines per second so a scroll storm
 /// cannot fill the log. Disabled sessions pay one cached bool load; `line` is a closure so the

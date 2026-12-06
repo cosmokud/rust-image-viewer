@@ -36,6 +36,9 @@ impl ImageViewer {
         let target_media_type = get_media_type(&path);
         if matches!(target_media_type, Some(MediaType::Video)) {
             self.sync_manga_video_position_to_resume(index);
+            self.prepare_solo_video_handoff_from_strip(index, &path);
+        } else {
+            self.pending_solo_video_handoff = None;
         }
         self.prepare_mode_switch_placeholder_from_manga_index(index, target_media_type);
 
@@ -88,6 +91,8 @@ impl ImageViewer {
             let current_media_type = self.current_media_type;
             let current_image_is_animated =
                 self.current_image_is_animated_for_mode_switch(current_media_type);
+            let return_video_texture = self.capture_solo_video_texture_for_manga_return();
+            let return_video_player = self.capture_solo_video_player_for_strip_entry();
 
             self.manga_ttv_pending.clear();
             self.manga_ttv_samples_ms.clear();
@@ -224,6 +229,13 @@ impl ImageViewer {
                 }
             }
 
+            if let Some((path, texture, width, height)) = return_video_texture {
+                self.install_manga_video_texture_for_path(path, texture, width, height);
+            }
+            if let Some((path, player)) = return_video_player {
+                self.install_manga_video_player_for_path(path, player);
+            }
+
             self.manga_force_immediate_preload_update();
             return;
         }
@@ -234,6 +246,14 @@ impl ImageViewer {
         let target_path = self.image_list.get(visible_idx).cloned();
         let target_media_type = target_path.as_ref().and_then(|path| get_media_type(path));
 
+        if matches!(target_media_type, Some(MediaType::Video)) {
+            self.sync_manga_video_position_to_resume(visible_idx);
+            if let Some(path) = target_path.as_ref() {
+                self.prepare_solo_video_handoff_from_strip(visible_idx, path);
+            }
+        } else {
+            self.pending_solo_video_handoff = None;
+        }
         self.prepare_mode_switch_placeholder_from_manga_index(visible_idx, target_media_type);
 
         self.stop_manga_wheel_scroll();
@@ -254,6 +274,7 @@ impl ImageViewer {
             self.manga_suspend_runtime_for_solo_fullscreen();
         } else {
             self.clear_manga_runtime_cache(false);
+            self.clear_manga_video_resume_except(target_path.as_deref());
         }
 
         if let Some(path) = target_path {

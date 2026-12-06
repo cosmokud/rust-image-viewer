@@ -97,19 +97,30 @@ impl ImageViewer {
     }
 
     pub(crate) fn remove_manga_video_player(&mut self, index: usize) -> Option<VideoPlayer> {
+        if self.manga_video_pending_play_after_paint == Some(index) {
+            self.manga_video_pending_play_after_paint = None;
+        }
         self.manga_video_player_paths.remove(&index);
         self.manga_video_players.remove(&index)
     }
 
     pub(crate) fn clear_manga_video_players(&mut self) {
+        self.manga_video_pending_play_after_paint = None;
         self.manga_video_players.clear();
         self.manga_video_player_paths.clear();
+    }
+
+    pub(crate) fn touch_manga_video_texture(&mut self, index: usize) {
+        self.manga_video_texture_use_clock = self.manga_video_texture_use_clock.wrapping_add(1);
+        self.manga_video_texture_last_used
+            .insert(index, self.manga_video_texture_use_clock);
     }
 
     pub(crate) fn remove_manga_video_texture(&mut self, index: usize) {
         self.manga_video_textures.remove(&index);
         self.manga_video_gpu_surfaces.remove(&index);
         self.manga_video_texture_paths.remove(&index);
+        self.manga_video_texture_last_used.remove(&index);
         if let Some(ref rs) = self.wgpu_render_state {
             crate::wgpu_shaders::remove_gpu_video_surface(
                 rs,
@@ -122,8 +133,19 @@ impl ImageViewer {
         self.manga_video_textures.clear();
         self.manga_video_gpu_surfaces.clear();
         self.manga_video_texture_paths.clear();
+        self.manga_video_texture_last_used.clear();
         if let Some(ref rs) = self.wgpu_render_state {
             crate::wgpu_shaders::clear_manga_gpu_video_surfaces(rs);
+        }
+    }
+
+    pub(crate) fn clear_manga_video_resume_except(&mut self, keep_path: Option<&Path>) {
+        self.manga_video_preview_resume_secs.clear();
+        if let Some(keep_path) = keep_path {
+            self.manga_video_preview_resume_by_path
+                .retain(|path, _| path.as_path() == keep_path);
+        } else {
+            self.manga_video_preview_resume_by_path.clear();
         }
     }
 

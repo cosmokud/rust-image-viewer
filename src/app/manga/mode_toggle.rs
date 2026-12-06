@@ -93,6 +93,9 @@ impl ImageViewer {
         };
 
         self.mode_state.set_layout(layout_mode);
+        if layout_mode == MangaLayoutMode::LongStrip {
+            self.evict_scaled_manga_video_players_for_longstrip();
+        }
         set_metadata_cache_enabled(true);
         let restored_masonry_session = if (layout_mode).is_grid() {
             self.mark_masonry_runtime_cache_resident();
@@ -145,6 +148,36 @@ impl ImageViewer {
         self.maybe_begin_masonry_metadata_preload(allow_startup_preload);
 
         self.manga_force_immediate_preload_update();
+    }
+
+    /// When switching directly from a grid layout (`Masonry` / `Gallery`) into `LongStrip`,
+    /// evict any tile-scaled video players so LongStrip seamlessly upgrades them to native
+    /// resolution while keeping their last-frame textures/GPU surfaces visible on screen.
+    pub(crate) fn evict_scaled_manga_video_players_for_longstrip(&mut self) {
+        self.clear_pending_manga_video_load();
+
+        let scaled_indices: Vec<usize> = self
+            .manga_video_players
+            .iter()
+            .filter_map(|(&idx, player)| player.is_scaled_output().then_some(idx))
+            .collect();
+
+        for idx in scaled_indices {
+            let record_position = self.manga_video_player_matches(idx);
+            if let Some(mut player) = self.remove_manga_video_player(idx) {
+                if record_position {
+                    if let Some(position) = Self::latest_video_position_from_player(&mut player) {
+                        self.manga_record_video_preview_resume_secs(idx, position);
+                    }
+                }
+                if player.is_playing() {
+                    player.pause_async();
+                }
+            }
+            if self.manga_focused_video_index == Some(idx) {
+                self.manga_focused_video_index = None;
+            }
+        }
     }
 
     pub(crate) fn masonry_slot_source_dimensions(&self, index: usize) -> Option<(u32, u32)> {

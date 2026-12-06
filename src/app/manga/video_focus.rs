@@ -20,11 +20,6 @@ impl ImageViewer {
         focused_idx: usize,
         visible_indices_hint: Option<&HashSet<usize>>,
     ) {
-        if !self.mode().is_masonry() {
-            self.manga_strip_retain_only_focused_video(focused_idx);
-            return;
-        }
-
         if self.manga_video_players.len() <= self.manga_max_video_players {
             return;
         }
@@ -38,8 +33,8 @@ impl ImageViewer {
             .or(computed_visible_indices.as_ref())
             .expect("visible indices must be available");
 
-        // Calculate distances and sort by distance from focused
-        let mut indexed_distances: Vec<(usize, usize)> = self
+        // Calculate distances and sort by distance from focused.
+        let mut hidden_distances: Vec<(usize, usize)> = self
             .manga_video_players
             .keys()
             .map(|&idx| {
@@ -51,12 +46,12 @@ impl ImageViewer {
             })
             .collect();
 
-        indexed_distances.sort_by_key(|&(_, dist)| dist);
+        hidden_distances.sort_by_key(|&(_, dist)| dist);
 
-        // Remove the furthest *non-visible* players until we're under the limit.
-        // Visible previewed videos must stay alive in RAM for seamless hover resume.
+        // Pass 1: Remove the furthest *non-visible* players until we're under the limit.
+        // Visible previewed videos stay alive in RAM for seamless resume whenever possible.
         while self.manga_video_players.len() > self.manga_max_video_players {
-            if let Some((idx, _)) = indexed_distances.pop() {
+            if let Some((idx, _)) = hidden_distances.pop() {
                 let record_position = self.manga_video_player_matches(idx);
                 if let Some(mut player) = self.remove_manga_video_player(idx) {
                     if record_position {
@@ -65,11 +60,59 @@ impl ImageViewer {
                             self.manga_record_video_preview_resume_secs(idx, position);
                         }
                     }
+                    if player.is_playing() {
+                        player.pause_async();
+                    }
                 }
-                self.remove_manga_video_texture(idx);
             } else {
                 break;
             }
+        }
+
+        // Pass 2 (all strip/grid layouts): If the viewport still has more visible players than
+        // `manga_max_video_players`, evict the furthest non-focused player while keeping its
+        // last-frame texture/GPU surface visible until it scrolls offscreen.
+        if self.manga_video_players.len() > self.manga_max_video_players {
+            let mut visible_distances: Vec<(usize, usize)> = self
+                .manga_video_players
+                .keys()
+                .map(|&idx| (idx, idx.abs_diff(focused_idx)))
+                .filter(|(idx, _)| {
+                    *idx != focused_idx && Some(*idx) != self.manga_focused_video_index
+                })
+                .collect();
+            visible_distances.sort_by_key(|&(_, dist)| dist);
+
+            while self.manga_video_players.len() > self.manga_max_video_players {
+                if let Some((idx, _)) = visible_distances.pop() {
+                    let record_position = self.manga_video_player_matches(idx);
+                    if let Some(mut player) = self.remove_manga_video_player(idx) {
+                        if record_position {
+                            if let Some(position) =
+                                Self::latest_video_position_from_player(&mut player)
+                            {
+                                self.manga_record_video_preview_resume_secs(idx, position);
+                            }
+                        }
+                        if player.is_playing() {
+                            player.pause_async();
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn diag_video_pixel_format_label(fmt: &VideoPixelFormat) -> &'static str {
+        match fmt {
+            VideoPixelFormat::Rgba => "RGBA",
+            VideoPixelFormat::Nv12 { .. } => "NV12",
+            VideoPixelFormat::SharedGpu(shared) => match shared.backend {
+                SharedGpuBackend::D3D12 => "D3D12",
+                SharedGpuBackend::D3D11 => "D3D11",
+            },
         }
     }
 
@@ -80,7 +123,7 @@ impl ImageViewer {
         frame: VideoFrame,
         upload_side: u32,
         downscale_filter: FilterType,
-    ) {
+    ) -> bool {
         let max_side = self.max_texture_side.max(1);
         let uploaded_gpu = (frame.width <= max_side && frame.height <= max_side)
             .then(|| {
@@ -140,6 +183,7 @@ impl ImageViewer {
 
         if let Some(path) = self.image_list.get(index).cloned() {
             self.manga_video_texture_paths.insert(index, path.clone());
+            self.touch_manga_video_texture(index);
 
             // If this video has no static poster in `manga_texture_cache` yet and we already have
             // CPU-readable frame pixels from live playback, seed the static thumbnail cache now so
@@ -180,6 +224,8 @@ impl ImageViewer {
                 }
             }
         }
+
+        uploaded_gpu.is_some()
     }
 
     /// Poll video frames for manga mode and update textures.
@@ -199,6 +245,7 @@ impl ImageViewer {
             let mut video_dimensions_changed = false;
             let mut focused_position_to_record = None;
             let mut frame_to_upload = None;
+            let mut diag_is_playing = false;
 
             if let Some(player) = self.manga_video_players.get_mut(&focused_idx) {
                 // Detect a frozen decoder early and demote the AV1 hardware decoders so
@@ -219,6 +266,9 @@ impl ImageViewer {
                 // Get new frame if available
                 if let Some(frame) = player.get_frame() {
                     focused_position_to_record = frame.pts.or_else(|| player.position());
+                    if crate::diag::enabled() {
+                        diag_is_playing = player.is_playing();
+                    }
 
                     // Update layout dimensions from source/original video size (not decoded frame size).
                     // Decoded frames may be output-bounded/downscaled, which would otherwise shrink
@@ -243,18 +293,57 @@ impl ImageViewer {
             }
 
             if let Some(frame) = frame_to_upload {
+                let diag_frame_meta = crate::diag::enabled().then(|| {
+                    (
+                        frame.pts,
+                        Self::diag_video_pixel_format_label(&frame.pixel_format),
+                        frame.width,
+                        frame.height,
+                    )
+                });
                 let downscale_filter = if self.manga_should_force_triangle_filters() {
                     FilterType::Triangle
                 } else {
                     self.config.downscale_filter.to_image_filter()
                 };
-                self.upload_manga_video_frame(
+                let uploaded_gpu = self.upload_manga_video_frame(
                     ctx,
                     focused_idx,
                     frame,
                     upload_side,
                     downscale_filter,
                 );
+                if let Some((frame_pts, fmt, fw, fh)) = diag_frame_meta {
+                    if let Some((trace_idx, arrived_at, frames_logged, last_pts)) =
+                        self.diag_hover_trace.as_mut()
+                    {
+                        if *trace_idx == focused_idx && *frames_logged < 12 {
+                            *frames_logged += 1;
+                            let n = *frames_logged;
+                            let wall_ms = arrived_at.elapsed().as_millis();
+                            let dpts_ms = match (frame_pts, *last_pts) {
+                                (Some(cur), Some(prev)) => {
+                                    Some(cur.as_millis() as i128 - prev.as_millis() as i128)
+                                }
+                                _ => None,
+                            };
+                            *last_pts = frame_pts.or(*last_pts);
+                            crate::diag::trace_lazy("hover-frame", || {
+                                format!(
+                                    "idx={focused_idx} n={n} wall_ms={wall_ms} pts_ms={} dpts_ms={} fmt={fmt} dims={fw}x{fh} uploaded_gpu={uploaded_gpu} is_playing={diag_is_playing}",
+                                    frame_pts.map_or_else(
+                                        || "none".to_string(),
+                                        |d| d.as_millis().to_string(),
+                                    ),
+                                    dpts_ms.map_or_else(
+                                        || "none".to_string(),
+                                        |d| d.to_string(),
+                                    ),
+                                )
+                            });
+                        }
+                    }
+                }
             }
 
             if let Some(position) = focused_position_to_record {

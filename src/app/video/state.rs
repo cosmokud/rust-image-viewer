@@ -289,6 +289,9 @@ impl ImageViewer {
     }
 
     pub(crate) fn try_toggle_manga_video_play_pause(&mut self, index: usize) {
+        if self.manga_video_pending_play_after_paint == Some(index) {
+            self.manga_video_pending_play_after_paint = None;
+        }
         // Enqueues only; failure recovery happens in `manga_poll_video_control_errors`.
         if let Some(player) = self.manga_video_players.get_mut(&index) {
             player.toggle_play_pause_async();

@@ -1169,6 +1169,10 @@ impl ImageViewer {
                             self.config.show_loading_spinners,
                             self.pending_media_load
                                 .as_ref()
+                                .filter(|pending| {
+                                    self.pending_solo_video_upgrade_request_id
+                                        != Some(pending.request_id)
+                                })
                                 .map(|pending| pending.started_at.elapsed()),
                             self.retained_media_placeholder_visible,
                         );

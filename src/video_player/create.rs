@@ -167,18 +167,29 @@ impl Drop for RestoreDecoderRanks {
     }
 }
 
-/// True when a playing pipeline still has not produced a single frame once its grace period ran
-/// out. Callers demote the decoder that stayed silent and retry instead of handing a pipeline
-/// that never fills the appsink to the UI.
-fn delivers_no_frames(player: &mut VideoPlayer) -> bool {
-    if !player.is_playing() || player.samples_delivered() > 0 {
+/// True when a pipeline has been transitioned toward `Paused` (preroll) or `Playing`, so it is
+/// expected to deliver at least one sample to the appsink.
+pub(crate) fn pipeline_targets_preroll_or_playback(
+    is_playing: bool,
+    current: gst::State,
+    pending: gst::State,
+) -> bool {
+    is_playing
+        || matches!(current, gst::State::Paused | gst::State::Playing)
+        || matches!(pending, gst::State::Paused | gst::State::Playing)
+}
+
+/// True when a prerolling or playing pipeline still has not produced a single frame once its
+/// grace period ran out. Callers demote the decoder that stayed silent and retry instead of
+/// handing a pipeline that never fills the appsink to the UI.
+pub(crate) fn delivers_no_frames_with_timeout(player: &mut VideoPlayer, timeout: Duration) -> bool {
+    if player.samples_delivered() > 0 {
         return false;
     }
-    let timeout = if pipeline_uses_hardware_decoder(player.pipeline()) {
-        HARDWARE_FIRST_FRAME_TIMEOUT
-    } else {
-        SOFTWARE_FIRST_FRAME_TIMEOUT
-    };
+    let (_, current, pending) = player.pipeline().state(gst::ClockTime::ZERO);
+    if !pipeline_targets_preroll_or_playback(player.is_playing(), current, pending) {
+        return false;
+    }
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -187,6 +198,15 @@ fn delivers_no_frames(player: &mut VideoPlayer) -> bool {
         }
     }
     true
+}
+
+fn delivers_no_frames(player: &mut VideoPlayer) -> bool {
+    let timeout = if pipeline_uses_hardware_decoder(player.pipeline()) {
+        HARDWARE_FIRST_FRAME_TIMEOUT
+    } else {
+        SOFTWARE_FIRST_FRAME_TIMEOUT
+    };
+    delivers_no_frames_with_timeout(player, timeout)
 }
 
 fn should_retry_without_zero_copy(err: &str) -> bool {

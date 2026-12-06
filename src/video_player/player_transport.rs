@@ -123,12 +123,35 @@ impl VideoPlayer {
                 );
             }
         };
-        result.map_err(|e| format!("Failed to pause playback: {}", e))?;
+        if let Err(err) = result {
+            // Mirror `play()`: surface the real GStreamer bus error (and any alpha-path error)
+            // so zero-copy and alpha-opaque fallback retries see the underlying reason.
+            let details = self.drain_bus_error_string();
+            let message = match details {
+                Some(d) => format!("Failed to pause playback: {} ({})", err, d),
+                None => format!("Failed to pause playback: {}", err),
+            };
+            return Err(message);
+        }
         self.is_playing = false;
         self.buffering_paused = false;
         self.buffering_pause_suppressed_until = None;
         self.last_frame_at.set(None);
         Ok(())
+    }
+
+    /// Wait up to `timeout` for the pipeline (both video and audio sinks) to finish
+    /// transitioning into `State::Paused` so playback starts cleanly from the prerolled frame.
+    pub fn wait_for_paused_preroll(&mut self, timeout: Duration) -> bool {
+        let pipeline = self.pipeline.clone();
+        let gst_timeout =
+            gst::ClockTime::from_nseconds(timeout.as_nanos().min(u64::MAX as u128) as u64);
+        let thread_timeout = timeout.saturating_add(Duration::from_millis(250));
+        run_gst_with_timeout("wait-paused-preroll", thread_timeout, move || {
+            let (res, cur, _) = pipeline.state(gst_timeout);
+            res.is_ok() && cur == gst::State::Paused
+        })
+        .unwrap_or(false)
     }
 
     /// `play()` without the wait: the state change runs on the control thread and the local state

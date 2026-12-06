@@ -61,8 +61,8 @@ impl ImageViewer {
         } else {
             self.reset_masonry_metadata_preload();
         }
+        self.sync_all_manga_video_positions_to_resume();
         self.clear_manga_runtime_workloads();
-        self.clear_manga_video_textures();
         self.manga_animated_images.clear();
         self.manga_anim_failed.clear();
         self.manga_anim_seekbar_total_frames.clear();
