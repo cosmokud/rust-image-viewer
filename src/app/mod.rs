@@ -934,6 +934,10 @@ pub(crate) struct ImageViewer {
     /// Path paired with each live manga video texture. Index-only ownership is
     /// unsafe during strip/fullscreen/strip churn because list slots can be reused.
     pub(crate) manga_video_texture_paths: HashMap<usize, PathBuf>,
+    /// Monotonic last-used stamp for each resident manga video texture / GPU surface (LRU eviction).
+    pub(crate) manga_video_texture_last_used: HashMap<usize, u64>,
+    /// Monotonic clock incremented whenever a manga video tile texture is uploaded, installed, or focused.
+    pub(crate) manga_video_texture_use_clock: u64,
     /// Videos that failed focused playback startup, with the failure time so the memo expires.
     pub(crate) manga_video_failed: HashMap<usize, Instant>,
     /// Rate-limits the "control queue refused play" diag line.
@@ -1500,6 +1504,8 @@ impl ImageViewer {
             manga_video_textures: HashMap::new(),
             manga_video_gpu_surfaces: HashMap::new(),
             manga_video_texture_paths: HashMap::new(),
+            manga_video_texture_last_used: HashMap::new(),
+            manga_video_texture_use_clock: 0,
             manga_video_failed: HashMap::new(),
             last_video_play_refused_log: None,
             manga_focused_video_index: None,
@@ -1713,6 +1719,10 @@ impl ImageViewer {
 
     /// One "control queue refused play" diag line per this interval.
     pub(crate) const MANGA_VIDEO_PLAY_REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+    /// Maximum number of paused/live manga video textures & GPU surfaces kept resident across
+    /// offscreen scrolling before oldest offscreen entries are LRU-evicted.
+    pub(crate) const MANGA_MAX_RESIDENT_VIDEO_TEXTURES: usize = 24;
 
     pub(crate) const MANGA_STRIP_PLAYBACK_BACKGROUND_TICK_MS: u64 = 80;
 

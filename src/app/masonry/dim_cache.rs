@@ -558,6 +558,27 @@ impl ImageViewer {
             self.solo_image_texture_cache_order.clear();
             // Index-keyed X marks describe a different list now.
             self.manga_unloadable_media.clear();
+
+            if !self.manga_video_textures.is_empty()
+                || !self.manga_video_gpu_surfaces.is_empty()
+                || !self.manga_video_texture_paths.is_empty()
+            {
+                let new_dir = files
+                    .iter()
+                    .find(|p| !self.is_folder_navigation_entry_path(p.as_path()))
+                    .or_else(|| files.first())
+                    .and_then(|p| p.parent());
+                let directory_changed = files.is_empty()
+                    || new_dir.is_some_and(|dir| {
+                        self.manga_video_texture_paths
+                            .values()
+                            .any(|cached_path| cached_path.parent() != Some(dir))
+                    });
+                if directory_changed {
+                    self.clear_manga_video_textures();
+                    self.manga_video_preview_resume_secs.clear();
+                }
+            }
         }
 
         self.image_list = files;

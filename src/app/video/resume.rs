@@ -21,6 +21,13 @@ impl ImageViewer {
         }
     }
 
+    pub(crate) fn sync_all_manga_video_positions_to_resume(&mut self) {
+        let indices: Vec<usize> = self.manga_video_players.keys().copied().collect();
+        for idx in indices {
+            self.sync_manga_video_position_to_resume(idx);
+        }
+    }
+
     pub(crate) fn sync_solo_video_position_to_manga_resume(&mut self) {
         if !matches!(self.current_media_type, Some(MediaType::Video)) {
             return;
@@ -208,6 +215,13 @@ impl ImageViewer {
 
         let mut installed = false;
         if let Some(texture) = texture {
+            self.manga_video_gpu_surfaces.remove(&index);
+            if let Some(ref rs) = self.wgpu_render_state {
+                crate::wgpu_shaders::remove_gpu_video_surface(
+                    rs,
+                    crate::wgpu_shaders::VideoSurfaceKey::Manga(index),
+                );
+            }
             self.manga_video_textures
                 .insert(index, (texture, width, height));
             self.manga_video_texture_paths.insert(index, path);
@@ -222,6 +236,7 @@ impl ImageViewer {
                 )
             });
             if moved {
+                self.manga_video_textures.remove(&index);
                 self.manga_video_gpu_surfaces
                     .insert(index, (surface_kind, width, height));
                 self.manga_video_texture_paths.insert(index, path);
@@ -229,9 +244,12 @@ impl ImageViewer {
             }
         }
 
-        if installed && self.strip_entry_placeholder_index == Some(index) {
-            self.strip_entry_placeholder_index = None;
-            self.strip_entry_placeholder_path = None;
+        if installed {
+            self.touch_manga_video_texture(index);
+            if self.strip_entry_placeholder_index == Some(index) {
+                self.strip_entry_placeholder_index = None;
+                self.strip_entry_placeholder_path = None;
+            }
         }
     }
 
@@ -407,35 +425,20 @@ impl ImageViewer {
             return None;
         }
 
-        let hidden_indices: Vec<usize> = tracked_indices
-            .into_iter()
-            .filter(|idx| {
-                !visible_indices.contains(idx)
-                    || (self.manga_video_players.contains_key(idx)
-                        && !self.manga_video_player_matches(*idx))
-                    || (self.manga_video_texture_paths.contains_key(idx)
-                        && !self.manga_video_texture_matches(*idx))
-            })
+        // 1. Always remove entries whose path no longer matches `self.image_list`.
+        let mismatched_player_indices: Vec<usize> = self
+            .manga_video_players
+            .keys()
+            .copied()
+            .filter(|idx| !self.manga_video_player_matches(*idx))
             .collect();
-        if hidden_indices.is_empty() {
-            return Some(visible_indices);
-        }
-
         let mut cleared_focused = false;
-        for idx in hidden_indices {
-            let record_position = self.manga_video_player_matches(idx);
+        for idx in mismatched_player_indices {
             if let Some(mut player) = self.remove_manga_video_player(idx) {
-                if record_position {
-                    if let Some(position) = Self::latest_video_position_from_player(&mut player) {
-                        self.manga_record_video_preview_resume_secs(idx, position);
-                    }
-                }
                 if player.is_playing() {
                     player.pause_async();
                 }
             }
-            self.manga_video_preview_resume_secs.remove(&idx);
-            self.remove_manga_video_texture(idx);
             if self
                 .pending_manga_video_load
                 .as_ref()
@@ -448,8 +451,103 @@ impl ImageViewer {
             }
         }
 
+        let mismatched_texture_indices: Vec<usize> = tracked_indices
+            .iter()
+            .copied()
+            .filter(|idx| {
+                (self.manga_video_textures.contains_key(idx)
+                    || self.manga_video_gpu_surfaces.contains_key(idx)
+                    || self.manga_video_texture_paths.contains_key(idx))
+                    && !self.manga_video_texture_matches(*idx)
+            })
+            .collect();
+        for idx in mismatched_texture_indices {
+            self.remove_manga_video_texture(idx);
+            self.manga_video_preview_resume_secs.remove(&idx);
+        }
+
+        // 2. Immediately prune offscreen video players (recording resume position first),
+        // while keeping their paused last-frame textures/GPU surfaces resident up to the LRU cap.
+        let hidden_player_indices: Vec<usize> = self
+            .manga_video_players
+            .keys()
+            .copied()
+            .filter(|idx| !visible_indices.contains(idx))
+            .collect();
+        for idx in hidden_player_indices {
+            let record_position = self.manga_video_player_matches(idx);
+            if let Some(mut player) = self.remove_manga_video_player(idx) {
+                if record_position {
+                    if let Some(position) = Self::latest_video_position_from_player(&mut player) {
+                        self.manga_record_video_preview_resume_secs(idx, position);
+                    }
+                }
+                if player.is_playing() {
+                    player.pause_async();
+                }
+            }
+            if self
+                .pending_manga_video_load
+                .as_ref()
+                .is_some_and(|pending| pending.index == idx)
+            {
+                self.clear_pending_manga_video_load();
+            }
+            if self.manga_focused_video_index == Some(idx) {
+                cleared_focused = true;
+            }
+        }
+
+        if let Some(pending_idx) = self.pending_manga_video_load.as_ref().map(|p| p.index) {
+            if !visible_indices.contains(&pending_idx) {
+                self.clear_pending_manga_video_load();
+            }
+        }
+        if let Some(focused_idx) = self.manga_focused_video_index {
+            if !visible_indices.contains(&focused_idx) {
+                cleared_focused = true;
+            }
+        }
+
         if cleared_focused {
             self.manga_focused_video_index = None;
+        }
+
+        // 3. Enforce bounded LRU cap on offscreen paused video textures / GPU surfaces.
+        // Whenever an offscreen surface is evicted (reverting the tile to its frame-0 static
+        // thumbnail), also clear its resume timestamp so thumbnail and playback start stay in sync.
+        let mut resident_texture_indices: HashSet<usize> =
+            self.manga_video_textures.keys().copied().collect();
+        resident_texture_indices.extend(self.manga_video_gpu_surfaces.keys().copied());
+        if resident_texture_indices.len() > Self::MANGA_MAX_RESIDENT_VIDEO_TEXTURES {
+            let evict_count =
+                resident_texture_indices.len() - Self::MANGA_MAX_RESIDENT_VIDEO_TEXTURES;
+            let mut offscreen_candidates: Vec<(u64, usize)> = resident_texture_indices
+                .into_iter()
+                .filter(|idx| !visible_indices.contains(idx))
+                .map(|idx| {
+                    (
+                        self.manga_video_texture_last_used
+                            .get(&idx)
+                            .copied()
+                            .unwrap_or(0),
+                        idx,
+                    )
+                })
+                .collect();
+            offscreen_candidates.sort_by_key(|&(last_used, idx)| (last_used, idx));
+            for (_, idx) in offscreen_candidates.into_iter().take(evict_count) {
+                let evicted_path = self
+                    .manga_video_texture_paths
+                    .get(&idx)
+                    .cloned()
+                    .or_else(|| self.image_list.get(idx).cloned());
+                self.remove_manga_video_texture(idx);
+                self.manga_video_preview_resume_secs.remove(&idx);
+                if let Some(path) = evicted_path {
+                    self.manga_video_preview_resume_by_path.remove(&path);
+                }
+            }
         }
 
         Some(visible_indices)

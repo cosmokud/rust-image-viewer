@@ -64,7 +64,6 @@ impl ImageViewer {
                         player.pause_async();
                     }
                 }
-                self.remove_manga_video_texture(idx);
             } else {
                 break;
             }
@@ -173,6 +172,7 @@ impl ImageViewer {
 
         if let Some(path) = self.image_list.get(index).cloned() {
             self.manga_video_texture_paths.insert(index, path.clone());
+            self.touch_manga_video_texture(index);
 
             // If this video has no static poster in `manga_texture_cache` yet and we already have
             // CPU-readable frame pixels from live playback, seed the static thumbnail cache now so

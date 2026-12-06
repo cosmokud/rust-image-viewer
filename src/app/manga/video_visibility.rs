@@ -163,6 +163,11 @@ impl ImageViewer {
 
             let focus_changed = self.manga_focused_video_index != Some(focused_idx);
             let resume_position = self.manga_resume_position_for_index(focused_idx);
+            if self.manga_video_textures.contains_key(&focused_idx)
+                || self.manga_video_gpu_surfaces.contains_key(&focused_idx)
+            {
+                self.touch_manga_video_texture(focused_idx);
+            }
             if self.manga_video_players.contains_key(&focused_idx)
                 && !self.manga_video_player_matches(focused_idx)
             {

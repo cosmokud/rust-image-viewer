@@ -95,6 +95,7 @@ impl ImageViewer {
                         self.manga_video_gpu_surfaces.remove(&index);
                         if !self.manga_video_textures.contains_key(&index) {
                             self.manga_video_texture_paths.remove(&index);
+                            self.manga_video_texture_last_used.remove(&index);
                         }
                         let dims = self.manga_item_source_dimensions(index).unwrap_or((w, h));
                         self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
@@ -355,6 +356,7 @@ impl ImageViewer {
         // Clear manga video players and textures
         self.clear_manga_runtime_workloads();
         self.clear_manga_video_textures();
+        self.manga_video_preview_resume_secs.clear();
 
         // Clear animated images and streaming state
         self.manga_animated_images.clear();

@@ -4049,16 +4049,17 @@ pub(crate) fn longstrip_scroll_past_video_to_image_retains_last_frame_until_offs
     );
     assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_path));
 
-    // Scroll index 0 completely offscreen and verify hidden preview pruning cleans it up.
+    // Scroll index 0 completely offscreen: live player (if any) is pruned, while its paused
+    // last-frame surface stays resident within the bounded LRU cap so scrolling back never flashes frame 0.
     viewer.manga_scroll_offset = 1400.0;
     viewer.manga_scroll_target = 1400.0;
     let _ = viewer.manga_prune_hidden_video_preview_state();
 
     assert!(
-        !viewer.manga_video_gpu_surfaces.contains_key(&0),
-        "offscreen longstrip video surface must be pruned once scrolled out of view"
+        viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "offscreen longstrip video surface must stay resident within the bounded LRU cap"
     );
-    assert!(!viewer.manga_video_texture_paths.contains_key(&0));
+    assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_path));
 }
 
 #[test]
@@ -4148,4 +4149,385 @@ pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_start
             layout
         );
     }
+}
+
+#[test]
+pub(crate) fn solo_fullscreen_roundtrip_on_video_b_preserves_video_a_paused_surface_and_resume() {
+    for layout in [MangaLayoutMode::Masonry, MangaLayoutMode::Gallery] {
+        let mut viewer = ImageViewer::default();
+        viewer.mode_transition(ModeEvent::EnterFullscreen);
+        viewer.mode_transition(ModeEvent::EnterStrip);
+        viewer.mode_state.set_layout(layout);
+
+        let video_a = PathBuf::from("video_a.mp4");
+        let video_b = PathBuf::from("video_b.mp4");
+        viewer.set_image_list_raw(vec![video_a.clone(), video_b.clone()]);
+        viewer.mark_masonry_runtime_cache_resident();
+
+        // Video A is paused at frame 1000 (~33.3s) with a live player and paused GPU surface.
+        let Some(player_a) =
+            VideoPlayer::new_test_stub((1280, 720), true, false, Some(Duration::from_secs(33)))
+        else {
+            return;
+        };
+        viewer.manga_video_players.insert(0, player_a);
+        viewer.manga_video_player_paths.insert(0, video_a.clone());
+        viewer
+            .manga_video_gpu_surfaces
+            .insert(0, (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 640, 360));
+        viewer.manga_video_texture_paths.insert(0, video_a.clone());
+        viewer.touch_manga_video_texture(0);
+
+        // User opens Video B in Solo Fullscreen -> strip runtime suspends.
+        viewer.prepare_mode_switch_placeholder_from_manga_index(1, Some(MediaType::Video));
+        viewer.manga_suspend_runtime_for_solo_fullscreen();
+
+        // Players are cleared to save resources, but Video A's paused surface + resume MUST survive.
+        assert!(viewer.manga_video_players.is_empty());
+        assert!(
+            viewer.manga_video_gpu_surfaces.contains_key(&0),
+            "Video A paused surface must survive Solo Fullscreen suspend in {layout:?}"
+        );
+        assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_a));
+        assert_eq!(
+            viewer.manga_video_preview_resume_by_path.get(&video_a),
+            Some(&33.0),
+            "Video A resume timestamp must be recorded before clearing players in {layout:?}"
+        );
+
+        // User watches Video B to frame 500 (~16.0s) in Solo and returns to Masonry/Gallery.
+        viewer.manga_record_video_preview_resume_secs(1, Duration::from_secs(16));
+        viewer.solo_video_gpu_surface =
+            Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080));
+        viewer.install_manga_video_texture_for_path(video_b.clone(), None, 1920, 1080);
+
+        // Both Video A (frame 1000) and Video B (frame 500) hold their exact surfaces and resume timestamps.
+        assert!(viewer.manga_video_gpu_surfaces.contains_key(&0));
+        assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_a));
+        assert_eq!(
+            viewer.manga_video_preview_resume_by_path.get(&video_a),
+            Some(&33.0)
+        );
+        assert_eq!(
+            viewer.manga_video_gpu_surfaces.get(&1),
+            Some(&(crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080))
+        );
+        assert_eq!(viewer.manga_video_texture_paths.get(&1), Some(&video_b));
+        assert_eq!(
+            viewer.manga_video_preview_resume_by_path.get(&video_b),
+            Some(&16.0)
+        );
+    }
+}
+
+#[test]
+pub(crate) fn offscreen_scroll_prunes_player_but_retains_paused_surface_and_resume_within_lru() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::LongStrip);
+    viewer.screen_size = egui::vec2(1280.0, 900.0);
+    viewer.zoom = 1.0;
+    viewer.zoom_target = 1.0;
+
+    let video_a = PathBuf::from("video_a.mp4");
+    viewer.set_image_list_raw(vec![
+        video_a.clone(),
+        PathBuf::from("page_1.png"),
+        PathBuf::from("page_2.png"),
+        PathBuf::from("page_3.png"),
+    ]);
+    let mut loader = MangaLoader::without_workers();
+    for i in 0..4 {
+        loader.dimension_cache.insert(
+            i,
+            (
+                800,
+                600,
+                if i == 0 {
+                    MangaMediaType::Video
+                } else {
+                    MangaMediaType::StaticImage
+                },
+            ),
+        );
+    }
+    viewer.manga_loader = Some(loader);
+    viewer.invalidate_manga_layout_cache();
+
+    let Some(player_a) =
+        VideoPlayer::new_test_stub((800, 600), false, false, Some(Duration::from_secs(15)))
+    else {
+        return;
+    };
+    viewer.manga_video_players.insert(0, player_a);
+    viewer.manga_video_player_paths.insert(0, video_a.clone());
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 800, 600),
+    );
+    viewer.manga_video_texture_paths.insert(0, video_a.clone());
+    viewer.touch_manga_video_texture(0);
+    viewer.manga_focused_video_index = Some(0);
+
+    // Scroll Video A offscreen.
+    viewer.manga_scroll_offset = 1400.0;
+    viewer.manga_scroll_target = 1400.0;
+    let _ = viewer.manga_prune_hidden_video_preview_state();
+
+    assert!(
+        !viewer.manga_video_players.contains_key(&0),
+        "offscreen player must be pruned immediately to free decoder resources"
+    );
+    assert_eq!(viewer.manga_focused_video_index, None);
+    assert!(
+        viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "paused surface must remain resident within LRU cap"
+    );
+    assert_eq!(
+        viewer.manga_video_preview_resume_by_path.get(&video_a),
+        Some(&15.0),
+        "resume timestamp must be recorded and retained alongside paused surface"
+    );
+}
+
+#[test]
+pub(crate) fn offscreen_video_texture_lru_evicts_oldest_and_clears_resume_in_sync() {
+    let mut viewer = ImageViewer::default();
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::LongStrip);
+    viewer.screen_size = egui::vec2(1280.0, 900.0);
+    viewer.zoom = 1.0;
+    viewer.zoom_target = 1.0;
+
+    let cap = ImageViewer::MANGA_MAX_RESIDENT_VIDEO_TEXTURES;
+    let total = cap + 5;
+    let paths: Vec<PathBuf> = (0..total)
+        .map(|i| PathBuf::from(format!("clip_{i}.mp4")))
+        .collect();
+    viewer.set_image_list_raw(paths.clone());
+
+    let mut loader = MangaLoader::without_workers();
+    for i in 0..total {
+        loader
+            .dimension_cache
+            .insert(i, (800, 600, MangaMediaType::Video));
+    }
+    viewer.manga_loader = Some(loader);
+    viewer.invalidate_manga_layout_cache();
+
+    // Populate cap + 3 paused video surfaces (indices 0..cap+3) in increasing recency order.
+    let populated = cap + 3;
+    for (i, path) in paths.iter().enumerate().take(populated) {
+        viewer.manga_video_gpu_surfaces.insert(
+            i,
+            (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 800, 600),
+        );
+        viewer.manga_video_texture_paths.insert(i, path.clone());
+        viewer.touch_manga_video_texture(i);
+        viewer.manga_record_video_preview_resume_secs(i, Duration::from_secs(10 + i as u64));
+    }
+
+    // Scroll to the very bottom so indices 0..populated-1 are offscreen while the last item is visible.
+    let max_scroll = (viewer.manga_total_height() - viewer.screen_size.y).max(0.0);
+    viewer.manga_scroll_offset = max_scroll;
+    viewer.manga_scroll_target = max_scroll;
+    let _ = viewer.manga_prune_hidden_video_preview_state();
+
+    assert_eq!(
+        viewer.manga_video_gpu_surfaces.len(),
+        cap,
+        "resident video surfaces must be capped at MANGA_MAX_RESIDENT_VIDEO_TEXTURES"
+    );
+
+    // The 3 oldest offscreen entries (0, 1, 2) must be evicted AND have their resume timestamps cleared.
+    for (i, path) in paths.iter().enumerate().take(3) {
+        assert!(
+            !viewer.manga_video_gpu_surfaces.contains_key(&i),
+            "oldest offscreen index {i} must be LRU-evicted"
+        );
+        assert!(!viewer.manga_video_texture_paths.contains_key(&i));
+        assert!(!viewer.manga_video_texture_last_used.contains_key(&i));
+        assert!(!viewer.manga_video_preview_resume_secs.contains_key(&i));
+        assert!(
+            !viewer.manga_video_preview_resume_by_path.contains_key(path),
+            "evicted offscreen index {i} must clear resume timestamp so thumbnail and playback stay in sync"
+        );
+    }
+
+    // Newer entries (3..populated) must remain resident with intact resume timestamps.
+    for (i, path) in paths.iter().enumerate().take(populated).skip(3) {
+        assert!(
+            viewer.manga_video_gpu_surfaces.contains_key(&i),
+            "newer offscreen index {i} must stay resident"
+        );
+        assert_eq!(
+            viewer.manga_video_preview_resume_by_path.get(path),
+            Some(&(10.0 + i as f64))
+        );
+    }
+}
+
+#[test]
+pub(crate) fn folder_reset_and_directory_change_clear_manga_video_surfaces() {
+    let mut viewer = ImageViewer::default();
+    let folder_a_clip = PathBuf::from("folder_a/clip_0.mp4");
+    viewer.set_image_list_raw(vec![folder_a_clip.clone()]);
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080),
+    );
+    viewer
+        .manga_video_texture_paths
+        .insert(0, folder_a_clip.clone());
+    viewer.touch_manga_video_texture(0);
+
+    // Full runtime cache clear must wipe all video surfaces and LRU metadata.
+    viewer.clear_manga_runtime_cache(false);
+    assert!(viewer.manga_video_gpu_surfaces.is_empty());
+    assert!(viewer.manga_video_textures.is_empty());
+    assert!(viewer.manga_video_texture_paths.is_empty());
+    assert!(viewer.manga_video_texture_last_used.is_empty());
+
+    // Switching to another directory in Solo Fullscreen must also clear old-folder surfaces.
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080),
+    );
+    viewer.manga_video_texture_paths.insert(0, folder_a_clip);
+    viewer.touch_manga_video_texture(0);
+
+    viewer.set_image_list_raw(vec![PathBuf::from("folder_b/other.mp4")]);
+    assert!(
+        viewer.manga_video_gpu_surfaces.is_empty(),
+        "directory change must clear old-folder GPU video surfaces"
+    );
+    assert!(viewer.manga_video_texture_paths.is_empty());
+    assert!(viewer.manga_video_texture_last_used.is_empty());
+}
+
+#[test]
+pub(crate) fn install_manga_video_texture_clears_opposite_storage_and_updates_lru() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    let video_path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![video_path.clone()]);
+
+    // Start with a GPU surface at index 0.
+    viewer.manga_video_gpu_surfaces.insert(
+        0,
+        (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 640, 360),
+    );
+    viewer
+        .manga_video_texture_paths
+        .insert(0, video_path.clone());
+
+    // Installing a CPU TextureHandle must remove the stale GPU surface so it cannot shadow the new frame.
+    let cpu_tex = ctx.load_texture(
+        "test_video_cpu",
+        egui::ColorImage::filled([16, 16], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    viewer.install_manga_video_texture_for_path(video_path.clone(), Some(cpu_tex), 16, 16);
+
+    assert!(viewer.manga_video_textures.contains_key(&0));
+    assert!(
+        !viewer.manga_video_gpu_surfaces.contains_key(&0),
+        "installing CPU texture must remove stale GPU surface for the same index"
+    );
+    let clock_after_cpu = viewer
+        .manga_video_texture_last_used
+        .get(&0)
+        .copied()
+        .expect("install must bump LRU clock");
+
+    // Installing a GPU surface from Solo must remove the stale CPU texture and bump LRU again.
+    viewer.solo_video_gpu_surface =
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080));
+    viewer.install_manga_video_texture_for_path(video_path, None, 1920, 1080);
+
+    assert_eq!(
+        viewer.manga_video_gpu_surfaces.get(&0),
+        Some(&(crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080))
+    );
+    assert!(
+        !viewer.manga_video_textures.contains_key(&0),
+        "installing GPU surface must remove stale CPU texture for the same index"
+    );
+    assert!(
+        viewer
+            .manga_video_texture_last_used
+            .get(&0)
+            .copied()
+            .unwrap_or(0)
+            > clock_after_cpu
+    );
+}
+
+#[test]
+pub(crate) fn solo_to_solo_navigation_preserves_outgoing_video_surface_when_not_pinned() {
+    let mut viewer = ImageViewer::default();
+    let video_b = PathBuf::from("video_b.mp4");
+    let image_c = PathBuf::from("image_c.png");
+    let video_a = PathBuf::from("video_a.mp4");
+    viewer.set_image_list_raw(vec![video_a.clone(), video_b.clone(), image_c.clone()]);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer
+        .mode_state
+        .set_strip_return_layout(MangaLayoutMode::Masonry);
+    viewer.set_current_index_clamped(1);
+
+    // Solo is currently playing Video B with a GPU surface.
+    let Some(player_b) =
+        VideoPlayer::new_test_stub((1920, 1080), false, true, Some(Duration::from_secs(21)))
+    else {
+        return;
+    };
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(video_b.clone());
+    viewer.video_player = Some(player_b);
+    viewer.solo_video_gpu_surface =
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080));
+    viewer.video_texture_source_path = Some(video_b.clone());
+    viewer.video_texture_dims = Some((1920, 1080));
+
+    // Navigate Solo Video B -> Image C (no Solo GPU placeholder pinned): moves Solo -> Manga(1).
+    viewer.load_media_internal(&image_c, true);
+
+    assert_eq!(
+        viewer.manga_video_gpu_surfaces.get(&1),
+        Some(&(crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080)),
+        "outgoing Video B GPU surface must be preserved in manga_video_gpu_surfaces when not pinned"
+    );
+    assert_eq!(viewer.manga_video_texture_paths.get(&1), Some(&video_b));
+    assert_eq!(
+        viewer.manga_video_preview_resume_by_path.get(&video_b),
+        Some(&21.0),
+        "outgoing Video B resume position must be recorded on Solo->Solo navigation"
+    );
+
+    // Now test Solo Video B -> Video A with retain_visible_media_until_ready=true (GPU placeholder pinned):
+    // VideoSurfaceKey::Solo MUST remain pinned for transition_placeholder (not stolen).
+    viewer.set_image_list_raw(vec![video_a.clone(), video_b.clone(), image_c]);
+    viewer.set_current_index_clamped(1);
+    viewer.clear_manga_video_textures();
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(video_b.clone());
+    viewer.solo_video_gpu_surface =
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080));
+    viewer.video_texture_source_path = Some(video_b);
+    viewer.video_texture_dims = Some((1920, 1080));
+
+    viewer.load_media_internal(&video_a, true);
+
+    assert_eq!(
+        viewer.solo_video_gpu_surface,
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080)),
+        "pinned transition placeholder must retain VideoSurfaceKey::Solo for zero-flash swap"
+    );
+    assert!(
+        !viewer.manga_video_gpu_surfaces.contains_key(&1),
+        "must not steal pinned Solo GPU surface while transition_placeholder holds it"
+    );
 }

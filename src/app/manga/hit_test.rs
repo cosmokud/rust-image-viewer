@@ -274,6 +274,7 @@ impl ImageViewer {
             self.manga_suspend_runtime_for_solo_fullscreen();
         } else {
             self.clear_manga_runtime_cache(false);
+            self.clear_manga_video_resume_except(target_path.as_deref());
         }
 
         if let Some(path) = target_path {

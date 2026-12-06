@@ -46,6 +46,27 @@ impl ImageViewer {
         // Update the native window title (taskbar title) using Unicode-safe conversion.
         self.pending_window_title = Some(self.compute_window_title_for_path(path));
 
+        // Preserve outgoing solo video's resume timestamp and last frame when navigating to
+        // another item in solo mode while a strip/grid cache is resident.
+        let outgoing_solo_video_texture = if self.mode().is_solo()
+            && matches!(self.current_media_type, Some(MediaType::Video))
+            && (self.has_resident_masonry_runtime_cache()
+                || self.mode_state.strip_return_layout().is_some())
+        {
+            let prev_path = self
+                .current_video_path
+                .clone()
+                .or_else(|| self.current_media_path());
+            if prev_path.as_ref().is_some_and(|prev| prev != path) {
+                self.sync_solo_video_position_to_manga_resume();
+                self.capture_solo_video_texture_for_manga_return()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Determine media type up-front so we can decide whether to keep a placeholder frame.
         let is_folder_entry = self.is_folder_navigation_entry_path(path.as_path());
         let media_type = if is_folder_entry {
@@ -100,6 +121,11 @@ impl ImageViewer {
             transition_placeholder.as_ref().map(|p| &p.payload),
             Some(ModeSwitchPlaceholderPayload::GpuVideoSurface { .. })
         );
+        if let Some((prev_path, prev_texture, w, h)) = outgoing_solo_video_texture {
+            if prev_texture.is_some() || !preserve_solo_gpu {
+                self.install_manga_video_texture_for_path(prev_path, prev_texture, w, h);
+            }
+        }
         self.stop_fullscreen_video_playback();
         if let Some(texture) = self.video_texture.take() {
             drop(texture);
