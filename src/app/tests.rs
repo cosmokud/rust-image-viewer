@@ -3627,7 +3627,28 @@ pub(crate) fn chrome_text_menu_rows_match_what_the_text_is() {
 }
 
 #[test]
-pub(crate) fn chrome_copy_takes_the_selection_only_when_it_belongs_to_the_label() {
+pub(crate) fn chrome_copy_takes_a_selection_that_spans_the_whole_chrome_run() {
+    // How egui settles a drag across the title bar's segments: one string, the fragments joined
+    // with a single space, and no space before punctuation.
+    const RUN: &str = "sample - 2024-01-01 - ABC123.mp4 1280x720 2.4 MB 100% VIDEO[3/12]";
+    const NAME: &str = "sample - 2024-01-01 - ABC123.mp4";
+
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    ctx.add_plugin(ChromeTextSelection {
+        last_settled: Some(RUN.to_string()),
+    });
+
+    let viewer = ImageViewer::default();
+    // Right-clicking any segment the drag crossed copies the run, not just that segment.
+    for segment in [NAME, "1280x720", "2.4 MB", "100%", "VIDEO", "[3/12]"] {
+        assert_eq!(viewer.chrome_copy_text(&ctx, segment), RUN, "{segment}");
+    }
+}
+
+#[test]
+pub(crate) fn chrome_copy_falls_back_to_the_label_when_the_selection_is_elsewhere() {
     let ctx = egui::Context::default();
     let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
     frame.textures_delta.clear();
@@ -3636,7 +3657,8 @@ pub(crate) fn chrome_copy_takes_the_selection_only_when_it_belongs_to_the_label(
     });
 
     let viewer = ImageViewer::default();
+    // A selection inside one label is copied as it stands.
     assert_eq!(viewer.chrome_copy_text(&ctx, "Angora.jpg"), "Angora");
-    // A selection of another label never stands in for this one's whole text.
+    // A selection with nothing to do with this label never stands in for its whole text.
     assert_eq!(viewer.chrome_copy_text(&ctx, "1280x720"), "1280x720");
 }

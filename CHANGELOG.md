@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Right-click `Copy` on the chrome text**: the title bar's file name opens a menu with `Copy` (the selected text, or the whole name/path when nothing is selected), `Copy Path`, and `Open Path`; the metadata segments (resolution, file size, zoom, position, `VIDEO`) copy their own text; and a breadcrumb segment now opens `Copy Path` / `Open Path` for its folder on right-click instead of jumping to it, while left-click still navigates. `Copy Path` writes `Photos/Cats/Angora.jpg` by default; the new `copy_path_separator` setting (**Clipboard** in Settings → Files) switches it to the native `Photos\Cats\Angora.jpg`.
+- **Right-click `Copy` on the chrome text**: the title bar's file name opens a menu with `Copy`, `Copy Path`, and `Open Path`. `Copy` takes the selected text — including a drag across several segments of the bar, which copies the whole run as one line — and falls back to the segment's whole text when nothing is selected; the metadata segments (resolution, file size, zoom, position, `VIDEO`) copy their own text; and a breadcrumb segment now opens `Copy Path` / `Open Path` for its folder on right-click instead of jumping to it, while left-click still navigates. `Copy Path` writes `Photos/Cats/Angora.jpg` by default; the new `copy_path_separator` setting (**Clipboard** in Settings → Files) switches it to the native `Photos\Cats\Angora.jpg`.
 
 ## [0.5.1] - 2026-12-06
 

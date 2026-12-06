@@ -120,15 +120,24 @@ impl ImageViewer {
         });
     }
 
-    /// The live label selection when it belongs to `full_text`, else the whole text.
+    /// The live label selection when it covers `full_text` or sits inside it, else the whole
+    /// text.
+    ///
+    /// A drag across the title bar settles one string holding every segment it crossed, joined
+    /// the way egui joins adjacent labels, so the clicked segment is a piece of that string — or
+    /// covers it whole when the drag started inside this label. A selection of something else
+    /// (another label, another window's text) never stands in for this one's whole text.
     pub(crate) fn chrome_copy_text(&self, ctx: &egui::Context, full_text: &str) -> String {
         let selected = ctx
             .plugin_opt::<ChromeTextSelection>()
             .and_then(|plugin| plugin.lock().last_settled.clone());
-        // A drag across two labels settles text that belongs to neither: only a selection of
-        // this label may stand in for its whole text.
         match selected {
-            Some(selected) if full_text.contains(selected.as_str()) => selected,
+            Some(selected)
+                if !full_text.is_empty()
+                    && (selected.contains(full_text) || full_text.contains(&selected)) =>
+            {
+                selected
+            }
             _ => full_text.to_string(),
         }
     }
