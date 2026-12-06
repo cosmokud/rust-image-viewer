@@ -1151,6 +1151,9 @@ impl ImageViewer {
                                     let popup_hovered = egui::Popup::from_response(&arrow_response)
                                         .id(child_popup_id)
                                         .open_memory(None)
+                                        // Justified rows: a name's row is clickable for the whole
+                                        // width of the box, not just under its characters.
+                                        .layout(egui::Layout::top_down_justified(egui::Align::Min))
                                         .close_behavior(
                                             egui::PopupCloseBehavior::CloseOnClickOutside,
                                         )

@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- The fullscreen breadcrumb chevron menu now takes its width from the parent it was opened on. Every crumb shared one popup id, and egui sizes a popup's area once per id and then keeps that width while the popup stays open, so a subfolder list opened straight from another crumb kept the earlier parent's width — a list of short names staying as wide as a folder with one long name. Each crumb's child-folder popup has its own persistent id now and sets its own width from the longest label in that parent's list (or its `No subfolders` row), so a folder holding `Cats`, `Dogs` and `Penguins` is as wide as `Penguins` no matter which other parents were opened before it. The fixed 240 px floor is gone.
+- The fullscreen breadcrumb chevron menu now takes its width from the parent it was opened on. Every crumb shared one popup id, and egui sizes a popup's area once per id and then keeps that width while the popup stays open, so a subfolder list opened straight from another crumb kept the earlier parent's width — a list of short names staying as wide as a folder with one long name. Each crumb's child-folder popup has its own persistent id now and sets its own width from the longest label in that parent's list (or its `No subfolders` row), so a folder holding `Cats`, `Dogs` and `Penguins` is as wide as `Penguins` no matter which other parents were opened before it. The fixed 240 px floor is gone, and every row is clickable across the whole box — the empty space right of `F:\` jumps there just like the text does.
 
 ## [0.5.1] - 2026-12-06
 
