@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Title-bar update chip**: the pill was a fixed `136` pt wide whatever its label said, so the
+  right of the text was empty, and it was laid out inside the button cluster's inset rect, which
+  left it below the bar's middle with more room above than below. It is now measured from its own
+  label — the dot, its gap and the same `11` pt inset on both ends — centred on the title bar
+  rather than on the cluster, and its glyphs are centred on the status dot instead of on the text
+  box's descender space.
+
 ## [0.5.3] - 2026-12-06
 
 ### Fixed

@@ -5389,3 +5389,42 @@ pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clob
 
     let _ = crate::settings_registry::delete_preset(alpha);
 }
+
+#[test]
+pub(crate) fn update_chip_is_centred_on_the_bar_and_sized_to_its_label() {
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |_| {})
+        .textures_delta
+        .clear();
+
+    // The cluster lays its items out in a rect inset below the bar's top edge (the
+    // `button_edge_gap` in `draw_controls`), so a pill centred on its slot sits low.
+    let slot = egui::Rect::from_min_size(egui::pos2(700.0, 6.0), egui::vec2(96.0, 22.0));
+    let rect = ImageViewer::update_chip_rect(slot, 0.0);
+    assert_eq!(rect.center().y, ImageViewer::TITLE_BAR_HEIGHT * 0.5);
+    assert_eq!(
+        (rect.left(), rect.right()),
+        (slot.left(), slot.right()),
+        "the pill keeps the place the row gave it"
+    );
+
+    // As wide as its own text: the dot's inset, its gap, the label, and the same inset
+    // again on the right, so no fixed-width dead space is left over.
+    let text = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                "Update 9.9.9".to_owned(),
+                ImageViewer::update_chip_font(),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+    });
+    let size = ImageViewer::update_chip_size(&ctx, "Update 9.9.9");
+    assert_eq!(size.x, 11.0 + 8.0 + text + 11.0);
+    assert_eq!(size.y, ImageViewer::UPDATE_CHIP_HEIGHT);
+    assert!(
+        ImageViewer::update_chip_size(&ctx, "Update 10.10.10").x > size.x,
+        "a longer version string makes a wider pill"
+    );
+}

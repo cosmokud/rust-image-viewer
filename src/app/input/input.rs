@@ -110,7 +110,7 @@ impl ImageViewer {
                     let button_size = Self::TITLE_BAR_BUTTON_SIZE;
                     // The update chip sits to the left of the command buttons, so the
                     // reserved cluster grows with it instead of pushing it off the bar.
-                    let update_chip_w = self.update_chip_width();
+                    let update_chip_w = self.update_chip_width(ctx);
                     let update_chip_gap = if update_chip_w > 0.0 {
                         ui.spacing().item_spacing.x
                     } else {

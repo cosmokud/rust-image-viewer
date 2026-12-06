@@ -15,22 +15,66 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// The chip is a fixed-width pill so the title-bar cluster can reserve room
-    /// for it before the layout is built.
-    pub(crate) const UPDATE_CHIP_WIDTH: f32 = 136.0;
+    /// The pill's height.
+    pub(crate) const UPDATE_CHIP_HEIGHT: f32 = 22.0;
+    /// Inset from the pill's two ends: the status dot's centre on the left, the label's
+    /// edge on the right, so the pill is exactly as wide as its text.
+    const UPDATE_CHIP_PAD: f32 = 11.0;
+    /// Gap between the status dot's centre and the first glyph.
+    const UPDATE_CHIP_DOT_GAP: f32 = 8.0;
 
-    /// Whether a release newer than this build is on offer.
-    pub(crate) fn update_chip_visible(&self) -> bool {
-        crate::updater::available().is_some()
+    pub(crate) fn update_chip_font() -> egui::FontId {
+        egui::FontId::proportional(11.5)
+    }
+
+    /// What the chip says: the version on offer, or the download's progress once
+    /// one has started. `None` when no release is on offer.
+    fn update_chip_label(&self) -> Option<String> {
+        let version = crate::updater::available()?;
+        if !crate::updater::is_downloading() {
+            return Some(format!("Update {version}"));
+        }
+        Some(match crate::updater::download_progress() {
+            Some((done, Some(total))) if total > 0 => {
+                format!("Updating {}%", ((done * 100) / total).min(100))
+            }
+            _ => "Updating...".to_string(),
+        })
+    }
+
+    /// Size of the pill for `label`: as wide as its text plus the two insets and the
+    /// dot, so it grows and shrinks with the version string (or the download percentage).
+    pub(crate) fn update_chip_size(ctx: &egui::Context, label: &str) -> egui::Vec2 {
+        let text_width = ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    label.to_owned(),
+                    Self::update_chip_font(),
+                    egui::Color32::PLACEHOLDER,
+                )
+                .size()
+                .x
+        });
+        egui::vec2(
+            (Self::UPDATE_CHIP_PAD * 2.0) + Self::UPDATE_CHIP_DOT_GAP + text_width,
+            Self::UPDATE_CHIP_HEIGHT,
+        )
+    }
+
+    /// Where the pill goes, given the slot the button cluster allocated for it: centred
+    /// on the bar. The cluster is drawn from a rect inset below the bar's top edge, so a
+    /// pill centred on the slot would sit low.
+    pub(crate) fn update_chip_rect(slot: egui::Rect, bar_top: f32) -> egui::Rect {
+        egui::Rect::from_center_size(
+            egui::pos2(slot.center().x, bar_top + Self::TITLE_BAR_HEIGHT * 0.5),
+            slot.size(),
+        )
     }
 
     /// Room the chip takes in the title-bar button cluster, or zero without one.
-    pub(crate) fn update_chip_width(&self) -> f32 {
-        if self.update_chip_visible() {
-            Self::UPDATE_CHIP_WIDTH
-        } else {
-            0.0
-        }
+    pub(crate) fn update_chip_width(&self, ctx: &egui::Context) -> f32 {
+        self.update_chip_label()
+            .map_or(0.0, |label| Self::update_chip_size(ctx, &label).x)
     }
 
     /// The periodic check and the hand-off to a finished download.
@@ -132,24 +176,15 @@ impl ImageViewer {
 
     /// The update chip, drawn to the left of the title-bar command buttons.
     pub(crate) fn draw_update_chip(&mut self, ui: &mut egui::Ui) {
-        let Some(version) = crate::updater::available() else {
+        let Some(label) = self.update_chip_label() else {
             return;
         };
-
         let downloading = crate::updater::is_downloading();
-        let label = if downloading {
-            match crate::updater::download_progress() {
-                Some((done, Some(total))) if total > 0 => {
-                    format!("Updating {}%", ((done * 100) / total).min(100))
-                }
-                _ => "Updating...".to_string(),
-            }
-        } else {
-            format!("Update {version}")
-        };
 
-        let size = egui::vec2(Self::UPDATE_CHIP_WIDTH, 22.0);
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let size = Self::update_chip_size(ui.ctx(), &label);
+        let (_, slot) = ui.allocate_space(size);
+        let rect = Self::update_chip_rect(slot, ui.ctx().content_rect().min.y);
+        let response = ui.interact(rect, egui::Id::unique("update_chip"), egui::Sense::click());
 
         let (fill, text_color, border) = update_chip_colors(
             ui.visuals().dark_mode,
@@ -162,12 +197,22 @@ impl ImageViewer {
             let painter = ui.painter();
             ui_paint_surface(painter, rect, 11.0, fill, border);
 
-            let dot = egui::pos2(rect.left() + 11.0, rect.center().y);
+            let dot = egui::pos2(rect.left() + Self::UPDATE_CHIP_PAD, rect.center().y);
             painter.circle_filled(dot, 3.0, text_color);
 
-            let galley =
-                painter.layout_no_wrap(label, egui::FontId::proportional(11.5), text_color);
-            let text_pos = egui::pos2(dot.x + 8.0, rect.center().y - galley.size().y * 0.5);
+            let galley = painter.layout_no_wrap(label, Self::update_chip_font(), text_color);
+            // Centre the glyphs on the dot's line. The galley's box carries the font's
+            // descender space, so centring the box drops the text below the dot.
+            let ink_center_y = galley
+                .rows
+                .first()
+                .map(|row| row.visuals.mesh_bounds)
+                .filter(egui::Rect::is_positive)
+                .map_or(galley.size().y * 0.5, |ink| ink.center().y);
+            let text_pos = egui::pos2(
+                dot.x + Self::UPDATE_CHIP_DOT_GAP,
+                rect.center().y - ink_center_y,
+            );
             painter.galley(text_pos, galley, text_color);
         }
 

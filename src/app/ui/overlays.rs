@@ -166,7 +166,7 @@ impl ImageViewer {
         let cluster_w = (button_size_x * BUTTON_COUNT) + (gap * (BUTTON_COUNT - 1.0));
         // An update chip lives just left of the buttons; it is part of the zone
         // so a press on it never starts a window drag.
-        let update_chip_w = self.update_chip_width();
+        let update_chip_w = self.update_chip_width(ctx);
         let update_chip_extra = if update_chip_w > 0.0 {
             update_chip_w + gap
         } else {
