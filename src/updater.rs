@@ -238,17 +238,34 @@ pub(crate) fn take_ready_installer() -> Option<PathBuf> {
 }
 
 /// Start an installer silently, and ask it to start the app again once the new
-/// version is in place. `false` is answered where the program could not be
-/// started.
+/// version is in place, with `reopen` as the path argument so the file that was on
+/// screen comes back. `false` is answered where the program could not be started.
+///
+/// The path rides on `/R`, whose value `.onInstSuccess` in
+/// `packaging/nsis/installer.nsi` hands to the restarted exe. It is passed raw so
+/// only the value is quoted: `${GetOptions}` ignores an option that sits inside a
+/// quoted argument. Being the installer's own argument, it also survives the UAC
+/// re-launch that a per-machine install makes.
 ///
 /// `/NS` is intentionally omitted: in `packaging/nsis/installer.nsi` it suppresses
 /// both Desktop and Start Menu shortcut creation rather than Desktop-only.
-pub(crate) fn run_installer(installer: &Path) -> bool {
+pub(crate) fn run_installer(installer: &Path, reopen: Option<&Path>) -> bool {
     INSTALLING.store(true, Ordering::SeqCst);
-    let started = std::process::Command::new(installer)
-        .args(["/S", "/R"])
-        .spawn()
-        .is_ok();
+    let mut command = std::process::Command::new(installer);
+    command.arg("/S");
+    match reopen {
+        #[cfg(target_os = "windows")]
+        Some(path) => {
+            use std::os::windows::process::CommandExt;
+            command.raw_arg(format!("/R=\"{}\"", path.display()));
+        }
+        // No path to forward, or a platform without that installer parser: restart
+        // anyway.
+        _ => {
+            command.arg("/R");
+        }
+    }
+    let started = command.spawn().is_ok();
     if !started {
         INSTALLING.store(false, Ordering::SeqCst);
     }

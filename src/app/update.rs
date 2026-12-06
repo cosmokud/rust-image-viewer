@@ -80,11 +80,14 @@ impl ImageViewer {
     /// The periodic check and the hand-off to a finished download.
     ///
     /// A ready installer is started here, on the UI thread, and the app leaves so
-    /// the installer can replace it. Nothing of the user's is closed by a check:
-    /// the chip is the whole of what a check does.
+    /// the installer can replace it. The file on screen travels with it, as the
+    /// restarted exe's path argument, so the update comes back on the same media.
+    /// Nothing of the user's is closed by a check: the chip is the whole of what a
+    /// check does.
     pub(crate) fn poll_updates(&mut self, ctx: &egui::Context) {
         if let Some(installer) = crate::updater::take_ready_installer() {
-            if crate::updater::run_installer(&installer) {
+            let reopen = self.current_media_path();
+            if crate::updater::run_installer(&installer, reopen.as_deref()) {
                 self.begin_fast_app_exit();
                 return;
             }

@@ -788,6 +788,12 @@ Function .onInstSuccess
   ${IfThen} $PassiveMode == 1 ${|} Goto check_r_flag ${|}
   Goto run_done
   check_r_flag:
+    ; `/R=<path>` reopens that file in the restarted app; a bare `/R` just restarts it.
+    ${GetOptions} $CMDLINE "/R=" $R0
+    IfErrors run_bare 0
+      Exec '"$INSTDIR\${MAINBINARYNAME}.exe" "$R0"'
+      Goto run_done
+    run_bare:
     ${GetOptions} $CMDLINE "/R" $R0
     IfErrors run_done 0
       Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'

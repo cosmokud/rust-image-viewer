@@ -1476,7 +1476,13 @@ parse and no rate limit to spend. `WinHTTP` does the request (`WINHTTP_ACCESS_TY
   handed on when it is at least `MIN_INSTALLER_BYTES = 256 KiB` and starts with `MZ`, so a truncated
   or error-page response is refused instead of executed (`finish_download`).
 - No process is spawned from a worker: a finished download lands in `READY`, and `poll_updates` on
-  the UI thread starts it and closes the viewer so the installer can replace it.
+  the UI thread starts it and closes the viewer so the installer can replace it. The file that was on
+  screen travels with it: `poll_updates` hands `current_media_path()` to `run_installer`, which passes
+  it raw as `/R="<path>"` (only the value is quoted — `${GetOptions}` ignores an option that sits
+  inside a quoted argument), and `.onInstSuccess` starts the new exe with that value as its path
+  argument. A bare `/R` still restarts with no path, and because the value is the installer's own
+  argument it survives the UAC re-launch a per-machine install makes. Layout, zoom and folder position
+  are not carried: the relaunched copy opens the file as any single-file launch does.
 - The chip is sized from its own label (`update_chip_size`: the dot's inset, its gap and the
   same `UPDATE_CHIP_PAD = 11` pt on both ends), and the title-bar cluster reserves exactly that
   width before layout, so an offer appearing never reflows the window buttons and the pill never
