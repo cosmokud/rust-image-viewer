@@ -458,7 +458,9 @@ Code: `src/app/solo/textures.rs`, `src/app/solo/lod.rs`, `src/app/ui/texture.rs`
 `start_async_video_load` (`src/app/media/solo_load.rs`) builds `VideoPlayer` on a worker through
 `MediaLoadCoordinator`; in parallel the solo-probe system supplies a first-frame thumbnail. When
 the player lands (`poll_pending_media_load`): install it, store dimensions in the metadata cache,
-reapply floating/fullscreen layout, then keep frames flowing through `update_texture`.
+reapply floating/fullscreen layout, then keep frames flowing through `update_texture`. A tile-sized
+player opened from Masonry or Gallery is the same load plus a staged swap to source resolution —
+§10.7 describes that handoff.
 
 A video texture remembers its source path and refuses to be reused for a different file.
 
@@ -1067,11 +1069,31 @@ Handoffs do not restart decoders. A Long Strip tile's live `VideoPlayer` is move
 moved back when Solo exits (`prepare_solo_video_handoff_from_longstrip`,
 `capture_solo_video_player_for_longstrip_entry`, `install_manga_video_player_for_path` in
 `src/app/video/resume.rs`), keeping position, mute, volume and play state. Masonry and Gallery
-cannot hand their pipeline over — its output bounds are the tile's — so they hand over their last
-frame and GPU surface and Solo upgrades behind it (`start_async_video_load_for_upgrade`,
-`src/app/media/solo_load.rs`): the old texture stays up until the first full-resolution frame
-arrives, the new player is told the live position, play state, mute and volume, and
-`rescale_zoom_for_video_dimension_upgrade` keeps the framing. A grid → Long Strip switch evicts
+cannot hand their pipeline over — its output bounds are the tile's — so the tile-scaled player
+stays up as **LQ** while a full-resolution **HQ** pipeline warms off screen and the two swap
+picture and audio in a single frame (`start_async_video_load_for_upgrade`,
+`poll_staged_solo_video_upgrade`, `src/app/media/solo_load.rs`). The UI never seeks HQ: it stores
+the live LQ playhead once a frame into `SoloVideoUpgradeSync` (`src/app/state.rs`), a lock-free
+block of atomics holding position, play state, a seek epoch and the cancel flag, and the worker
+reads it in `prepare_deferred_solo_video_upgrade` (`src/app/workers.rs`) to preroll HQ paused,
+muted and `SOLO_UPGRADE_INITIAL_LEAD_SECS = 0.75` s ahead — so a 4K pipeline that takes seconds to
+build still lands ahead of LQ. The staged player then advances one step per frame:
+`SoloUpgradePhase::WaitingForTrigger` starts HQ, still muted, once the remaining lead falls to
+`SOLO_UPGRADE_STARTUP_LEAD_SECS = 0.045` s, and `WarmingLive` swaps only after HQ has advanced its
+PTS or `samples_delivered`, sits within `SOLO_UPGRADE_MAX_DRIFT_SECS = 0.18` s of LQ and is not
+buffering; the warmed GPU surface moves onto the solo key with a re-upload fallback and
+`rescale_zoom_for_video_dimension_upgrade` keeps the framing. A paused LQ swaps on a frame within
+`SOLO_UPGRADE_PAUSED_MATCH_SECS = 0.08` s instead of starting playback, a lead that would run past
+the end parks at the loop start and waits for LQ to wrap there, and a user seek bumps the epoch so
+HQ is re-prepared on the worker rather than seeked on the UI thread.
+
+Staying on LQ is the approved outcome, so an upgrade that nothing can install is discarded rather
+than swapped in paused: leaving Solo, navigating away, a wedged or errored HQ, no live frame within
+`SOLO_UPGRADE_LIVE_START_TIMEOUT = 3.5` s, end of stream on a non-looping video, or
+`SOLO_UPGRADE_MAX_RESEEKS = 3` re-dispatches all throw the staged player away. A seek-time
+`BUFFERING` message cannot pause a pipeline that just went live
+(`suppress_buffering_pause_for`). `RIV_DIAG` traces the handoff as `solo-upgrade-staged`,
+`solo-upgrade-play`, `solo-upgrade-swap` and `solo-upgrade-worker`. A grid → Long Strip switch evicts
 tile-scaled players so the strip rebuilds them at source size while their frames stay visible.
 
 A focused tile load prerolls **paused**. Its first frame is pulled and uploaded while the player
