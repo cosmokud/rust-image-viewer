@@ -166,11 +166,12 @@ impl ImageViewer {
 
             if live_video_drawn {
                 self.manga_texture_missing_since.remove(&idx);
-                // Draw play indicator only when not actively playing.
-                let is_playing = self
-                    .manga_video_players
-                    .get(&idx)
-                    .map_or(false, |p| p.is_playing());
+                // Draw play indicator only when not actively playing (or about to start on next frame).
+                let is_playing = self.manga_video_pending_play_after_paint == Some(idx)
+                    || self
+                        .manga_video_players
+                        .get(&idx)
+                        .map_or(false, |p| p.is_playing());
 
                 if !is_playing {
                     if let Some(block) = playback_block {

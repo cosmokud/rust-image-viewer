@@ -4115,6 +4115,7 @@ pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_start
         viewer.manga_video_players.insert(1, other_player);
         viewer.manga_video_player_paths.insert(1, path_1);
         viewer.manga_focused_video_index = Some(0);
+        viewer.manga_hovered_media_index = Some(0);
 
         viewer.apply_loaded_manga_focused_video(&ctx, 0, path_0.clone(), player, true, false);
 
@@ -4124,13 +4125,19 @@ pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_start
             layout
         );
         assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&path_0));
+        assert_eq!(
+            viewer.manga_video_pending_play_after_paint,
+            Some(0),
+            "play_async must be deferred until after Frame 0 paints in {:?}",
+            layout
+        );
         let applied = viewer
             .manga_video_players
             .get(&0)
             .expect("loaded player must be stored");
         assert!(
-            applied.is_playing(),
-            "UI thread must start playback via play_async after uploading frame 0 in {:?}",
+            !applied.is_playing(),
+            "loaded player must stay paused on Frame N while Frame 0 paints in {:?}",
             layout
         );
         assert_eq!(
@@ -4145,8 +4152,93 @@ pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_start
                 .get(&1)
                 .expect("other player kept in map")
                 .is_playing(),
-            "starting newly loaded focused player must pause any other playing player in {:?}",
+            "loading a newly focused player must pause any other playing player in {:?}",
             layout
+        );
+
+        // Frame N+1: manga_update_video_focus consumes pending_play_after_paint and calls play_async.
+        viewer.manga_update_video_focus();
+        assert_eq!(
+            viewer.manga_video_pending_play_after_paint, None,
+            "pending_play_after_paint must be consumed on Frame N+1 in {:?}",
+            layout
+        );
+        assert!(
+            viewer
+                .manga_video_players
+                .get(&0)
+                .expect("loaded player still stored")
+                .is_playing(),
+            "Frame N+1 focus pass must start playback via play_async in {:?}",
+            layout
+        );
+    }
+}
+
+#[test]
+pub(crate) fn deferred_manga_play_clears_on_unhover_and_resumes_on_solo_handoff() {
+    let ctx = egui::Context::default();
+
+    // Case 1: unhovering on Frame N clears pending_play_after_paint without starting playback.
+    {
+        let Some(mut player) = VideoPlayer::new_test_stub((320, 180), true, false, None) else {
+            return;
+        };
+        let _wake_rx = player.attach_test_control_queue();
+        player.push_test_frame(320, 180, Some(Duration::ZERO));
+
+        let mut viewer = ImageViewer::default();
+        let path_0 = PathBuf::from("clip_0.mp4");
+        viewer.set_image_list_raw(vec![path_0.clone()]);
+        viewer.mode_transition(ModeEvent::EnterFullscreen);
+        viewer.mode_transition(ModeEvent::EnterStrip);
+        viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+        viewer.manga_focused_video_index = Some(0);
+        viewer.manga_hovered_media_index = Some(0);
+
+        viewer.apply_loaded_manga_focused_video(&ctx, 0, path_0, player, true, false);
+        assert_eq!(viewer.manga_video_pending_play_after_paint, Some(0));
+
+        viewer.manga_hovered_media_index = None;
+        viewer.manga_update_video_focus();
+        assert_eq!(viewer.manga_video_pending_play_after_paint, None);
+        assert!(!viewer
+            .manga_video_players
+            .get(&0)
+            .expect("player kept paused")
+            .is_playing());
+    }
+
+    // Case 2: clicking into Solo on Frame N (while pending_play_after_paint is set) hands off
+    // with should_resume_playing = true and clears pending_play_after_paint.
+    {
+        let Some(mut player) = VideoPlayer::new_test_stub((320, 180), true, false, None) else {
+            return;
+        };
+        let _wake_rx = player.attach_test_control_queue();
+        player.push_test_frame(320, 180, Some(Duration::ZERO));
+
+        let mut viewer = ImageViewer::default();
+        let path_0 = PathBuf::from("clip_0.mp4");
+        viewer.set_image_list_raw(vec![path_0.clone()]);
+        viewer.mode_transition(ModeEvent::EnterFullscreen);
+        viewer.mode_transition(ModeEvent::EnterStrip);
+        viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+        viewer.manga_focused_video_index = Some(0);
+        viewer.manga_hovered_media_index = Some(0);
+
+        viewer.apply_loaded_manga_focused_video(&ctx, 0, path_0.clone(), player, true, false);
+        assert_eq!(viewer.manga_video_pending_play_after_paint, Some(0));
+
+        viewer.prepare_solo_video_handoff_from_strip(0, path_0.as_path());
+        assert_eq!(viewer.manga_video_pending_play_after_paint, None);
+        let handoff = viewer
+            .pending_solo_video_handoff
+            .as_ref()
+            .expect("handoff must be staged");
+        assert!(
+            handoff.should_resume_playing,
+            "handoff on Frame N while play is deferred must resume playing in Solo"
         );
     }
 }

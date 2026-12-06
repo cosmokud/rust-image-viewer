@@ -945,6 +945,9 @@ pub(crate) struct ImageViewer {
     /// Index of the currently focused (playing) video in manga mode.
     /// Only one video plays at a time; all others are paused.
     pub(crate) manga_focused_video_index: Option<usize>,
+    /// Index of a newly prerolled focused manga video whose `play_async()` is deferred until
+    /// the frame after its initial frame 0 has been uploaded, painted, and presented.
+    pub(crate) manga_video_pending_play_after_paint: Option<usize>,
     /// Hovered media index in masonry mode, updated from pointer position.
     /// Drives hover autoplay (videos and animated images) and masonry hover zoom/LOD.
     pub(crate) manga_hovered_media_index: Option<usize>,
@@ -1509,6 +1512,7 @@ impl ImageViewer {
             manga_video_failed: HashMap::new(),
             last_video_play_refused_log: None,
             manga_focused_video_index: None,
+            manga_video_pending_play_after_paint: None,
             manga_hovered_media_index: None,
             manga_hover_autoplay_resume_at: Instant::now(),
             manga_max_video_players: 3, // Keep at most 3 video players alive

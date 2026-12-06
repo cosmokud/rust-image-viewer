@@ -414,8 +414,13 @@ impl ImageViewer {
                     other_player.pause_async();
                 }
             }
-            // Enqueues only; a failure surfaces via `take_control_error` later.
-            player.play_async();
+            // Defer `play_async()` until the next UI frame (after Frame 0 has been imported,
+            // painted, and presented on screen) so GStreamer's live clock cannot advance past
+            // early frames during first-frame GPU upload / VSync.
+            self.manga_video_pending_play_after_paint = Some(index);
+            ctx.request_repaint();
+        } else if self.manga_video_pending_play_after_paint == Some(index) {
+            self.manga_video_pending_play_after_paint = None;
         }
 
         self.manga_video_player_paths.insert(index, path);

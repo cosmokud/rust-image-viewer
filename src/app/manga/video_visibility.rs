@@ -68,6 +68,7 @@ impl ImageViewer {
     pub(crate) fn manga_update_video_focus(&mut self) {
         self.manga_poll_video_control_errors();
         if self.mode().is_solo() || self.image_list.is_empty() {
+            self.manga_video_pending_play_after_paint = None;
             self.clear_pending_manga_video_load();
             return;
         }
@@ -81,6 +82,7 @@ impl ImageViewer {
                 }
             }
             self.manga_focused_video_index = None;
+            self.manga_video_pending_play_after_paint = None;
             self.clear_pending_manga_video_load();
             self.video_playback_unavailable_reason =
                 Some(Self::gstreamer_missing_video_error_text().to_string());
@@ -105,6 +107,7 @@ impl ImageViewer {
                     self.pause_manga_video_players_and_record_resume(None);
                     self.manga_focused_video_index = None;
                 }
+                self.manga_video_pending_play_after_paint = None;
                 self.clear_pending_manga_video_load();
                 return;
             }
@@ -144,6 +147,7 @@ impl ImageViewer {
         if focused_is_video {
             if self.manga_video_failed.contains_key(&focused_idx) {
                 self.manga_focused_video_index = None;
+                self.manga_video_pending_play_after_paint = None;
                 self.clear_pending_manga_video_load();
                 return;
             }
@@ -157,6 +161,7 @@ impl ImageViewer {
             {
                 self.pause_manga_video_players_and_record_resume(None);
                 self.manga_focused_video_index = None;
+                self.manga_video_pending_play_after_paint = None;
                 self.clear_pending_manga_video_load();
                 return;
             }
@@ -177,6 +182,15 @@ impl ImageViewer {
 
             if focus_changed {
                 self.pause_manga_video_players_and_record_resume(Some(focused_idx));
+                if self.manga_video_pending_play_after_paint != Some(focused_idx) {
+                    self.manga_video_pending_play_after_paint = None;
+                }
+            }
+
+            let pending_play_after_paint =
+                self.manga_video_pending_play_after_paint == Some(focused_idx);
+            if pending_play_after_paint {
+                self.manga_video_pending_play_after_paint = None;
             }
 
             let mut play_refused = false;
@@ -186,7 +200,13 @@ impl ImageViewer {
                 }
 
                 // Enqueues only; a failed state change surfaces via the control-error poll.
-                if focus_changed && !player.is_playing() && !player.play_async() {
+                if (focus_changed || pending_play_after_paint)
+                    && !player.is_playing()
+                    && !player.play_async()
+                {
+                    if pending_play_after_paint {
+                        self.manga_video_pending_play_after_paint = Some(focused_idx);
+                    }
                     // Refused: keep focus unlatched so the next frame retries instead of
                     // leaving this tile unable to play.
                     play_refused = true;
@@ -270,6 +290,7 @@ impl ImageViewer {
             // they scroll out of the viewport.
             self.pause_manga_video_players_and_record_resume(None);
             self.manga_focused_video_index = None;
+            self.manga_video_pending_play_after_paint = None;
 
             self.clear_pending_manga_video_load();
         }

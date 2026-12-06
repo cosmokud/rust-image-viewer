@@ -120,12 +120,18 @@ impl ImageViewer {
             return;
         }
 
+        let pending_play = self.manga_video_pending_play_after_paint == Some(index);
+        if pending_play {
+            self.manga_video_pending_play_after_paint = None;
+        }
         let was_focused = self.manga_focused_video_index == Some(index);
         let Some(player) = self.remove_manga_video_player(index) else {
             return;
         };
-        let should_resume_playing =
-            Self::should_resume_handed_off_strip_video_in_solo(player.is_playing(), was_focused);
+        let should_resume_playing = Self::should_resume_handed_off_strip_video_in_solo(
+            player.is_playing() || pending_play,
+            was_focused,
+        );
         let needs_full_res_upgrade = player.is_scaled_output();
         self.pending_solo_video_handoff = Some(PendingSoloVideoHandoff {
             path: target_path.to_path_buf(),

@@ -143,6 +143,12 @@ fn try_build_zero_copy_video_bin(
     let caps = build_video_appsink_caps_with_zero_copy(output_dimensions, Some(backend)).ok()?;
     let upload = gst::ElementFactory::make(upload_name).build().ok()?;
     let convert = gst::ElementFactory::make(convert_name).build().ok()?;
+    if convert.find_property("add-borders").is_some() {
+        convert.set_property("add-borders", false);
+    }
+    if convert.find_property("video-direction").is_some() {
+        convert.set_property_from_str("video-direction", "auto");
+    }
     let bin = gst::Bin::new();
     appsink.set_caps(Some(&caps));
     if bin

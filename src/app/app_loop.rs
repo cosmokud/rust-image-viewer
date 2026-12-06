@@ -874,11 +874,13 @@ impl eframe::App for ImageViewer {
             .manga_focused_video_index
             .and_then(|idx| self.manga_video_players.get(&idx))
             .map_or(false, |player| player.is_playing());
+        let manga_video_pending_play = self.manga_video_pending_play_after_paint.is_some();
         let media_load_pending = self.pending_media_load.is_some();
         let manga_video_load_pending = self.pending_manga_video_load.is_some();
         self.fps_last_frame_was_active = any_animation_active
             || media_load_pending
             || manga_video_load_pending
+            || manga_video_pending_play
             || pending_layout_flush
             || manga_upload_catchup_pending
             || manga_needs_fast_background_poll
@@ -927,6 +929,9 @@ impl eframe::App for ImageViewer {
             // Keep polling until startup_ready_to_show() or its 2s safety fallback triggers.
             repaint_reason = "startup-preroll";
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if manga_video_pending_play {
+            repaint_reason = "manga-video-pending-play";
+            ctx.request_repaint();
         } else if media_load_pending || manga_video_load_pending {
             repaint_reason = "media-load-pending";
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -946,15 +951,10 @@ impl eframe::App for ImageViewer {
             repaint_reason = "manga-background-66ms";
             ctx.request_repaint_after(Duration::from_millis(66));
         } else if manga_video_playing {
-            if self.mode().is_manga() && !self.mode().is_masonry() {
-                // Long-strip focused video playback should run near high-refresh cadence.
-                // 16ms caps it around 60 FPS and makes 120/144 FPS sources feel stuttery.
-                repaint_reason = "manga-video-playing-7ms";
-                ctx.request_repaint_after(Duration::from_millis(7));
-            } else {
-                repaint_reason = "manga-video-playing-16ms";
-                ctx.request_repaint_after(Duration::from_millis(16));
-            }
+            // Keep all manga video modes (Masonry, Gallery, Long Strip) on high-refresh
+            // cadence so 60/120/144 FPS hovered or focused previews do not skip frames.
+            repaint_reason = "manga-video-playing-7ms";
+            ctx.request_repaint_after(Duration::from_millis(7));
         } else if video_playing {
             // Solo video playback should match the same high-refresh pacing used by
             // long-strip focused video mode when hardware permits.

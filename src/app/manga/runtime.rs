@@ -97,11 +97,15 @@ impl ImageViewer {
     }
 
     pub(crate) fn remove_manga_video_player(&mut self, index: usize) -> Option<VideoPlayer> {
+        if self.manga_video_pending_play_after_paint == Some(index) {
+            self.manga_video_pending_play_after_paint = None;
+        }
         self.manga_video_player_paths.remove(&index);
         self.manga_video_players.remove(&index)
     }
 
     pub(crate) fn clear_manga_video_players(&mut self) {
+        self.manga_video_pending_play_after_paint = None;
         self.manga_video_players.clear();
         self.manga_video_player_paths.clear();
     }
