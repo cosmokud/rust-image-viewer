@@ -72,9 +72,12 @@ pub(crate) fn apply_decoder_preference_windows(
 ) {
     pub(crate) const D3D12_DECODE_RANKS: &str =
         "d3d12h264dec:1024,d3d12h265dec:1024,d3d12vp8dec:1024,d3d12vp9dec:1024,d3d12av1dec:1024,d3d12mpeg2dec:1024";
+    // Keep software `avdec_*` decoders at MARGINAL (64) rather than NONE (0): D3D12 (1024) and
+    // D3D11 (512) still win normal autoplugging, while `force-sw-decoders=true` (first-frame
+    // thumbnails) and hardware-demotion fallbacks can still autoplug `avdec_h265` etc.
     pub(crate) const D3D11_DECODE_RANKS: &str =
         "d3d11h264dec:512,d3d11h265dec:512,d3d11vp8dec:512,d3d11vp9dec:512,d3d11av1dec:512,d3d11mpeg2dec:512,\
-avdec_h264:0,avdec_h265:0,avdec_hevc:0,avdec_vp8:0,avdec_vp9:0,avdec_av1:0,avdec_mpeg2video:0";
+avdec_h264:64,avdec_h265:64,avdec_hevc:64,avdec_vp8:64,avdec_vp9:64,avdec_av1:64,avdec_mpeg2video:64";
     pub(crate) const DISABLE_HW_DECODE_RANKS: &str =
         "d3d12h264dec:0,d3d12h265dec:0,d3d12vp8dec:0,d3d12vp9dec:0,d3d12av1dec:0,d3d12mpeg2dec:0,\
 d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpeg2dec:0";

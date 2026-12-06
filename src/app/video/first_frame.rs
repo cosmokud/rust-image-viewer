@@ -167,7 +167,7 @@ pub(crate) fn extract_video_first_frame_thumbnail(
             started,
             path,
             max_texture_side,
-            FirstFrameAttemptDiag::default(),
+            sw_diag,
             Some(&frame),
         );
         return Some(frame);

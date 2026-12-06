@@ -122,8 +122,12 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    static RANK_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "windows")]
     #[test]
     pub(crate) fn decoder_rank_env_appends_av1_stability_override_last() {
+        let _guard = RANK_ENV_TEST_LOCK.lock();
         // GST_PLUGIN_FEATURE_RANK is applied in order with later entries winning, so the
         // d3d12av1dec stability demotion must come after the D3D12 ranks.
         let d3d12_available = detect_video_acceleration_capabilities().d3d12_available;
@@ -138,6 +142,39 @@ mod tests {
             ranks.ends_with("d3d12av1dec:256"),
             "stability override must be last: {ranks}"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    pub(crate) fn decoder_rank_env_keeps_software_avdec_marginal_for_sw_thumbnails() {
+        let _guard = RANK_ENV_TEST_LOCK.lock();
+        // Hardware-preferred mode must keep avdec_h265/avdec_h264 at positive MARGINAL rank (64)
+        // below D3D11 (512) and D3D12 (1024) so `force-sw-decoders=true` (first-frame thumbnails)
+        // can still autoplug software HEVC/H.264 decoders instead of falling back to Windows Shell.
+        std::env::remove_var("GST_PLUGIN_FEATURE_RANK");
+        apply_decoder_preference_windows(true, false, true);
+        let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
+            .expect("ranks must be set in hardware-preferred mode");
+        for sw in [
+            "avdec_h264",
+            "avdec_h265",
+            "avdec_hevc",
+            "avdec_vp8",
+            "avdec_vp9",
+            "avdec_av1",
+            "avdec_mpeg2video",
+        ] {
+            assert!(
+                ranks.contains(&format!("{sw}:64")),
+                "expected {sw}:64 in ranks: {ranks}"
+            );
+            assert!(
+                !ranks.contains(&format!("{sw}:0")),
+                "{sw}:0 disables autoplugging under force-sw-decoders=true: {ranks}"
+            );
+        }
+        assert!(ranks.contains("d3d11h265dec:512"), "ranks: {ranks}");
+        assert!(ranks.contains("d3d11h264dec:512"), "ranks: {ranks}");
     }
 
     pub(crate) fn test_control_queue(wake_tx: crossbeam_channel::Sender<()>) -> ControlQueue {
