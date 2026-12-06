@@ -199,9 +199,16 @@ pub(crate) struct ImageViewer {
     pub(crate) file_action_menu: Option<FileContextMenuState>,
     /// Pointer-anchored menu for the text on the chrome bar (title and breadcrumbs).
     pub(crate) chrome_text_menu: Option<ChromeTextMenuState>,
-    /// Chrome text selection as it stood when the right button went down, which is what `Copy`
-    /// takes: the press itself settles the label under it as if it were selected whole.
-    pub(crate) chrome_selection_under_press: Option<String>,
+    /// Title bar text the bar's own drag bookkeeping last saw selected, which is what `Copy`
+    /// takes; egui drops its highlight on the next press.
+    pub(crate) title_bar_selection: Option<String>,
+    /// Where the title bar drag in flight started, in screen x.
+    pub(crate) title_bar_drag_start_x: Option<f32>,
+    /// The x span that selection covers, repainted while its menu is open: egui drops the
+    /// highlight on the press that opens the menu.
+    pub(crate) title_bar_selection_span: Option<(f32, f32)>,
+    /// Title bar text as last drawn, so the highlight can be painted under it.
+    pub(crate) title_bar_text_segments: Vec<ChromeTextSegment>,
     /// File whose "Open with" picker waits for the fullscreen exit that precedes it, and the
     /// frames it may still wait before being shown anyway.
     pub(crate) pending_open_with_path: Option<(PathBuf, u8)>,
@@ -1159,7 +1166,10 @@ impl ImageViewer {
             prepared_clipboard_paths: HashMap::new(),
             file_action_menu: None,
             chrome_text_menu: None,
-            chrome_selection_under_press: None,
+            title_bar_selection: None,
+            title_bar_drag_start_x: None,
+            title_bar_selection_span: None,
+            title_bar_text_segments: Vec::new(),
             pending_open_with_path: None,
             rename_overlay: None,
             delete_dialog_place_frames: 0,

@@ -20,7 +20,18 @@ impl egui::plugin::Plugin for ChromeTextSelection {
         "chrome_text_selection"
     }
 
-    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        // A right-click settles the label it lands on as if it were selected whole; that is an
+        // artefact of the menu gesture, not a selection the user made.
+        let right_gesture = ctx.input(|input| {
+            input.pointer.button_pressed(egui::PointerButton::Secondary)
+                || input
+                    .pointer
+                    .button_released(egui::PointerButton::Secondary)
+        });
+        if right_gesture {
+            return;
+        }
         for command in &output.platform_output.commands {
             if let egui::OutputCommand::TextSelectionSettled(text) = command {
                 self.last_settled = (!text.is_empty()).then(|| text.clone());
@@ -100,6 +111,14 @@ pub(crate) struct ChromeTextMenuState {
     pub(crate) just_opened: bool,
 }
 
+/// One piece of the title bar's text as it was drawn: where it sits and what it says. A drag is
+/// turned into text through these, so `Copy` never depends on egui keeping its highlight.
+#[derive(Clone, Debug)]
+pub(crate) struct ChromeTextSegment {
+    pub(crate) rect: egui::Rect,
+    pub(crate) text: String,
+}
+
 impl ImageViewer {
     /// Opens the menu for right-clicked chrome text. `full_text` is the label's whole text, used
     /// by `Copy` when the user has not selected part of it.
@@ -114,7 +133,10 @@ impl ImageViewer {
         };
         let copy_text = match target {
             ChromeTextTarget::Folder(_) => String::new(),
-            _ => self.chrome_copy_text(full_text),
+            _ => {
+                let settled = self.live_chrome_selection(ctx);
+                self.chrome_copy_text(settled.as_deref(), full_text)
+            }
         };
         self.chrome_text_menu = Some(ChromeTextMenuState {
             screen_pos,
@@ -124,27 +146,26 @@ impl ImageViewer {
         });
     }
 
-    /// The live label selection when it touched `full_text`, else the whole text.
-    ///
-    /// A drag across the title bar settles one string holding every segment it crossed, joined
-    /// the way egui joins adjacent labels. The drag may start and end *inside* a label, so
-    /// neither string contains the other — they only share a run of characters. A selection
-    /// that shares nothing with this label came from somewhere else and never stands in for its
+    /// What `Copy` writes for this chrome text: the first selection that touched it, else the
     /// whole text.
-    pub(crate) fn chrome_copy_text(&self, full_text: &str) -> String {
-        match &self.chrome_selection_under_press {
-            Some(selected)
-                if !full_text.is_empty() && Self::selection_touched(selected, full_text) =>
-            {
-                selected.clone()
+    ///
+    /// `settled` is egui's own selection report; it is the fallback for selections the title
+    /// bar's own bookkeeping did not see (a double-clicked word, a shift-click). A drag may
+    /// start and end *inside* a label, so neither string contains the other — they only share a
+    /// run of characters, which is what tells a selection made here from one made elsewhere in
+    /// the app.
+    pub(crate) fn chrome_copy_text(&self, settled: Option<&str>, full_text: &str) -> String {
+        let tracked = self.title_bar_selection.as_deref();
+        for selected in [tracked, settled].into_iter().flatten() {
+            if !full_text.is_empty() && Self::selection_touched(selected, full_text) {
+                return selected.to_string();
             }
-            _ => full_text.to_string(),
         }
+        full_text.to_string()
     }
 
-    /// Did the settled selection cover this chrome text? Either string holding the other is the
-    /// clean case; a drag that starts or ends inside a label shares only a run of characters,
-    /// which is what tells a selection made here from one made elsewhere in the app.
+    /// Did the selection cover this chrome text? Either string holding the other is the clean
+    /// case; a drag that starts or ends inside a label shares only a run of characters.
     fn selection_touched(selected: &str, full_text: &str) -> bool {
         const SHARED_RUN: usize = 4;
         let shares_a_run = |haystack: &str, needle: &str| {
@@ -159,27 +180,140 @@ impl ImageViewer {
             || shares_a_run(full_text, selected)
     }
 
-    /// egui drops a label selection as soon as a press lands off the text, so the mirrored one
-    /// goes too: a highlight that is gone must not stand in for the whole text. The right press
-    /// is read first, before egui settles the label under it as if it were selected whole.
+    /// Starts and ends the title bar's own selection bookkeeping.
+    ///
+    /// egui drops a label highlight on the next press, and its settle report cannot be trusted
+    /// to survive that press, so a drag is recorded from the pointer instead: the press position
+    /// here, the finished text in [`Self::finish_title_bar_drag`].
     pub(crate) fn track_chrome_text_selection(&mut self, ctx: &egui::Context) {
-        let (any_pressed, right_pressed) = ctx.input(|input| {
+        let (any_pressed, primary_pressed, right_pressed) = ctx.input(|input| {
             (
                 input.pointer.any_pressed(),
+                input.pointer.button_pressed(egui::PointerButton::Primary),
                 input.pointer.button_pressed(egui::PointerButton::Secondary),
             )
         });
         if right_pressed {
-            self.chrome_selection_under_press = self.live_chrome_selection(ctx);
+            return;
+        }
+        if primary_pressed && self.mouse_over_title_text {
+            // A new selection gesture begins under the pointer; it finishes on release.
+            self.title_bar_selection = None;
+            self.title_bar_selection_span = None;
+            self.title_bar_drag_start_x = ctx
+                .input(|input| input.pointer.interact_pos())
+                .map(|pos| pos.x);
         } else if any_pressed && !self.mouse_over_title_text {
-            self.chrome_selection_under_press = None;
+            // egui drops the highlight when a press lands off the text, so ours goes too.
+            self.title_bar_selection = None;
+            self.title_bar_selection_span = None;
+            self.title_bar_drag_start_x = None;
             if let Some(plugin) = ctx.plugin_opt::<ChromeTextSelection>() {
                 plugin.lock().last_settled = None;
             }
         }
     }
 
-    /// The settled selection, trimmed: the filler label a drag ends on puts its spaces in it.
+    /// Ends a title-bar drag: the text between where the pointer went down and where it came up,
+    /// cut out of the segments `segments` as they were drawn this frame.
+    pub(crate) fn finish_title_bar_drag(
+        &mut self,
+        ctx: &egui::Context,
+        segments: &[ChromeTextSegment],
+        font: &egui::FontId,
+    ) {
+        let Some(start_x) = self.title_bar_drag_start_x.take() else {
+            return;
+        };
+        let Some(end_x) = ctx.input(|input| input.pointer.interact_pos()) else {
+            return;
+        };
+        let selected = Self::title_bar_drag_text(ctx, segments, font, start_x, end_x.x);
+        if !selected.is_empty() {
+            self.title_bar_selection = Some(selected);
+            self.title_bar_selection_span = Some((start_x.min(end_x.x), start_x.max(end_x.x)));
+        }
+    }
+
+    /// The text a drag from `from_x` to `to_x` covers, in drawing order, joined the way egui
+    /// joins adjacent labels: a space, unless the next piece starts with punctuation — so
+    /// `VIDEO` and `[3/12]` come back as `VIDEO[3/12]`.
+    pub(crate) fn title_bar_drag_text(
+        ctx: &egui::Context,
+        segments: &[ChromeTextSegment],
+        font: &egui::FontId,
+        from_x: f32,
+        to_x: f32,
+    ) -> String {
+        let (low, high) = (from_x.min(to_x), from_x.max(to_x));
+        let mut text = String::new();
+        for segment in segments {
+            if segment.rect.max.x <= low || segment.rect.min.x >= high {
+                continue;
+            }
+            let chars: Vec<char> = segment.text.chars().collect();
+            let index_at = |x: f32| -> usize {
+                let galley = ctx.fonts_mut(|fonts| {
+                    fonts.layout_no_wrap(segment.text.clone(), font.clone(), egui::Color32::WHITE)
+                });
+                let local = (x - segment.rect.min.x).clamp(0.0, galley.size().x);
+                galley
+                    .cursor_from_pos(egui::vec2(local, 0.0))
+                    .index
+                    .0
+                    .min(chars.len())
+            };
+            let start = if low <= segment.rect.min.x {
+                0
+            } else {
+                index_at(low)
+            };
+            let end = if high >= segment.rect.max.x {
+                chars.len()
+            } else {
+                index_at(high)
+            };
+            if end <= start {
+                continue;
+            }
+            let part: String = chars[start..end].iter().collect();
+            let part = part.trim_end();
+            let Some(first) = part.chars().next() else {
+                continue;
+            };
+            if !text.is_empty() && !first.is_whitespace() && !first.is_ascii_punctuation() {
+                text.push(' ');
+            }
+            text.push_str(part);
+        }
+        text
+    }
+
+    /// Repaints the title bar highlight egui dropped when the menu's press landed: the x span the
+    /// drag swept, clipped to each text segment, drawn under the text it selects.
+    pub(crate) fn paint_title_bar_selection(&self, ui: &egui::Ui) {
+        let (Some((low, high)), true) = (
+            self.title_bar_selection_span,
+            self.chrome_text_menu.is_some(),
+        ) else {
+            return;
+        };
+        let color = ui.visuals().selection.bg_fill;
+        for segment in &self.title_bar_text_segments {
+            let left = low.max(segment.rect.min.x);
+            let right = high.min(segment.rect.max.x);
+            if right <= left {
+                continue;
+            }
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(left, segment.rect.min.y),
+                egui::pos2(right, segment.rect.max.y),
+            );
+            ui.painter().rect_filled(rect, 2.0, color);
+        }
+    }
+
+    /// egui's own report of the last settled selection, trimmed.
     fn live_chrome_selection(&self, ctx: &egui::Context) -> Option<String> {
         ctx.plugin_opt::<ChromeTextSelection>()
             .and_then(|plugin| plugin.lock().last_settled.clone())

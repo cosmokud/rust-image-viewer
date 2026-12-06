@@ -20,7 +20,6 @@ impl ImageViewer {
 
         // Keep title-text drag-selection state sticky until the primary button is released.
         // This prevents the main view from stealing the drag if the pointer leaves the title bar.
-        let dragging_title_text = self.title_text_dragging;
         if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
             self.title_text_dragging = false;
         }
@@ -289,6 +288,10 @@ impl ImageViewer {
                             }
 
                             let body_font = egui::TextStyle::Body.resolve(ui.style());
+                            // Every piece of text this bar draws, in drawing order, so a drag can
+                            // be turned back into the text it covered.
+                            let mut title_bar_segments: Vec<ChromeTextSegment> =
+                                Vec::with_capacity(8);
                             let detail_widths: Vec<f32> = detail_entries
                                 .iter()
                                 .map(|entry| {
@@ -311,6 +314,10 @@ impl ImageViewer {
                                 &detail_priorities,
                                 ui.spacing().item_spacing.x,
                             );
+
+                            // The press that opens the copy menu makes egui drop the highlight;
+                            // put it back under the text while that menu is up.
+                            self.paint_title_bar_selection(ui);
 
                             if let (Some(filename_budget), Some(path)) =
                                 (left_strip_layout.filename_width, current_path.as_ref())
@@ -338,6 +345,7 @@ impl ImageViewer {
 
                                 // Never let the name claim more than its share, and never more
                                 // than it needs: the metadata follows right after it.
+                                let title_bar_text = title_text.clone();
                                 let title_width = ui
                                     .painter()
                                     .layout_no_wrap(
@@ -368,6 +376,10 @@ impl ImageViewer {
                                         },
                                     )
                                     .inner;
+                                title_bar_segments.push(ChromeTextSegment {
+                                    rect: resp.rect,
+                                    text: title_bar_text.clone(),
+                                });
                                 over_title_text |= resp.contains_pointer();
                                 started_title_text_drag |= resp.drag_started() || resp.dragged();
                                 if resp.secondary_clicked() {
@@ -396,6 +408,10 @@ impl ImageViewer {
                                         .selectable(true)
                                         .truncate(),
                                     );
+                                    title_bar_segments.push(ChromeTextSegment {
+                                        rect: resp.rect,
+                                        text: detail.text.clone(),
+                                    });
                                     over_title_text |= resp.contains_pointer();
                                     started_title_text_drag |=
                                         resp.drag_started() || resp.dragged();
@@ -409,33 +425,15 @@ impl ImageViewer {
                                 }
                             }
 
-                            // A drag that runs past the last segment leaves every label behind, and
-                            // egui then settles only the label it started in. A strip of invisible
-                            // spaces keeps the pointer inside a selectable label, so the selection —
-                            // and with it Copy — still covers the segments the drag crossed.
-                            if dragging_title_text {
-                                let spare = ui.available_width();
-                                if spare > 8.0 {
-                                    let space_width = ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            " ".to_string(),
-                                            body_font.clone(),
-                                            chrome.title_text,
-                                        )
-                                        .rect
-                                        .width()
-                                        .max(1.0);
-                                    let spaces =
-                                        ((spare / space_width).floor() as usize).clamp(1, 512);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(" ".repeat(spaces))
-                                                .color(chrome.title_text),
-                                        )
-                                        .selectable(true),
-                                    );
-                                }
+                            self.title_bar_text_segments = title_bar_segments.clone();
+                            if ui.input(|input| {
+                                input.pointer.button_released(egui::PointerButton::Primary)
+                            }) {
+                                self.finish_title_bar_drag(
+                                    ui.ctx(),
+                                    &title_bar_segments,
+                                    &body_font,
+                                );
                             }
 
                             self.mouse_over_title_text = over_title_text;
