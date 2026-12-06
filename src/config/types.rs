@@ -122,10 +122,10 @@ pub enum WindowTitlePathMode {
 /// Separator used when a path is put on the clipboard by the chrome text menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CopyPathSeparator {
-    /// `Photos/Cats/Angora.jpg`: pastes into URLs, docs and markdown unchanged.
+    /// `Photos/Trips/Harbor.jpg`: pastes into URLs, docs and markdown unchanged.
     #[default]
     ForwardSlash,
-    /// How the OS prints it (`Photos\Cats\Angora.jpg` on Windows).
+    /// How the OS prints it (`Photos\Trips\Harbor.jpg` on Windows).
     Native,
 }
 

@@ -1877,7 +1877,7 @@ pub const SETTINGS: &[Setting] = &[
         tab: SettingsTab::Files,
         label: "Copy Path separator",
         group: "Clipboard",
-        help: "Separator the `Copy Path` rows on the title bar and breadcrumb bar write: Forward slashes (default) gives Photos/Cats/Angora.jpg, which pastes into URLs and markdown; Native gives the path exactly as Windows prints it.",
+        help: "Separator the `Copy Path` rows on the title bar and breadcrumb bar write: Forward slashes (default) gives Photos/Trips/Harbor.jpg, which pastes into URLs and markdown; Native gives the path exactly as Windows prints it.",
         kind: SettingKind::Enum { values: &["forward_slash", "native"] },
         applies: Applies::Live,
         unused: false,

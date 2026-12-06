@@ -3600,10 +3600,10 @@ pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
 #[test]
 pub(crate) fn copy_path_follows_the_separator_setting() {
     let mut viewer = ImageViewer::default();
-    let path: std::path::PathBuf = ["Images", "Cats", "Angora.jpg"].iter().collect();
+    let path: std::path::PathBuf = ["Images", "Trips", "Harbor.jpg"].iter().collect();
 
     // Forward slashes by default, so a copied path pastes into URLs and markdown as it stands.
-    assert_eq!(viewer.copy_path_text(&path), "Images/Cats/Angora.jpg");
+    assert_eq!(viewer.copy_path_text(&path), "Images/Trips/Harbor.jpg");
 
     viewer.config.copy_path_separator = CopyPathSeparator::Native;
     assert_eq!(viewer.copy_path_text(&path), path.display().to_string());
@@ -3670,9 +3670,9 @@ pub(crate) fn chrome_copy_keeps_a_selection_inside_one_label() {
 
 #[test]
 pub(crate) fn chrome_copy_falls_back_to_the_label_when_the_selection_is_elsewhere() {
-    let viewer = viewer_with_title_bar_selection("Angora");
+    let viewer = viewer_with_title_bar_selection("Harbor");
     // A selection inside one label is copied as it stands.
-    assert_eq!(viewer.chrome_copy_text("Angora.jpg"), "Angora");
+    assert_eq!(viewer.chrome_copy_text("Harbor.jpg"), "Harbor");
     // A selection with nothing to do with this label never stands in for its whole text.
     assert_eq!(viewer.chrome_copy_text("1280x720"), "1280x720");
 }
@@ -4069,25 +4069,25 @@ pub(crate) fn breadcrumb_child_popup_width_uses_only_that_parent_longest_name() 
             ImageViewer::breadcrumb_child_popup_width(ui, &dirs)
         };
         widths = (
-            width(&["Cats", "Dogs", "Penguins"]),
-            width(&["Angora", "Cappucino", "Siamese Canola Industry Standard"]),
-            width(&["Penguins"]),
+            width(&["Docs", "Music", "Pictures"]),
+            width(&["Archive", "Downloads", "Reference Material"]),
+            width(&["Pictures"]),
             width(&[]),
         );
     });
     out.textures_delta.clear();
-    let (images, cats, penguins, empty) = widths;
+    let (shared, longer, only, empty) = widths;
 
     assert_eq!(
-        images, penguins,
+        shared, only,
         "a parent's list must be sized by its own longest name"
     );
     assert!(
-        images < cats,
+        shared < longer,
         "another parent's long subfolder must not widen this list"
     );
     assert!(
-        empty > penguins,
+        empty > only,
         "an empty list is sized by its 'No subfolders' row"
     );
 }
