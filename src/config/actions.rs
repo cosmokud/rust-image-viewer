@@ -222,6 +222,16 @@ impl WindowTitlePathMode {
     }
 }
 
+impl CopyPathSeparator {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "forward_slash" | "forward" | "slash" | "posix" | "/" => Some(Self::ForwardSlash),
+            "native" | "backslash" | "back_slash" | "windows" | "\\" => Some(Self::Native),
+            _ => None,
+        }
+    }
+}
+
 impl UiTheme {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {

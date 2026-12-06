@@ -22,6 +22,18 @@ impl eframe::App for ImageViewer {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_frame(ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.background_clear_color()
+    }
+}
+
+impl ImageViewer {
+    /// The whole viewer frame. `eframe::App::ui` only forwards to it, so a test can drive a real
+    /// frame without an `eframe::Frame`.
+    pub(crate) fn draw_frame(&mut self, ui: &mut egui::Ui) {
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
         // Only read the clock for the trace: a disabled frame must not pay for it.
@@ -707,6 +719,7 @@ impl eframe::App for ImageViewer {
         if !skip_drawing {
             self.draw_fps_overlay(ctx);
             self.draw_file_action_context_menu(ctx);
+            self.draw_chrome_text_menu(ctx);
             self.draw_update_dialog(ctx);
         }
         let detached_modals_after = (
@@ -1114,10 +1127,6 @@ impl eframe::App for ImageViewer {
             let stats = diag_frame_stats(self, frame_started, repaint_reason, backlog);
             crate::diag::frame(&stats);
         }
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        self.background_clear_color()
     }
 }
 

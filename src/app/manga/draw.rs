@@ -1027,9 +1027,8 @@ impl ImageViewer {
         // tracks content motion even when the physical cursor did not move this frame.
         // Skip hit-testing in Long Strip (hover preview isn't used there) and while dragging.
         if self.mode().is_masonry() {
-            let masonry_hover_blocked = title_ui_blocking
-                || self.file_action_menu.is_some()
-                || self.any_modal_dialog_open();
+            let masonry_hover_blocked =
+                title_ui_blocking || self.viewer_menu_open() || self.any_modal_dialog_open();
             let dragging_or_selecting = self.is_panning
                 || self.manga_scrollbar_dragging
                 || self.mark_selection_box.is_some();

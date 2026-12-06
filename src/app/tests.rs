@@ -3561,3 +3561,533 @@ pub(crate) fn apply_decoder_preferences_records_pending_preference_without_eager
         })
     );
 }
+
+#[test]
+pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
+    let ctx = egui::Context::default();
+    // Fonts only exist once a frame has run; the width maths measures with them.
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![std::path::PathBuf::from("sample.png")];
+    viewer.current_index = 0;
+
+    // Every row fits: the pop-up is not a fixed panel with labels running past its edge.
+    let width = viewer.title_bar_menu_content_width(&ctx);
+    let labels = viewer.title_bar_menu_labels();
+    for label in labels {
+        assert!(
+            width >= ImageViewer::menu_labels_content_width(&ctx, &[label]),
+            "{label} does not fit in {width}"
+        );
+    }
+
+    // Content drives the width, so a menu with only the short rows is narrower.
+    let bare = ImageViewer::default();
+    assert!(bare.title_bar_menu_content_width(&ctx) < width);
+
+    // Manga drops the file rows for the paste row, which is the widest label there is.
+    let mut manga = ImageViewer::default();
+    manga.image_list = vec![std::path::PathBuf::from("sample.png")];
+    set_test_mode(&mut manga, Mode::Strip(MangaLayoutMode::LongStrip));
+    assert!(
+        manga.title_bar_menu_content_width(&ctx)
+            >= ImageViewer::menu_labels_content_width(&ctx, &[PASTE_MARKED_INTO_FOLDER_LABEL]),
+        "the paste row must fit"
+    );
+}
+
+#[test]
+pub(crate) fn copy_path_follows_the_separator_setting() {
+    let mut viewer = ImageViewer::default();
+    let path: std::path::PathBuf = ["Images", "Cats", "Angora.jpg"].iter().collect();
+
+    // Forward slashes by default, so a copied path pastes into URLs and markdown as it stands.
+    assert_eq!(viewer.copy_path_text(&path), "Images/Cats/Angora.jpg");
+
+    viewer.config.copy_path_separator = CopyPathSeparator::Native;
+    assert_eq!(viewer.copy_path_text(&path), path.display().to_string());
+}
+
+#[test]
+pub(crate) fn chrome_text_menu_rows_match_what_the_text_is() {
+    use ChromeTextMenuAction::{Copy, CopyPath, OpenPath};
+
+    let path = std::path::PathBuf::from("sample.png");
+    assert_eq!(ChromeTextTarget::Text.actions(), &[Copy]);
+    assert_eq!(
+        ChromeTextTarget::File(path.clone()).actions(),
+        &[Copy, CopyPath, OpenPath]
+    );
+    // A breadcrumb crumb has no text of its own to copy, only its folder.
+    assert_eq!(
+        ChromeTextTarget::Folder(path).actions(),
+        &[CopyPath, OpenPath]
+    );
+}
+
+/// A viewer whose own bookkeeping already recorded a selection on the title bar.
+fn viewer_with_title_bar_selection(selected: &str) -> ImageViewer {
+    let mut viewer = ImageViewer::default();
+    viewer.title_bar_selection = Some(ChromeTextSelection {
+        ranges: Vec::new(),
+        text: selected.to_string(),
+    });
+    viewer
+}
+
+#[test]
+pub(crate) fn chrome_copy_takes_a_selection_that_spans_the_whole_chrome_run() {
+    // The run a drag across the title bar covers: fragments joined with a single space, and no
+    // space before punctuation.
+    const RUN: &str = "sample - 2024-01-01 - ABC123.mp4 1280x720 2.4 MB 100% VIDEO[3/12]";
+    const NAME: &str = "sample - 2024-01-01 - ABC123.mp4";
+
+    let viewer = viewer_with_title_bar_selection(RUN);
+    // Right-clicking any segment the drag crossed copies the run, not just that segment.
+    for segment in [NAME, "1280x720", "2.4 MB", "100%", "VIDEO", "[3/12]"] {
+        assert_eq!(viewer.chrome_copy_text(segment), RUN, "{segment}");
+    }
+}
+
+#[test]
+pub(crate) fn chrome_copy_takes_a_run_that_starts_and_ends_inside_a_segment() {
+    // A hand rarely lands exactly on a label edge: this run starts two characters into the name
+    // and stops inside the position, so neither it nor the clicked label contains the other.
+    const RUN: &str = "ample - 2024-01-01 - ABC123.mp4 1280x720 100%[3/1";
+
+    let viewer = viewer_with_title_bar_selection(RUN);
+    for segment in ["sample - 2024-01-01 - ABC123.mp4", "1280x720", "[3/12]"] {
+        assert_eq!(viewer.chrome_copy_text(segment), RUN, "{segment}");
+    }
+}
+
+#[test]
+pub(crate) fn chrome_copy_keeps_a_selection_inside_one_label() {
+    let viewer = viewer_with_title_bar_selection("2.4");
+    assert_eq!(viewer.chrome_copy_text("2.41 MB"), "2.4");
+}
+
+#[test]
+pub(crate) fn chrome_copy_falls_back_to_the_label_when_the_selection_is_elsewhere() {
+    let viewer = viewer_with_title_bar_selection("Angora");
+    // A selection inside one label is copied as it stands.
+    assert_eq!(viewer.chrome_copy_text("Angora.jpg"), "Angora");
+    // A selection with nothing to do with this label never stands in for its whole text.
+    assert_eq!(viewer.chrome_copy_text("1280x720"), "1280x720");
+}
+
+/// Three segments laid out in a row, 100 px wide, 8 px apart, for measuring gestures against.
+fn title_bar_test_segments() -> Vec<ChromeTextSegment> {
+    let segment = |x: f32, text: &str| ChromeTextSegment {
+        rect: egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(100.0, 20.0)),
+        text: text.to_string(),
+    };
+    vec![
+        segment(0.0, "sample.mp4"),
+        segment(108.0, "100%"),
+        segment(216.0, "[3/12]"),
+    ]
+}
+
+fn test_font() -> (egui::Context, egui::FontId) {
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    let font = egui::TextStyle::Body.resolve(ctx.global_style().as_ref());
+    (ctx, font)
+}
+
+#[test]
+pub(crate) fn title_bar_drag_covers_what_the_drag_crossed() {
+    let (ctx, font) = test_font();
+    let segments = title_bar_test_segments();
+
+    // A drag over all three joins them, and punctuation keeps its bracket tight.
+    let all = ImageViewer::drag_ranges(&ctx, &segments, &font, 2.0, 300.0);
+    assert_eq!(
+        ImageViewer::ranges_text(&segments, &all),
+        "sample.mp4 100%[3/12]"
+    );
+
+    // A drag that stops in the gap keeps only what it covered.
+    let first = ImageViewer::drag_ranges(&ctx, &segments, &font, 2.0, 90.0);
+    assert_eq!(ImageViewer::ranges_text(&segments, &first), "sample.mp4");
+
+    // Dragging right to left covers the same text.
+    let backwards = ImageViewer::drag_ranges(&ctx, &segments, &font, 300.0, 2.0);
+    assert_eq!(
+        ImageViewer::ranges_text(&segments, &backwards),
+        "sample.mp4 100%[3/12]"
+    );
+
+    // Nothing crossed, nothing selected.
+    assert!(ImageViewer::drag_ranges(&ctx, &segments, &font, -50.0, -10.0).is_empty());
+}
+
+/// One frame of the real chrome bar, on a fixed 900x400 screen so the title bar's text lands in
+/// predictable pixels.
+fn chrome_bar_frame(ctx: &egui::Context, viewer: &mut ImageViewer, input: egui::RawInput) {
+    let mut out = ctx.run_ui(input, |ui| {
+        viewer.show_controls = true;
+        viewer.controls_show_time = std::time::Instant::now();
+        viewer.draw_controls(ui.ctx());
+        viewer.draw_chrome_text_menu(ui.ctx());
+    });
+    out.textures_delta.clear();
+}
+
+fn chrome_bar_input() -> egui::RawInput {
+    let mut input = egui::RawInput::default();
+    input.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(900.0, 400.0),
+    ));
+    input
+}
+
+fn chrome_bar_pointer_event(
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+    pressed: bool,
+) -> egui::RawInput {
+    let mut input = chrome_bar_input();
+    input.events = vec![egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Default::default(),
+    }];
+    input
+}
+
+/// A viewer showing one file, with the size detail filled in so the bar has several segments.
+fn chrome_bar_viewer(ctx: &egui::Context) -> ImageViewer {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("sample - 2024-01-01 - ABC123.mp4");
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+    viewer.current_file_size_label = Some("2.4 MB".to_string());
+    viewer.current_file_size_label_path = Some(path);
+    let mut input = chrome_bar_input();
+    input.events = vec![egui::Event::PointerMoved(egui::pos2(5.0, 200.0))];
+    chrome_bar_frame(ctx, &mut viewer, input.clone());
+    chrome_bar_frame(ctx, &mut viewer, input);
+    viewer
+}
+
+/// First x where the title bar reports text under the pointer, found by sweeping, so the test
+/// does not depend on the font's metrics.
+fn chrome_bar_text_start(ctx: &egui::Context, viewer: &mut ImageViewer) -> f32 {
+    let mut start = 0.0;
+    for step in 1..=80 {
+        let x = step as f32 * 5.0;
+        let mut input = chrome_bar_input();
+        input.events = vec![egui::Event::PointerMoved(egui::pos2(x, 12.0))];
+        chrome_bar_frame(ctx, viewer, input);
+        if viewer.mouse_over_title_text {
+            start = x;
+            break;
+        }
+    }
+    assert!(start > 0.0, "the title bar drew no text");
+    start
+}
+
+/// Drags the primary button across the bar in small steps, the way a hand does.
+fn chrome_bar_drag(ctx: &egui::Context, viewer: &mut ImageViewer, from: f32, to: f32) {
+    let mut input = chrome_bar_input();
+    input.events = vec![egui::Event::PointerMoved(egui::pos2(from, 12.0))];
+    chrome_bar_frame(ctx, viewer, input);
+
+    chrome_bar_frame(
+        ctx,
+        viewer,
+        chrome_bar_pointer_event(egui::pos2(from, 12.0), egui::PointerButton::Primary, true),
+    );
+    let mut x = from;
+    while x < to {
+        x = (x + 12.0).min(to);
+        let mut input = chrome_bar_input();
+        input.events = vec![egui::Event::PointerMoved(egui::pos2(x, 12.0))];
+        chrome_bar_frame(ctx, viewer, input);
+    }
+    chrome_bar_frame(
+        ctx,
+        viewer,
+        chrome_bar_pointer_event(egui::pos2(to, 12.0), egui::PointerButton::Primary, false),
+    );
+    chrome_bar_frame(ctx, viewer, chrome_bar_input());
+}
+
+/// Right-clicks the title bar at `x` and returns the menu it opened.
+fn chrome_bar_right_click(
+    ctx: &egui::Context,
+    viewer: &mut ImageViewer,
+    x: f32,
+) -> Option<ChromeTextMenuState> {
+    let mut input = chrome_bar_input();
+    input.events = vec![
+        egui::Event::PointerMoved(egui::pos2(x, 12.0)),
+        egui::Event::PointerButton {
+            pos: egui::pos2(x, 12.0),
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: Default::default(),
+        },
+    ];
+    chrome_bar_frame(ctx, viewer, input);
+    chrome_bar_frame(
+        ctx,
+        viewer,
+        chrome_bar_pointer_event(egui::pos2(x, 12.0), egui::PointerButton::Secondary, false),
+    );
+    chrome_bar_frame(ctx, viewer, chrome_bar_input());
+    viewer.chrome_text_menu.clone()
+}
+
+#[test]
+pub(crate) fn chrome_menu_copies_a_drag_that_spans_the_title_bar_segments() {
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+
+    chrome_bar_drag(&ctx, &mut viewer, start + 2.0, 400.0);
+    // The bar measured the drag itself: egui's own selection report is not in play here.
+    assert!(
+        viewer.title_bar_selection.is_some(),
+        "the drag left no selection behind"
+    );
+    let menu = chrome_bar_right_click(&ctx, &mut viewer, start + 2.0)
+        .expect("right-click on the file name opens its menu");
+
+    // The clicked label alone would be the file name; the copy holds the segments the drag
+    // crossed as well.
+    assert!(
+        menu.copy_text.contains("2.4 MB") && menu.copy_text.contains("100%"),
+        "copied `{}`, which is not the dragged run",
+        menu.copy_text
+    );
+    assert!(menu.copy_text.contains("ABC123.mp4"), "{}", menu.copy_text);
+}
+
+#[test]
+pub(crate) fn chrome_menu_hides_on_the_next_click_on_the_title_text() {
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+    chrome_bar_right_click(&ctx, &mut viewer, start + 2.0).expect("menu opened");
+
+    // The menu sits below the bar, so a click on the very text it came from lands outside it.
+    chrome_bar_frame(
+        &ctx,
+        &mut viewer,
+        chrome_bar_pointer_event(
+            egui::pos2(start + 2.0, 12.0),
+            egui::PointerButton::Primary,
+            true,
+        ),
+    );
+    chrome_bar_frame(
+        &ctx,
+        &mut viewer,
+        chrome_bar_pointer_event(
+            egui::pos2(start + 2.0, 12.0),
+            egui::PointerButton::Primary,
+            false,
+        ),
+    );
+    assert!(viewer.chrome_text_menu.is_none(), "the menu stayed open");
+}
+
+#[test]
+pub(crate) fn chrome_menu_stays_open_when_the_click_lands_in_one_frame() {
+    // The event loop is reactive: a quick right-click can arrive as a press and a release in the
+    // same pass, so the click that opens the menu is also this frame's input.
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+    let at = egui::pos2(start + 2.0, 12.0);
+
+    let mut input = chrome_bar_input();
+    input.events = vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: Default::default(),
+        },
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Default::default(),
+        },
+    ];
+    chrome_bar_frame(&ctx, &mut viewer, input);
+    assert!(
+        viewer.chrome_text_menu.is_some(),
+        "the click that opened the menu also closed it"
+    );
+
+    chrome_bar_frame(&ctx, &mut viewer, chrome_bar_input());
+    assert!(
+        viewer.chrome_text_menu.is_some(),
+        "the menu closed by itself"
+    );
+}
+
+#[test]
+pub(crate) fn chrome_menu_copies_a_partial_selection_inside_the_file_name() {
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+
+    const NAME: &str = "sample - 2024-01-01 - ABC123.mp4";
+    chrome_bar_drag(&ctx, &mut viewer, start + 20.0, start + 60.0);
+    assert!(
+        viewer.title_bar_selection.is_some(),
+        "the drag left no selection behind"
+    );
+    let menu = chrome_bar_right_click(&ctx, &mut viewer, start + 20.0)
+        .expect("right-click on the file name opens its menu");
+
+    assert_ne!(menu.copy_text, NAME, "copied the whole name");
+    assert!(NAME.contains(&menu.copy_text), "{}", menu.copy_text);
+    assert!(!menu.copy_text.trim().is_empty(), "copied nothing");
+}
+
+/// Screen x of the start of `word` inside the title bar's segment `index`, measured with the
+/// same font the bar drew it in.
+fn title_bar_word_x(viewer: &ImageViewer, ctx: &egui::Context, index: usize, word: &str) -> f32 {
+    let segment = &viewer.title_bar_text_segments[index];
+    let font = viewer
+        .title_bar_font
+        .clone()
+        .expect("the bar recorded its font");
+    let at = segment.text.find(word).expect("word is in the segment");
+    let prefix: String = segment.text.chars().take(at).collect();
+    let width = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(prefix, font, egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    segment.rect.min.x + width
+}
+
+/// Press and release at `x` on the title bar, one frame each.
+fn title_bar_click(ctx: &egui::Context, viewer: &mut ImageViewer, x: f32, time: f64) {
+    let mut press = chrome_bar_input();
+    press.time = Some(time);
+    press.events = vec![
+        egui::Event::PointerMoved(egui::pos2(x, 12.0)),
+        egui::Event::PointerButton {
+            pos: egui::pos2(x, 12.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        },
+    ];
+    chrome_bar_frame(ctx, viewer, press);
+
+    let mut release = chrome_bar_input();
+    release.time = Some(time + 0.02);
+    release.events = vec![egui::Event::PointerButton {
+        pos: egui::pos2(x, 12.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    }];
+    chrome_bar_frame(ctx, viewer, release);
+}
+
+#[test]
+pub(crate) fn chrome_menu_copies_the_double_clicked_word() {
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+    let _ = start;
+
+    // Double-click inside "ABC123" of the file name.
+    let x = title_bar_word_x(&viewer, &ctx, 0, "ABC123");
+    let x = x + 4.0;
+    title_bar_click(&ctx, &mut viewer, x, 1.0);
+    title_bar_click(&ctx, &mut viewer, x, 1.10);
+    assert_eq!(
+        viewer
+            .title_bar_selection
+            .as_ref()
+            .map(|selection| selection.text.as_str()),
+        Some("ABC123"),
+        "the double-click did not select the word"
+    );
+
+    let menu = chrome_bar_right_click(&ctx, &mut viewer, x).expect("menu opened");
+    assert_eq!(menu.copy_text, "ABC123");
+}
+
+#[test]
+pub(crate) fn chrome_menu_copies_only_the_dragged_part_of_a_segment() {
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+    let _ = start;
+
+    // The size segment reads "2.4 MB"; drag over its first three characters only.
+    let segment = viewer
+        .title_bar_text_segments
+        .iter()
+        .position(|segment| segment.text == "2.4 MB")
+        .expect("the size segment is drawn");
+    let from = title_bar_word_x(&viewer, &ctx, segment, "2.4") + 1.0;
+    // Just before the space, i.e. right after the "4".
+    let to = title_bar_word_x(&viewer, &ctx, segment, " MB") - 1.0;
+
+    chrome_bar_drag(&ctx, &mut viewer, from, to);
+    assert_eq!(
+        viewer
+            .title_bar_selection
+            .as_ref()
+            .map(|selection| selection.text.as_str()),
+        Some("2.4"),
+        "the drag did not select the characters it covered"
+    );
+
+    let menu = chrome_bar_right_click(&ctx, &mut viewer, from).expect("menu opened");
+    assert_eq!(menu.copy_text, "2.4");
+}
+
+#[test]
+pub(crate) fn breadcrumb_child_popup_width_uses_only_that_parent_longest_name() {
+    let ctx = egui::Context::default();
+    let mut widths = (0.0, 0.0, 0.0, 0.0);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let width = |names: &[&str]| {
+            let dirs: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+            ImageViewer::breadcrumb_child_popup_width(ui, &dirs)
+        };
+        widths = (
+            width(&["Cats", "Dogs", "Penguins"]),
+            width(&["Angora", "Cappucino", "Siamese Canola Industry Standard"]),
+            width(&["Penguins"]),
+            width(&[]),
+        );
+    });
+    out.textures_delta.clear();
+    let (images, cats, penguins, empty) = widths;
+
+    assert_eq!(
+        images, penguins,
+        "a parent's list must be sized by its own longest name"
+    );
+    assert!(
+        images < cats,
+        "another parent's long subfolder must not widen this list"
+    );
+    assert!(
+        empty > penguins,
+        "an empty list is sized by its 'No subfolders' row"
+    );
+}

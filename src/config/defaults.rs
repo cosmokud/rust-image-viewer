@@ -91,6 +91,7 @@ impl Config {
             check_for_updates: true,
             update_check_interval_hours: 6,
             window_title_show_full_path: WindowTitlePathMode::Auto,
+            copy_path_separator: CopyPathSeparator::ForwardSlash,
             vsync: true,
             use_hardware_acceleration: true,
             enable_d3d12: true,

@@ -39,6 +39,7 @@ impl ImageViewer {
         if self.title_bar_ui_blocking()
             || self.mouse_over_video_controls
             || self.file_action_menu.is_some()
+            || self.chrome_text_menu.is_some()
             || self.any_modal_dialog_open()
         {
             return true;

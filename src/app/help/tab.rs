@@ -378,6 +378,12 @@ impl ImageViewer {
         );
         Self::draw_shortcuts_help_row(
             ui,
+            "Right-click chrome text",
+            "Copy / Copy Path / Open Path",
+            "Right-click the file name on the title bar to copy its text (the selection, or the whole name when nothing is selected), copy its path, or reveal it in Explorer. Metadata segments copy their own text; a breadcrumb segment offers Copy Path and Open Path for its folder.",
+        );
+        Self::draw_shortcuts_help_row(
+            ui,
             "Three-stripes title-bar menu",
             "Quick command center",
             "Contains current-file actions, marked-file actions, this Help page, and the Settings dialog (every preset setting plus preset management).",

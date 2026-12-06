@@ -197,6 +197,17 @@ pub(crate) struct ImageViewer {
     pub(crate) prepared_clipboard_paths: HashMap<PathBuf, FileClipboardOperation>,
     /// Pointer-anchored file actions context menu state.
     pub(crate) file_action_menu: Option<FileContextMenuState>,
+    /// Pointer-anchored menu for the text on the chrome bar (title and breadcrumbs).
+    pub(crate) chrome_text_menu: Option<ChromeTextMenuState>,
+    /// Title bar text the bar's own bookkeeping has selected, kept here because egui drops its
+    /// highlight on the next press; `Copy` reads this.
+    pub(crate) title_bar_selection: Option<ChromeTextSelection>,
+    /// Position of the primary press in flight on bar text, if one is down.
+    pub(crate) title_bar_press: Option<egui::Pos2>,
+    /// Font the bar draws its text in, for turning pointer positions into character indices.
+    pub(crate) title_bar_font: Option<egui::FontId>,
+    /// Title bar text as last drawn, so a selection can be measured and repainted under it.
+    pub(crate) title_bar_text_segments: Vec<ChromeTextSegment>,
     /// File whose "Open with" picker waits for the fullscreen exit that precedes it, and the
     /// frames it may still wait before being shown anyway.
     pub(crate) pending_open_with_path: Option<(PathBuf, u8)>,
@@ -1153,6 +1164,11 @@ impl ImageViewer {
             marked_files: HashSet::new(),
             prepared_clipboard_paths: HashMap::new(),
             file_action_menu: None,
+            chrome_text_menu: None,
+            title_bar_selection: None,
+            title_bar_press: None,
+            title_bar_font: None,
+            title_bar_text_segments: Vec::new(),
             pending_open_with_path: None,
             rename_overlay: None,
             delete_dialog_place_frames: 0,

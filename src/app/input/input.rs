@@ -10,6 +10,7 @@ impl ImageViewer {
     pub(crate) fn draw_controls(&mut self, ctx: &egui::Context) {
         let screen_rect = ctx.content_rect();
         let title_bar_menu_was_active = self.title_bar_menu_active;
+        self.track_title_bar_selection(ctx);
 
         // Default to false each frame; updated below when the bar is visible.
         self.mouse_over_window_buttons = false;
@@ -164,6 +165,9 @@ impl ImageViewer {
                             // Track whether the pointer is interacting with title text so we can
                             // suppress drag/pan/double-click gestures while selecting/copying.
                             let mut over_title_text = false;
+                            // Labels only: the folder toggle shares `over_title_text` but is a
+                            // button, and must keep its own cursor.
+                            let mut over_title_bar_text = false;
                             let mut started_title_text_drag = false;
 
                             let breadcrumb_toggle_enabled = self.folder_navigation_ui_enabled();
@@ -287,6 +291,10 @@ impl ImageViewer {
                             }
 
                             let body_font = egui::TextStyle::Body.resolve(ui.style());
+                            // Every piece of text this bar draws, in drawing order, so a drag can
+                            // be turned back into the text it covered.
+                            let mut title_bar_segments: Vec<ChromeTextSegment> =
+                                Vec::with_capacity(8);
                             let detail_widths: Vec<f32> = detail_entries
                                 .iter()
                                 .map(|entry| {
@@ -310,6 +318,10 @@ impl ImageViewer {
                                 ui.spacing().item_spacing.x,
                             );
 
+                            // The press that opens the copy menu makes egui drop the highlight;
+                            // put it back under the text while that menu is up.
+                            self.paint_title_bar_selection(ui);
+
                             if let (Some(filename_budget), Some(path)) =
                                 (left_strip_layout.filename_width, current_path.as_ref())
                             {
@@ -318,20 +330,25 @@ impl ImageViewer {
                                     .map(|name| name.to_string_lossy().to_string())
                                     .unwrap_or_else(|| "Unknown".to_string());
                                 let mut title_text = filename.clone();
+                                // What `Copy` takes when nothing is selected: the label's whole
+                                // text, before the budget truncates it for display.
+                                let mut full_title_text = filename.clone();
                                 if self.should_show_full_path_in_window_title() {
                                     let full_path = path.to_string_lossy().to_string();
                                     if !full_path.is_empty() && full_path != filename {
                                         // The metadata's width is already reserved; the path
                                         // keeps whatever the name's share leaves it.
                                         title_text = self.truncate_window_title_for_ui_width(
-                                            full_path,
+                                            full_path.clone(),
                                             filename_budget,
                                         );
+                                        full_title_text = full_path;
                                     }
                                 }
 
                                 // Never let the name claim more than its share, and never more
                                 // than it needs: the metadata follows right after it.
+                                let title_bar_text = title_text.clone();
                                 let title_width = ui
                                     .painter()
                                     .layout_no_wrap(
@@ -351,19 +368,39 @@ impl ImageViewer {
                                     .scope_builder(
                                         egui::UiBuilder::new().max_rect(title_rect),
                                         |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(title_text)
-                                                        .color(chrome.title_text),
-                                                )
-                                                .selectable(true)
-                                                .truncate(),
-                                            )
+                                            ui.add(Self::title_bar_text_label(
+                                                egui::RichText::new(title_text)
+                                                    .color(chrome.title_text),
+                                            ))
                                         },
                                     )
                                     .inner;
+                                let segment_index = title_bar_segments.len();
+                                title_bar_segments.push(ChromeTextSegment {
+                                    rect: resp.rect,
+                                    text: title_bar_text.clone(),
+                                });
                                 over_title_text |= resp.contains_pointer();
+                                over_title_bar_text |= resp.contains_pointer();
                                 started_title_text_drag |= resp.drag_started() || resp.dragged();
+                                if resp.double_clicked() || resp.triple_clicked() {
+                                    if let Some(position) = resp.interact_pointer_pos() {
+                                        self.select_title_bar_click(
+                                            ui.ctx(),
+                                            &title_bar_segments,
+                                            segment_index,
+                                            resp.triple_clicked(),
+                                            position,
+                                        );
+                                    }
+                                }
+                                if resp.secondary_clicked() {
+                                    self.open_chrome_text_menu(
+                                        ui.ctx(),
+                                        ChromeTextTarget::File(path.clone()),
+                                        &full_title_text,
+                                    );
+                                }
                             }
 
                             // The metadata that still fits, in drawing order. Truncated rather than
@@ -375,19 +412,46 @@ impl ImageViewer {
 
                                 for detail_index in left_strip_layout.details.iter() {
                                     let detail = &detail_entries[*detail_index];
-                                    let resp = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(detail.text.clone())
-                                                .color(detail.color),
-                                        )
-                                        .selectable(true)
-                                        .truncate(),
-                                    );
+                                    let resp = ui.add(Self::title_bar_text_label(
+                                        egui::RichText::new(detail.text.clone())
+                                            .color(detail.color),
+                                    ));
+                                    let segment_index = title_bar_segments.len();
+                                    title_bar_segments.push(ChromeTextSegment {
+                                        rect: resp.rect,
+                                        text: detail.text.clone(),
+                                    });
                                     over_title_text |= resp.contains_pointer();
+                                    over_title_bar_text |= resp.contains_pointer();
                                     started_title_text_drag |=
                                         resp.drag_started() || resp.dragged();
+                                    if resp.double_clicked() || resp.triple_clicked() {
+                                        if let Some(position) = resp.interact_pointer_pos() {
+                                            self.select_title_bar_click(
+                                                ui.ctx(),
+                                                &title_bar_segments,
+                                                segment_index,
+                                                resp.triple_clicked(),
+                                                position,
+                                            );
+                                        }
+                                    }
+                                    if resp.secondary_clicked() {
+                                        self.open_chrome_text_menu(
+                                            ui.ctx(),
+                                            ChromeTextTarget::Text,
+                                            &detail.text,
+                                        );
+                                    }
                                 }
                             }
+
+                            // egui no longer selects this text, so the I-beam is ours too.
+                            if over_title_bar_text {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                            }
+                            self.title_bar_font = Some(body_font.clone());
+                            self.title_bar_text_segments = title_bar_segments;
 
                             self.mouse_over_title_text = over_title_text;
                             if started_title_text_drag {
@@ -567,7 +631,9 @@ impl ImageViewer {
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show(|ui| {
                                     title_bar_menu_active = true;
-                                    ui.set_min_width(236.0);
+                                    // Rows paint from `available_width`; sizing to the widest
+                                    // label keeps the pop-up snug like the pointer menu.
+                                    ui.set_width(self.title_bar_menu_content_width(ui.ctx()));
 
                                     let mut close_popup = false;
 
@@ -595,7 +661,7 @@ impl ImageViewer {
                                         if self
                                             .menu_action_row(
                                                 ui,
-                                                "Paste Marked File(s) Into This Folder",
+                                                PASTE_MARKED_INTO_FOLDER_LABEL,
                                                 MenuActionIcon::Paste,
                                             )
                                             .clicked()
@@ -982,18 +1048,35 @@ impl ImageViewer {
                             let segments = Self::breadcrumb_segments_for_path(current_directory);
 
                             if segments.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(current_directory.display().to_string())
+                                let path_response = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            current_directory.display().to_string(),
+                                        )
                                         .color(chrome.breadcrumb_parent),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 );
+                                if path_response.secondary_clicked() {
+                                    self.open_chrome_text_menu(
+                                        ui.ctx(),
+                                        ChromeTextTarget::Folder(current_directory.to_path_buf()),
+                                        "",
+                                    );
+                                }
                                 return;
                             }
 
-                            let child_popup_id =
-                                ui.make_persistent_id("breadcrumb_segment_children_popup");
                             for (index, (segment_label, segment_path)) in
                                 segments.iter().enumerate()
                             {
+                                // One popup per parent: egui sizes a popup once per id and keeps
+                                // that width while it stays open, so a shared id would give one
+                                // parent's width to every other parent.
+                                let child_popup_id = ui.make_persistent_id((
+                                    "breadcrumb_segment_children_popup",
+                                    segment_path.as_path(),
+                                ));
                                 let is_leaf = index + 1 == segments.len();
                                 let segment_response = ui.add(
                                     egui::Button::new(egui::RichText::new(segment_label).color(
@@ -1009,8 +1092,16 @@ impl ImageViewer {
                                 if segment_response.contains_pointer() {
                                     breadcrumb_ui_hovered = true;
                                 }
-                                let segment_clicked = segment_response.clicked()
-                                    || segment_response.secondary_clicked();
+                                // The crumb's right-click menu copies or opens its path; jumping
+                                // to the folder stays on the left button.
+                                if segment_response.secondary_clicked() {
+                                    self.open_chrome_text_menu(
+                                        ui.ctx(),
+                                        ChromeTextTarget::Folder(segment_path.clone()),
+                                        "",
+                                    );
+                                }
+                                let segment_clicked = segment_response.clicked();
 
                                 let popup_frame_margin_x =
                                     egui::Frame::popup(ui.style()).total_margin().sum().x;
@@ -1060,16 +1151,22 @@ impl ImageViewer {
                                     let popup_hovered = egui::Popup::from_response(&arrow_response)
                                         .id(child_popup_id)
                                         .open_memory(None)
+                                        // Justified rows: a name's row is clickable for the whole
+                                        // width of the box, not just under its characters.
+                                        .layout(egui::Layout::top_down_justified(egui::Align::Min))
                                         .close_behavior(
                                             egui::PopupCloseBehavior::CloseOnClickOutside,
                                         )
                                         .show(|ui| {
                                             breadcrumb_popup_active = true;
-                                            ui.set_min_width(240.0);
 
                                             let child_dirs = Self::breadcrumb_child_directories(
                                                 segment_path.as_path(),
                                             );
+                                            let popup_width =
+                                                Self::breadcrumb_child_popup_width(ui, &child_dirs);
+                                            ui.set_min_width(popup_width);
+                                            ui.set_max_width(popup_width);
                                             let mut close_popup = false;
 
                                             if child_dirs.is_empty() {
@@ -1092,16 +1189,10 @@ impl ImageViewer {
                                                     .min_scrolled_height(list_height)
                                                     .show(ui, |ui| {
                                                         for child in child_dirs {
-                                                            let child_name = child
-                                                                .file_name()
-                                                                .map(|name| {
-                                                                    name.to_string_lossy()
-                                                                        .to_string()
-                                                                })
-                                                                .filter(|name| !name.is_empty())
-                                                                .unwrap_or_else(|| {
-                                                                    child.display().to_string()
-                                                                });
+                                                            let child_name =
+                                                                Self::breadcrumb_child_label(
+                                                                    &child,
+                                                                );
 
                                                             let row = ui.selectable_label(
                                                                 false, child_name,

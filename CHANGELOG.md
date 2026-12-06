@@ -4,12 +4,17 @@
 
 ### Added
 
+- **Right-click `Copy` on the chrome text**: the title bar's file name opens a menu with `Copy`, `Copy Path`, and `Open Path`. `Copy` takes the selected text: the bar owns text selection itself — a drag copies exactly the characters between press and release, across segments or inside one, a double-click the word under the pointer (egui's own click detection, so it is the same word egui would pick) and a triple-click the whole segment — and falls back to the segment's whole text when nothing is selected. The title bar's text is deliberately not egui-selectable any more: the bar paints its own highlight from the character ranges it keeps, so there is exactly one highlight, it looks the same while dragging, after release and while the menu is open, and its extent matches the copied characters; the metadata segments (resolution, file size, zoom, position, `VIDEO`) copy their own text; and a breadcrumb segment now opens `Copy Path` / `Open Path` for its folder on right-click instead of jumping to it, while left-click still navigates. The menu opens below the chrome bar it belongs to and closes on the next click, right-click, wheel turn or keypress (the click that opened it never counts), so a click on the very text it came from dismisses it. `Copy Path` writes `Photos/Cats/Angora.jpg` by default; the new `copy_path_separator` setting (**Clipboard** in Settings → Files) switches it to the native `Photos\Cats\Angora.jpg`.
 - `update_check_interval_hours` (**Updates** card in Settings → General, 1-720 hours, default **6**): how often the app asks GitHub for a newer release. 720 hours is 30 days.
 - **Check for updates now** in the **Updates** card: a manual check that ignores the interval, restarts it, and reports the result in the dialog's status line (a version number, "newest version", or a failed connection).
 
 ### Changed
 
 - Update checks are no longer made on every launch. The time of the last check is kept in `state.ini` (`last_update_check_unix`), so relaunching inside the interval asks GitHub nothing; the check itself now also uses the user's interval instead of a fixed six hours.
+
+### Fixed
+
+- The fullscreen breadcrumb chevron menu now takes its width from the parent it was opened on. Every crumb shared one popup id, and egui sizes a popup's area once per id and then keeps that width while the popup stays open, so a subfolder list opened straight from another crumb kept the earlier parent's width — a list of short names staying as wide as a folder with one long name. Each crumb's child-folder popup has its own persistent id now and sets its own width from the longest label in that parent's list (or its `No subfolders` row), so a folder holding `Cats`, `Dogs` and `Penguins` is as wide as `Penguins` no matter which other parents were opened before it. The fixed 240 px floor is gone, and every row is clickable across the whole box — the empty space right of `F:\` jumps there just like the text does.
 
 ## [0.5.1] - 2026-12-06
 

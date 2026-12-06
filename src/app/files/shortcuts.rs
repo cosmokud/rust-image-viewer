@@ -29,7 +29,7 @@ impl ImageViewer {
         let ctrl_v_pressed_edge = ctrl_v_down && !self.paste_shortcut_ctrl_v_was_down;
         self.paste_shortcut_ctrl_v_was_down = ctrl_v_down;
 
-        if self.any_modal_dialog_open() || self.file_action_menu.is_some() {
+        if self.any_modal_dialog_open() || self.viewer_menu_open() {
             return false;
         }
 
@@ -130,10 +130,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn try_handle_ctrl_primary_mark_shortcut(&mut self, ctx: &egui::Context) -> bool {
-        if self.image_list.is_empty()
-            || self.any_modal_dialog_open()
-            || self.file_action_menu.is_some()
-        {
+        if self.image_list.is_empty() || self.any_modal_dialog_open() || self.viewer_menu_open() {
             return false;
         }
         let (_, toggle_modifier) = self.active_mark_shortcuts();
@@ -186,65 +183,19 @@ impl ImageViewer {
             return;
         };
 
-        let screen_rect = ctx.content_rect();
-        let mut close_menu = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let menu_content_width = self.file_action_menu_content_width(ctx, menu_state.target_index);
-        let menu_outer_width = menu_content_width + 20.0;
-
-        let menu_pos = egui::pos2(
-            menu_state.screen_pos.x.clamp(
-                screen_rect.min.x + 8.0,
-                (screen_rect.max.x - menu_outer_width - 8.0).max(screen_rect.min.x + 8.0),
-            ),
-            menu_state.screen_pos.y.clamp(
-                screen_rect.min.y + 8.0,
-                (screen_rect.max.y - 240.0).max(screen_rect.min.y + 8.0),
-            ),
+        let close_menu = Self::pointer_menu(
+            ctx,
+            "file_action_menu",
+            menu_state.screen_pos,
+            menu_content_width,
+            |ui| {
+                let single_closed =
+                    self.render_single_file_action_buttons(ui, menu_state.target_index, false);
+                ui.separator();
+                single_closed | self.render_marked_file_action_buttons(ui)
+            },
         );
-
-        let menu_response = egui::Area::new(egui::Id::unique("file_action_menu"))
-            .fixed_pos(menu_pos)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let palette = ui_palette_for_ui(ui);
-                egui::Frame::NONE
-                    .fill(palette.menu_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, palette.menu_border))
-                    .corner_radius(14.0)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.set_width(menu_content_width);
-
-                        if self.render_single_file_action_buttons(
-                            ui,
-                            menu_state.target_index,
-                            false,
-                        ) {
-                            close_menu = true;
-                        }
-
-                        ui.separator();
-                        if self.render_marked_file_action_buttons(ui) {
-                            close_menu = true;
-                        }
-                    });
-            });
-
-        let menu_rect = menu_response.response.rect;
-        let clicked_outside_menu = ctx.input(|input| {
-            let primary_clicked = input.pointer.button_clicked(egui::PointerButton::Primary);
-            let secondary_clicked = input.pointer.button_clicked(egui::PointerButton::Secondary);
-            let pointer_pos = input
-                .pointer
-                .interact_pos()
-                .or_else(|| input.pointer.hover_pos());
-
-            (primary_clicked || secondary_clicked)
-                && pointer_pos.is_some_and(|pos| !menu_rect.contains(pos))
-        });
-        if clicked_outside_menu {
-            close_menu = true;
-        }
 
         if close_menu {
             self.file_action_menu = None;

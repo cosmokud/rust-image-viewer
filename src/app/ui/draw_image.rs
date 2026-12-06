@@ -563,7 +563,7 @@ impl ImageViewer {
                     let static_ui_blocked = title_ui_blocking
                         || current_item_is_folder_card
                         || self.any_modal_dialog_open()
-                        || self.file_action_menu.is_some()
+                        || self.viewer_menu_open()
                         || self.is_seeking
                         || self.is_volume_dragging
                         || self.gif_seeking
@@ -1206,12 +1206,12 @@ impl ImageViewer {
                     if let Some(pending) = self.pending_media_load.as_ref() {
                         let rect = ui.max_rect();
                         if self.config.show_loading_spinners {
-                            let spinner_rect = egui::Rect::from_center_size(
-                                rect.center() + egui::vec2(0.0, -18.0),
-                                egui::vec2(64.0, 64.0),
-                            );
                             let time = ui.input(|i| i.time);
-                            paint_loading_spinner(ui.painter(), spinner_rect, time);
+                            paint_loading_spinner_centered(
+                                ui.painter(),
+                                rect.center() + egui::vec2(0.0, -18.0),
+                                time,
+                            );
                             ctx.request_repaint_after(Duration::from_millis(16));
                         }
 

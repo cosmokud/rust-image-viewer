@@ -60,6 +60,8 @@ pub fn format_enum_option<'a>(setting_key: &str, raw: &'a str) -> &'a str {
         ("window_title_show_full_path", "auto") => "Auto",
         ("window_title_show_full_path", "true") => "Always",
         ("window_title_show_full_path", "false") => "Never",
+        ("copy_path_separator", "forward_slash") => "Forward slashes ( / )",
+        ("copy_path_separator", "native") => "Native",
         ("fullscreen_mode", "borderless") => "Borderless",
         ("fullscreen_mode", "windowed") => "Windowed",
         ("manga_virtualization_backend", "auto") => "Auto",
