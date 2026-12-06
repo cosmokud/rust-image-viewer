@@ -5,6 +5,39 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Apply a subtitle choice to a live player.
+///
+/// A sidecar the pipeline was not prerolled with is ignored by `playbin` 1.28, so that choice
+/// rebuilds the player (position, play state, volume, mute and the audio selection come along).
+pub(crate) fn apply_video_subtitle_selection(
+    player: &mut VideoPlayer,
+    selection: VideoSubtitleSelection,
+) -> Result<(), String> {
+    if let VideoSubtitleSelection::External(path) = &selection {
+        if player.loaded_external_subtitle() != Some(path.as_path()) {
+            return player.rebuild_with_initial_subtitle(Some(path.as_path()));
+        }
+    }
+    player.set_subtitle_selection(selection)
+}
+
+/// Move the user's audio/subtitle choice onto a replacement player (LQ→HQ swap, resize reload).
+///
+/// An external subtitle is carried by rebuilding the incoming player with that sidecar, since
+/// it has to be prerolled with it.
+pub(crate) fn migrate_video_track_selection(
+    from: &VideoPlayer,
+    to: &mut VideoPlayer,
+) -> Result<(), String> {
+    let snapshot = from.track_selection_snapshot();
+    if let VideoSubtitleSelection::External(path) = &snapshot.subtitle {
+        if to.loaded_external_subtitle() != Some(path.as_path()) {
+            to.rebuild_with_initial_subtitle(Some(path.as_path()))?;
+        }
+    }
+    to.apply_track_selection_snapshot(&snapshot)
+}
+
 impl ImageViewer {
     pub(crate) fn solo_video_audio_popup_id() -> egui::Id {
         egui::Id::unique("solo_video_audio_tracks_popup")
@@ -192,33 +225,21 @@ impl ImageViewer {
         }
     }
 
+    /// Language code for a sidecar filename: the canonical table in `video_player::labels`
+    /// decides, so no invented 2-letter codes leak into the button.
     pub(crate) fn short_language_button_tag(value: &str) -> Option<String> {
         value
-            .split(|ch: char| !ch.is_ascii_alphabetic())
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
             .filter(|token| !token.is_empty())
-            .find_map(|token| match token.to_ascii_lowercase().as_str() {
-                "ja" | "jp" | "jpn" | "japanese" => Some("JA".to_string()),
-                "en" | "eng" | "english" => Some("EN".to_string()),
-                "ko" | "kr" | "kor" | "korean" => Some("KR".to_string()),
-                "zh" | "zho" | "chi" | "chinese" => Some("ZH".to_string()),
-                "fr" | "fre" | "fra" | "french" => Some("FR".to_string()),
-                "de" | "ger" | "deu" | "german" => Some("DE".to_string()),
-                "es" | "spa" | "spanish" => Some("ES".to_string()),
-                "it" | "ita" | "italian" => Some("IT".to_string()),
-                "pt" | "por" | "portuguese" => Some("PT".to_string()),
-                "ru" | "rus" | "russian" => Some("RU".to_string()),
-                "th" | "tha" | "thai" => Some("TH".to_string()),
-                "vi" | "vie" | "vietnamese" => Some("VI".to_string()),
-                "id" | "ind" | "indonesian" => Some("ID".to_string()),
-                _ => None,
-            })
+            .find_map(short_language_tag)
     }
 
     pub(crate) fn current_audio_button_label(
         tracks: &[VideoTrackInfo],
-        current_track: Option<i32>,
+        current: VideoAudioSelection,
     ) -> String {
-        current_track
+        current
+            .track_index()
             .and_then(|track_index| tracks.iter().find(|track| track.index == track_index))
             .map(|track| Self::compact_video_track_button_label(&track.label))
             .unwrap_or_else(|| "Off".to_string())

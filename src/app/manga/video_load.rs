@@ -206,9 +206,15 @@ impl ImageViewer {
         let (prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode) =
             self.effective_video_decoder_preferences();
         let prefer_zero_copy_gpu = self.prefer_zero_copy_gpu();
+        let initial_subri = self
+            .manga_video_players
+            .get(&index)
+            .filter(|_| self.manga_video_player_matches(index))
+            .and_then(|player| player.loaded_external_subtitle().map(Path::to_path_buf));
         self.manga_video_load_coordinator
             .submit(MangaFocusedVideoLoadRequest {
                 request_id,
+                initial_subri,
                 index,
                 path,
                 muted,
@@ -431,6 +437,11 @@ impl ImageViewer {
 
                 player.set_muted(current_muted);
                 player.set_volume(current_volume);
+                if let Err(err) = migrate_video_track_selection(current_player, &mut player) {
+                    tracing::warn!(
+                        "failed to carry the track selection onto the reloaded player: {err}"
+                    );
+                }
                 synchronized_state = true;
             }
         }

@@ -47,9 +47,40 @@ pub(crate) enum SubtitleFontFallbackProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoSubtitleSelection {
+    /// Subtitles hidden. The pipeline keeps its streams; only `PLAY_FLAG_TEXT` is cleared.
     Off,
+    /// Embedded track by its 0-based position in [`VideoPlayer::embedded_subtitle_tracks`].
+    /// With an external sidecar loaded the playbin index is this plus one.
     Embedded(i32),
+    /// External sidecar file. Only applies to a pipeline prerolled with that `suburi`.
     External(PathBuf),
+}
+
+/// Audio output selection: `Off` (silenced) or one track by its 0-based index.
+///
+/// Replaces the overloaded `-1` sentinel, which meant "Off", "clear the property" and
+/// GStreamer's own "auto" at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoAudioSelection {
+    Off,
+    Track(i32),
+}
+
+impl VideoAudioSelection {
+    /// The selected track index, or `None` when audio is off.
+    pub fn track_index(self) -> Option<i32> {
+        match self {
+            VideoAudioSelection::Off => None,
+            VideoAudioSelection::Track(index) => Some(index),
+        }
+    }
+}
+
+/// Audio plus subtitle selection, moved onto a replacement player (LQ→HQ swap, resize reload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoTrackSelectionSnapshot {
+    pub audio: VideoAudioSelection,
+    pub subtitle: VideoSubtitleSelection,
 }
 
 /// YUV color matrix used to convert NV12 video frames to RGB.

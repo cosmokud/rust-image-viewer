@@ -75,19 +75,6 @@ pub(crate) fn set_optional_i32_or_u32_property(element: &gst::Element, name: &st
     }
 }
 
-pub(crate) fn clear_optional_track_selection_property(element: &gst::Element, name: &str) {
-    if element.find_property(name).is_none() {
-        return;
-    }
-
-    let property = element.property_value(name);
-    if property.get::<i32>().is_ok() {
-        element.set_property(name, -1i32);
-    } else if property.get::<i64>().is_ok() {
-        element.set_property(name, -1i64);
-    }
-}
-
 pub(crate) fn get_playbin_flags(playbin: &gst::Element) -> Option<u64> {
     if playbin.find_property("flags").is_none() {
         return None;
@@ -142,6 +129,25 @@ pub(crate) fn playbin_flag_enabled(playbin: &gst::Element, flags_mask: u64) -> b
     get_playbin_flags(playbin)
         .map(|flags| flags & flags_mask != 0)
         .unwrap_or(false)
+}
+
+pub(crate) fn set_optional_string_property(
+    element: &gst::Element,
+    name: &str,
+    value: Option<&str>,
+) {
+    if element.find_property(name).is_none() {
+        return;
+    }
+    if element
+        .property_value(name)
+        .get::<Option<String>>()
+        .is_err()
+    {
+        return;
+    }
+
+    element.set_property(name, value.map(str::to_string));
 }
 
 pub(crate) fn configure_local_file_playback_buffering(playbin: &gst::Element, uri: &str) {

@@ -115,6 +115,7 @@ fn probe(path: &Path) -> bool {
         false,
         None,
         None,
+        None,
         |player| attempt_states(player),
     ) {
         Ok(player) => player,

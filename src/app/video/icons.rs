@@ -283,8 +283,8 @@ impl ImageViewer {
         popup_id: egui::Id,
         button_response: &egui::Response,
         tracks: &[VideoTrackInfo],
-        current_track: Option<i32>,
-    ) -> Option<i32> {
+        current: VideoAudioSelection,
+    ) -> Option<VideoAudioSelection> {
         let mut selected_track = None;
 
         let _ = egui::Popup::from_response(button_response)
@@ -294,14 +294,14 @@ impl ImageViewer {
             .show(|ui| {
                 ui.set_min_width(240.0);
 
-                let off_selected = current_track.is_none();
+                let off_selected = current == VideoAudioSelection::Off;
                 let off_row = ui.selectable_label(
                     off_selected,
                     Self::popup_track_row_label(off_selected, "Off"),
                 );
                 if off_row.clicked() {
                     if !off_selected {
-                        selected_track = Some(-1);
+                        selected_track = Some(VideoAudioSelection::Off);
                     }
                     ui.close();
                 }
@@ -309,14 +309,14 @@ impl ImageViewer {
                 if !tracks.is_empty() {
                     ui.add_space(4.0);
                     for track in tracks {
-                        let is_selected = current_track == Some(track.index);
+                        let is_selected = current == VideoAudioSelection::Track(track.index);
                         let row = ui.selectable_label(
                             is_selected,
                             Self::popup_track_row_label(is_selected, &track.label),
                         );
                         if row.clicked() {
                             if !is_selected {
-                                selected_track = Some(track.index);
+                                selected_track = Some(VideoAudioSelection::Track(track.index));
                             }
                             ui.close();
                         }

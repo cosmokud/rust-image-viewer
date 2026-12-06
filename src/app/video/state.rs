@@ -318,11 +318,15 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn queue_solo_audio_track_switch(&mut self, ctx: &egui::Context, track_index: i32) {
+    pub(crate) fn queue_solo_audio_track_switch(
+        &mut self,
+        ctx: &egui::Context,
+        selection: VideoAudioSelection,
+    ) {
         self.pending_solo_audio_track_switch = Some((
             Instant::now() + Self::AUDIO_TRACK_SWITCH_DELAY,
             self.current_index,
-            track_index,
+            selection,
         ));
         ctx.request_repaint_after(Self::AUDIO_TRACK_SWITCH_DELAY);
     }
@@ -331,11 +335,11 @@ impl ImageViewer {
         &mut self,
         ctx: &egui::Context,
         video_idx: usize,
-        track_index: i32,
+        selection: VideoAudioSelection,
     ) {
         self.pending_manga_audio_track_switches.insert(
             video_idx,
-            (Instant::now() + Self::AUDIO_TRACK_SWITCH_DELAY, track_index),
+            (Instant::now() + Self::AUDIO_TRACK_SWITCH_DELAY, selection),
         );
         ctx.request_repaint_after(Self::AUDIO_TRACK_SWITCH_DELAY);
     }
@@ -348,10 +352,10 @@ impl ImageViewer {
             Some((_, media_index, _)) if media_index != self.current_index => {
                 self.pending_solo_audio_track_switch = None;
             }
-            Some((apply_at, _, track_index)) if now >= apply_at => {
+            Some((apply_at, _, selection)) if now >= apply_at => {
                 self.pending_solo_audio_track_switch = None;
                 if let Some(player) = self.video_player.as_mut() {
-                    if let Err(err) = player.set_audio_track(track_index) {
+                    if let Err(err) = player.set_audio_selection(selection) {
                         tracing::warn!("failed to switch audio track: {}", err);
                     }
                 }
@@ -363,9 +367,9 @@ impl ImageViewer {
         }
 
         let mut ready_manga_switches = Vec::new();
-        for (&video_idx, &(apply_at, track_index)) in &self.pending_manga_audio_track_switches {
+        for (&video_idx, &(apply_at, selection)) in &self.pending_manga_audio_track_switches {
             if now >= apply_at {
-                ready_manga_switches.push((video_idx, track_index));
+                ready_manga_switches.push((video_idx, selection));
             } else {
                 let remaining = apply_at.saturating_duration_since(now);
                 next_repaint_after = Some(match next_repaint_after {
@@ -375,10 +379,10 @@ impl ImageViewer {
             }
         }
 
-        for (video_idx, track_index) in ready_manga_switches {
+        for (video_idx, selection) in ready_manga_switches {
             self.pending_manga_audio_track_switches.remove(&video_idx);
             if let Some(player) = self.manga_video_players.get_mut(&video_idx) {
-                if let Err(err) = player.set_audio_track(track_index) {
+                if let Err(err) = player.set_audio_selection(selection) {
                     tracing::warn!("failed to switch manga audio track: {}", err);
                 }
             }

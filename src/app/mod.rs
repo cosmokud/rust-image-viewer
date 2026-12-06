@@ -568,9 +568,9 @@ pub(crate) struct ImageViewer {
     /// main-view zoom when the pointer leaves the bar quickly.
     pub(crate) media_slider_wheel_guard_until: Option<Instant>,
     /// Deferred solo-video audio switch to reduce visible stutter on large files.
-    pub(crate) pending_solo_audio_track_switch: Option<(Instant, usize, i32)>,
+    pub(crate) pending_solo_audio_track_switch: Option<(Instant, usize, VideoAudioSelection)>,
     /// Deferred manga-video audio switches keyed by image-list index.
-    pub(crate) pending_manga_audio_track_switches: HashMap<usize, (Instant, i32)>,
+    pub(crate) pending_manga_audio_track_switches: HashMap<usize, (Instant, VideoAudioSelection)>,
     // ============ RESIZE STATE FIELDS ============
     /// Initial window outer position when resize started (in screen coordinates)
     pub(crate) resize_start_outer_pos: Option<egui::Pos2>,

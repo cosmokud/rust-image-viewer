@@ -448,6 +448,7 @@ impl GpuProbe {
             true,
             source_dimensions,
             output_dimensions,
+            None,
             |player| player.play(),
         );
         let mut player = match player {

@@ -31,87 +31,183 @@ where
     tags.get::<T>().map(|value| value.get().to_string())
 }
 
-pub(crate) fn short_language_tag(value: &str) -> Option<String> {
+/// ISO 639-1 / 639-2 pairs for the languages whose script often needs a font fallback.
+///
+/// Kept as the single canonical table: the UI's own language labels are derived from here
+/// too, so an unknown 3-letter tag can never turn into an invented 2-letter code.
+const KNOWN_LANGUAGES: &[(&str, &str, &str)] = &[
+    ("ja", "jpn", "Japanese"),
+    ("en", "eng", "English"),
+    ("ko", "kor", "Korean"),
+    ("zh", "zho", "Chinese"),
+    ("fr", "fra", "French"),
+    ("de", "deu", "German"),
+    ("es", "spa", "Spanish"),
+    ("it", "ita", "Italian"),
+    ("pt", "por", "Portuguese"),
+    ("ru", "rus", "Russian"),
+    ("uk", "ukr", "Ukrainian"),
+    ("ar", "ara", "Arabic"),
+    ("he", "heb", "Hebrew"),
+    ("fa", "fas", "Persian"),
+    ("ur", "urd", "Urdu"),
+    ("th", "tha", "Thai"),
+    ("vi", "vie", "Vietnamese"),
+    ("id", "ind", "Indonesian"),
+    ("ms", "msa", "Malay"),
+    ("tl", "tgl", "Tagalog"),
+    ("hi", "hin", "Hindi"),
+    ("bn", "ben", "Bengali"),
+    ("ta", "tam", "Tamil"),
+    ("te", "tel", "Telugu"),
+    ("ml", "mal", "Malayalam"),
+    ("kn", "kan", "Kannada"),
+    ("mr", "mar", "Marathi"),
+    ("gu", "guj", "Gujarati"),
+    ("pa", "pan", "Punjabi"),
+    ("si", "sin", "Sinhala"),
+    ("my", "mya", "Burmese"),
+    ("km", "khm", "Khmer"),
+    ("lo", "lao", "Lao"),
+    ("tr", "tur", "Turkish"),
+    ("pl", "pol", "Polish"),
+    ("cs", "ces", "Czech"),
+    ("sk", "slk", "Slovak"),
+    ("hu", "hun", "Hungarian"),
+    ("ro", "ron", "Romanian"),
+    ("el", "ell", "Greek"),
+    ("sv", "swe", "Swedish"),
+    ("da", "dan", "Danish"),
+    ("fi", "fin", "Finnish"),
+    ("nb", "nor", "Norwegian"),
+    ("nl", "nld", "Dutch"),
+    ("is", "isl", "Icelandic"),
+    ("hr", "hrv", "Croatian"),
+    ("sr", "srp", "Serbian"),
+    ("bs", "bos", "Bosnian"),
+    ("bg", "bul", "Bulgarian"),
+    ("sl", "slv", "Slovenian"),
+    ("et", "est", "Estonian"),
+    ("lv", "lav", "Latvian"),
+    ("lt", "lit", "Lithuanian"),
+    ("ca", "cat", "Catalan"),
+    ("sq", "sqi", "Albanian"),
+    ("mk", "mkd", "Macedonian"),
+    ("az", "aze", "Azerbaijani"),
+    ("ka", "kat", "Georgian"),
+    ("hy", "hye", "Armenian"),
+    ("kk", "kaz", "Kazakh"),
+    ("sw", "swa", "Swahili"),
+    ("af", "afr", "Afrikaans"),
+    ("ne", "nep", "Nepali"),
+    ("ps", "pus", "Pashto"),
+];
+
+/// Legacy ISO 639-2/B codes GStreamer tags still use.
+const LEGACY_LANGUAGE_CODES: [(&str, &str); 8] = [
+    ("chi", "zh"),
+    ("cze", "cs"),
+    ("ger", "de"),
+    ("fre", "fr"),
+    ("rum", "ro"),
+    ("slo", "sk"),
+    ("per", "fa"),
+    ("may", "ms"),
+];
+
+fn canonical_language_primary(value: &str) -> Option<&'static str> {
     let normalized = value.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
+    let primary = normalized.split(['-', '_', ' ']).next().unwrap_or_default();
+    if primary.is_empty() {
         return None;
     }
 
-    let primary = normalized
-        .split(['-', '_'])
-        .next()
-        .unwrap_or(normalized.as_str());
+    if let Some((_, canonical)) = LEGACY_LANGUAGE_CODES
+        .iter()
+        .find(|(legacy, _)| *legacy == primary)
+    {
+        return KNOWN_LANGUAGES
+            .iter()
+            .find(|(iso1, _, _)| iso1 == canonical)
+            .map(|(iso1, _, _)| *iso1);
+    }
+    KNOWN_LANGUAGES
+        .iter()
+        .find(|(iso1, iso2, name)| {
+            *iso1 == primary || *iso2 == primary || name.eq_ignore_ascii_case(primary)
+        })
+        .map(|(iso1, _, _)| *iso1)
+}
 
-    let tag = match primary {
-        "ja" | "jp" | "jpn" | "japanese" => "JA",
-        "en" | "eng" | "english" => "EN",
-        "ko" | "kr" | "kor" | "korean" => "KR",
-        "zh" | "zho" | "chi" | "chinese" => "ZH",
-        "fr" | "fre" | "fra" | "french" => "FR",
-        "de" | "ger" | "deu" | "german" => "DE",
-        "es" | "spa" | "spanish" => "ES",
-        "it" | "ita" | "italian" => "IT",
-        "pt" | "por" | "portuguese" => "PT",
-        "ru" | "rus" | "russian" => "RU",
-        "ar" | "ara" | "arabic" => "AR",
-        "he" | "heb" | "hebrew" => "HE",
-        "th" | "tha" | "thai" => "TH",
-        "vi" | "vie" | "vietnamese" => "VI",
-        "id" | "ind" | "indonesian" => "ID",
-        _ if primary.len() == 2 && primary.chars().all(|c| c.is_ascii_alphabetic()) => {
-            return Some(primary.to_ascii_uppercase());
-        }
-        _ if primary.len() == 3 && primary.chars().all(|c| c.is_ascii_alphabetic()) => {
-            return Some(
-                primary
-                    .chars()
-                    .take(2)
-                    .collect::<String>()
-                    .to_ascii_uppercase(),
-            );
-        }
-        _ => return None,
-    };
+/// Two-letter display code for a language tag, or `None` when the tag is not a known language.
+///
+/// `und`/`zxx`/`mul` (undetermined, no linguistic content, multiple) intentionally return
+/// `None` instead of a made-up code, and an unknown 3-letter tag is never truncated.
+pub fn short_language_tag(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let primary = normalized.split(['-', '_', ' ']).next().unwrap_or_default();
+    if matches!(primary, "und" | "zxx" | "mul" | "mis" | "unc") {
+        return None;
+    }
 
-    Some(tag.to_string())
+    canonical_language_primary(value).map(|primary| primary.to_ascii_uppercase())
+}
+
+/// Full display name for a language tag, or `None` when it is unknown.
+pub fn language_display_name(value: &str) -> Option<&'static str> {
+    let primary = canonical_language_primary(value)?;
+    KNOWN_LANGUAGES
+        .iter()
+        .find(|(iso1, _, _)| *iso1 == primary)
+        .map(|(_, _, name)| *name)
 }
 
 pub(crate) fn subtitle_font_fallback_profile_for_hint(
     value: &str,
 ) -> Option<SubtitleFontFallbackProfile> {
-    let normalized = value.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-
-    let primary = normalized
-        .split(['-', '_'])
-        .next()
-        .unwrap_or(normalized.as_str());
-
+    let primary = canonical_language_primary(value)?;
     match primary {
-        "ja" | "jp" | "jpn" | "japanese" => Some(SubtitleFontFallbackProfile::Cjk),
-        "zh" | "zho" | "chi" | "chinese" | "cmn" | "yue" | "hans" | "hant" => {
-            Some(SubtitleFontFallbackProfile::Cjk)
-        }
-        "ko" | "kr" | "kor" | "korean" => Some(SubtitleFontFallbackProfile::Cjk),
-        "ar" | "ara" | "arabic" => Some(SubtitleFontFallbackProfile::Arabic),
-        "he" | "heb" | "hebrew" => Some(SubtitleFontFallbackProfile::Hebrew),
-        "th" | "tha" | "thai" => Some(SubtitleFontFallbackProfile::Thai),
-        "vi" | "vie" | "vietnamese" | "vn" => Some(SubtitleFontFallbackProfile::Vietnamese),
+        "ja" | "zh" | "ko" => Some(SubtitleFontFallbackProfile::Cjk),
+        "ar" | "fa" | "ur" => Some(SubtitleFontFallbackProfile::Arabic),
+        "he" => Some(SubtitleFontFallbackProfile::Hebrew),
+        "th" => Some(SubtitleFontFallbackProfile::Thai),
+        "vi" => Some(SubtitleFontFallbackProfile::Vietnamese),
         _ => None,
     }
 }
 
-pub(crate) fn subtitle_font_fallback_profile_from_text(
-    value: &str,
+/// Font fallback for a track, from its language tags only (never from its title).
+pub(crate) fn subtitle_font_fallback_profile_from_tags(
+    tags: &gst::TagList,
 ) -> Option<SubtitleFontFallbackProfile> {
-    for token in value.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-        if let Some(profile) = subtitle_font_fallback_profile_for_hint(token) {
-            return Some(profile);
+    tag_string_from_list::<gst::tags::LanguageCode>(tags)
+        .and_then(|value| subtitle_font_fallback_profile_for_hint(&value))
+        .or_else(|| {
+            tag_string_from_list::<gst::tags::LanguageName>(tags)
+                .and_then(|value| subtitle_font_fallback_profile_for_hint(&value))
+        })
+}
+
+/// Font fallback from a sidecar filename stem.
+///
+/// Only spelled-out language names and full 3-letter ISO 639-2 codes count: a 2-letter token
+/// is usually something else entirely (`Rocky.VI.srt` is Rocky 6, not Vietnamese), and a word
+/// inside the title is not a language tag.
+pub(crate) fn subtitle_font_fallback_profile_from_filename_stem(
+    stem: &str,
+) -> Option<SubtitleFontFallbackProfile> {
+    // Only the trailing token after the title: `Movie.Thai.1080p` carries a tag, the words of a
+    // title ("Thai lessons") do not, and a 2-letter token is a Roman numeral as often as a
+    // language (`Rocky.VI`). Resolution/codec noise is skipped; the first real word decides.
+    for token in stem.rsplit(|c: char| !c.is_ascii_alphanumeric()) {
+        let lower = token.to_ascii_lowercase();
+        let alphabetic = !lower.is_empty() && lower.chars().all(|c| c.is_ascii_alphabetic());
+        if !alphabetic || lower.len() < 3 {
+            continue;
         }
+        return subtitle_font_fallback_profile_for_hint(&lower);
     }
-    subtitle_font_fallback_profile_for_hint(value)
+    None
 }
 
 pub(crate) fn subtitle_font_desc_for_profile(profile: SubtitleFontFallbackProfile) -> &'static str {
@@ -125,16 +221,18 @@ pub(crate) fn subtitle_font_desc_for_profile(profile: SubtitleFontFallbackProfil
 }
 
 pub(crate) fn push_language_label_parts(parts: &mut Vec<String>, tags: &gst::TagList) {
+    // Prefer the spelled-out name, fall back to the short code: never both.
     push_unique_label_part(
         parts,
-        tag_string_from_list::<gst::tags::LanguageCode>(tags)
-            .and_then(|value| short_language_tag(&value))
-            .or_else(|| {
-                tag_string_from_list::<gst::tags::LanguageName>(tags)
-                    .and_then(|value| short_language_tag(&value))
-            }),
+        tag_string_from_list::<gst::tags::LanguageName>(tags).or_else(|| {
+            tag_string_from_list::<gst::tags::LanguageCode>(tags)
+                .and_then(|value| language_display_name(&value).map(str::to_string))
+                .or_else(|| {
+                    tag_string_from_list::<gst::tags::LanguageCode>(tags)
+                        .and_then(|value| short_language_tag(&value))
+                })
+        }),
     );
-    push_unique_label_part(parts, tag_string_from_list::<gst::tags::LanguageName>(tags));
 }
 
 pub(crate) fn push_unique_label_part(parts: &mut Vec<String>, value: Option<String>) {
@@ -151,36 +249,52 @@ pub(crate) fn push_unique_label_part(parts: &mut Vec<String>, value: Option<Stri
     parts.push(value);
 }
 
-pub(crate) fn format_audio_track_label(index: i32, tags: Option<&gst::TagList>) -> String {
-    let mut parts = vec![format!("Audio {}", index + 1)];
+/// Appends the codec to the last part as `(ASS)`, so a row reads `Subtitle 1 / Japanese (ASS)`.
+fn push_codec_suffix(parts: &mut [String], last: usize, codec: Option<String>) {
+    let Some(codec) = codec.filter(|codec| !codec.trim().is_empty()) else {
+        return;
+    };
+    let codec = codec.trim().to_ascii_uppercase();
+    if parts[last].to_ascii_uppercase().contains(&codec) {
+        return;
+    }
+    parts[last] = format!("{} ({})", parts[last], codec);
+}
+
+fn format_track_label(
+    prefix: &str,
+    index: i32,
+    tags: Option<&gst::TagList>,
+    codec_tag: fn(&gst::TagList) -> Option<String>,
+) -> String {
+    let mut parts = vec![format!("{} {}", prefix, index + 1)];
 
     if let Some(tags) = tags {
         push_language_label_parts(&mut parts, tags);
         push_unique_label_part(&mut parts, tag_string_from_list::<gst::tags::Title>(tags));
-        push_unique_label_part(
-            &mut parts,
-            tag_string_from_list::<gst::tags::AudioCodec>(tags)
-                .or_else(|| tag_string_from_list::<gst::tags::Codec>(tags)),
-        );
+    }
+    if parts.len() == 1 {
+        return parts.remove(0);
     }
 
+    let codec = tags.and_then(|tags| {
+        codec_tag(tags).or_else(|| tag_string_from_list::<gst::tags::Codec>(tags))
+    });
+    let last = parts.len() - 1;
+    push_codec_suffix(&mut parts, last, codec);
     parts.join(" / ")
 }
 
+pub(crate) fn format_audio_track_label(index: i32, tags: Option<&gst::TagList>) -> String {
+    format_track_label("Audio", index, tags, |tags| {
+        tag_string_from_list::<gst::tags::AudioCodec>(tags)
+    })
+}
+
 pub(crate) fn format_subtitle_track_label(index: i32, tags: Option<&gst::TagList>) -> String {
-    let mut parts = vec![format!("Subtitle {}", index + 1)];
-
-    if let Some(tags) = tags {
-        push_language_label_parts(&mut parts, tags);
-        push_unique_label_part(&mut parts, tag_string_from_list::<gst::tags::Title>(tags));
-        push_unique_label_part(
-            &mut parts,
-            tag_string_from_list::<gst::tags::SubtitleCodec>(tags)
-                .or_else(|| tag_string_from_list::<gst::tags::Codec>(tags)),
-        );
-    }
-
-    parts.join(" / ")
+    format_track_label("Subtitle", index, tags, |tags| {
+        tag_string_from_list::<gst::tags::SubtitleCodec>(tags)
+    })
 }
 
 pub(crate) fn track_infos_from_stream_collection(

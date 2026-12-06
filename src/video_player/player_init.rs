@@ -14,7 +14,7 @@ use gstreamer_video as gst_video;
 use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -202,7 +202,76 @@ impl VideoPlayer {
             .clone()
     }
 
-    /// Create a new video player for the given file
+    /// Everything [`VideoPlayer::new`] was called with, so a new subtitle sidecar (which
+    /// `playbin` only honours before the first preroll) can rebuild the same pipeline shape.
+    ///
+    /// Position, play/pause, volume, mute and the audio track come along. The pipeline is built
+    /// on a helper thread: preroll and the seek block for as long as the decoder needs, and none
+    /// of that belongs on the UI thread. The displayed frame stays up until the new pipeline
+    /// delivers one.
+    pub fn rebuild_with_initial_subtitle(&mut self, subri: Option<&Path>) -> Result<(), String> {
+        let params = self.create_params.clone();
+        if params.initial_subri.as_deref() == subri {
+            return Ok(());
+        }
+        let position = self.displayed_position();
+        let selection = self.track_selection_snapshot();
+        let playing = self.is_playing;
+        let subri = subri.map(Path::to_path_buf);
+
+        // shortcut: the rebuild calls `new` directly, so it skips the decoder-fallback ladder;
+        // the file just played on this machine, so retry once a sidecar switch hits a demotion.
+        let built = std::thread::Builder::new()
+            .name("riv-video-rebuild".to_string())
+            .spawn(move || -> Result<VideoPlayer, String> {
+                let mut replacement = VideoPlayer::new(
+                    &params.path,
+                    params.muted,
+                    params.initial_volume,
+                    params.prefer_hardware_decode,
+                    params.disable_hardware_decode,
+                    params.enable_d3d12_decode,
+                    params.prefer_zero_copy_gpu,
+                    params.source_dimensions,
+                    params.output_dimensions,
+                    subri.as_deref(),
+                )?;
+                // Preroll first: `suburi` has to be in place before it and the seek needs streams.
+                replacement.pause()?;
+                let _ = replacement.wait_for_paused_preroll(Duration::from_millis(500));
+                replacement.update_duration();
+                if let Some(position) = position.filter(|position| position.as_secs_f64() > 0.001) {
+                    replacement
+                        .seek_to_time_with_mode(position.as_secs_f64(), VideoSeekMode::Accurate)?;
+                    let _ = replacement.wait_for_paused_preroll(Duration::from_millis(250));
+                }
+                let subtitle = match &subri {
+                    Some(path) => VideoSubtitleSelection::External(path.clone()),
+                    None => VideoSubtitleSelection::Off,
+                };
+                replacement.apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                    audio: selection.audio,
+                    subtitle,
+                })?;
+                if playing {
+                    replacement.play()?;
+                }
+                Ok(replacement)
+            })
+            .map_err(|err| format!("Failed to start the subtitle rebuild: {}", err))?;
+        let replacement = built
+            .join()
+            .map_err(|_| "The subtitle rebuild panicked".to_string())?;
+
+        // The outgoing pipeline tears its own threads down on drop.
+        *self = replacement?;
+        Ok(())
+    }
+
+    /// Create a new video player for the given file.
+    ///
+    /// `initial_subri` is an external subtitle sidecar: `playbin` 1.28 only honours `suburi`
+    /// when it is set before the first preroll, so it cannot be attached to a live player.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: &Path,
@@ -214,6 +283,7 @@ impl VideoPlayer {
         prefer_zero_copy_gpu: bool,
         source_dimensions: Option<(u32, u32)>,
         output_dimensions: Option<(u32, u32)>,
+        initial_subri: Option<&Path>,
     ) -> Result<Self, String> {
         // Deeply nested boxes overflow qtdemux's streaming-thread stack before
         // a bus error can be delivered, so refuse the file before any pipeline exists.
@@ -260,6 +330,17 @@ Ensure your GStreamer installation includes the playback elements (usually from 
 
         configure_local_file_playback_buffering(&playbin, uri.as_str());
         configure_local_file_source_read_behavior(&playbin, uri.as_str());
+
+        // Must be set before the first preroll: playbin 1.28 ignores a later `suburi`.
+        if let Some(subri) = initial_subri {
+            let subtitle_uri = gst::glib::filename_to_uri(subri, None)
+                .map_err(|err| format!("Failed to build subtitle URI: {}", err))?;
+            set_optional_string_property(
+                playbin.upcast_ref(),
+                "suburi",
+                Some(subtitle_uri.as_str()),
+            );
+        }
 
         let pipeline = playbin
             .downcast::<gst::Pipeline>()
@@ -456,23 +537,42 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             play_started_at: Cell::new(None),
             last_polled_at: Cell::new(None),
             eos_seen: false,
-            audio_track_disabled: false,
-            subtitle_track_disabled: false,
+            audio_selection: VideoAudioSelection::Track(0),
             subtitle_selection: VideoSubtitleSelection::Off,
+            subtitle_selection_is_default: false,
+            loaded_external_subtitle: initial_subri.map(Path::to_path_buf),
+            audio_track_cache: RefCell::default(),
+            subtitle_track_cache: RefCell::default(),
+            stream_collection_generation: 0,
+            create_params: VideoCreateParams {
+                path: path.to_path_buf(),
+                muted,
+                initial_volume: initial_volume.clamp(0.0, 1.0),
+                prefer_hardware_decode,
+                disable_hardware_decode,
+                enable_d3d12_decode,
+                prefer_zero_copy_gpu,
+                source_dimensions,
+                output_dimensions,
+                initial_subri: initial_subri.map(Path::to_path_buf),
+            },
             stream_collection: None,
             selected_stream_ids: Vec::new(),
             control_queue: Some(control_queue),
             control_events,
             control_error: None,
+            runtime_error: None,
             alpha_decode_error: None,
         };
 
         let mut player = player;
-        player.subtitle_selection = player.current_embedded_subtitle_track_index().map_or(
-            VideoSubtitleSelection::Off,
-            VideoSubtitleSelection::Embedded,
-        );
-        player.subtitle_track_disabled = !player.subtitle_output_enabled();
+        if let Some(subri) = &player.loaded_external_subtitle {
+            player.subtitle_selection = VideoSubtitleSelection::External(subri.clone());
+        } else {
+            // Embedded subtitles stay auto-selected once the stream is known (post-preroll).
+            player.subtitle_selection = VideoSubtitleSelection::Off;
+            player.subtitle_selection_is_default = true;
+        }
         player.apply_subtitle_font_fallback_for_selection(&player.subtitle_selection);
 
         // Apply initial volume/mute settings

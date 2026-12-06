@@ -563,6 +563,8 @@ mod tests {
 
     #[test]
     pub(crate) fn zero_copy_appsink_caps_builder_supports_d3d12_d3d11_and_fallbacks() {
+        // The backend selector reads the live plugin registry, which needs gst::init first.
+        let gst_ready = VideoPlayer::ensure_init().is_ok();
         let d3d12_caps =
             build_video_appsink_caps_string_with_zero_copy(None, Some(SharedGpuBackend::D3D12));
         assert!(
@@ -608,22 +610,24 @@ mod tests {
             "video/x-raw,format=RGBA,width=320,height=180,pixel-aspect-ratio=1/1"
         );
 
-        assert_eq!(select_zero_copy_backend(false, None, false, true), None);
-        assert_eq!(
-            select_zero_copy_backend(false, Some((320, 180)), false, true),
-            None
-        );
-        assert_eq!(select_zero_copy_backend(true, None, true, true), None);
-        assert_eq!(
-            select_zero_copy_backend(true, Some((320, 180)), true, true),
-            None
-        );
-        // When zero-copy is enabled and HW decode is not disabled, bounded tile sizes
-        // select the same GPU backend as native-resolution playback.
-        assert_eq!(
-            select_zero_copy_backend(true, Some((320, 180)), false, true),
-            select_zero_copy_backend(true, None, false, true)
-        );
+        if gst_ready {
+            assert_eq!(select_zero_copy_backend(false, None, false, true), None);
+            assert_eq!(
+                select_zero_copy_backend(false, Some((320, 180)), false, true),
+                None
+            );
+            assert_eq!(select_zero_copy_backend(true, None, true, true), None);
+            assert_eq!(
+                select_zero_copy_backend(true, Some((320, 180)), true, true),
+                None
+            );
+            // When zero-copy is enabled and HW decode is not disabled, bounded tile sizes
+            // select the same GPU backend as native-resolution playback.
+            assert_eq!(
+                select_zero_copy_backend(true, Some((320, 180)), false, true),
+                select_zero_copy_backend(true, None, false, true)
+            );
+        }
 
         assert!(
             !crate::app::ImageViewer::should_start_loaded_manga_playback(
@@ -648,7 +652,7 @@ mod tests {
             )
         );
 
-        if VideoPlayer::ensure_init().is_ok() {
+        if gst_ready {
             let parsed_d3d12 =
                 build_video_appsink_caps_with_zero_copy(None, Some(SharedGpuBackend::D3D12))
                     .expect("D3D12 caps must parse");
@@ -925,5 +929,326 @@ mod tests {
         ));
 
         let _ = player.pipeline().set_state(gst::State::Null);
+    }
+
+    fn tag_list(
+        language_code: Option<&str>,
+        language_name: Option<&str>,
+        title: Option<&str>,
+        codec: Option<(&str, bool)>,
+    ) -> Option<gst::TagList> {
+        VideoPlayer::ensure_init().ok()?;
+        let mut tags = gst::TagList::new();
+        let tags_ref = tags.get_mut()?;
+        if let Some(code) = language_code {
+            tags_ref.add::<gst::tags::LanguageCode>(&code, gst::TagMergeMode::Replace);
+        }
+        if let Some(name) = language_name {
+            tags_ref.add::<gst::tags::LanguageName>(&name, gst::TagMergeMode::Replace);
+        }
+        if let Some(title) = title {
+            tags_ref.add::<gst::tags::Title>(&title, gst::TagMergeMode::Replace);
+        }
+        if let Some((codec, subtitle)) = codec {
+            if subtitle {
+                tags_ref.add::<gst::tags::SubtitleCodec>(&codec, gst::TagMergeMode::Replace);
+            } else {
+                tags_ref.add::<gst::tags::AudioCodec>(&codec, gst::TagMergeMode::Replace);
+            }
+        }
+        Some(tags)
+    }
+
+    #[test]
+    pub(crate) fn short_language_tag_uses_the_canonical_iso_table() {
+        // 2- and 3-letter ISO codes, including the legacy 639-2/B spellings.
+        assert_eq!(short_language_tag("ja").as_deref(), Some("JA"));
+        assert_eq!(short_language_tag("jpn").as_deref(), Some("JA"));
+        assert_eq!(short_language_tag("Japanese").as_deref(), Some("JA"));
+        assert_eq!(short_language_tag("swe").as_deref(), Some("SV"));
+        assert_eq!(short_language_tag("pol").as_deref(), Some("PL"));
+        assert_eq!(short_language_tag("tur").as_deref(), Some("TR"));
+        assert_eq!(short_language_tag("ces").as_deref(), Some("CS"));
+        assert_eq!(short_language_tag("cze").as_deref(), Some("CS"));
+        assert_eq!(short_language_tag("ita").as_deref(), Some("IT"));
+        assert_eq!(short_language_tag("ara").as_deref(), Some("AR"));
+        assert_eq!(short_language_tag("heb").as_deref(), Some("HE"));
+        // Region subtags are ignored.
+        assert_eq!(short_language_tag("pt-BR").as_deref(), Some("PT"));
+
+        // No linguistic content / undetermined / multiple must stay unlabelled.
+        for unknown in ["und", "zxx", "mul", "mis", "unc", "Klingon", ""] {
+            assert_eq!(short_language_tag(unknown), None, "{unknown}");
+        }
+        // An unknown 3-letter tag is never truncated into a bogus 2-letter code.
+        assert_eq!(short_language_tag("xyz"), None);
+        assert_eq!(short_language_tag("qvw"), None);
+
+        assert_eq!(language_display_name("tha"), Some("Thai"));
+        assert_eq!(language_display_name("und"), None);
+    }
+
+    #[test]
+    pub(crate) fn track_labels_never_repeat_the_language_and_keep_the_codec() {
+        let Some(empty) = tag_list(None, None, None, None) else {
+            return;
+        };
+        assert_eq!(format_subtitle_track_label(0, None), "Subtitle 1");
+        assert_eq!(format_subtitle_track_label(1, Some(&empty)), "Subtitle 2");
+
+        let Some(japanese) = tag_list(Some("ja"), Some("Japanese"), None, Some(("ASS", true)))
+        else {
+            return;
+        };
+        // One language mention, codec in parentheses, no "Subtitle 1 / JA / Japanese / ASS".
+        assert_eq!(
+            format_subtitle_track_label(0, Some(&japanese)),
+            "Subtitle 1 / Japanese (ASS)"
+        );
+
+        let Some(english_title) = tag_list(
+            Some("eng"),
+            None,
+            Some("Signs & Songs"),
+            Some(("SubRip", true)),
+        ) else {
+            return;
+        };
+        assert_eq!(
+            format_subtitle_track_label(2, Some(&english_title)),
+            "Subtitle 3 / English / Signs & Songs (SUBRIP)"
+        );
+
+        let Some(non_ascii) = tag_list(Some("jpn"), None, Some("日本語"), Some(("ASS", true)))
+        else {
+            return;
+        };
+        assert_eq!(
+            format_subtitle_track_label(0, Some(&non_ascii)),
+            "Subtitle 1 / Japanese / 日本語 (ASS)"
+        );
+
+        let Some(audio) = tag_list(Some("eng"), None, None, Some(("AAC", false))) else {
+            return;
+        };
+        assert_eq!(
+            format_audio_track_label(1, Some(&audio)),
+            "Audio 2 / English (AAC)"
+        );
+        assert_eq!(format_audio_track_label(0, None), "Audio 1");
+    }
+
+    #[test]
+    pub(crate) fn subtitle_font_fallback_prefers_language_tags_not_titles() {
+        let Some(latin) = tag_list(Some("eng"), Some("English"), Some("Thai lessons"), None) else {
+            return;
+        };
+        // The title says "Thai", the language tag says English: no Thai font.
+        assert_eq!(subtitle_font_fallback_profile_from_tags(&latin), None);
+
+        let Some(thai) = tag_list(Some("th"), None, Some("Notes"), None) else {
+            return;
+        };
+        assert_eq!(
+            subtitle_font_fallback_profile_from_tags(&thai),
+            Some(SubtitleFontFallbackProfile::Thai)
+        );
+
+        // No language tag at all: nothing is guessed from the title.
+        let Some(untagged) = tag_list(None, None, Some("Thai lessons"), None) else {
+            return;
+        };
+        assert_eq!(subtitle_font_fallback_profile_from_tags(&untagged), None);
+    }
+
+    #[test]
+    pub(crate) fn external_subtitle_font_fallback_ignores_roman_numerals_and_title_words() {
+        // "Rocky.VI" is the sixth film, not Vietnamese; "Thai lessons" is a title.
+        assert_eq!(
+            subtitle_font_fallback_profile_from_filename_stem("Rocky.VI"),
+            None
+        );
+        assert_eq!(
+            subtitle_font_fallback_profile_from_filename_stem("Thai lessons"),
+            None
+        );
+        assert_eq!(
+            subtitle_font_fallback_profile_from_filename_stem("movie.ja"),
+            None
+        );
+
+        // Spelled-out names and full 3-letter codes still work.
+        assert_eq!(
+            subtitle_font_fallback_profile_from_filename_stem("movie.thai"),
+            Some(SubtitleFontFallbackProfile::Thai)
+        );
+        assert_eq!(
+            subtitle_font_fallback_profile_from_filename_stem("Movie.Thai.1080p"),
+            Some(SubtitleFontFallbackProfile::Thai)
+        );
+        assert_eq!(
+            subtitle_font_fallback_profile_from_filename_stem("movie.jpn"),
+            Some(SubtitleFontFallbackProfile::Cjk)
+        );
+        assert_eq!(
+            subtitle_font_fallback_profile_from_filename_stem("movie.vie"),
+            Some(SubtitleFontFallbackProfile::Vietnamese)
+        );
+    }
+
+    #[test]
+    pub(crate) fn audio_selection_never_overloads_a_sentinel() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+
+        assert_eq!(
+            player.current_audio_selection(),
+            VideoAudioSelection::Track(0)
+        );
+        assert_eq!(
+            player.track_selection_snapshot().audio,
+            VideoAudioSelection::Track(0)
+        );
+
+        player
+            .set_audio_selection(VideoAudioSelection::Off)
+            .expect("turning audio off cannot fail");
+        assert_eq!(player.current_audio_selection(), VideoAudioSelection::Off);
+        assert_eq!(
+            player.track_selection_snapshot().audio,
+            VideoAudioSelection::Off
+        );
+
+        player
+            .set_audio_selection(VideoAudioSelection::Track(2))
+            .expect("no track list yet: the index is accepted");
+        assert_eq!(
+            player.current_audio_selection(),
+            VideoAudioSelection::Track(2)
+        );
+
+        assert!(player
+            .set_audio_selection(VideoAudioSelection::Track(-1))
+            .is_err());
+        assert_eq!(VideoAudioSelection::Off.track_index(), None);
+        assert_eq!(VideoAudioSelection::Track(3).track_index(), Some(3));
+    }
+
+    #[test]
+    pub(crate) fn subtitle_selection_off_survives_default_adoption() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Off
+        );
+        player
+            .set_subtitle_selection(VideoSubtitleSelection::Off)
+            .expect("off is always available");
+        // The auto-adopted default must never override a user's Off.
+        player.adopt_default_subtitle_selection();
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Off
+        );
+
+        // A sidecar the pipeline was not prerolled with is a rebuild, not a silent no-op.
+        assert!(player
+            .set_subtitle_selection(VideoSubtitleSelection::External(PathBuf::from(
+                "movie.thai.srt"
+            )))
+            .is_err());
+        // …and a path that is not the loaded sidecar is never reported as rendering.
+        player.subtitle_selection = VideoSubtitleSelection::External(PathBuf::from("other.srt"));
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Off
+        );
+    }
+
+    #[test]
+    pub(crate) fn embedded_track_indices_exclude_the_external_sidecar() {
+        // Without a sidecar the playbin index is already the exposed index.
+        assert_eq!(embedded_index_from_raw(0, 0), Some(0));
+        assert_eq!(embedded_index_from_raw(2, 0), Some(2));
+        assert_eq!(raw_index_for_embedded(0, 0), 0);
+
+        // With a sidecar at playbin index 0 it is dropped and embedded tracks shift down.
+        assert_eq!(embedded_index_from_raw(0, 1), None);
+        assert_eq!(embedded_index_from_raw(1, 1), Some(0));
+        assert_eq!(embedded_index_from_raw(3, 1), Some(2));
+        // …and switching back to embedded track i selects playbin index i + 1.
+        assert_eq!(raw_index_for_embedded(0, 1), 1);
+        assert_eq!(raw_index_for_embedded(2, 1), 3);
+    }
+
+    #[test]
+    pub(crate) fn track_cache_keeps_the_list_when_the_count_transiently_drops_to_zero() {
+        let mut cache = CachedTrackList::default();
+        let key = TrackCacheKey {
+            raw_count: 3,
+            generation: 7,
+            offset: 1,
+        };
+        let tracks = vec![
+            VideoTrackInfo {
+                index: 0,
+                label: "Subtitle 1".to_string(),
+                stream_id: None,
+            },
+            VideoTrackInfo {
+                index: 1,
+                label: "Subtitle 2".to_string(),
+                stream_id: None,
+            },
+        ];
+        cache.seed(key, tracks.clone());
+        assert_eq!(cache.get(key).expect("cached list"), tracks);
+
+        // `n-text` reading 0 while the text flag is off must not empty the rows.
+        let zero_key = TrackCacheKey {
+            raw_count: 0,
+            ..key
+        };
+        cache.store(zero_key, Vec::new());
+        assert_eq!(cache.tracks.len(), 2);
+        assert_eq!(cache.get(zero_key).expect("kept list"), tracks);
+
+        // A new stream collection (different generation) may legitimately be empty.
+        let other_stream = TrackCacheKey {
+            generation: 8,
+            ..zero_key
+        };
+        cache.store(other_stream, Vec::new());
+        assert!(cache.tracks.is_empty());
+    }
+
+    #[test]
+    pub(crate) fn track_selection_snapshot_round_trips_audio_and_subtitles() {
+        let Some(mut outgoing) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        outgoing
+            .set_audio_selection(VideoAudioSelection::Off)
+            .expect("audio off");
+        let snapshot = outgoing.track_selection_snapshot();
+        assert_eq!(snapshot.audio, VideoAudioSelection::Off);
+        assert_eq!(snapshot.subtitle, VideoSubtitleSelection::Off);
+
+        let Some(mut incoming) = VideoPlayer::new_test_stub((1920, 1080), false, false, None)
+        else {
+            return;
+        };
+        incoming
+            .apply_track_selection_snapshot(&snapshot)
+            .expect("off/off applies cleanly");
+        assert_eq!(incoming.current_audio_selection(), VideoAudioSelection::Off);
+        assert_eq!(
+            incoming.current_subtitle_selection(),
+            VideoSubtitleSelection::Off
+        );
     }
 }

@@ -14,7 +14,7 @@ use gstreamer_video as gst_video;
 use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -23,7 +23,80 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// What a drained bus message turned out to be, for the caller that keeps its own per-tick
+/// policy (buffering pauses in `is_eos`, quiet draining while paused).
+pub(crate) enum DrainedBusMessage {
+    EndOfStream,
+    Error(String),
+    Warning(String),
+    Other,
+}
+
 impl VideoPlayer {
+    /// Record the stream topology a message carries. Returns `true` when it did.
+    ///
+    /// Every bus drain funnels through here, so a `StreamCollection`/`StreamsSelected` update
+    /// invalidates the track caches exactly once.
+    pub(crate) fn record_stream_message(&mut self, view: &gst::MessageView<'_>) -> bool {
+        match view {
+            gst::MessageView::StreamCollection(collection) => {
+                self.stream_collection = Some(collection.stream_collection());
+            }
+            gst::MessageView::StreamsSelected(selected) => {
+                self.stream_collection = Some(selected.stream_collection());
+                self.selected_stream_ids = selected
+                    .streams()
+                    .into_iter()
+                    .filter_map(|stream| stream.stream_id().map(|id| id.to_string()))
+                    .collect();
+            }
+            _ => return false,
+        }
+        self.stream_collection_generation = self.stream_collection_generation.wrapping_add(1);
+        true
+    }
+
+    /// Record a runtime bus error for the UI. This never marks the player broken: the pipeline
+    /// keeps its state and the notice is transient.
+    pub(crate) fn record_runtime_error(&mut self, msg: &gst::Message, err: &gst::message::Error) {
+        let text = self.record_bus_error(msg, err);
+        crate::diag::trace("video-bus-error", &text);
+        self.runtime_error = Some(text);
+    }
+
+    /// Take the transient runtime error (a bus `Error` seen while polling), if any.
+    pub fn take_runtime_error(&mut self) -> Option<String> {
+        self.runtime_error.take()
+    }
+
+    /// Classify one bus message, applying the parts every drain shares.
+    pub(crate) fn drain_one_bus_message(&mut self, msg: &gst::Message) -> DrainedBusMessage {
+        let view = msg.view();
+        if self.record_stream_message(&view) {
+            return DrainedBusMessage::Other;
+        }
+        match view {
+            gst::MessageView::Eos(_) => {
+                self.eos_seen = true;
+                DrainedBusMessage::EndOfStream
+            }
+            gst::MessageView::Error(err) => {
+                self.record_runtime_error(msg, err);
+                DrainedBusMessage::Error(self.runtime_error.clone().unwrap_or_default())
+            }
+            gst::MessageView::Warning(warn) => {
+                let debug = warn.debug().unwrap_or_else(|| gst::glib::GString::from(""));
+                let text = if debug.is_empty() {
+                    format!("{}", warn.error())
+                } else {
+                    format!("{}: {}", warn.error(), debug)
+                };
+                DrainedBusMessage::Warning(text)
+            }
+            _ => DrainedBusMessage::Other,
+        }
+    }
+
     pub(crate) fn drain_bus_error_string(&mut self) -> Option<String> {
         let bus = self.pipeline.bus()?;
         let mut last_warning: Option<String> = None;
@@ -34,27 +107,9 @@ impl VideoPlayer {
             let Some(msg) = bus.pop() else {
                 break;
             };
-            match msg.view() {
-                gst::MessageView::StreamCollection(collection) => {
-                    self.stream_collection = Some(collection.stream_collection());
-                }
-                gst::MessageView::StreamsSelected(selected) => {
-                    self.stream_collection = Some(selected.stream_collection());
-                    self.selected_stream_ids = selected
-                        .streams()
-                        .into_iter()
-                        .filter_map(|stream| stream.stream_id().map(|id| id.to_string()))
-                        .collect();
-                }
-                gst::MessageView::Error(err) => return Some(self.record_bus_error(&msg, err)),
-                gst::MessageView::Warning(warn) => {
-                    let debug = warn.debug().unwrap_or_else(|| gst::glib::GString::from(""));
-                    if debug.is_empty() {
-                        last_warning = Some(format!("{}", warn.error()));
-                    } else {
-                        last_warning = Some(format!("{}: {}", warn.error(), debug));
-                    }
-                }
+            match self.drain_one_bus_message(&msg) {
+                DrainedBusMessage::Error(text) => return Some(text),
+                DrainedBusMessage::Warning(text) => last_warning = Some(text),
                 _ => {}
             }
         }

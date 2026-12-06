@@ -76,6 +76,7 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             defer_play,
             upgrade_sync,
             video_loop,
+            initial_subri,
         } => {
             let source_dimensions = cached_or_probe_video_dimensions(&path);
             let output_dimensions =
@@ -91,6 +92,7 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
                 prefer_zero_copy_gpu,
                 source_dimensions,
                 output_dimensions,
+                initial_subri.as_deref(),
                 |player| {
                     if defer_play {
                         let meta = prepare_deferred_solo_video_upgrade(
@@ -534,6 +536,8 @@ pub(crate) fn load_folder_placeholder_thumbnail(
 
 pub(crate) struct MangaFocusedVideoLoadRequest {
     pub(crate) request_id: u64,
+    /// External subtitle sidecar the previous player was prerolled with, carried across a reload.
+    pub(crate) initial_subri: Option<PathBuf>,
     pub(crate) index: usize,
     pub(crate) path: PathBuf,
     pub(crate) muted: bool,
@@ -642,6 +646,7 @@ pub(crate) fn process_manga_focused_video_load_request(
         request.prefer_zero_copy_gpu,
         source_dimensions,
         output_dimensions,
+        request.initial_subri.as_deref(),
         |player| {
             // Preroll in PAUSED so GStreamer decodes and queues the exact initial frame (frame 0
             // or the resume timestamp) with the playback clock frozen. The UI thread uploads that
@@ -770,6 +775,7 @@ pub(crate) fn process_stash_preview_load_request(
         request.prefer_zero_copy_gpu,
         source_dimensions,
         output_dimensions,
+        None,
         |player| {
             player.play()?;
             Ok(())

@@ -34,6 +34,9 @@ pub(crate) enum ControlCommand {
     Play,
     /// Pause, fire-and-forget.
     Pause,
+    /// Flush seek to `target`, used to make a subtitle stream switch actually render.
+    /// Position requests are never coalesced away.
+    FlushSeek(gst::ClockTime),
 }
 
 /// What a queued state change is trying to reach, for the failure message.

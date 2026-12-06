@@ -14,7 +14,7 @@ use gstreamer_video as gst_video;
 use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -28,6 +28,7 @@ impl VideoPlayer {
     /// Takes ownership of the freshest frame and drops stale queued frames.
     pub fn get_frame(&mut self) -> Option<VideoFrame> {
         self.drain_control_events();
+        self.adopt_default_subtitle_selection();
         self.last_polled_at.set(Some(Instant::now()));
         let latest = self.state.pop_latest_frame();
 
@@ -160,14 +161,31 @@ impl VideoPlayer {
             play_started_at: Cell::new(None),
             last_polled_at: Cell::new(None),
             eos_seen: false,
-            audio_track_disabled: false,
-            subtitle_track_disabled: false,
+            audio_selection: VideoAudioSelection::Track(0),
             subtitle_selection: VideoSubtitleSelection::Off,
+            subtitle_selection_is_default: false,
+            loaded_external_subtitle: None,
+            audio_track_cache: RefCell::default(),
+            subtitle_track_cache: RefCell::default(),
+            stream_collection_generation: 0,
+            create_params: VideoCreateParams {
+                path: PathBuf::new(),
+                muted: false,
+                initial_volume: 1.0,
+                prefer_hardware_decode: false,
+                disable_hardware_decode: true,
+                enable_d3d12_decode: false,
+                prefer_zero_copy_gpu: false,
+                source_dimensions: Some(original_dims),
+                output_dimensions: None,
+                initial_subri: None,
+            },
             stream_collection: None,
             selected_stream_ids: Vec::new(),
             control_queue: None,
             control_events,
             control_error: None,
+            runtime_error: None,
             alpha_decode_error: None,
         })
     }
@@ -210,21 +228,6 @@ impl VideoPlayer {
                 };
 
                 match msg.view() {
-                    gst::MessageView::Eos(_) => {
-                        self.eos_seen = true;
-                        return true;
-                    }
-                    gst::MessageView::StreamCollection(collection) => {
-                        self.stream_collection = Some(collection.stream_collection());
-                    }
-                    gst::MessageView::StreamsSelected(selected) => {
-                        self.stream_collection = Some(selected.stream_collection());
-                        self.selected_stream_ids = selected
-                            .streams()
-                            .into_iter()
-                            .filter_map(|stream| stream.stream_id().map(|id| id.to_string()))
-                            .collect();
-                    }
                     gst::MessageView::Buffering(buffering) => {
                         let percent = buffering.percent();
                         let suppressed = self.buffering_pause_suppressed();
@@ -257,7 +260,14 @@ impl VideoPlayer {
                             self.buffering_paused = true;
                         }
                     }
-                    _ => {}
+                    _ => {
+                        // Stream metadata, EOS and bus errors are shared with every other drain:
+                        // an error here used to be dropped on the floor.
+                        let drained = self.drain_one_bus_message(&msg);
+                        if matches!(drained, DrainedBusMessage::EndOfStream) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -288,25 +298,11 @@ impl VideoPlayer {
             let Some(msg) = bus.pop() else {
                 break;
             };
-            match msg.view() {
-                gst::MessageView::Eos(_) => self.eos_seen = true,
-                gst::MessageView::StreamCollection(collection) => {
-                    self.stream_collection = Some(collection.stream_collection());
-                }
-                gst::MessageView::StreamsSelected(selected) => {
-                    self.stream_collection = Some(selected.stream_collection());
-                    self.selected_stream_ids = selected
-                        .streams()
-                        .into_iter()
-                        .filter_map(|stream| stream.stream_id().map(|id| id.to_string()))
-                        .collect();
-                }
-                gst::MessageView::Error(err) => {
-                    let text = self.record_bus_error(&msg, err);
-                    crate::diag::trace("video-bus-error-paused", &text);
-                    self.control_error = Some(text);
-                }
-                _ => {}
+            // No buffering policy here: the pipeline is not playing, so a seek-time BUFFERING
+            // must not arm a pause for the moment playback goes live. An error this early means
+            // the preroll failed, which the caller still treats as a broken pipeline.
+            if let DrainedBusMessage::Error(text) = self.drain_one_bus_message(&msg) {
+                self.control_error = Some(text);
             }
         }
     }

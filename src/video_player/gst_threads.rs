@@ -159,6 +159,32 @@ pub(crate) fn spawn_control_thread(
                     ControlCommand::Pause => {
                         apply_queued_state_change(&pipeline, StateTarget::Paused, &event_tx);
                     }
+                    ControlCommand::FlushSeek(target) => {
+                        // Only GStreamer's seek window is marked: the displayed frame stays up
+                        // until the seek delivers the next one.
+                        state.begin_seek();
+                        let seek_pipeline = pipeline.clone();
+                        let seek =
+                            run_gst_with_timeout("control-flush-seek", SEEK_TIMEOUT, move || {
+                                seek_pipeline.seek_simple(
+                                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                                    target,
+                                )
+                            });
+                        match seek {
+                            Some(Ok(())) => {}
+                            Some(Err(err)) => {
+                                let _ = event_tx.try_send(ControlEvent::Failed(format!(
+                                    "Failed to reload the current position: {}",
+                                    err
+                                )));
+                            }
+                            None => {
+                                let _ = event_tx.try_send(ControlEvent::Wedged);
+                            }
+                        }
+                        state.end_seek();
+                    }
                 }
             }
         }

@@ -14,7 +14,7 @@ use gstreamer_video as gst_video;
 use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -23,11 +23,89 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// What a cached track list was enumerated from. `raw_count` is playbin's `n-audio`/`n-text`
+/// (`-1` for playbin3, which has neither); `offset` is the external-sidecar index shift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrackCacheKey {
+    pub(crate) raw_count: i32,
+    pub(crate) generation: u64,
+    pub(crate) offset: i32,
+}
+
+/// Last successful track enumeration, so per-frame polls never repeat the `get-*-tags`
+/// round-trip and an `Off` selection can never empty the list.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CachedTrackList {
+    pub(crate) key: Option<TrackCacheKey>,
+    pub(crate) tracks: Vec<VideoTrackInfo>,
+}
+
+impl CachedTrackList {
+    pub(crate) fn get(&self, key: TrackCacheKey) -> Option<Vec<VideoTrackInfo>> {
+        (self.key == Some(key)).then(|| self.tracks.clone())
+    }
+
+    /// Store a fresh enumeration, refusing to replace a known list with an empty one: a
+    /// transient `n-text == 0` (mid flag flip, or while the text flag is off) must not make
+    /// the discovered subtitles disappear from the UI.
+    pub(crate) fn store(&mut self, key: TrackCacheKey, tracks: Vec<VideoTrackInfo>) {
+        if tracks.is_empty()
+            && !self.tracks.is_empty()
+            && self.key.is_some_and(|cached| {
+                cached.generation == key.generation && cached.offset == key.offset
+            })
+        {
+            self.key = Some(key);
+            return;
+        }
+        self.key = Some(key);
+        self.tracks = tracks;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed(&mut self, key: TrackCacheKey, tracks: Vec<VideoTrackInfo>) {
+        self.key = Some(key);
+        self.tracks = tracks;
+    }
+}
+
+/// Exposed 0-based embedded index for a playbin text index.
+///
+/// A prerolled external sidecar sits at playbin index 0, so it maps to `None` and never shows
+/// up a second time as an embedded row.
+pub(crate) fn embedded_index_from_raw(raw_index: i32, offset: i32) -> Option<i32> {
+    (raw_index >= offset).then(|| raw_index - offset)
+}
+
+/// playbin text index that selects an exposed embedded index (`+1` with a sidecar loaded).
+pub(crate) fn raw_index_for_embedded(index: i32, offset: i32) -> i32 {
+    index + offset
+}
+
 impl VideoPlayer {
-    pub(crate) fn legacy_audio_tracks(&self) -> Vec<VideoTrackInfo> {
-        let Some(track_count) =
-            get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-audio")
-        else {
+    /// `playbin` exposes `n-audio`/`n-text`/`current-audio`/`current-text`; `playbin3` does not
+    /// and takes `select-streams` events instead.
+    pub(crate) fn uses_legacy_track_selection(&self) -> bool {
+        self.pipeline.find_property("n-audio").is_some()
+            && self.pipeline.find_property("n-text").is_some()
+    }
+
+    pub(crate) fn raw_audio_track_count(&self) -> Option<i32> {
+        get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-audio")
+    }
+
+    /// `n-text` including the external sidecar at index 0 when one was prerolled.
+    pub(crate) fn raw_subtitle_track_count(&self) -> Option<i32> {
+        get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-text")
+    }
+
+    /// playbin index shift for embedded subtitles: the external sidecar occupies index 0.
+    pub(crate) fn suburi_offset(&self) -> i32 {
+        i32::from(self.loaded_external_subtitle.is_some())
+    }
+
+    fn legacy_audio_tracks(&self) -> Vec<VideoTrackInfo> {
+        let Some(track_count) = self.raw_audio_track_count() else {
             return Vec::new();
         };
 
@@ -45,18 +123,20 @@ impl VideoPlayer {
         tracks
     }
 
-    pub(crate) fn legacy_embedded_subtitle_tracks(&self) -> Vec<VideoTrackInfo> {
-        let Some(track_count) =
-            get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-text")
-        else {
+    fn legacy_embedded_subtitle_tracks(&self) -> Vec<VideoTrackInfo> {
+        let Some(track_count) = self.raw_subtitle_track_count() else {
             return Vec::new();
         };
 
+        let offset = self.suburi_offset();
         let mut tracks = Vec::with_capacity(track_count.max(0) as usize);
-        for index in 0..track_count.max(0) {
+        for raw_index in 0..track_count.max(0) {
+            let Some(index) = embedded_index_from_raw(raw_index, offset) else {
+                continue;
+            };
             let tags = self
                 .pipeline
-                .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&index]);
+                .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&raw_index]);
             tracks.push(VideoTrackInfo {
                 index,
                 label: format_subtitle_track_label(index, tags.as_ref()),
@@ -66,24 +146,62 @@ impl VideoPlayer {
         tracks
     }
 
-    pub(crate) fn selected_stream_id_for_tracks(
-        &self,
-        tracks: &[VideoTrackInfo],
-    ) -> Option<String> {
-        tracks.iter().find_map(|track| {
-            let stream_id = track.stream_id.as_ref()?;
-            self.selected_stream_ids
-                .iter()
-                .any(|selected| selected == stream_id)
-                .then(|| stream_id.clone())
-        })
+    fn legacy_subtitle_tags(&self, embedded_index: i32) -> Option<gst::TagList> {
+        let raw_index = raw_index_for_embedded(embedded_index, self.suburi_offset());
+        self.pipeline
+            .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&raw_index])
+    }
+
+    fn current_raw_text_index(&self) -> Option<i32> {
+        get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-text")
+    }
+
+    /// Adopt playbin's own auto-selected embedded subtitle once the stream is known.
+    ///
+    /// The default stays "embedded subtitles on when present"; once adopted the selection is
+    /// the single source of truth, so `Off` is never overridden again.
+    pub(crate) fn adopt_default_subtitle_selection(&mut self) {
+        if !self.subtitle_selection_is_default {
+            return;
+        }
+        let tracks = self.embedded_subtitle_tracks();
+        if tracks.is_empty() {
+            return;
+        }
+        self.subtitle_selection_is_default = false;
+        if !self.subtitle_output_enabled() {
+            self.subtitle_selection = VideoSubtitleSelection::Off;
+            return;
+        }
+
+        let offset = self.suburi_offset();
+        let current = self
+            .current_raw_text_index()
+            .and_then(|raw| embedded_index_from_raw(raw, offset))
+            .filter(|index| tracks.iter().any(|track| track.index == *index));
+        self.subtitle_selection =
+            VideoSubtitleSelection::Embedded(current.unwrap_or_else(|| tracks[0].index));
+        self.apply_subtitle_font_fallback_for_selection(&self.subtitle_selection);
+    }
+
+    fn embedded_subtitle_tracks_from_collection(&self) -> Vec<VideoTrackInfo> {
+        self.stream_collection
+            .as_ref()
+            .map(|collection| {
+                track_infos_from_stream_collection(
+                    collection,
+                    gst::StreamType::TEXT,
+                    format_subtitle_track_label,
+                )
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn current_audio_stream_id(&self) -> Option<String> {
-        let current_index = self.current_audio_track_index()?;
+        let index = self.current_audio_selection().track_index()?;
         self.audio_tracks()
             .into_iter()
-            .find(|track| track.index == current_index)
+            .find(|track| track.index == index)
             .and_then(|track| track.stream_id)
     }
 
@@ -95,10 +213,29 @@ impl VideoPlayer {
         &self,
         index: i32,
     ) -> Option<SubtitleFontFallbackProfile> {
-        self.embedded_subtitle_tracks()
+        // The language tags only: a title such as "Thai lessons" must not pick a font.
+        self.subtitle_tags_for_embedded_track(index)
+            .as_ref()
+            .and_then(subtitle_font_fallback_profile_from_tags)
+    }
+
+    fn subtitle_tags_for_embedded_track(&self, index: i32) -> Option<gst::TagList> {
+        if self.uses_legacy_track_selection() {
+            return self.legacy_subtitle_tags(index);
+        }
+
+        let collection = self.stream_collection.as_ref()?;
+        let stream_id = self
+            .embedded_subtitle_tracks_from_collection()
             .into_iter()
             .find(|track| track.index == index)
-            .and_then(|track| subtitle_font_fallback_profile_from_text(track.label.as_str()))
+            .and_then(|track| track.stream_id)?;
+        collection
+            .iter()
+            .find(|stream| {
+                stream.stream_id().map(|id| id.to_string()).as_deref() == Some(stream_id.as_str())
+            })
+            .and_then(|stream| stream.tags())
     }
 
     pub(crate) fn subtitle_font_profile_for_external_subtitle(
@@ -106,7 +243,7 @@ impl VideoPlayer {
         path: &Path,
     ) -> Option<SubtitleFontFallbackProfile> {
         let stem = path.file_stem().and_then(|value| value.to_str())?;
-        subtitle_font_fallback_profile_from_text(stem)
+        subtitle_font_fallback_profile_from_filename_stem(stem)
     }
 
     pub(crate) fn apply_subtitle_font_fallback_for_selection(
@@ -123,25 +260,20 @@ impl VideoPlayer {
             }
         };
 
-        match profile {
-            Some(profile) => self.pipeline.set_property(
-                "subtitle-font-desc",
-                subtitle_font_desc_for_profile(profile),
-            ),
-            None => self
-                .pipeline
-                .set_property("subtitle-font-desc", Option::<String>::None),
-        }
+        set_optional_string_property(
+            self.pipeline.upcast_ref(),
+            "subtitle-font-desc",
+            profile.map(subtitle_font_desc_for_profile),
+        );
     }
 
     pub(crate) fn current_embedded_subtitle_stream_id(&self) -> Option<String> {
-        let VideoSubtitleSelection::Embedded(current_index) = self.current_subtitle_selection()
-        else {
+        let VideoSubtitleSelection::Embedded(index) = &self.subtitle_selection else {
             return None;
         };
         self.embedded_subtitle_tracks()
             .into_iter()
-            .find(|track| track.index == current_index)
+            .find(|track| track.index == *index)
             .and_then(|track| track.stream_id)
     }
 
@@ -174,6 +306,8 @@ impl VideoPlayer {
         }
 
         if desired_stream_ids.is_empty() {
+            // `select-streams` with no entries would also drop the video stream, so "both off"
+            // is left to the legacy playbin flag path instead of sending it.
             return Ok(false);
         }
 
@@ -190,10 +324,19 @@ impl VideoPlayer {
         Ok(true)
     }
 
+    /// Every audio track in the file, independent of the current selection.
     pub fn audio_tracks(&self) -> Vec<VideoTrackInfo> {
-        let legacy_tracks = self.legacy_audio_tracks();
-        if !legacy_tracks.is_empty() {
-            legacy_tracks
+        let key = TrackCacheKey {
+            raw_count: self.raw_audio_track_count().unwrap_or(-1),
+            generation: self.stream_collection_generation,
+            offset: 0,
+        };
+        if let Some(cached) = self.audio_track_cache.borrow().get(key) {
+            return cached;
+        }
+
+        let tracks = if self.uses_legacy_track_selection() {
+            self.legacy_audio_tracks()
         } else {
             self.stream_collection
                 .as_ref()
@@ -205,69 +348,56 @@ impl VideoPlayer {
                     )
                 })
                 .unwrap_or_default()
-        }
+        };
+        let mut cache = self.audio_track_cache.borrow_mut();
+        cache.store(key, tracks);
+        cache.tracks.clone()
     }
 
-    pub fn current_audio_track_index(&self) -> Option<i32> {
-        if self.audio_track_disabled {
-            return None;
-        }
-
-        let legacy_tracks = self.legacy_audio_tracks();
-        if !legacy_tracks.is_empty() {
-            let current_index =
-                get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-audio")
-                    .unwrap_or(-1);
-            if current_index >= 0 {
-                return Some(current_index);
-            }
-
-            return legacy_tracks.first().map(|track| track.index);
-        }
-
-        let tracks = self.audio_tracks();
-        if let Some(selected_stream_id) = self.selected_stream_id_for_tracks(&tracks) {
-            return tracks
-                .iter()
-                .find(|track| track.stream_id.as_deref() == Some(selected_stream_id.as_str()))
-                .map(|track| track.index);
-        }
-
-        tracks.first().map(|track| track.index)
+    /// The current audio selection, exactly as last applied. Never invents a track when audio
+    /// is off, and never silently falls back to the first track.
+    pub fn current_audio_selection(&self) -> VideoAudioSelection {
+        self.audio_selection
     }
 
-    pub fn set_audio_track(&mut self, index: i32) -> Result<(), String> {
-        let uses_legacy_selection = !self.legacy_audio_tracks().is_empty();
-
-        if index < 0 {
-            self.audio_track_disabled = true;
-            self.apply_volume();
-            clear_optional_track_selection_property(self.pipeline.upcast_ref(), "current-audio");
-            disable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_AUDIO);
-            if !uses_legacy_selection {
-                let subtitle_stream_id = self.current_embedded_subtitle_stream_id();
-                let _ = self.apply_playbin3_stream_selection(None, subtitle_stream_id.as_deref());
+    /// Select an audio track, or silence audio without tearing the audio path down.
+    pub fn set_audio_selection(&mut self, selection: VideoAudioSelection) -> Result<(), String> {
+        match selection {
+            VideoAudioSelection::Off => {
+                // The custom `audio-sink` bin owns the volume element: zeroing it silences the
+                // pipeline without touching the user's stored volume/mute or the audio flag.
+                self.audio_selection = VideoAudioSelection::Off;
+                self.apply_volume();
             }
-            self.suppress_buffering_pause_for_track_switch();
-            return Ok(());
-        }
+            VideoAudioSelection::Track(index) => {
+                if index < 0 {
+                    return Err("Audio track index must be non-negative".to_string());
+                }
+                let tracks = self.audio_tracks();
+                if !tracks.is_empty() && !tracks.iter().any(|track| track.index == index) {
+                    return Err(format!("Audio track {} is not available", index + 1));
+                }
 
-        self.audio_track_disabled = false;
-        self.apply_volume();
-        enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_AUDIO);
-        if uses_legacy_selection {
-            set_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-audio", index);
-        } else if let Some(track) = self
-            .audio_tracks()
-            .into_iter()
-            .find(|track| track.index == index)
-        {
-            if let Some(stream_id) = track.stream_id {
-                let subtitle_stream_id = self.current_embedded_subtitle_stream_id();
-                self.apply_playbin3_stream_selection(
-                    Some(stream_id.as_str()),
-                    subtitle_stream_id.as_deref(),
-                )?;
+                self.audio_selection = VideoAudioSelection::Track(index);
+                self.apply_volume();
+                enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_AUDIO);
+                if self.uses_legacy_track_selection() {
+                    set_optional_i32_or_u32_property(
+                        self.pipeline.upcast_ref(),
+                        "current-audio",
+                        index,
+                    );
+                } else if let Some(stream_id) = tracks
+                    .iter()
+                    .find(|track| track.index == index)
+                    .and_then(|track| track.stream_id.clone())
+                {
+                    let subtitle_stream_id = self.current_embedded_subtitle_stream_id();
+                    self.apply_playbin3_stream_selection(
+                        Some(stream_id.as_str()),
+                        subtitle_stream_id.as_deref(),
+                    )?;
+                }
             }
         }
 
@@ -275,156 +405,157 @@ impl VideoPlayer {
         Ok(())
     }
 
+    /// Every embedded subtitle track, 0-based and never including a prerolled external sidecar.
     pub fn embedded_subtitle_tracks(&self) -> Vec<VideoTrackInfo> {
-        let legacy_tracks = self.legacy_embedded_subtitle_tracks();
-        if !legacy_tracks.is_empty() {
-            legacy_tracks
+        let key = TrackCacheKey {
+            raw_count: self.raw_subtitle_track_count().unwrap_or(-1),
+            generation: self.stream_collection_generation,
+            offset: self.suburi_offset(),
+        };
+        if let Some(cached) = self.subtitle_track_cache.borrow().get(key) {
+            return cached;
+        }
+
+        let fresh = if self.uses_legacy_track_selection() {
+            self.legacy_embedded_subtitle_tracks()
         } else {
-            self.stream_collection
-                .as_ref()
-                .map(|collection| {
-                    track_infos_from_stream_collection(
-                        collection,
-                        gst::StreamType::TEXT,
-                        format_subtitle_track_label,
-                    )
-                })
-                .unwrap_or_default()
-        }
+            self.embedded_subtitle_tracks_from_collection()
+        };
+        let mut cache = self.subtitle_track_cache.borrow_mut();
+        cache.store(key, fresh);
+        cache.tracks.clone()
     }
 
-    pub(crate) fn current_embedded_subtitle_track_index(&self) -> Option<i32> {
-        let legacy_tracks = self.legacy_embedded_subtitle_tracks();
-        if !legacy_tracks.is_empty() {
-            if !self.subtitle_output_enabled() {
-                return None;
-            }
-
-            let current_index =
-                get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-text")
-                    .unwrap_or(-1);
-            if current_index >= 0 {
-                return Some(current_index);
-            }
-
-            return legacy_tracks.first().map(|track| track.index);
-        }
-
-        let tracks = self.embedded_subtitle_tracks();
-        if let Some(selected_stream_id) = self.selected_stream_id_for_tracks(&tracks) {
-            return tracks
-                .iter()
-                .find(|track| track.stream_id.as_deref() == Some(selected_stream_id.as_str()))
-                .map(|track| track.index);
-        }
-
-        tracks.first().map(|track| track.index)
-    }
-
+    /// The current subtitle selection, exactly as last applied (no `tracks.first()` guess and
+    /// no stale index once the stream changed).
     pub fn current_subtitle_selection(&self) -> VideoSubtitleSelection {
-        let uses_legacy_selection = !self.legacy_embedded_subtitle_tracks().is_empty();
-        if (uses_legacy_selection && !self.subtitle_output_enabled())
-            || (!uses_legacy_selection && self.subtitle_track_disabled)
-        {
-            return VideoSubtitleSelection::Off;
-        }
-
         match &self.subtitle_selection {
-            VideoSubtitleSelection::Off => self
-                .current_embedded_subtitle_track_index()
-                .map(VideoSubtitleSelection::Embedded)
-                .unwrap_or(VideoSubtitleSelection::Off),
+            VideoSubtitleSelection::Off => VideoSubtitleSelection::Off,
             VideoSubtitleSelection::External(path) => {
-                VideoSubtitleSelection::External(path.clone())
+                if self.loaded_external_subtitle.as_deref() == Some(path.as_path()) {
+                    VideoSubtitleSelection::External(path.clone())
+                } else {
+                    // A different sidecar needs a rebuilt pipeline; until then nothing external
+                    // is rendering, so do not claim it is.
+                    VideoSubtitleSelection::Off
+                }
             }
-            VideoSubtitleSelection::Embedded(track_index) => self
-                .current_embedded_subtitle_track_index()
-                .map(VideoSubtitleSelection::Embedded)
-                .unwrap_or(VideoSubtitleSelection::Embedded(*track_index)),
+            VideoSubtitleSelection::Embedded(index) => {
+                let tracks = self.embedded_subtitle_tracks();
+                if tracks.is_empty() || tracks.iter().any(|track| track.index == *index) {
+                    VideoSubtitleSelection::Embedded(*index)
+                } else {
+                    VideoSubtitleSelection::Off
+                }
+            }
         }
     }
 
+    /// Select subtitles: `Off` only clears `PLAY_FLAG_TEXT` (`current-text = -1` is a no-op in
+    /// GStreamer 1.28 playbin), `Embedded`/`External` switch `current-text` and force a flush
+    /// seek, which is what makes the switch actually render.
     pub fn set_subtitle_selection(
         &mut self,
         selection: VideoSubtitleSelection,
     ) -> Result<(), String> {
-        let uses_legacy_selection = !self.legacy_embedded_subtitle_tracks().is_empty();
+        let legacy = self.uses_legacy_track_selection();
+        self.subtitle_selection_is_default = false;
 
         match &selection {
             VideoSubtitleSelection::Off => {
-                self.subtitle_track_disabled = true;
-                self.pipeline.set_property("suburi", Option::<String>::None);
+                self.subtitle_selection = VideoSubtitleSelection::Off;
                 disable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT);
-                if uses_legacy_selection {
-                    clear_optional_track_selection_property(
-                        self.pipeline.upcast_ref(),
-                        "current-text",
-                    );
-                } else {
+                if !legacy {
                     let audio_stream_id = self.current_audio_stream_id();
-                    let _ = self.apply_playbin3_stream_selection(audio_stream_id.as_deref(), None);
+                    self.apply_playbin3_stream_selection(audio_stream_id.as_deref(), None)?;
                 }
+                // No flush seek: clearing the flag hides text immediately.
+                self.apply_subtitle_font_fallback_for_selection(&self.subtitle_selection);
+                return Ok(());
             }
             VideoSubtitleSelection::Embedded(index) => {
                 if *index < 0 {
                     return Err("Subtitle track index must be non-negative".to_string());
                 }
+                let tracks = self.embedded_subtitle_tracks();
+                if !tracks.is_empty() && !tracks.iter().any(|track| track.index == *index) {
+                    return Err(format!("Subtitle track {} is not available", index + 1));
+                }
 
-                self.subtitle_track_disabled = false;
                 enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT);
-                self.pipeline.set_property("suburi", Option::<String>::None);
-                if uses_legacy_selection {
+                if legacy {
                     set_optional_i32_or_u32_property(
                         self.pipeline.upcast_ref(),
                         "current-text",
-                        *index,
+                        raw_index_for_embedded(*index, self.suburi_offset()),
                     );
-                } else if let Some(track) = self
-                    .embedded_subtitle_tracks()
-                    .into_iter()
+                } else if let Some(stream_id) = tracks
+                    .iter()
                     .find(|track| track.index == *index)
+                    .and_then(|track| track.stream_id.clone())
                 {
-                    if let Some(stream_id) = track.stream_id {
-                        let audio_stream_id = self.current_audio_stream_id();
-                        self.apply_playbin3_stream_selection(
-                            audio_stream_id.as_deref(),
-                            Some(stream_id.as_str()),
-                        )?;
-                    }
+                    let audio_stream_id = self.current_audio_stream_id();
+                    self.apply_playbin3_stream_selection(
+                        audio_stream_id.as_deref(),
+                        Some(stream_id.as_str()),
+                    )?;
                 }
             }
             VideoSubtitleSelection::External(path) => {
-                let subtitle_uri = gst::glib::filename_to_uri(path, None)
-                    .map_err(|err| format!("Failed to build subtitle URI: {}", err))?
-                    .to_string();
-
-                self.subtitle_track_disabled = false;
-                enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT);
-                self.pipeline.set_property("suburi", subtitle_uri.as_str());
-                if uses_legacy_selection {
-                    clear_optional_track_selection_property(
-                        self.pipeline.upcast_ref(),
-                        "current-text",
+                if self.loaded_external_subtitle.as_deref() != Some(path.as_path()) {
+                    return Err(
+                        "A new external subtitle needs the player rebuilt with that sidecar"
+                            .to_string(),
                     );
-                } else {
-                    let audio_stream_id = self.current_audio_stream_id();
-                    let _ = self.apply_playbin3_stream_selection(audio_stream_id.as_deref(), None);
+                }
+
+                enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT);
+                if legacy {
+                    // The sidecar is playbin index 0 when a `suburi` was prerolled.
+                    set_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-text", 0);
                 }
             }
         }
 
-        self.suppress_buffering_pause_for_track_switch();
         self.subtitle_selection = selection;
+        self.suppress_buffering_pause_for_track_switch();
         self.apply_subtitle_font_fallback_for_selection(&self.subtitle_selection);
-        if !self.is_playing {
-            if let Some(current_position) = self.position() {
-                let _ = self.seek_to_clock_time(
-                    Self::duration_to_clock_time(current_position),
-                    VideoSeekMode::Accurate,
-                );
-            }
-        }
+        self.reload_subtitle_stream();
         Ok(())
+    }
+
+    /// Audio plus subtitle selection, for moving a user's choice onto a replacement player.
+    pub fn track_selection_snapshot(&self) -> VideoTrackSelectionSnapshot {
+        VideoTrackSelectionSnapshot {
+            audio: self.current_audio_selection(),
+            subtitle: self.current_subtitle_selection(),
+        }
+    }
+
+    /// Apply a snapshot on a freshly created player. Subtitle failures (a track the new stream
+    /// does not have, a sidecar this pipeline was not built with) are reported, not silent.
+    pub fn apply_track_selection_snapshot(
+        &mut self,
+        snapshot: &VideoTrackSelectionSnapshot,
+    ) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(err) = self.set_audio_selection(snapshot.audio) {
+            errors.push(err);
+        }
+        if let Err(err) = self.set_subtitle_selection(snapshot.subtitle.clone()) {
+            errors.push(err);
+            let _ = self.set_subtitle_selection(VideoSubtitleSelection::Off);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// The sidecar this pipeline was prerolled with, if any.
+    pub fn loaded_external_subtitle(&self) -> Option<&Path> {
+        self.loaded_external_subtitle.as_deref()
     }
 
     /// Set muted state
@@ -447,11 +578,12 @@ impl VideoPlayer {
     /// Apply volume settings to the pipeline
     pub(crate) fn apply_volume(&self) {
         if let Some(ref vol) = self.volume_element {
-            let effective_volume = if self.is_muted || self.audio_track_disabled {
-                0.0
-            } else {
-                self.volume
-            };
+            let effective_volume =
+                if self.is_muted || self.audio_selection == VideoAudioSelection::Off {
+                    0.0
+                } else {
+                    self.volume
+                };
             vol.set_property("volume", effective_volume);
         }
     }

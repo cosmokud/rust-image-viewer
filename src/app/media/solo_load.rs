@@ -215,6 +215,12 @@ impl ImageViewer {
         });
         self.pending_solo_video_upgrade_sync = upgrade_sync.clone();
 
+        let initial_subri = self
+            .video_player
+            .as_ref()
+            .filter(|_| self.current_video_path.as_deref() == Some(path.as_path()))
+            .and_then(|player| player.loaded_external_subtitle().map(Path::to_path_buf));
+
         self.media_load_coordinator.submit(MediaLoadRequest::Video {
             request_id,
             path,
@@ -229,6 +235,8 @@ impl ImageViewer {
             defer_play: is_upgrade,
             upgrade_sync,
             video_loop: self.config.video_loop,
+            // A reload/upgrade of the same file keeps the sidecar the live player already has.
+            initial_subri,
         });
     }
 
@@ -949,6 +957,10 @@ impl ImageViewer {
         lq.set_muted(true);
         staged.player.set_volume(live_volume);
         staged.player.set_muted(live_muted);
+        // The user's track choice and an active sidecar follow the picture onto HQ.
+        if let Err(err) = migrate_video_track_selection(lq, &mut staged.player) {
+            tracing::warn!("failed to carry the track selection onto the upgraded player: {err}");
+        }
         if !live_playing && staged.player.is_playing() {
             staged.player.pause_async();
         }

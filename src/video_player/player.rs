@@ -14,7 +14,7 @@ use gstreamer_video as gst_video;
 use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -57,9 +57,26 @@ pub struct VideoPlayer {
     // Set when the pipeline reaches end-of-stream: no more frames arrive by design, so
     // stall detection must not fire (and must reset when playback restarts/seeks).
     pub(crate) eos_seen: bool,
-    pub(crate) audio_track_disabled: bool,
-    pub(crate) subtitle_track_disabled: bool,
+    /// Audio selection: the single source of truth for `Off` vs a real track index.
+    pub(crate) audio_selection: VideoAudioSelection,
+    /// Subtitle selection: the single source of truth for `Off`/`Embedded`/`External`.
     pub(crate) subtitle_selection: VideoSubtitleSelection,
+    /// True until the user (or a migration) picks subtitles: the first embedded track is then
+    /// adopted as the selection once the stream is actually known.
+    pub(crate) subtitle_selection_is_default: bool,
+    /// Sidecar this pipeline was prerolled with. `playbin` 1.28 ignores a `suburi` set after
+    /// preroll, so a different sidecar needs a rebuilt player (see
+    /// [`VideoPlayer::rebuild_with_initial_subtitle`]).
+    pub(crate) loaded_external_subtitle: Option<PathBuf>,
+    /// Track lists survived from the last successful enumeration: `n-text` can read 0 for a
+    /// frame around a flag change, and an emptied list would make the popup lose its rows.
+    pub(crate) audio_track_cache: RefCell<CachedTrackList>,
+    pub(crate) subtitle_track_cache: RefCell<CachedTrackList>,
+    /// Bumped on every stream-collection update; part of the track cache key.
+    pub(crate) stream_collection_generation: u64,
+    /// Everything [`VideoPlayer::new`] was called with, so a sidecar switch can rebuild the
+    /// same pipeline shape.
+    pub(crate) create_params: VideoCreateParams,
     pub(crate) stream_collection: Option<gst::StreamCollection>,
     pub(crate) selected_stream_ids: Vec<String>,
     // `None` once dropped, which ends the control thread so it exits before teardown.
@@ -67,6 +84,24 @@ pub struct VideoPlayer {
     pub(crate) control_events: crossbeam_channel::Receiver<ControlEvent>,
     /// Last failure reported by the control thread; the UI polls it for the error popup.
     pub(crate) control_error: Option<String>,
+    /// A `MessageView::Error` seen on the bus during normal polling. Unlike `control_error`
+    /// this never tears the player down; the UI shows it as a transient notice.
+    pub(crate) runtime_error: Option<String>,
     /// Alpha-path decode failure seen on the bus; consumed by the opaque-fallback retry.
     pub(crate) alpha_decode_error: Option<String>,
+}
+
+/// The arguments [`VideoPlayer::new`] built the pipeline from.
+#[derive(Debug, Clone)]
+pub(crate) struct VideoCreateParams {
+    pub(crate) path: PathBuf,
+    pub(crate) muted: bool,
+    pub(crate) initial_volume: f64,
+    pub(crate) prefer_hardware_decode: bool,
+    pub(crate) disable_hardware_decode: bool,
+    pub(crate) enable_d3d12_decode: bool,
+    pub(crate) prefer_zero_copy_gpu: bool,
+    pub(crate) source_dimensions: Option<(u32, u32)>,
+    pub(crate) output_dimensions: Option<(u32, u32)>,
+    pub(crate) initial_subri: Option<PathBuf>,
 }

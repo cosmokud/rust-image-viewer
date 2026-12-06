@@ -251,6 +251,14 @@ impl ImageViewer {
         {
             self.set_video_playback_unavailable_runtime(err);
         }
+        // A bus error during normal playback is a transient notice, not a teardown.
+        if let Some(err) = self
+            .video_player
+            .as_mut()
+            .and_then(|player| player.take_runtime_error())
+        {
+            tracing::warn!("video bus error: {err}");
+        }
         if let Some(ref mut player) = self.video_player {
             // Detect a frozen decoder early and demote the AV1 hardware decoders so the
             // next navigation loads without a state-change timeout delay.

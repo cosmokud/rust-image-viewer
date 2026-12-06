@@ -18,7 +18,7 @@ impl ImageViewer {
         let commit_seek_mode = self.commit_video_seek_mode();
         let mut play_toggle_requested = false;
         let mut file_navigation_requested: Option<VideoFileNavigation> = None;
-        let mut audio_track_requested: Option<i32> = None;
+        let mut audio_track_requested: Option<VideoAudioSelection> = None;
         let mut subtitle_selection_requested: Option<VideoSubtitleSelection> = None;
         let resume_error: Option<String> = None;
 
@@ -35,11 +35,11 @@ impl ImageViewer {
         let duration = player.duration();
         let position = player.position();
         let audio_tracks = player.audio_tracks();
-        let current_audio_track = player.current_audio_track_index();
+        let current_audio_selection = player.current_audio_selection();
         let embedded_subtitle_tracks = player.embedded_subtitle_tracks();
         let current_subtitle_selection = player.current_subtitle_selection();
         let current_audio_button_label =
-            Self::current_audio_button_label(&audio_tracks, current_audio_track);
+            Self::current_audio_button_label(&audio_tracks, current_audio_selection);
         let current_subtitle_button_label = Self::current_subtitle_button_label(
             &current_subtitle_selection,
             &embedded_subtitle_tracks,
@@ -376,7 +376,7 @@ impl ImageViewer {
                         audio_popup_id,
                         &audio_btn,
                         &audio_tracks,
-                        current_audio_track,
+                        current_audio_selection,
                     ) {
                         audio_track_requested = Some(selected_track);
                     }
@@ -405,7 +405,7 @@ impl ImageViewer {
 
         if let Some(selection) = subtitle_selection_requested {
             if let Some(player) = self.manga_video_players.get_mut(&video_idx) {
-                if let Err(err) = player.set_subtitle_selection(selection) {
+                if let Err(err) = apply_video_subtitle_selection(player, selection) {
                     tracing::warn!("failed to switch manga subtitle track: {}", err);
                 }
             }
