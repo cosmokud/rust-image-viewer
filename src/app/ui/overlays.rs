@@ -9,6 +9,7 @@ impl ImageViewer {
     pub(crate) fn clear_video_playback_unavailable_state(&mut self) {
         self.video_playback_unavailable_reason = None;
         self.video_playback_popup_until = None;
+        self.video_notice = None;
     }
 
     pub(crate) fn pointer_over_shortcut_blocking_ui(
@@ -57,11 +58,16 @@ impl ImageViewer {
             return true;
         }
 
-        if self.show_video_controls {
-            let bar_height = 56.0;
-            if pos.y > screen_rect.height() - bar_height {
-                return true;
-            }
+        if self.show_video_controls && pos.y > screen_rect.max.y - Self::VIDEO_CONTROLS_BAR_HEIGHT {
+            return true;
+        }
+
+        // The open track popup floats above the bar: its own rect is UI, the media beside it is not.
+        if self
+            .video_track_popup_rect
+            .is_some_and(|rect| rect.contains(pos))
+        {
+            return true;
         }
 
         if !self.mode().is_fullscreen() {
@@ -71,7 +77,7 @@ impl ImageViewer {
         let scrollbar_padding = Self::BOTTOM_RIGHT_OVERLAY_SCROLLBAR_PADDING;
         let margin = Self::BOTTOM_RIGHT_OVERLAY_MARGIN;
         let video_controls_offset = if self.show_video_controls {
-            56.0 + 8.0
+            Self::VIDEO_CONTROLS_BAR_HEIGHT + 8.0
         } else {
             0.0
         };

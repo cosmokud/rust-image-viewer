@@ -1,7 +1,5 @@
 //! Audio/subtitle track popups and labels.
 
-#![allow(unused_imports)]
-
 use crate::app::*;
 use crate::prelude::*;
 
@@ -38,7 +36,50 @@ pub(crate) fn migrate_video_track_selection(
     to.apply_track_selection_snapshot(&snapshot)
 }
 
+/// Font size of a track popup's section header, shared by its measurement and its drawing.
+const VIDEO_TRACK_POPUP_SECTION_FONT_SIZE: f32 = 11.0;
+
+/// Horizontal padding a track popup's frame adds around its content, both sides together.
+pub(crate) const VIDEO_TRACK_POPUP_FRAME_H_MARGIN: f32 = 20.0;
+
+/// One line of a track popup, in draw order.
+pub(crate) enum VideoTrackPopupEntry<T> {
+    /// Dim header above the rows that follow it.
+    Section(&'static str),
+    /// A selectable row; clicking it yields `selection`.
+    Row {
+        label: String,
+        selection: T,
+        selected: bool,
+    },
+    /// Dim line a list shows instead of rows.
+    Empty(&'static str),
+}
+
+/// What the audio and subtitle buttons of one video need to list their tracks.
+pub(crate) struct VideoTrackPopupData<'a> {
+    pub(crate) video_path: Option<&'a Path>,
+    pub(crate) audio_tracks: &'a [VideoTrackInfo],
+    pub(crate) current_audio: VideoAudioSelection,
+    pub(crate) audio_label: &'a str,
+    pub(crate) embedded_subtitle_tracks: &'a [VideoTrackInfo],
+    pub(crate) current_subtitle: &'a VideoSubtitleSelection,
+    pub(crate) subtitle_label: &'a str,
+}
+
+/// Track choices made in the audio/subtitle buttons this frame.
+#[derive(Default)]
+pub(crate) struct VideoTrackControls {
+    pub(crate) audio: Option<VideoAudioSelection>,
+    pub(crate) subtitle: Option<VideoSubtitleSelection>,
+    /// Rect of the track popup that was open this frame, if any.
+    pub(crate) popup_rect: Option<egui::Rect>,
+}
+
 impl ImageViewer {
+    /// Height of the video controls bar the track popups open above.
+    pub(crate) const VIDEO_CONTROLS_BAR_HEIGHT: f32 = 56.0;
+
     pub(crate) fn solo_video_audio_popup_id() -> egui::Id {
         egui::Id::unique("solo_video_audio_tracks_popup")
     }
@@ -69,25 +110,37 @@ impl ImageViewer {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
     }
 
+    /// `text` without its leading `prefix`, compared case-insensitively.
+    pub(crate) fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+        let mut end = 0;
+        let mut chars = text.char_indices();
+        for prefix_char in prefix.chars() {
+            let (index, text_char) = chars.next()?;
+            if text_char != prefix_char && text_char.to_lowercase().ne(prefix_char.to_lowercase()) {
+                return None;
+            }
+            end = index + text_char.len_utf8();
+        }
+        text.get(end..)
+    }
+
+    /// Whether a sidecar file belongs to the video: the same stem, optionally followed by a
+    /// separator and its own tags. `Movie 2.srt` and `Movie Behind The Scenes.srt` are other
+    /// videos, not this one's subtitles.
     pub(crate) fn subtitle_candidate_matches_video_stem(
         video_stem: &str,
         candidate_stem: &str,
     ) -> bool {
-        let video_stem = video_stem.trim().to_ascii_lowercase();
-        let candidate_stem = candidate_stem.trim().to_ascii_lowercase();
+        let video_stem = video_stem.trim();
+        let candidate_stem = candidate_stem.trim();
 
-        if candidate_stem == video_stem {
-            return true;
-        }
-
-        candidate_stem
-            .strip_prefix(video_stem.as_str())
-            .is_some_and(|rest| {
-                rest.starts_with('.')
-                    || rest.starts_with('_')
-                    || rest.starts_with('-')
-                    || rest.starts_with(' ')
-            })
+        Self::strip_prefix_ignore_case(candidate_stem, video_stem).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(['.', '_', '-', '[', '('])
+                || rest.starts_with(" -")
+                || rest.starts_with(" [")
+                || rest.starts_with(" (")
+        })
     }
 
     pub(crate) fn external_subtitle_label(video_path: &Path, subtitle_path: &Path) -> String {
@@ -104,8 +157,8 @@ impl ImageViewer {
             .map(|ext| ext.to_string_lossy().to_ascii_uppercase())
             .unwrap_or_else(|| "SUB".to_string());
 
-        let suffix = subtitle_stem
-            .strip_prefix(video_stem.as_str())
+        // Sidecar names copy the video's own case loosely (`MOVIE.en.srt` next to `Movie.mkv`).
+        let suffix = Self::strip_prefix_ignore_case(&subtitle_stem, &video_stem)
             .unwrap_or(subtitle_stem.as_str())
             .trim_start_matches(['.', '_', '-', ' ']);
 
@@ -225,13 +278,27 @@ impl ImageViewer {
         }
     }
 
-    /// Language code for a sidecar filename: the canonical table in `video_player::labels`
-    /// decides, so no invented 2-letter codes leak into the button.
-    pub(crate) fn short_language_button_tag(value: &str) -> Option<String> {
-        value
-            .split(|ch: char| !ch.is_ascii_alphanumeric())
+    /// Language code a sidecar filename carries: its last token, ignoring trailing
+    /// `forced`/`sdh`-style flags. Middle words of a title are never read as a language, so
+    /// `The.It.Thing` stays unlabelled while `Movie.en` shows `EN`.
+    pub(crate) fn short_language_button_tag(file_stem: &str) -> Option<String> {
+        const SIDECAR_FLAGS: [&str; 6] = ["forced", "sdh", "cc", "full", "default", "hi"];
+
+        let mut tokens: Vec<&str> = file_stem
+            // A region subtag (`pt-BR`) is part of its language token, not a word of its own.
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '-')
+            .map(|token| token.trim_matches('-'))
             .filter(|token| !token.is_empty())
-            .find_map(short_language_tag)
+            .collect();
+        while tokens.last().is_some_and(|token| {
+            SIDECAR_FLAGS
+                .iter()
+                .any(|flag| token.eq_ignore_ascii_case(flag))
+        }) {
+            tokens.pop();
+        }
+
+        short_language_tag(tokens.last()?)
     }
 
     pub(crate) fn current_audio_button_label(
@@ -275,146 +342,286 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn video_control_icon_arc_points(
-        center: egui::Pos2,
-        radius: f32,
-        start_angle: f32,
-        end_angle: f32,
-        steps: usize,
-    ) -> Vec<egui::Pos2> {
-        let steps = steps.max(1);
-        (0..=steps)
-            .map(|step| {
-                let t = step as f32 / steps as f32;
-                let angle = start_angle + (end_angle - start_angle) * t;
-                egui::pos2(
-                    center.x + radius * angle.cos(),
-                    center.y + radius * angle.sin(),
-                )
-            })
-            .collect()
+    fn popup_row<T>(selection: T, label: &str, selected: bool) -> VideoTrackPopupEntry<T> {
+        VideoTrackPopupEntry::Row {
+            label: Self::popup_track_row_label(selected, label),
+            selection,
+            selected,
+        }
     }
 
-    pub(crate) fn draw_subtitle_track_popup(
-        _ui: &mut egui::Ui,
-        popup_id: egui::Id,
-        button_response: &egui::Response,
+    pub(crate) fn audio_track_popup_entries(
+        tracks: &[VideoTrackInfo],
+        current: VideoAudioSelection,
+    ) -> Vec<VideoTrackPopupEntry<VideoAudioSelection>> {
+        let mut entries = vec![Self::popup_row(
+            VideoAudioSelection::Off,
+            "Off",
+            current == VideoAudioSelection::Off,
+        )];
+        if tracks.is_empty() {
+            entries.push(VideoTrackPopupEntry::Empty("No audio tracks"));
+            return entries;
+        }
+
+        entries.push(VideoTrackPopupEntry::Section("Audio"));
+        entries.extend(tracks.iter().map(|track| {
+            let selection = VideoAudioSelection::Track(track.index);
+            Self::popup_row(selection, &track.label, current == selection)
+        }));
+        entries
+    }
+
+    pub(crate) fn subtitle_track_popup_entries(
         embedded_tracks: &[VideoTrackInfo],
         external_tracks: &[ExternalSubtitleOption],
-        current_selection: &VideoSubtitleSelection,
-    ) -> Option<VideoSubtitleSelection> {
-        let mut selected_track = None;
+        current: &VideoSubtitleSelection,
+    ) -> Vec<VideoTrackPopupEntry<VideoSubtitleSelection>> {
+        let mut entries = vec![Self::popup_row(
+            VideoSubtitleSelection::Off,
+            "Off",
+            matches!(current, VideoSubtitleSelection::Off),
+        )];
+        if embedded_tracks.is_empty() && external_tracks.is_empty() {
+            entries.push(VideoTrackPopupEntry::Empty("No subtitles found"));
+            return entries;
+        }
 
-        let _ = egui::Popup::from_response(button_response)
+        if !embedded_tracks.is_empty() {
+            entries.push(VideoTrackPopupEntry::Section("Embedded"));
+            entries.extend(embedded_tracks.iter().map(|track| {
+                let selection = VideoSubtitleSelection::Embedded(track.index);
+                let selected = current == &selection;
+                Self::popup_row(selection, &track.label, selected)
+            }));
+        }
+        if !external_tracks.is_empty() {
+            entries.push(VideoTrackPopupEntry::Section("External"));
+            entries.extend(external_tracks.iter().map(|option| {
+                let selection = VideoSubtitleSelection::External(option.path.clone());
+                let selected = current == &selection;
+                Self::popup_row(selection, &option.label, selected)
+            }));
+        }
+        entries
+    }
+
+    fn popup_line_width(ui: &egui::Ui, text: &str, font_id: &egui::FontId) -> f32 {
+        ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_owned(), font_id.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    }
+
+    /// Widest content the viewport leaves a track popup, frame margins included.
+    fn video_track_popup_viewport_width(ui: &egui::Ui) -> f32 {
+        (ui.ctx().content_rect().width() - VIDEO_TRACK_POPUP_FRAME_H_MARGIN - 16.0).max(80.0)
+    }
+
+    /// Content width a track popup needs: its longest row measured with the button font it is
+    /// drawn with, or a wider section header / empty-state line.
+    ///
+    /// egui keeps a popup area's width while it stays open, so the popup pins this on every
+    /// frame: a list that only holds `• Off` stays narrow and a long track name widens it.
+    pub(crate) fn video_track_popup_width<T>(
+        ui: &egui::Ui,
+        entries: &[VideoTrackPopupEntry<T>],
+    ) -> f32 {
+        let row_font = egui::TextStyle::Button.resolve(ui.style());
+        let body_font = egui::TextStyle::Body.resolve(ui.style());
+        let section_font = egui::FontId::proportional(VIDEO_TRACK_POPUP_SECTION_FONT_SIZE);
+
+        let mut widest_row = 0.0_f32;
+        let mut widest_line = 0.0_f32;
+        for entry in entries {
+            match entry {
+                VideoTrackPopupEntry::Row { label, .. } => {
+                    widest_row = widest_row.max(Self::popup_line_width(ui, label, &row_font));
+                }
+                VideoTrackPopupEntry::Section(text) => {
+                    widest_line = widest_line.max(Self::popup_line_width(ui, text, &section_font));
+                }
+                VideoTrackPopupEntry::Empty(text) => {
+                    widest_line = widest_line.max(Self::popup_line_width(ui, text, &body_font));
+                }
+            }
+        }
+
+        // Row padding, plus a point of slack so subpixel text bounds never wrap or clip a label.
+        let row_width = widest_row + ui.spacing().button_padding.x * 2.0 + 4.0;
+        row_width
+            .max(widest_line)
+            .min(Self::video_track_popup_viewport_width(ui))
+    }
+
+    /// One popup for a track list, shared by the audio and subtitle buttons.
+    ///
+    /// Returns the choice a click made, plus the popup's rect so the caller can keep the
+    /// controls alive and keep wheel/pan off it.
+    fn show_video_track_popup<T: Clone>(
+        ui: &mut egui::Ui,
+        popup_id: egui::Id,
+        button_response: &egui::Response,
+        entries: &[VideoTrackPopupEntry<T>],
+    ) -> (Option<T>, Option<egui::Rect>) {
+        let palette = ui_palette_for_ui(ui);
+        let width = Self::video_track_popup_width(ui, entries);
+        let clamped = width >= Self::video_track_popup_viewport_width(ui);
+        let max_height =
+            (ui.ctx().content_rect().height() - Self::VIDEO_CONTROLS_BAR_HEIGHT - 28.0).max(96.0);
+        let mut selection = None;
+
+        let response = egui::Popup::from_response(button_response)
             .id(popup_id)
             .open_memory(None)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            // Pinning the width on the area itself keeps the sizing pass on the same width the
+            // content pins below, so the first frame is already right.
+            .width(width + VIDEO_TRACK_POPUP_FRAME_H_MARGIN)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.menu_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.menu_border))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(
+                        (VIDEO_TRACK_POPUP_FRAME_H_MARGIN * 0.5) as i8,
+                        8,
+                    )),
+            )
+            // Justified rows: a row is clickable across the whole box, not just under its text.
+            .layout(egui::Layout::top_down_justified(egui::Align::Min))
             .show(|ui| {
-                ui.set_min_width(260.0);
-
-                let off_selected = matches!(current_selection, VideoSubtitleSelection::Off);
-                let off_row = ui.selectable_label(
-                    off_selected,
-                    Self::popup_track_row_label(off_selected, "Off"),
-                );
-                if off_row.clicked() {
-                    if !off_selected {
-                        selected_track = Some(VideoSubtitleSelection::Off);
-                    }
-                    ui.close();
-                }
-
-                if !embedded_tracks.is_empty() {
-                    let header_color = if ui.visuals().dark_mode {
-                        egui::Color32::from_gray(150)
-                    } else {
-                        ui_palette_for_ui(ui).text_dim
-                    };
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("Embedded")
-                            .color(header_color)
-                            .size(11.0),
-                    );
-                    for track in embedded_tracks {
-                        let is_selected = matches!(
-                            current_selection,
-                            VideoSubtitleSelection::Embedded(index) if *index == track.index
-                        );
-                        let row = ui.selectable_label(
-                            is_selected,
-                            Self::popup_track_row_label(is_selected, &track.label),
-                        );
-                        if row.clicked() {
-                            if !is_selected {
-                                selected_track =
-                                    Some(VideoSubtitleSelection::Embedded(track.index));
+                ui.set_width(width);
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                            for entry in entries {
+                                match entry {
+                                    VideoTrackPopupEntry::Section(text) => {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(*text)
+                                                .color(palette.text_dim)
+                                                .size(VIDEO_TRACK_POPUP_SECTION_FONT_SIZE),
+                                        );
+                                    }
+                                    VideoTrackPopupEntry::Empty(text) => {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(*text).color(palette.text_dim),
+                                        );
+                                    }
+                                    VideoTrackPopupEntry::Row {
+                                        label,
+                                        selection: value,
+                                        selected,
+                                    } => {
+                                        let row = ui.add(
+                                            egui::Button::selectable(*selected, label.as_str())
+                                                .truncate(),
+                                        );
+                                        if row.clicked() {
+                                            // Re-applying the current choice only churns the pipeline.
+                                            if !*selected {
+                                                selection = Some(value.clone());
+                                            }
+                                            ui.close();
+                                        }
+                                        // A viewport-clamped box truncates: keep the name readable.
+                                        if clamped {
+                                            row.on_hover_text(label);
+                                        }
+                                    }
+                                }
                             }
-                            ui.close();
-                        }
-                    }
-                }
-
-                if !external_tracks.is_empty() {
-                    let header_color = if ui.visuals().dark_mode {
-                        egui::Color32::from_gray(150)
-                    } else {
-                        ui_palette_for_ui(ui).text_dim
-                    };
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("External")
-                            .color(header_color)
-                            .size(11.0),
-                    );
-                    for option in external_tracks {
-                        let is_selected = matches!(
-                            current_selection,
-                            VideoSubtitleSelection::External(path) if path == &option.path
-                        );
-                        let row = ui.selectable_label(
-                            is_selected,
-                            Self::popup_track_row_label(is_selected, &option.label),
-                        );
-                        if row.clicked() {
-                            if !is_selected {
-                                selected_track =
-                                    Some(VideoSubtitleSelection::External(option.path.clone()));
-                            }
-                            ui.close();
-                        }
-                    }
-                }
-
-                if embedded_tracks.is_empty() && external_tracks.is_empty() {
-                    let empty_color = if ui.visuals().dark_mode {
-                        egui::Color32::from_gray(160)
-                    } else {
-                        ui_palette_for_ui(ui).text_dim
-                    };
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("No subtitles found").color(empty_color));
-                }
-
-                ui.rect_contains_pointer(ui.min_rect())
+                        });
+                    });
             });
 
-        selected_track
+        let rect = response.map(|response| response.response.rect);
+        (selection, rect)
+    }
+
+    /// The audio/subtitle buttons of a video's control bar, with the popups they open.
+    ///
+    /// Both buttons are drawn before either popup: egui keeps one popup per viewport, so
+    /// toggling first and drawing after keeps a click that moves the popup from one button to
+    /// the other from painting both for a frame.
+    pub(crate) fn draw_video_track_controls(
+        ui: &mut egui::Ui,
+        cache: &mut ExternalSubtitleCache,
+        audio_popup_id: egui::Id,
+        subtitle_popup_id: egui::Id,
+        data: &VideoTrackPopupData<'_>,
+    ) -> VideoTrackControls {
+        let ctx = ui.ctx().clone();
+        let subtitle_open = egui::Popup::is_id_open(&ctx, subtitle_popup_id);
+        let audio_open = egui::Popup::is_id_open(&ctx, audio_popup_id);
+
+        let subtitle_btn = Self::video_control_icon_button(
+            ui,
+            VideoControlIcon::SubtitleTracks,
+            "Subtitle track",
+            Some(data.subtitle_label),
+            subtitle_open,
+        );
+        let audio_btn = Self::video_control_icon_button(
+            ui,
+            VideoControlIcon::AudioTracks,
+            "Audio track",
+            Some(data.audio_label),
+            audio_open,
+        );
+
+        if subtitle_btn.clicked() {
+            egui::Popup::toggle_id(&ctx, subtitle_popup_id);
+        } else if audio_btn.clicked() {
+            egui::Popup::toggle_id(&ctx, audio_popup_id);
+        }
+
+        let subtitle_open = egui::Popup::is_id_open(&ctx, subtitle_popup_id);
+        let external_tracks = cache.options(data.video_path, subtitle_open);
+
+        let mut controls = VideoTrackControls::default();
+        if subtitle_open {
+            let entries = Self::subtitle_track_popup_entries(
+                data.embedded_subtitle_tracks,
+                external_tracks,
+                data.current_subtitle,
+            );
+            (controls.subtitle, controls.popup_rect) =
+                Self::show_video_track_popup(ui, subtitle_popup_id, &subtitle_btn, &entries);
+        } else if egui::Popup::is_id_open(&ctx, audio_popup_id) {
+            let entries = Self::audio_track_popup_entries(data.audio_tracks, data.current_audio);
+            (controls.audio, controls.popup_rect) =
+                Self::show_video_track_popup(ui, audio_popup_id, &audio_btn, &entries);
+        }
+
+        controls
     }
 
     pub(crate) fn update_bottom_overlays_visibility(&mut self, ctx: &egui::Context) -> bool {
+        // A transient notice (failed track switch, bus error) fades over its own frames, even
+        // when a paused video paints nothing else.
+        if self.video_notice.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
         let screen_rect = ctx.content_rect();
         let mouse_pos = ctx.input(|i| i.pointer.hover_pos());
 
         let hover_bottom = mouse_pos
-            .map(|p| p.y > screen_rect.height() - 100.0)
+            .map(|p| p.y > screen_rect.max.y - 100.0)
             .unwrap_or(false);
 
         let video_open = self.video_player.is_some() || self.is_video_playback_preview_mode();
 
         // Check if we have an animated GIF in non-manga mode
         let has_animated_gif =
-            self.mode().is_solo() && self.image.as_ref().map_or(false, |img| img.is_animated());
+            self.mode().is_solo() && self.image.as_ref().is_some_and(|img| img.is_animated());
 
         // Check if manga mode has active video/GIF content that needs controls
         let manga_has_video_or_anim = self.mode().is_strip() && {
@@ -480,16 +687,23 @@ impl ImageViewer {
             self.manga_video_seeking || self.manga_video_volume_dragging || self.gif_seeking;
         let interacting_manga_zoom = self.manga_zoom_plus_held || self.manga_zoom_minus_held;
         let track_popup_active = self.video_track_popup_active(ctx);
+        if !track_popup_active {
+            // The rect is filled by the popup's draw; a closed popup must not keep blocking input.
+            self.video_track_popup_rect = None;
+        }
 
-        // Track whether the pointer is currently over the bottom video controls region.
-        // (Used for input suppression and for keeping overlays alive while hovering.)
-        let bar_height = 56.0;
+        // Track whether the pointer is currently over the bottom video controls region or the
+        // open track popup, so input over them never seeks/pans the media behind.
+        // (Also used for keeping the overlays alive while hovering.)
         let over_controls_bar = mouse_pos
-            .map(|p| p.y > screen_rect.height() - bar_height)
+            .map(|p| p.y > screen_rect.max.y - Self::VIDEO_CONTROLS_BAR_HEIGHT)
             .unwrap_or(false);
+        let over_track_popup = mouse_pos
+            .zip(self.video_track_popup_rect)
+            .is_some_and(|(pos, rect)| rect.contains(pos));
 
         self.mouse_over_video_controls =
-            has_controllable_media && (over_controls_bar || track_popup_active);
+            has_controllable_media && (over_controls_bar || over_track_popup);
 
         let should_show = if self.bottom_overlays_reveal_blocked(mouse_pos) {
             false

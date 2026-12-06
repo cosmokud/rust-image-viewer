@@ -225,6 +225,17 @@ impl ImageViewer {
             return;
         }
 
+        // Escape belongs to an open video track popup: it closes that popup instead of running
+        // the Escape binding (which is Exit by default). The popup's own Escape handling runs
+        // while drawing, later in this frame, so it is closed here instead.
+        if self.video_track_popup_active(ctx)
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            egui::Popup::close_all(ctx);
+            self.video_track_popup_rect = None;
+            return;
+        }
+
         // Ctrl+Z / Ctrl+Y outrank every mode's own bindings.
         if self.try_handle_history_shortcuts(ctx) {
             return;

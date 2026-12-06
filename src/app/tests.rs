@@ -6090,3 +6090,259 @@ pub(crate) fn update_chip_is_centred_on_the_bar_and_sized_to_its_label() {
         "a longer version string makes a wider pill"
     );
 }
+
+#[test]
+pub(crate) fn video_track_popup_width_follows_its_longest_row_and_only_the_viewport_clamps_it() {
+    let popup_row = |label: &str| VideoTrackPopupEntry::Row {
+        label: label.to_string(),
+        selection: VideoAudioSelection::Off,
+        selected: false,
+    };
+    let long_name = format!(
+        "  Track 1 ({})",
+        "director commentary with the cast and crew, "
+            .repeat(4)
+            .trim_end()
+    );
+
+    let mut widths = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        let width = |entries: &[VideoTrackPopupEntry<VideoAudioSelection>]| {
+            ImageViewer::video_track_popup_width(ui, entries)
+        };
+        widths = (
+            width(&[popup_row("• Off")]),
+            width(&[popup_row("• Off"), popup_row(long_name.as_str())]),
+            width(&[popup_row(long_name.as_str())]),
+            width(&[
+                popup_row("• Off"),
+                VideoTrackPopupEntry::Section("No subtitles found"),
+            ]),
+            width(&[
+                popup_row("• Off"),
+                VideoTrackPopupEntry::Empty("No subtitles found"),
+            ]),
+        );
+    });
+    out.textures_delta.clear();
+    let (short, with_long_row, long_row, section_line, empty_line) = widths;
+
+    assert!(
+        short > 0.0 && short < 120.0,
+        "a list that only holds '• Off' must shrink well below the old 240/260 floor, got {short}"
+    );
+    assert!(
+        with_long_row > 600.0,
+        "the box grows to fit its longest track name, got {with_long_row}"
+    );
+    assert_eq!(
+        with_long_row, long_row,
+        "the longest row decides the width, not the number of rows"
+    );
+    assert!(
+        section_line > short && empty_line > short,
+        "a section header or empty-state line wider than the rows widens the box"
+    );
+    assert!(
+        empty_line > section_line,
+        "the empty state is measured with the body font it is drawn with"
+    );
+
+    // A clamped viewport is the only thing that stops the box from growing.
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(400.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    let mut clamped = 0.0_f32;
+    let mut out = egui::Context::default().run_ui(raw, |ui| {
+        clamped = ImageViewer::video_track_popup_width(ui, &[popup_row(long_name.as_str())]);
+    });
+    out.textures_delta.clear();
+    assert_eq!(
+        clamped,
+        400.0 - VIDEO_TRACK_POPUP_FRAME_H_MARGIN - 16.0,
+        "an item wider than the window clamps to the viewport minus the frame margins"
+    );
+}
+
+#[test]
+pub(crate) fn subtitle_sidecar_matching_takes_tags_and_rejects_other_videos() {
+    // The same stem, with or without a separator and its own tags.
+    for candidate in [
+        "Movie",
+        "Movie.en",
+        "Movie_en",
+        "Movie-fr",
+        "Movie (1)",
+        "Movie [SDH]",
+        "Movie - Commentary",
+    ] {
+        assert!(
+            ImageViewer::subtitle_candidate_matches_video_stem("Movie", candidate),
+            "{candidate} belongs to Movie"
+        );
+    }
+
+    // Case folding is Unicode, so a French title still finds its own sidecar.
+    assert!(ImageViewer::subtitle_candidate_matches_video_stem(
+        "ÉTÉ", "été.fr"
+    ));
+    assert!(ImageViewer::subtitle_candidate_matches_video_stem(
+        "ÉTÉ", "ÉTÉ.FR"
+    ));
+
+    // Other videos in the same folder are not this video's subtitles.
+    for candidate in [
+        "Movies",
+        "Movie 2",
+        "Movie Behind The Scenes",
+        "MovieTrailer",
+        "Other Movie.en",
+    ] {
+        assert!(
+            !ImageViewer::subtitle_candidate_matches_video_stem("Movie", candidate),
+            "{candidate} is another video, not a sidecar of Movie"
+        );
+    }
+}
+
+#[test]
+pub(crate) fn external_subtitle_label_strips_the_video_stem_case_insensitively() {
+    let label =
+        ImageViewer::external_subtitle_label(Path::new("Movie.mkv"), Path::new("MOVIE.en.srt"));
+    assert_eq!(label, "External / SRT / en");
+
+    let label =
+        ImageViewer::external_subtitle_label(Path::new("ÉTÉ.mkv"), Path::new("été.fr.forced.ass"));
+    assert_eq!(label, "External / ASS / fr forced");
+}
+
+#[test]
+pub(crate) fn sidecar_language_tag_reads_only_explicit_tag_tokens() {
+    // Middle words of a title are never read as a language.
+    assert_eq!(
+        ImageViewer::short_language_button_tag("The.It.Thing"),
+        None,
+        "'It' in a title must not become the Italian tag"
+    );
+    assert_eq!(
+        ImageViewer::current_subtitle_button_label(
+            &VideoSubtitleSelection::External(PathBuf::from("The.It.Thing.srt")),
+            &[],
+        ),
+        "The.It.Thing"
+    );
+
+    // Canonical tags do, including the trailing sidecar flags and region subtags.
+    assert_eq!(
+        ImageViewer::short_language_button_tag("Movie.en").as_deref(),
+        Some("EN")
+    );
+    assert_eq!(
+        ImageViewer::short_language_button_tag("Movie.jpn.forced").as_deref(),
+        Some("JA")
+    );
+    assert_eq!(
+        ImageViewer::short_language_button_tag("Movie.pt-BR.sdh").as_deref(),
+        Some("PT")
+    );
+    // An unknown last token never becomes a language code.
+    assert_eq!(ImageViewer::short_language_button_tag("Movie.xyz"), None);
+}
+
+#[test]
+pub(crate) fn escaping_an_open_track_popup_closes_it_instead_of_exiting_the_app() {
+    let escape_event = || {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    };
+
+    // A focused manga video can own a track popup without a live player.
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![PathBuf::from("clip.mp4")];
+    viewer.current_index = 0;
+    viewer.manga_focused_video_index = Some(0);
+    let popup_id = ImageViewer::manga_video_audio_popup_id(0);
+
+    let mut out = ctx.run_ui(escape_event(), |ui| {
+        egui::Popup::open_id(ui.ctx(), popup_id);
+        viewer.handle_input(ui.ctx());
+    });
+    out.textures_delta.clear();
+    assert!(
+        !viewer.pending_viewer_close,
+        "Escape over an open track popup must not run the Exit binding"
+    );
+    assert!(
+        !egui::Popup::is_id_open(&ctx, popup_id),
+        "Escape over an open track popup closes it"
+    );
+
+    // With no popup open the same key still runs its binding (Exit by default).
+    let ctx = egui::Context::default();
+    let mut plain = ImageViewer::default();
+    let mut out = ctx.run_ui(escape_event(), |ui| plain.handle_input(ui.ctx()));
+    out.textures_delta.clear();
+    assert!(
+        plain.pending_viewer_close,
+        "a plain Escape still exits the app"
+    );
+}
+
+#[test]
+pub(crate) fn external_subtitle_cache_scans_only_when_the_popup_opens() {
+    let dir = std::env::temp_dir().join(format!(
+        "riv_sidecar_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let video_path = dir.join("Movie.mkv");
+    let sidecar_path = dir.join("Movie.en.srt");
+    std::fs::write(&video_path, b"placeholder").unwrap();
+    std::fs::write(&sidecar_path, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+
+    let mut cache = ExternalSubtitleCache::default();
+    let cached: Vec<PathBuf> = cache
+        .options(Some(video_path.as_path()), true)
+        .iter()
+        .map(|option| option.path.clone())
+        .collect();
+    assert_eq!(cached, vec![sidecar_path.clone()]);
+
+    // The folder changed behind the open popup: the cached list is served, no scan happens.
+    std::fs::remove_file(&sidecar_path).unwrap();
+    assert_eq!(
+        cache.options(Some(video_path.as_path()), true).len(),
+        1,
+        "an open popup never rescans the folder"
+    );
+
+    // Reopening (or a new video) scans again.
+    let _ = cache.options(Some(video_path.as_path()), false);
+    assert!(
+        cache.options(Some(video_path.as_path()), true).is_empty(),
+        "reopening the popup picks up a sidecar that disappeared"
+    );
+    cache.clear();
+    assert!(
+        cache.options(Some(video_path.as_path()), true).is_empty()
+            && cache.options(None, false).is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

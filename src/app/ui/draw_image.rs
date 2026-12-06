@@ -1201,6 +1201,18 @@ impl ImageViewer {
                                 remaining_seconds,
                             );
                             ctx.request_repaint_after(Duration::from_millis(16));
+                        } else if let Some((title, detail, remaining_seconds)) =
+                            self.active_video_notice()
+                        {
+                            // A failed track switch or a bus error: shown, not just logged.
+                            self.paint_transient_video_notice(
+                                ui.painter(),
+                                final_rect,
+                                remaining_seconds,
+                                &title,
+                                &detail,
+                            );
+                            ctx.request_repaint_after(Duration::from_millis(16));
                         }
                     }
                 } else if let Some(error_text) = self.solo_media_error_text() {

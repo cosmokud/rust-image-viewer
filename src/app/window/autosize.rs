@@ -257,7 +257,7 @@ impl ImageViewer {
             .as_mut()
             .and_then(|player| player.take_runtime_error())
         {
-            tracing::warn!("video bus error: {err}");
+            self.queue_video_notice("Playback error", err);
         }
         if let Some(ref mut player) = self.video_player {
             // Detect a frozen decoder early and demote the AV1 hardware decoders so the

@@ -527,6 +527,12 @@ pub(crate) struct ImageViewer {
     pub(crate) video_playback_unavailable_reason: Option<String>,
     /// Expiration time for the transient "playback unavailable" popup overlay.
     pub(crate) video_playback_popup_until: Option<Instant>,
+    /// Transient title/detail/expiry notice for a failed track switch or a runtime bus error.
+    pub(crate) video_notice: Option<(String, String, Instant)>,
+    /// Sidecars of the current video, scanned only when the subtitle popup opens.
+    pub(crate) external_subtitle_cache: ExternalSubtitleCache,
+    /// Rect of the audio/subtitle popup drawn last frame, so pointer over it never pans the image.
+    pub(crate) video_track_popup_rect: Option<egui::Rect>,
     /// Whether to show video controls bar
     pub(crate) show_video_controls: bool,
     /// Time when video controls were last shown
@@ -1326,6 +1332,9 @@ impl ImageViewer {
             strip_entry_placeholder_path: None,
             video_playback_unavailable_reason: None,
             video_playback_popup_until: None,
+            video_notice: None,
+            external_subtitle_cache: ExternalSubtitleCache::default(),
+            video_track_popup_rect: None,
             show_video_controls: false,
             video_controls_show_time: Instant::now(),
             mouse_over_video_controls: false,
@@ -1684,6 +1693,9 @@ impl ImageViewer {
     pub(crate) const MANGA_TEXTURE_UPGRADE_MASONRY_MIN_RATIO: f32 = 1.24;
 
     pub(crate) const AUDIO_TRACK_SWITCH_DELAY: Duration = Duration::from_millis(90);
+
+    /// Lifetime of the transient notice a failed track switch or runtime bus error raises.
+    pub(crate) const VIDEO_NOTICE_DURATION: Duration = Duration::from_secs(4);
 
     pub(crate) const MANGA_WHEEL_NAV_GRACE_MS: u64 = 150;
 

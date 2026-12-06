@@ -327,57 +327,26 @@ impl ImageViewer {
 
                     ui.add_space(6.0);
 
-                    let subtitle_popup_id = Self::manga_video_subtitle_popup_id(video_idx);
-                    let subtitle_popup_open = egui::Popup::is_id_open(ui.ctx(), subtitle_popup_id);
-                    let subtitle_btn = Self::video_control_icon_button(
+                    let track_controls = Self::draw_video_track_controls(
                         ui,
-                        VideoControlIcon::SubtitleTracks,
-                        "Subtitle track",
-                        Some(current_subtitle_button_label.as_str()),
-                        subtitle_popup_open,
+                        &mut self.external_subtitle_cache,
+                        Self::manga_video_audio_popup_id(video_idx),
+                        Self::manga_video_subtitle_popup_id(video_idx),
+                        &VideoTrackPopupData {
+                            video_path: current_video_path.as_deref(),
+                            audio_tracks: &audio_tracks,
+                            current_audio: current_audio_selection,
+                            audio_label: current_audio_button_label.as_str(),
+                            embedded_subtitle_tracks: &embedded_subtitle_tracks,
+                            current_subtitle: &current_subtitle_selection,
+                            subtitle_label: current_subtitle_button_label.as_str(),
+                        },
                     );
-                    if subtitle_btn.clicked() {
-                        egui::Popup::toggle_id(ui.ctx(), subtitle_popup_id);
-                    }
-                    let external_subtitle_tracks = if subtitle_popup_open || subtitle_btn.clicked()
-                    {
-                        current_video_path
-                            .as_deref()
-                            .map(Self::external_subtitle_options_for_video)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(selection) = Self::draw_subtitle_track_popup(
-                        ui,
-                        subtitle_popup_id,
-                        &subtitle_btn,
-                        &embedded_subtitle_tracks,
-                        &external_subtitle_tracks,
-                        &current_subtitle_selection,
-                    ) {
+                    self.video_track_popup_rect = track_controls.popup_rect;
+                    if let Some(selection) = track_controls.subtitle {
                         subtitle_selection_requested = Some(selection);
                     }
-
-                    let audio_popup_id = Self::manga_video_audio_popup_id(video_idx);
-                    let audio_popup_open = egui::Popup::is_id_open(ui.ctx(), audio_popup_id);
-                    let audio_btn = Self::video_control_icon_button(
-                        ui,
-                        VideoControlIcon::AudioTracks,
-                        "Audio track",
-                        Some(current_audio_button_label.as_str()),
-                        audio_popup_open,
-                    );
-                    if audio_btn.clicked() {
-                        egui::Popup::toggle_id(ui.ctx(), audio_popup_id);
-                    }
-                    if let Some(selected_track) = Self::draw_audio_track_popup(
-                        ui,
-                        audio_popup_id,
-                        &audio_btn,
-                        &audio_tracks,
-                        current_audio_selection,
-                    ) {
+                    if let Some(selected_track) = track_controls.audio {
                         audio_track_requested = Some(selected_track);
                     }
                 });
@@ -406,7 +375,7 @@ impl ImageViewer {
         if let Some(selection) = subtitle_selection_requested {
             if let Some(player) = self.manga_video_players.get_mut(&video_idx) {
                 if let Err(err) = apply_video_subtitle_selection(player, selection) {
-                    tracing::warn!("failed to switch manga subtitle track: {}", err);
+                    self.queue_video_notice("Subtitle track unavailable", err);
                 }
             }
         }

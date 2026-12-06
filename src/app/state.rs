@@ -771,6 +771,49 @@ pub(crate) struct ExternalSubtitleOption {
     pub(crate) label: String,
 }
 
+/// Sidecar subtitles of the video the track popup lists, kept between frames.
+///
+/// The folder is scanned when the popup opens or the media changes, so the frames an open popup
+/// is drawn on never touch the filesystem.
+#[derive(Default)]
+pub(crate) struct ExternalSubtitleCache {
+    video_path: Option<PathBuf>,
+    options: Vec<ExternalSubtitleOption>,
+    popup_was_open: bool,
+}
+
+impl ExternalSubtitleCache {
+    /// Drop the cached list; the next open scans the folder again.
+    pub(crate) fn clear(&mut self) {
+        self.video_path = None;
+        self.options.clear();
+        self.popup_was_open = false;
+    }
+
+    /// The sidecars of `video_path` for a popup that is `popup_open` this frame.
+    pub(crate) fn options(
+        &mut self,
+        video_path: Option<&Path>,
+        popup_open: bool,
+    ) -> &[ExternalSubtitleOption] {
+        let opened = popup_open && !self.popup_was_open;
+        self.popup_was_open = popup_open;
+
+        let media_changed = self.video_path.as_deref() != video_path;
+        if media_changed {
+            self.video_path = video_path.map(Path::to_path_buf);
+            self.options.clear();
+        }
+        if popup_open && (opened || media_changed) {
+            if let Some(path) = video_path {
+                self.options = ImageViewer::external_subtitle_options_for_video(path);
+            }
+        }
+
+        &self.options
+    }
+}
+
 /// Resize direction for window edge dragging
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResizeDirection {

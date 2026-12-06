@@ -72,13 +72,15 @@ impl ImageViewer {
                 Self::fill_round_polygon(painter, &triangle, width * 0.07, color);
             }
             VideoControlIcon::AudioTracks => {
+                // A small speaker plus its track list: deliberately not the volume icon's
+                // speaker-with-waves sitting right next to it.
                 let speaker_points = vec![
-                    egui::pos2(rect.left() + 1.0, rect.center().y - 2.6),
-                    egui::pos2(rect.left() + 5.2, rect.center().y - 2.6),
-                    egui::pos2(rect.center().x - 1.4, rect.center().y - 5.2),
-                    egui::pos2(rect.center().x - 1.4, rect.center().y + 5.2),
-                    egui::pos2(rect.left() + 5.2, rect.center().y + 2.6),
-                    egui::pos2(rect.left() + 1.0, rect.center().y + 2.6),
+                    egui::pos2(rect.left() + 0.5, rect.center().y - 2.2),
+                    egui::pos2(rect.left() + 3.6, rect.center().y - 2.2),
+                    egui::pos2(rect.left() + 7.4, rect.center().y - 4.8),
+                    egui::pos2(rect.left() + 7.4, rect.center().y + 4.8),
+                    egui::pos2(rect.left() + 3.6, rect.center().y + 2.2),
+                    egui::pos2(rect.left() + 0.5, rect.center().y + 2.2),
                 ];
                 painter.add(egui::Shape::convex_polygon(
                     speaker_points,
@@ -87,12 +89,14 @@ impl ImageViewer {
                 ));
 
                 let stroke = egui::Stroke::new(1.5_f32, color);
-                let wave_center = egui::pos2(rect.center().x + 0.8, rect.center().y);
-                for radius in [3.0, 5.3] {
-                    painter.add(egui::epaint::PathShape::line(
-                        Self::video_control_icon_arc_points(wave_center, radius, -0.95, 0.95, 12),
+                for offset in [-2.6_f32, 2.6] {
+                    painter.line_segment(
+                        [
+                            egui::pos2(rect.left() + 9.6, rect.center().y + offset),
+                            egui::pos2(rect.right() - 0.5, rect.center().y + offset),
+                        ],
                         stroke,
-                    ));
+                    );
                 }
             }
             VideoControlIcon::SubtitleTracks => {
@@ -177,7 +181,7 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn video_control_vector_icon_button(
+    pub(crate) fn video_control_icon_button(
         ui: &mut egui::Ui,
         icon: VideoControlIcon,
         tooltip: &str,
@@ -265,67 +269,11 @@ impl ImageViewer {
             painter.galley(text_pos, label_galley, text_color);
         }
 
-        response.on_hover_text(tooltip)
-    }
-
-    pub(crate) fn video_control_icon_button(
-        ui: &mut egui::Ui,
-        icon: VideoControlIcon,
-        tooltip: &str,
-        label: Option<&str>,
-        active: bool,
-    ) -> egui::Response {
-        Self::video_control_vector_icon_button(ui, icon, tooltip, label, active)
-    }
-
-    pub(crate) fn draw_audio_track_popup(
-        _ui: &mut egui::Ui,
-        popup_id: egui::Id,
-        button_response: &egui::Response,
-        tracks: &[VideoTrackInfo],
-        current: VideoAudioSelection,
-    ) -> Option<VideoAudioSelection> {
-        let mut selected_track = None;
-
-        let _ = egui::Popup::from_response(button_response)
-            .id(popup_id)
-            .open_memory(None)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(240.0);
-
-                let off_selected = current == VideoAudioSelection::Off;
-                let off_row = ui.selectable_label(
-                    off_selected,
-                    Self::popup_track_row_label(off_selected, "Off"),
-                );
-                if off_row.clicked() {
-                    if !off_selected {
-                        selected_track = Some(VideoAudioSelection::Off);
-                    }
-                    ui.close();
-                }
-
-                if !tracks.is_empty() {
-                    ui.add_space(4.0);
-                    for track in tracks {
-                        let is_selected = current == VideoAudioSelection::Track(track.index);
-                        let row = ui.selectable_label(
-                            is_selected,
-                            Self::popup_track_row_label(is_selected, &track.label),
-                        );
-                        if row.clicked() {
-                            if !is_selected {
-                                selected_track = Some(VideoAudioSelection::Track(track.index));
-                            }
-                            ui.close();
-                        }
-                    }
-                }
-
-                ui.rect_contains_pointer(ui.min_rect())
-            });
-
-        selected_track
+        // An open popup already names this button: a tooltip would cover the popup itself.
+        if active {
+            response
+        } else {
+            response.on_hover_text(tooltip)
+        }
     }
 }

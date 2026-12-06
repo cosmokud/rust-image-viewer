@@ -456,6 +456,7 @@ impl ImageViewer {
             .to_path_buf();
 
         self.media_directory_index.invalidate_directory(&directory);
+        self.external_subtitle_cache.clear();
 
         self.pending_media_directory_scan = None;
         self.pending_media_directory_target = None;
