@@ -199,15 +199,18 @@ pub(crate) struct ImageViewer {
     pub(crate) file_action_menu: Option<FileContextMenuState>,
     /// Pointer-anchored menu for the text on the chrome bar (title and breadcrumbs).
     pub(crate) chrome_text_menu: Option<ChromeTextMenuState>,
-    /// Title bar text the bar's own drag bookkeeping last saw selected, which is what `Copy`
-    /// takes; egui drops its highlight on the next press.
-    pub(crate) title_bar_selection: Option<String>,
-    /// Where the title bar drag in flight started, in screen x.
-    pub(crate) title_bar_drag_start_x: Option<f32>,
-    /// The x span that selection covers, repainted while its menu is open: egui drops the
-    /// highlight on the press that opens the menu.
-    pub(crate) title_bar_selection_span: Option<(f32, f32)>,
-    /// Title bar text as last drawn, so the highlight can be painted under it.
+    /// Title bar text the bar's own bookkeeping has selected, kept here because egui drops its
+    /// highlight on the next press; `Copy` reads this.
+    pub(crate) title_bar_selection: Option<ChromeTextSelection>,
+    /// Position of the primary press in flight on bar text, if one is down.
+    pub(crate) title_bar_press: Option<egui::Pos2>,
+    /// The last click (press without drag): its position and time, with how many clicks in a row
+    /// landed there. Two select a word, three the whole segment.
+    pub(crate) title_bar_last_click: Option<(egui::Pos2, f64)>,
+    pub(crate) title_bar_clicks: u32,
+    /// Font the bar draws its text in, for turning pointer positions into character indices.
+    pub(crate) title_bar_font: Option<egui::FontId>,
+    /// Title bar text as last drawn, so a selection can be measured and repainted under it.
     pub(crate) title_bar_text_segments: Vec<ChromeTextSegment>,
     /// File whose "Open with" picker waits for the fullscreen exit that precedes it, and the
     /// frames it may still wait before being shown anyway.
@@ -1167,8 +1170,10 @@ impl ImageViewer {
             file_action_menu: None,
             chrome_text_menu: None,
             title_bar_selection: None,
-            title_bar_drag_start_x: None,
-            title_bar_selection_span: None,
+            title_bar_press: None,
+            title_bar_last_click: None,
+            title_bar_clicks: 0,
+            title_bar_font: None,
             title_bar_text_segments: Vec::new(),
             pending_open_with_path: None,
             rename_overlay: None,

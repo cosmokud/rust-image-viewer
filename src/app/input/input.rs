@@ -10,7 +10,7 @@ impl ImageViewer {
     pub(crate) fn draw_controls(&mut self, ctx: &egui::Context) {
         let screen_rect = ctx.content_rect();
         let title_bar_menu_was_active = self.title_bar_menu_active;
-        self.track_chrome_text_selection(ctx);
+        self.track_title_bar_selection(ctx);
 
         // Default to false each frame; updated below when the bar is visible.
         self.mouse_over_window_buttons = false;
@@ -425,16 +425,8 @@ impl ImageViewer {
                                 }
                             }
 
-                            self.title_bar_text_segments = title_bar_segments.clone();
-                            if ui.input(|input| {
-                                input.pointer.button_released(egui::PointerButton::Primary)
-                            }) {
-                                self.finish_title_bar_drag(
-                                    ui.ctx(),
-                                    &title_bar_segments,
-                                    &body_font,
-                                );
-                            }
+                            self.title_bar_font = Some(body_font.clone());
+                            self.title_bar_text_segments = title_bar_segments;
 
                             self.mouse_over_title_text = over_title_text;
                             if started_title_text_drag {

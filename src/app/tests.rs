@@ -3629,7 +3629,10 @@ pub(crate) fn chrome_text_menu_rows_match_what_the_text_is() {
 /// A viewer whose own bookkeeping already recorded a selection on the title bar.
 fn viewer_with_title_bar_selection(selected: &str) -> ImageViewer {
     let mut viewer = ImageViewer::default();
-    viewer.title_bar_selection = Some(selected.to_string());
+    viewer.title_bar_selection = Some(ChromeTextSelection {
+        ranges: Vec::new(),
+        text: selected.to_string(),
+    });
     viewer
 }
 
@@ -3643,7 +3646,7 @@ pub(crate) fn chrome_copy_takes_a_selection_that_spans_the_whole_chrome_run() {
     let viewer = viewer_with_title_bar_selection(RUN);
     // Right-clicking any segment the drag crossed copies the run, not just that segment.
     for segment in [NAME, "1280x720", "2.4 MB", "100%", "VIDEO", "[3/12]"] {
-        assert_eq!(viewer.chrome_copy_text(None, segment), RUN, "{segment}");
+        assert_eq!(viewer.chrome_copy_text(segment), RUN, "{segment}");
     }
 }
 
@@ -3655,71 +3658,71 @@ pub(crate) fn chrome_copy_takes_a_run_that_starts_and_ends_inside_a_segment() {
 
     let viewer = viewer_with_title_bar_selection(RUN);
     for segment in ["sample - 2024-01-01 - ABC123.mp4", "1280x720", "[3/12]"] {
-        assert_eq!(viewer.chrome_copy_text(None, segment), RUN, "{segment}");
+        assert_eq!(viewer.chrome_copy_text(segment), RUN, "{segment}");
     }
 }
 
 #[test]
 pub(crate) fn chrome_copy_keeps_a_selection_inside_one_label() {
     let viewer = viewer_with_title_bar_selection("2.4");
-    assert_eq!(viewer.chrome_copy_text(None, "2.41 MB"), "2.4");
+    assert_eq!(viewer.chrome_copy_text("2.41 MB"), "2.4");
 }
 
 #[test]
 pub(crate) fn chrome_copy_falls_back_to_the_label_when_the_selection_is_elsewhere() {
     let viewer = viewer_with_title_bar_selection("Angora");
     // A selection inside one label is copied as it stands.
-    assert_eq!(viewer.chrome_copy_text(None, "Angora.jpg"), "Angora");
+    assert_eq!(viewer.chrome_copy_text("Angora.jpg"), "Angora");
     // A selection with nothing to do with this label never stands in for its whole text.
-    assert_eq!(viewer.chrome_copy_text(None, "1280x720"), "1280x720");
+    assert_eq!(viewer.chrome_copy_text("1280x720"), "1280x720");
 }
 
-#[test]
-pub(crate) fn chrome_copy_takes_egui_settle_when_its_own_bookkeeping_missed_the_drag() {
-    // egui's report is the fallback for selections the bar did not measure itself.
-    let viewer = ImageViewer::default();
-    assert_eq!(
-        viewer.chrome_copy_text(Some("Angora"), "Angora.jpg"),
-        "Angora"
-    );
-    assert_eq!(
-        viewer.chrome_copy_text(Some("Angora"), "1280x720"),
-        "1280x720"
-    );
-}
-
-#[test]
-pub(crate) fn title_bar_drag_text_covers_what_the_drag_crossed() {
-    let ctx = egui::Context::default();
-    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
-    frame.textures_delta.clear();
-    let font = egui::TextStyle::Body.resolve(ctx.global_style().as_ref());
-
-    // Three segments laid out in a row, 100 px wide, 8 px apart.
+/// Three segments laid out in a row, 100 px wide, 8 px apart, for measuring gestures against.
+fn title_bar_test_segments() -> Vec<ChromeTextSegment> {
     let segment = |x: f32, text: &str| ChromeTextSegment {
         rect: egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(100.0, 20.0)),
         text: text.to_string(),
     };
-    let segments = vec![
+    vec![
         segment(0.0, "sample.mp4"),
         segment(108.0, "100%"),
         segment(216.0, "[3/12]"),
-    ];
+    ]
+}
+
+fn test_font() -> (egui::Context, egui::FontId) {
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    let font = egui::TextStyle::Body.resolve(ctx.global_style().as_ref());
+    (ctx, font)
+}
+
+#[test]
+pub(crate) fn title_bar_drag_covers_what_the_drag_crossed() {
+    let (ctx, font) = test_font();
+    let segments = title_bar_test_segments();
 
     // A drag over all three joins them, and punctuation keeps its bracket tight.
-    let all = ImageViewer::title_bar_drag_text(&ctx, &segments, &font, 2.0, 300.0);
-    assert_eq!(all, "sample.mp4 100%[3/12]");
+    let all = ImageViewer::drag_ranges(&ctx, &segments, &font, 2.0, 300.0);
+    assert_eq!(
+        ImageViewer::ranges_text(&segments, &all),
+        "sample.mp4 100%[3/12]"
+    );
 
     // A drag that stops in the gap keeps only what it covered.
-    let first = ImageViewer::title_bar_drag_text(&ctx, &segments, &font, 2.0, 90.0);
-    assert_eq!(first, "sample.mp4");
+    let first = ImageViewer::drag_ranges(&ctx, &segments, &font, 2.0, 90.0);
+    assert_eq!(ImageViewer::ranges_text(&segments, &first), "sample.mp4");
 
     // Dragging right to left covers the same text.
-    let backwards = ImageViewer::title_bar_drag_text(&ctx, &segments, &font, 300.0, 2.0);
-    assert_eq!(backwards, "sample.mp4 100%[3/12]");
+    let backwards = ImageViewer::drag_ranges(&ctx, &segments, &font, 300.0, 2.0);
+    assert_eq!(
+        ImageViewer::ranges_text(&segments, &backwards),
+        "sample.mp4 100%[3/12]"
+    );
 
-    // Nothing crossed, nothing copied.
-    assert!(ImageViewer::title_bar_drag_text(&ctx, &segments, &font, -50.0, -10.0).is_empty());
+    // Nothing crossed, nothing selected.
+    assert!(ImageViewer::drag_ranges(&ctx, &segments, &font, -50.0, -10.0).is_empty());
 }
 
 /// One frame of the real chrome bar, on a fixed 900x400 screen so the title bar's text lands in
@@ -3955,68 +3958,103 @@ pub(crate) fn chrome_menu_copies_a_partial_selection_inside_the_file_name() {
     assert!(!menu.copy_text.trim().is_empty(), "copied nothing");
 }
 
-#[test]
-pub(crate) fn chrome_text_settle_reports_a_drag_across_labels() {
-    // egui's own report is what `Copy` falls back to for selections the bar did not measure
-    // (a double-clicked word, a shift-click), so the mirror has to keep working.
-    let ctx = egui::Context::default();
-    ctx.add_plugin(ChromeTextSelection::default());
-    let rects: std::sync::Arc<std::sync::Mutex<Vec<egui::Rect>>> = Default::default();
+/// Screen x of the start of `word` inside the title bar's segment `index`, measured with the
+/// same font the bar drew it in.
+fn title_bar_word_x(viewer: &ImageViewer, ctx: &egui::Context, index: usize, word: &str) -> f32 {
+    let segment = &viewer.title_bar_text_segments[index];
+    let font = viewer
+        .title_bar_font
+        .clone()
+        .expect("the bar recorded its font");
+    let at = segment.text.find(word).expect("word is in the segment");
+    let prefix: String = segment.text.chars().take(at).collect();
+    let width = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(prefix, font, egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    segment.rect.min.x + width
+}
 
-    let mut draw = |input: egui::RawInput| {
-        let rects = rects.clone();
-        let mut out = ctx.run_ui(input, |ui| {
-            ui.horizontal(|ui| {
-                for text in ["sample.mp4", "100%"] {
-                    let resp = ui.add(egui::Label::new(text).selectable(true));
-                    rects.lock().unwrap().push(resp.rect);
-                }
-            });
-        });
-        out.textures_delta.clear();
-        out
-    };
-
-    let mut base = egui::RawInput::default();
-    base.screen_rect = Some(egui::Rect::from_min_size(
-        egui::Pos2::ZERO,
-        egui::vec2(600.0, 80.0),
-    ));
-    draw(base.clone());
-    let rects = rects.lock().unwrap().clone();
-
-    let start = rects[0].left_center() + egui::vec2(2.0, 0.0);
-    let end = rects[1].right_center() - egui::vec2(2.0, 0.0);
-
-    let mut press = base.clone();
+/// Press and release at `x` on the title bar, one frame each.
+fn title_bar_click(ctx: &egui::Context, viewer: &mut ImageViewer, x: f32, time: f64) {
+    let mut press = chrome_bar_input();
+    press.time = Some(time);
     press.events = vec![
-        egui::Event::PointerMoved(start),
+        egui::Event::PointerMoved(egui::pos2(x, 12.0)),
         egui::Event::PointerButton {
-            pos: start,
+            pos: egui::pos2(x, 12.0),
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: Default::default(),
         },
     ];
-    draw(press);
+    chrome_bar_frame(ctx, viewer, press);
 
-    let mut drag = base.clone();
-    drag.events = vec![egui::Event::PointerMoved(end)];
-    draw(drag);
-
-    let mut release = base.clone();
+    let mut release = chrome_bar_input();
+    release.time = Some(time + 0.02);
     release.events = vec![egui::Event::PointerButton {
-        pos: end,
+        pos: egui::pos2(x, 12.0),
         button: egui::PointerButton::Primary,
         pressed: false,
         modifiers: Default::default(),
     }];
-    draw(release);
-    draw(base);
+    chrome_bar_frame(ctx, viewer, release);
+}
 
+#[test]
+pub(crate) fn chrome_menu_copies_the_double_clicked_word() {
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+    let _ = start;
+
+    // Double-click inside "ABC123" of the file name.
+    let x = title_bar_word_x(&viewer, &ctx, 0, "ABC123");
+    let x = x + 4.0;
+    title_bar_click(&ctx, &mut viewer, x, 1.0);
+    title_bar_click(&ctx, &mut viewer, x, 1.10);
     assert_eq!(
-        ctx.plugin_opt::<ChromeTextSelection>()
-            .and_then(|plugin| plugin.lock().last_settled.clone()),
-        Some("sample.mp4 100%".to_string())
+        viewer
+            .title_bar_selection
+            .as_ref()
+            .map(|selection| selection.text.as_str()),
+        Some("ABC123"),
+        "the double-click did not select the word"
     );
+
+    let menu = chrome_bar_right_click(&ctx, &mut viewer, x).expect("menu opened");
+    assert_eq!(menu.copy_text, "ABC123");
+}
+
+#[test]
+pub(crate) fn chrome_menu_copies_only_the_dragged_part_of_a_segment() {
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+    let _ = start;
+
+    // The size segment reads "2.4 MB"; drag over its first three characters only.
+    let segment = viewer
+        .title_bar_text_segments
+        .iter()
+        .position(|segment| segment.text == "2.4 MB")
+        .expect("the size segment is drawn");
+    let from = title_bar_word_x(&viewer, &ctx, segment, "2.4") + 1.0;
+    // Just before the space, i.e. right after the "4".
+    let to = title_bar_word_x(&viewer, &ctx, segment, " MB") - 1.0;
+
+    chrome_bar_drag(&ctx, &mut viewer, from, to);
+    assert_eq!(
+        viewer
+            .title_bar_selection
+            .as_ref()
+            .map(|selection| selection.text.as_str()),
+        Some("2.4"),
+        "the drag did not select the characters it covered"
+    );
+
+    let menu = chrome_bar_right_click(&ctx, &mut viewer, from).expect("menu opened");
+    assert_eq!(menu.copy_text, "2.4");
 }
