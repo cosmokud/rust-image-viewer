@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.3] - 2026-12-06
+
+### Fixed
+
+- Three settings the shipped `config.ini` listed but the legacy reader dropped now work from it: `update_check_interval_hours` and `copy_path_separator` (both added in 0.5.2) and `masonry_items_per_row_max` (listed since 0.5.0). `assets/config.ini` is the template `build.rs` copies beside the exe and migrates into `presets/User.ini`, and `parse_ini` routes a key only when `INI_ALIASES` lists it — so a value written in that file, including on the way into a migrated preset, was silently ignored. All three have a row now, and a test walks the template so a setting can no longer ship there unread.
+
 ## [0.5.2] - 2026-12-06
 
 ### Added
