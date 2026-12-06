@@ -95,6 +95,9 @@ pub(crate) struct ChromeTextMenuState {
     pub(crate) target: ChromeTextTarget,
     /// What `Copy` writes: the live text selection, else the whole text of the label.
     pub(crate) copy_text: String,
+    /// The click that opened the menu is still this frame's input when the press and the
+    /// release land in one pass; it must not also dismiss the menu it just opened.
+    pub(crate) just_opened: bool,
 }
 
 impl ImageViewer {
@@ -117,6 +120,7 @@ impl ImageViewer {
             screen_pos,
             target,
             copy_text,
+            just_opened: true,
         });
     }
 
@@ -257,6 +261,15 @@ impl ImageViewer {
             }
         }
 
+        let opened_now = menu.just_opened;
+        if let Some(state) = self.chrome_text_menu.as_mut() {
+            state.just_opened = false;
+        }
+        // A click can be both the one that opened this menu and this frame's input.
+        if opened_now {
+            return;
+        }
+
         if close_menu || chosen.is_some() || self.chrome_menu_dismissed(ctx, row_pressed) {
             self.chrome_text_menu = None;
         }
@@ -270,12 +283,12 @@ impl ImageViewer {
             return false;
         }
         ctx.input(|input| {
-            input.pointer.any_pressed()
-                || input.smooth_scroll_delta != egui::Vec2::ZERO
-                || input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+            input.pointer.any_pressed() || input.events.iter().any(|event| {
+                // Raw wheel events only: egui's smoothed scroll keeps moving for a few
+                // frames after the wheel stops, which would close a menu it never touched.
+                matches!(event, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO)
+                    || matches!(event, egui::Event::Key { pressed: true, .. })
+            })
         })
     }
 }

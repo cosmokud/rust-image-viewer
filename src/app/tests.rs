@@ -3844,3 +3844,41 @@ pub(crate) fn chrome_menu_hides_on_the_next_click_on_the_title_text() {
     );
     assert!(viewer.chrome_text_menu.is_none(), "the menu stayed open");
 }
+
+#[test]
+pub(crate) fn chrome_menu_stays_open_when_the_click_lands_in_one_frame() {
+    // The event loop is reactive: a quick right-click can arrive as a press and a release in the
+    // same pass, so the click that opens the menu is also this frame's input.
+    let ctx = egui::Context::default();
+    let mut viewer = chrome_bar_viewer(&ctx);
+    let start = chrome_bar_text_start(&ctx, &mut viewer);
+    let at = egui::pos2(start + 2.0, 12.0);
+
+    let mut input = chrome_bar_input();
+    input.events = vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: Default::default(),
+        },
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Default::default(),
+        },
+    ];
+    chrome_bar_frame(&ctx, &mut viewer, input);
+    assert!(
+        viewer.chrome_text_menu.is_some(),
+        "the click that opened the menu also closed it"
+    );
+
+    chrome_bar_frame(&ctx, &mut viewer, chrome_bar_input());
+    assert!(
+        viewer.chrome_text_menu.is_some(),
+        "the menu closed by itself"
+    );
+}
