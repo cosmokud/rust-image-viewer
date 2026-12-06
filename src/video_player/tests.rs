@@ -437,7 +437,11 @@ mod tests {
         let fixed_caps = build_video_appsink_caps_string(Some((640, 360)));
         assert_eq!(
             fixed_caps,
-            "video/x-raw,format=RGBA,colorimetry=sRGB,width=640,height=360,pixel-aspect-ratio=1/1"
+            "video/x-raw,format=RGBA,width=640,height=360,pixel-aspect-ratio=1/1"
+        );
+        assert!(
+            !fixed_caps.contains("colorimetry=sRGB"),
+            "RGBA caps must not constrain colorimetry=sRGB: {fixed_caps}"
         );
 
         if VideoPlayer::ensure_init().is_ok() {
@@ -541,21 +545,71 @@ mod tests {
         let sw_caps = build_video_appsink_caps_string_with_zero_copy(None, None);
         assert_eq!(sw_caps, "video/x-raw,format=(string){ NV12, RGBA }");
 
-        let fixed_caps = build_video_appsink_caps_string_with_zero_copy(
+        let fixed_d3d12_caps = build_video_appsink_caps_string_with_zero_copy(
             Some((320, 180)),
             Some(SharedGpuBackend::D3D12),
         );
         assert_eq!(
-            fixed_caps,
-            "video/x-raw,format=RGBA,colorimetry=sRGB,width=320,height=180,pixel-aspect-ratio=1/1"
+            fixed_d3d12_caps,
+            "video/x-raw(memory:D3D12Memory),format=(string)BGRA,width=320,height=180,pixel-aspect-ratio=1/1;video/x-raw,format=RGBA,width=320,height=180,pixel-aspect-ratio=1/1"
+        );
+        assert!(!fixed_d3d12_caps.contains("colorimetry=sRGB"));
+
+        let fixed_d3d11_caps = build_video_appsink_caps_string_with_zero_copy(
+            Some((320, 180)),
+            Some(SharedGpuBackend::D3D11),
+        );
+        assert_eq!(
+            fixed_d3d11_caps,
+            "video/x-raw(memory:D3D11Memory),format=(string)BGRA,width=320,height=180,pixel-aspect-ratio=1/1;video/x-raw,format=RGBA,width=320,height=180,pixel-aspect-ratio=1/1"
+        );
+        assert!(!fixed_d3d11_caps.contains("colorimetry=sRGB"));
+
+        let fixed_cpu_caps = build_video_appsink_caps_string_with_zero_copy(Some((320, 180)), None);
+        assert_eq!(
+            fixed_cpu_caps,
+            "video/x-raw,format=RGBA,width=320,height=180,pixel-aspect-ratio=1/1"
         );
 
         assert_eq!(select_zero_copy_backend(false, None, false, true), None);
         assert_eq!(
-            select_zero_copy_backend(true, Some((320, 180)), false, true),
+            select_zero_copy_backend(false, Some((320, 180)), false, true),
             None
         );
         assert_eq!(select_zero_copy_backend(true, None, true, true), None);
+        assert_eq!(
+            select_zero_copy_backend(true, Some((320, 180)), true, true),
+            None
+        );
+        // When zero-copy is enabled and HW decode is not disabled, bounded tile sizes
+        // select the same GPU backend as native-resolution playback.
+        assert_eq!(
+            select_zero_copy_backend(true, Some((320, 180)), false, true),
+            select_zero_copy_backend(true, None, false, true)
+        );
+
+        assert!(
+            !crate::app::ImageViewer::should_start_loaded_manga_playback(
+                true, false, 0, false, false
+            )
+        );
+        assert!(crate::app::ImageViewer::should_start_loaded_manga_playback(
+            true, true, 0, false, false
+        ));
+        assert!(crate::app::ImageViewer::should_start_loaded_manga_playback(
+            true, false, 1, false, false
+        ));
+        assert!(crate::app::ImageViewer::should_start_loaded_manga_playback(
+            true, false, 0, true, false
+        ));
+        assert!(
+            !crate::app::ImageViewer::should_start_loaded_manga_playback(true, true, 1, true, true)
+        );
+        assert!(
+            !crate::app::ImageViewer::should_start_loaded_manga_playback(
+                false, true, 1, true, false
+            )
+        );
 
         if VideoPlayer::ensure_init().is_ok() {
             let parsed_d3d12 =

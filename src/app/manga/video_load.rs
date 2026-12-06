@@ -27,6 +27,20 @@ impl ImageViewer {
         now.saturating_duration_since(failed_at) >= Self::MANGA_VIDEO_FAILED_COOLDOWN
     }
 
+    /// Only start playback on a newly loaded focused player once at least one frame has
+    /// been prerolled/uploaded (or an existing surface is already resident on the tile).
+    pub(crate) fn should_start_loaded_manga_playback(
+        should_start_playback: bool,
+        initial_frame_uploaded: bool,
+        samples_delivered: u64,
+        has_existing_surface: bool,
+        is_playing: bool,
+    ) -> bool {
+        should_start_playback
+            && !is_playing
+            && (initial_frame_uploaded || samples_delivered > 0 || has_existing_surface)
+    }
+
     /// A refused play must not latch the focus index, or the tile never retries.
     pub(crate) fn manga_video_focus_should_latch(play_refused: bool) -> bool {
         !play_refused
@@ -367,6 +381,7 @@ impl ImageViewer {
             }
         }
 
+        let mut initial_frame_uploaded = false;
         if let Some(frame) = initial_frame {
             let displayed_position = frame.pts;
             let target_side =
@@ -377,12 +392,21 @@ impl ImageViewer {
                 self.config.downscale_filter.to_image_filter()
             };
             self.upload_manga_video_frame(ctx, index, frame, target_side, filter);
+            initial_frame_uploaded = true;
             if let Some(position) = displayed_position {
                 self.manga_record_video_preview_resume_secs(index, position);
             }
         }
 
-        if should_start_playback && !player.is_playing() {
+        let has_existing_surface = self.manga_video_textures.contains_key(&index)
+            || self.manga_video_gpu_surfaces.contains_key(&index);
+        if Self::should_start_loaded_manga_playback(
+            should_start_playback,
+            initial_frame_uploaded,
+            player.samples_delivered(),
+            has_existing_surface,
+            player.is_playing(),
+        ) {
             // Keep the single-playing-video invariant before starting the newly
             // loaded focused player.
             for (&other_idx, other_player) in self.manga_video_players.iter_mut() {

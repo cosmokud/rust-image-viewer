@@ -486,6 +486,7 @@ pub(crate) fn process_manga_focused_video_load_request(
             if let Some(seconds) = request.resume_position_secs {
                 let _ = player.seek_to_time_with_mode(seconds, VideoSeekMode::Accurate);
             }
+            let _ = player.wait_for_paused_preroll(Duration::from_millis(500));
             player.update_duration();
             Ok(())
         },

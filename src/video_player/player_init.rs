@@ -23,18 +23,17 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Selects the preferred Windows zero-copy GPU converter backend when DX12 zero-copy is enabled,
-/// full-resolution GPU rendering (`output_dimensions.is_none()`) is active, and hardware decoding
-/// is not disabled.
+/// Selects the preferred Windows zero-copy GPU converter backend when DX12 zero-copy is enabled
+/// and hardware decoding is not disabled (both native-resolution and GPU-downscaled tile previews).
 pub(crate) fn select_zero_copy_backend(
     prefer_zero_copy_gpu: bool,
-    output_dimensions: Option<(u32, u32)>,
+    _output_dimensions: Option<(u32, u32)>,
     disable_hardware_decode: bool,
     enable_d3d12_decode: bool,
 ) -> Option<SharedGpuBackend> {
     #[cfg(target_os = "windows")]
     {
-        if !prefer_zero_copy_gpu || output_dimensions.is_some() || disable_hardware_decode {
+        if !prefer_zero_copy_gpu || disable_hardware_decode {
             return None;
         }
         if enable_d3d12_decode
@@ -56,7 +55,7 @@ pub(crate) fn select_zero_copy_backend(
     {
         let _ = (
             prefer_zero_copy_gpu,
-            output_dimensions,
+            _output_dimensions,
             disable_hardware_decode,
             enable_d3d12_decode,
         );
@@ -65,27 +64,41 @@ pub(crate) fn select_zero_copy_backend(
 }
 
 /// Builds the appsink caps string for video playback, optionally preferring a D3D12 or D3D11
-/// zero-copy `BGRA` GPU surface with `{ NV12, RGBA }` system-memory fallback.
+/// zero-copy `BGRA` GPU surface (native or GPU-downscaled) with system-memory fallback.
+///
+/// Deliberately omits `colorimetry=sRGB` on RGBA caps so `videoconvert` preserves BT.709
+/// transfer parity (`1:1:5:1`) with NV12 and D3D12/D3D11 GPU conversion instead of applying
+/// a darkening BT.709->sRGB transfer curve.
 pub(crate) fn build_video_appsink_caps_string_with_zero_copy(
     output_dimensions: Option<(u32, u32)>,
     zero_copy_backend: Option<SharedGpuBackend>,
 ) -> String {
-    match output_dimensions {
-        Some((width, height)) if width > 0 && height > 0 => format!(
-            "video/x-raw,format=RGBA,colorimetry=sRGB,width={},height={},pixel-aspect-ratio=1/1",
+    match (output_dimensions, zero_copy_backend) {
+        (Some((width, height)), Some(SharedGpuBackend::D3D12)) if width > 0 && height > 0 => {
+            format!(
+                "video/x-raw(memory:D3D12Memory),format=(string)BGRA,width={},height={},pixel-aspect-ratio=1/1;video/x-raw,format=RGBA,width={},height={},pixel-aspect-ratio=1/1",
+                width, height, width, height
+            )
+        }
+        (Some((width, height)), Some(SharedGpuBackend::D3D11)) if width > 0 && height > 0 => {
+            format!(
+                "video/x-raw(memory:D3D11Memory),format=(string)BGRA,width={},height={},pixel-aspect-ratio=1/1;video/x-raw,format=RGBA,width={},height={},pixel-aspect-ratio=1/1",
+                width, height, width, height
+            )
+        }
+        (Some((width, height)), None) if width > 0 && height > 0 => format!(
+            "video/x-raw,format=RGBA,width={},height={},pixel-aspect-ratio=1/1",
             width, height
         ),
-        _ => match zero_copy_backend {
-            Some(SharedGpuBackend::D3D12) => {
-                "video/x-raw(memory:D3D12Memory),format=(string)BGRA;video/x-raw,format=(string){ NV12, RGBA }"
-                    .to_string()
-            }
-            Some(SharedGpuBackend::D3D11) => {
-                "video/x-raw(memory:D3D11Memory),format=(string)BGRA;video/x-raw,format=(string){ NV12, RGBA }"
-                    .to_string()
-            }
-            None => "video/x-raw,format=(string){ NV12, RGBA }".to_string(),
-        },
+        (_, Some(SharedGpuBackend::D3D12)) => {
+            "video/x-raw(memory:D3D12Memory),format=(string)BGRA;video/x-raw,format=(string){ NV12, RGBA }"
+                .to_string()
+        }
+        (_, Some(SharedGpuBackend::D3D11)) => {
+            "video/x-raw(memory:D3D11Memory),format=(string)BGRA;video/x-raw,format=(string){ NV12, RGBA }"
+                .to_string()
+        }
+        (_, None) => "video/x-raw,format=(string){ NV12, RGBA }".to_string(),
     }
 }
 
@@ -120,13 +133,14 @@ pub(crate) fn build_video_appsink_caps(
 
 fn try_build_zero_copy_video_bin(
     backend: SharedGpuBackend,
+    output_dimensions: Option<(u32, u32)>,
     appsink: &gst_app::AppSink,
 ) -> Option<(gst::Bin, gst::Element)> {
     let (upload_name, convert_name) = match backend {
         SharedGpuBackend::D3D12 => ("d3d12upload", "d3d12convert"),
         SharedGpuBackend::D3D11 => ("d3d11upload", "d3d11convert"),
     };
-    let caps = build_video_appsink_caps_with_zero_copy(None, Some(backend)).ok()?;
+    let caps = build_video_appsink_caps_with_zero_copy(output_dimensions, Some(backend)).ok()?;
     let upload = gst::ElementFactory::make(upload_name).build().ok()?;
     let convert = gst::ElementFactory::make(convert_name).build().ok()?;
     let bin = gst::Bin::new();
@@ -262,7 +276,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             .drop(true)
             .wait_on_eos(false)
             .enable_last_sample(false)
-            .qos(true)
+            .qos(false)
             .sync(true)
             .build();
         appsink.set_drop_out_of_segment(true);
@@ -270,13 +284,17 @@ Ensure your GStreamer installation includes the playback elements (usually from 
         // Try building a zero-copy GPU sink bin first; if element creation or linking fails on
         // an exotic driver/installation, revert to the non-zero-copy `videoconvert` sink bin.
         let zero_copy_bin = zero_copy_backend.and_then(|backend| {
-            try_build_zero_copy_video_bin(backend, &appsink).or_else(|| {
+            try_build_zero_copy_video_bin(backend, output_dimensions, &appsink).or_else(|| {
                 if backend == SharedGpuBackend::D3D12
                     && gst::ElementFactory::find("d3d11upload").is_some()
                     && gst::ElementFactory::find("d3d11convert").is_some()
                     && d3d11_memory_api().is_some()
                 {
-                    try_build_zero_copy_video_bin(SharedGpuBackend::D3D11, &appsink)
+                    try_build_zero_copy_video_bin(
+                        SharedGpuBackend::D3D11,
+                        output_dimensions,
+                        &appsink,
+                    )
                 } else {
                     None
                 }

@@ -215,7 +215,8 @@ pub(crate) fn extract_first_frame_attempt(
 
     // Scale in native decoded YUV/alpha BEFORE `videoconvert` so 4K frames shrink to
     // thumbnail size before RGBA conversion, then auto-rotate with `videoflip` (if
-    // available) and convert to full-range sRGB RGBA for parity with `VideoPlayer`.
+    // available) and convert to full-range RGBA without forcing `colorimetry=sRGB`
+    // (which makes `videoconvert` apply a BT.709->sRGB TRC crush vs NV12/D3D12 `1:1:5:1`).
     let pipeline = gst::Pipeline::new();
     let uridecodebin = gst::ElementFactory::make("uridecodebin")
         .name("dec")
@@ -236,7 +237,7 @@ pub(crate) fn extract_first_frame_attempt(
                 None
             }
         });
-    let rgba_caps = gst::Caps::from_str("video/x-raw,format=RGBA,colorimetry=sRGB").ok()?;
+    let rgba_caps = gst::Caps::from_str("video/x-raw,format=RGBA").ok()?;
     let rgba_capsfilter = gst::ElementFactory::make("capsfilter")
         .property("caps", &rgba_caps)
         .build()
@@ -525,7 +526,7 @@ pub(crate) fn extract_first_frame_attempt(
         }
     };
 
-    let initial_wait = wait_for_frame(alpha_error, 600);
+    let initial_wait = wait_for_frame(alpha_error, 1500);
     let extracted_frame = match initial_wait {
         WaitOutcome::Error | WaitOutcome::NoVideoStream => None,
         WaitOutcome::FrameReady => {

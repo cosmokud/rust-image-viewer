@@ -140,6 +140,20 @@ impl VideoPlayer {
         Ok(())
     }
 
+    /// Wait up to `timeout` for the pipeline (both video and audio sinks) to finish
+    /// transitioning into `State::Paused` so playback starts cleanly from the prerolled frame.
+    pub fn wait_for_paused_preroll(&mut self, timeout: Duration) -> bool {
+        let pipeline = self.pipeline.clone();
+        let gst_timeout =
+            gst::ClockTime::from_nseconds(timeout.as_nanos().min(u64::MAX as u128) as u64);
+        let thread_timeout = timeout.saturating_add(Duration::from_millis(250));
+        run_gst_with_timeout("wait-paused-preroll", thread_timeout, move || {
+            let (res, cur, _) = pipeline.state(gst_timeout);
+            res.is_ok() && cur == gst::State::Paused
+        })
+        .unwrap_or(false)
+    }
+
     /// `play()` without the wait: the state change runs on the control thread and the local state
     /// is applied now, so the next frame already reports "playing". `false` = queue gone
     /// (caller retries next frame); a failed state change arrives as `ControlEvent::Failed`.
