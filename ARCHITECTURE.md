@@ -663,6 +663,23 @@ started, leaving visible tiles at preview resolution until something else asked 
 the symptom showed up after `End`/`Home` jumps, scrollbar drags and pans, all of which leave the
 loader idle with the debounce still running.
 
+Settling is a numeric contract, not only a policy one. The wheel spring
+(`manga_tick_wheel_scroll_animation`) and the inertial lerp (`manga_tick_scroll_animation`)
+integrate in `f64` although the UI struct keeps `manga_scroll_offset`, `manga_scroll_target` and
+`manga_scroll_velocity` as `f32` (`src/app/manga/scroll_input.rs`): at deep offsets (≳ 2^16 px)
+one `f32` ULP is coarser than `INTERIOR_SNAP_POSITION_EPSILON = 0.05`, so an `f32` spring stalls
+exactly one ULP from its target with velocity `≈ ω·ULP/2`, never satisfies the epsilon test, and
+returns "still animating" forever. `manga_scroll_exact_offset: Option<f64>` carries the exact
+position; it auto-resyncs from the `f32` field whenever anything else writes that field (layout
+clamp, scrollbar drag, tests) and is cleared on stop and on settle. Boundary snapping keeps its
+`max_scroll·EPSILON·4` tolerance because there the target is itself unrepresentable; interior
+targets use the flat epsilon only. Any never-settling spring leaves
+`manga_navigation_active_for_heavy_work()` true forever — navigation LOD stays pinned, refine is
+deferred, the 150 ms wheel grace never expires — so this is what keeps the policy above honest at
+the bottom of a very long strip. In the same spirit, a resident paused Solo player no longer takes
+the repaint slot (`app_loop` only honours `video_player.is_some()` outside manga mode), which had
+been skipping `manga_settle_upgrade_wake()`, the spinner wake and the demand wake.
+
 ### 6.10 GPU upload discipline
 
 Decoded payloads never touch a texture from a worker:
