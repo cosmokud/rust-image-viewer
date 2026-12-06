@@ -1,6 +1,6 @@
 # Configuration
 
-The config file is at `%APPDATA%\rust-image-viewer\config.ini` on Windows. Delete it to regenerate the defaults.
+The settings live in the preset file `%APPDATA%\rust-image-viewer\presets\<name>.ini` on Windows (`default.ini` when no preset is chosen); runtime state (`[State]`, the active preset name) is in `state.ini` beside it. Delete a preset to fall back to the defaults. A legacy `config.ini` next to the exe or in the config directory is migrated into `presets\User.ini` on first launch and then removed.
 
 ## General
 
@@ -85,7 +85,7 @@ The four decode rows form the **Decode limits** card in Settings -> Performance;
 budgets (`metadata_cache_max_size_mb`, `masonry_metadata_ram_cache_limit_mb`,
 `texture_cache_vram_limit_mb`) form the **Caches** card. For the two megapixel
 rows the slider range is a convenience: typing a number into the box next to it, or writing the
-key in `config.ini`, is not limited to that range, and the value is used exactly as written.
+key in the preset file, is not limited to that range, and the value is used exactly as written.
 
 ## Quality
 

@@ -309,3 +309,99 @@ pub(crate) fn tests_never_resolve_the_real_profile_directory() {
         "test config dir resolved to a bare app directory"
     );
 }
+
+/// `assets/config.ini` ships the legacy spellings, and `parse_ini` honours a key only through
+/// `INI_ALIASES` or one of its hardcoded enum arms. A registry key in the template's `[Settings]`
+/// block that has neither is silently ignored — which is what happened to
+/// `masonry_items_per_row_max`, listed there since 0.5.0 and never read. Probe every such key
+/// with a value that is not the default and keep the ones the reader drops.
+#[test]
+pub(crate) fn every_settings_key_in_the_legacy_template_is_read() {
+    use crate::settings_registry::capture;
+
+    let template = include_str!("../../assets/config.ini");
+    let mut section = String::new();
+    let mut ignored = Vec::new();
+    for line in template.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            section = name.trim().to_string();
+            continue;
+        }
+        if !section.eq_ignore_ascii_case("settings") {
+            continue;
+        }
+        let Some((key, _)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_lowercase();
+        let Some(id) = crate::settings_registry::setting_index_for_key(&key) else {
+            continue;
+        };
+        let Some(probe) = probe_text_for_template(id) else {
+            continue;
+        };
+        let parsed = Config::parse_ini(&format!("[Settings]\n{key} = {probe}\n"));
+        if capture(&parsed) == capture(&Config::default()) {
+            ignored.push(key);
+        }
+    }
+
+    assert!(
+        ignored.is_empty(),
+        "assets/config.ini ships keys the legacy reader drops: {ignored:?}"
+    );
+}
+
+/// A value that is not `id`'s default and that the setting accepts, for the kinds a
+/// hand-edited `[Settings]` row can carry. `None` for the kinds that are spelled differently
+/// there (colours, shortcuts), which the hardcoded arms read.
+#[cfg(test)]
+fn probe_text_for_template(id: usize) -> Option<String> {
+    use crate::settings_registry::{get, set, SettingKind, SettingValue, SETTINGS};
+
+    let default = get(&Config::default(), id);
+    match SETTINGS[id].kind {
+        SettingKind::Bool => Some(match default {
+            SettingValue::Bool(true) => "false".to_string(),
+            _ => "true".to_string(),
+        }),
+        SettingKind::Int { min, max, .. } => {
+            let current = match default {
+                SettingValue::Num(value) => value,
+                _ => min as f64,
+            };
+            Some(if current == max as f64 {
+                format!("{min}")
+            } else {
+                format!("{max}")
+            })
+        }
+        SettingKind::Float { min, max, .. } => {
+            let current = match default {
+                SettingValue::Num(value) => value,
+                _ => min,
+            };
+            Some(if current == max {
+                format!("{min}")
+            } else {
+                format!("{max}")
+            })
+        }
+        SettingKind::Enum { values } => values
+            .iter()
+            .find(|value| {
+                let mut probe = Config::default();
+                set(&mut probe, id, &SettingValue::Text(value.to_string())).is_ok()
+                    && get(&probe, id) != default
+            })
+            .map(|value| value.to_string()),
+        _ => None,
+    }
+}

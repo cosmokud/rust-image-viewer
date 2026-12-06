@@ -10,7 +10,7 @@ code for a given behaviour actually lives, in the order a question is normally a
 where is it, why is it built that way). Read §2 for the map, §3–§5 for the request lifetime, and
 jump to the chapter whose subject matches the change you were asked to make.
 
-Documented against **0.5.2** (the `wgpu`/DX12 renderer, GPU shaders and the release checker are new
+Documented against **0.5.3** (the `wgpu`/DX12 renderer, GPU shaders and the release checker are new
 since 0.4.8; the `src/app/` split and the layered floating-zoom stage came before that. The
 previous revision of this file covered 0.4.8, and 0.4.1-rc.5 before it).
 
@@ -102,7 +102,7 @@ than one file.
 | `src/windows_env.rs` | Win32 glue: registry PATH refresh, maximize/restore, scale-change subclass, icon install, taskbar identity, DWM cloak, native frame theme (`set_window_dark_titlebar`), `main_hwnd` primary-mouse capture, synchronous cursor resync | Native window behaviour |
 | `src/windows_zoom_stage.rs` | `ZoomStageWindow`: reusable `WS_EX_LAYERED` window + capacity-bucketed DIB, `UpdateLayeredWindow` commits, wheel/interrupt/mouse queues, `dwm_flush` and composition-refresh pacing | The zero-flicker floating zoom stage |
 | `src/diag.rs` | Opt-in `env.local` forensics: stage timings, counters, hang watchdog, panic hook | The only way to see a real freeze after the fact |
-| `assets/config.ini` | Canonical config template | Ship-time source of truth for defaults |
+| `assets/config.ini` | Legacy `config.ini` template, copied beside the exe and migrated into `presets/User.ini` | Lists the legacy spellings; a registry key in it is read only through `INI_ALIASES` |
 | `build.rs` | Config-template sync, icon embedding, delay-loaded GStreamer DLLs | Smaller image-only startup |
 | `build-installers.ps1` | AVX2 + legacy `-legacy` x86-64-v2 installers | Two binaries per release |
 | `packaging/nsis/installer.nsi` | NSIS template with legacy WiX/MSI migration | Upgrade safety across generations |
@@ -297,7 +297,7 @@ runtime `max_texture_dimension_2d` from `wgpu_render_state.device.limits()` (fal
 when the backend cannot report limits), and installs `app::device_loss::install`. The custom WGSL
 pipeline sets (`scaling`, `nv12_video`, `d3d_video`) initialize on their first `prepare` instead
 of before Frame 1, so image startup never pays for the video pipelines. `ImageViewer::new`
-receives the `Config` `bootstrap::main` already loaded, so `config.ini` is read once per launch
+receives the `Config` `bootstrap::main` already loaded, so the active preset file is read once per launch
 instead of twice. It then configures the `Dark` and `Light` visual sets and applies
 `config.theme`, adjusts double-click timing, and issues the first `load_image` /
 `load_media_internal`.
@@ -833,7 +833,7 @@ fallback (`image_decode.rs`). Techniques:
 - decode budget from the header (`budget.rs`): the ceiling is the `max_decode_megapixels`
   setting (default 256 MP, decimal megapixels, published into an `AtomicU64` by
   `set_max_decode_megapixels`). The 8-1024 range in the registry table bounds the slider only: the
-  number box and `config.ini` accept any larger value and it is honoured, with
+  number box and a preset file accept any larger value and it is honoured, with
   `ABSOLUTE_MAX_DECODED_PIXELS = 1,000,000 MP` as the single backstop. `MIN_DECODE_ALLOC_BYTES =
   256 MiB` is the floor of the header-derived `max_alloc`, whose ceiling is the setting itself
   (`4 x ceiling + 128 MiB` of decoder scratch) rather than a fixed constant. The order of the two
@@ -1195,7 +1195,7 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
   `Caches`; Appearance holds `Theme` and `Masonry`).
 - `SettingKind::Int { min, max, slider_only, hard_min }`: `slider_only` is the distinction that
   matters for the decode limits — the slider stops at the documented range, while the box beside it
-  and `config.ini` accept anything above `hard_min`, so `10000` MP really is a 10000 MP limit.
+  and a preset file accept anything above `hard_min`, so `10000` MP really is a 10000 MP limit.
 - `types.rs`: `SettingsTab` (`General, Appearance, ZoomScroll, Motion, Autoscroll, Window, Files,
   Video, Performance, Shortcuts`), `SettingKind`, `RowControl`, `SettingValue`, `Applies`.
 - `accessors.rs`: generic `value_of` / `set_bool` / `set_num_field` / `set_text` over `Config`.
@@ -1234,7 +1234,11 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 Because the table and the accessors are separate, adding a setting means: one entry in
 `table.rs`, one arm in `value_of` and one in the matching `set_*` in `accessors.rs` — the settings
-window, the INI file and the presets pick it up without further edits.
+window and the presets pick it up without further edits. The legacy `assets/config.ini` does not:
+`parse_ini` routes a key only through `INI_ALIASES`, so a setting that should also work from that
+file (and from a hand-edited legacy `config.ini` on the way into `presets/User.ini`) needs one more
+row there. A key added to the template without that row is silently ignored, which is why the two
+are always edited together.
 
 ### 12.4 Windowing and transitions
 

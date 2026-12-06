@@ -17,7 +17,7 @@ use std::path::PathBuf;
 /// The table is per section, and a spelling may appear in more than one section only when it
 /// must route to a different key there: `[Settings] controls_hide_delay` is the controls
 /// delay, `[Video] controls_hide_delay` is the legacy name for the bottom overlay delay.
-pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 76] = [
+pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 79] = [
     (
         IniSection::Settings,
         &["controls_hide_delay"],
@@ -580,5 +580,20 @@ pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 76] = [
             "automatic_update_check",
         ],
         "check_for_updates",
+    ),
+    (
+        IniSection::Settings,
+        &["masonry_items_per_row_max"],
+        "masonry_items_per_row_max",
+    ),
+    (
+        IniSection::Settings,
+        &["update_check_interval_hours"],
+        "update_check_interval_hours",
+    ),
+    (
+        IniSection::Settings,
+        &["copy_path_separator"],
+        "copy_path_separator",
     ),
 ];
