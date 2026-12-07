@@ -500,6 +500,9 @@ impl VideoPlayer {
         &mut self,
         selection: VideoSubtitleSelection,
     ) -> Result<(), String> {
+        // A rebuild that is still running was started for an older choice: this pick supersedes
+        // it, so its replacement must never land on top of it.
+        self.pending_subtitle_rebuild = None;
         let legacy = self.uses_legacy_track_selection();
         self.subtitle_selection_is_default = false;
 
@@ -576,23 +579,45 @@ impl VideoPlayer {
 
     /// Apply a snapshot on a freshly created player. Subtitle failures (a track the new stream
     /// does not have, a sidecar this pipeline was not built with) are reported, not silent.
+    ///
+    /// A selection the incoming player already has is left alone: `set_subtitle_selection`
+    /// flush-seeks to make a switch render, which would otherwise freeze a freshly warmed
+    /// pipeline (every LQ→HQ swap) for a track that was never going to change.
     pub fn apply_track_selection_snapshot(
         &mut self,
         snapshot: &VideoTrackSelectionSnapshot,
     ) -> Result<(), String> {
         let mut errors = Vec::new();
-        if let Err(err) = self.set_audio_selection(snapshot.audio) {
-            errors.push(err);
+        if self.current_audio_selection() != snapshot.audio {
+            if let Err(err) = self.set_audio_selection(snapshot.audio) {
+                errors.push(err);
+            }
         }
-        if let Err(err) = self.set_subtitle_selection(snapshot.subtitle.clone()) {
-            errors.push(err);
-            let _ = self.set_subtitle_selection(VideoSubtitleSelection::Off);
+        if self.settled_subtitle_selection() != snapshot.subtitle {
+            if let Err(err) = self.set_subtitle_selection(snapshot.subtitle.clone()) {
+                errors.push(err);
+                let _ = self.set_subtitle_selection(VideoSubtitleSelection::Off);
+            }
         }
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    /// The subtitle selection this player renders, or settles on once `playbin`'s own default is
+    /// adopted.
+    ///
+    /// A pipeline that was never polled turns the first embedded track on by itself, so a
+    /// migration that wants exactly that track must not flush-seek to get it. Anything else
+    /// (`Off`, another embedded track) has to be applied: only `Off` is free, and it must never
+    /// be mistaken for the default adoption would pick.
+    fn settled_subtitle_selection(&self) -> VideoSubtitleSelection {
+        if self.subtitle_selection_is_default {
+            return VideoSubtitleSelection::Embedded(0);
+        }
+        self.current_subtitle_selection()
     }
 
     /// The sidecar this pipeline was prerolled with, if any.

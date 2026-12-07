@@ -202,70 +202,139 @@ impl VideoPlayer {
             .clone()
     }
 
-    /// Everything [`VideoPlayer::new`] was called with, so a new subtitle sidecar (which
-    /// `playbin` only honours before the first preroll) can rebuild the same pipeline shape.
+    /// Start building a replacement pipeline with `subri` prerolled, off the UI thread.
     ///
-    /// Position, play/pause, the live volume and mute, and the audio track come along. Pipeline
-    /// creation, preroll and the seek run on a helper thread, which is joined before this player
-    /// is swapped out: the UI thread never blocks on the decoder, and the previous frame stays
-    /// visible until the replacement has one to deliver.
+    /// `playbin` only honours `suburi` before the first preroll, so a new sidecar needs a whole
+    /// new pipeline. It is created, prerolled, seeked and handed this player's track selection on
+    /// the `riv-video-rebuild` thread: this pipeline keeps playing (and the UI thread stays
+    /// responsive) until [`VideoPlayer::poll_pending_subtitle_rebuild`] swaps the replacement in.
+    /// A later call supersedes an earlier one, so a stale rebuild can never overwrite a newer
+    /// choice; the superseded replacement is dropped on the thread that built it.
     pub fn rebuild_with_initial_subtitle(&mut self, subri: Option<&Path>) -> Result<(), String> {
         let params = self.rebuild_create_params();
+        // A rebuild already running for this same sidecar is reused. Any other one is for a
+        // superseded choice: dropping it discards whatever it produces.
+        let pending = self.pending_subtitle_rebuild.take();
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.sidecar.as_deref() == subri)
+        {
+            self.pending_subtitle_rebuild = pending;
+            return Ok(());
+        }
         if params.initial_suburi.as_deref() == subri {
             return Ok(());
         }
+
         let position = self.displayed_position();
         let selection = self.track_selection_snapshot();
         let playing = self.is_playing;
         let subri = subri.map(Path::to_path_buf);
+        let thread_subri = subri.clone();
+        let (sender, result) = crossbeam_channel::bounded(1);
 
         // shortcut: the rebuild calls `new` directly, so it skips the decoder-fallback ladder;
         // the file just played on this machine, so retry once a sidecar switch hits a demotion.
-        let built = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("riv-video-rebuild".to_string())
-            .spawn(move || -> Result<VideoPlayer, String> {
-                let mut replacement = VideoPlayer::new(
-                    &params.path,
-                    params.muted,
-                    params.initial_volume,
-                    params.prefer_hardware_decode,
-                    params.disable_hardware_decode,
-                    params.enable_d3d12_decode,
-                    params.prefer_zero_copy_gpu,
-                    params.source_dimensions,
-                    params.output_dimensions,
-                    subri.as_deref(),
-                )?;
-                // Preroll first: `suburi` has to be in place before it and the seek needs streams.
-                replacement.pause()?;
-                let _ = replacement.wait_for_paused_preroll(Duration::from_millis(500));
-                replacement.update_duration();
-                if let Some(position) = position.filter(|position| position.as_secs_f64() > 0.001) {
-                    replacement
-                        .seek_to_time_with_mode(position.as_secs_f64(), VideoSeekMode::Accurate)?;
-                    let _ = replacement.wait_for_paused_preroll(Duration::from_millis(250));
-                }
-                let subtitle = match &subri {
-                    Some(path) => VideoSubtitleSelection::External(path.clone()),
-                    None => VideoSubtitleSelection::Off,
-                };
-                replacement.apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
-                    audio: selection.audio,
-                    subtitle,
-                })?;
-                if playing {
-                    replacement.play()?;
-                }
-                Ok(replacement)
+            .spawn(move || {
+                let built = (|| -> Result<VideoPlayer, String> {
+                    let mut replacement = VideoPlayer::new(
+                        &params.path,
+                        params.muted,
+                        params.initial_volume,
+                        params.prefer_hardware_decode,
+                        params.disable_hardware_decode,
+                        params.enable_d3d12_decode,
+                        params.prefer_zero_copy_gpu,
+                        params.source_dimensions,
+                        params.output_dimensions,
+                        thread_subri.as_deref(),
+                    )?;
+                    // Preroll first: `suburi` has to be in place before it and the seek needs
+                    // streams.
+                    replacement.pause()?;
+                    let _ = replacement.wait_for_paused_preroll(Duration::from_millis(500));
+                    replacement.update_duration();
+                    if let Some(position) =
+                        position.filter(|position| position.as_secs_f64() > 0.001)
+                    {
+                        replacement.seek_to_time_with_mode(
+                            position.as_secs_f64(),
+                            VideoSeekMode::Accurate,
+                        )?;
+                        let _ = replacement.wait_for_paused_preroll(Duration::from_millis(250));
+                    }
+                    let subtitle = match &thread_subri {
+                        Some(path) => VideoSubtitleSelection::External(path.clone()),
+                        None => VideoSubtitleSelection::Off,
+                    };
+                    replacement.apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                        audio: selection.audio,
+                        subtitle,
+                    })?;
+                    if playing {
+                        replacement.play()?;
+                    }
+                    Ok(replacement)
+                })();
+                // A superseded rebuild finds no receiver: its replacement is dropped here.
+                let _ = sender.send(built);
             })
             .map_err(|err| format!("Failed to start the subtitle rebuild: {}", err))?;
-        let replacement = built
-            .join()
-            .map_err(|_| "The subtitle rebuild panicked".to_string())?;
 
-        // The outgoing pipeline tears its own threads down on drop.
-        *self = replacement?;
+        self.pending_subtitle_rebuild = Some(PendingSubtitleRebuild {
+            sidecar: subri,
+            result,
+        });
         Ok(())
+    }
+
+    /// Swap in the replacement a background sidecar rebuild finished, if one is ready.
+    ///
+    /// Called once per frame: the swap never happens at the click that started the rebuild, so a
+    /// failure is reported here instead. The live volume, mute, play state and audio track come
+    /// along, since the user can change any of them while the rebuild runs.
+    pub fn poll_pending_subtitle_rebuild(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_subtitle_rebuild.as_ref() else {
+            return Ok(());
+        };
+        let built = match pending.result.try_recv() {
+            Ok(built) => built,
+            Err(crossbeam_channel::TryRecvError::Empty) => return Ok(()),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.pending_subtitle_rebuild = None;
+                return Err("The subtitle rebuild stopped without a player".to_string());
+            }
+        };
+        self.pending_subtitle_rebuild = None;
+        let mut replacement = built?;
+
+        // The rebuild captured these when it started; a change since still belongs to the
+        // picture that stays on screen through the swap.
+        replacement.set_volume(self.volume);
+        replacement.set_muted(self.is_muted);
+        let mut audio_error = None;
+        if replacement.current_audio_selection() != self.audio_selection {
+            audio_error = replacement.set_audio_selection(self.audio_selection).err();
+        }
+        // Queued, never awaited: this runs on the UI thread.
+        if self.is_playing && !replacement.is_playing() {
+            replacement.play_async();
+        } else if !self.is_playing && replacement.is_playing() {
+            replacement.pause_async();
+        }
+
+        // shortcut: the replacement sits at the position the rebuild captured, so a seek made
+        // while it ran is lost; re-seek here once a rebuild can outlast a user seek.
+        // The outgoing pipeline tears its own threads down on drop.
+        *self = replacement;
+        audio_error.map_or(Ok(()), Err)
+    }
+
+    /// Whether a background sidecar rebuild is still running (the UI keeps repainting for it).
+    pub fn has_pending_subtitle_rebuild(&self) -> bool {
+        self.pending_subtitle_rebuild.is_some()
     }
 
     /// [`VideoPlayer::create_params`] with the volume and mute this player is at now, so a
@@ -574,6 +643,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             control_error: None,
             runtime_error: None,
             alpha_decode_error: None,
+            pending_subtitle_rebuild: None,
         };
 
         let mut player = player;

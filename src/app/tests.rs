@@ -6377,3 +6377,48 @@ pub(crate) fn video_notice_panel_survives_a_viewport_smaller_than_its_inset() {
         );
     }
 }
+
+#[test]
+pub(crate) fn sidecar_rebuild_failures_surface_in_both_solo_and_manga() {
+    let ctx = egui::Context::default();
+    let sidecar = PathBuf::from("clip_0.thai.srt");
+    let failed_rebuild = |detail: &str| {
+        let (sender, result) = crossbeam_channel::bounded(1);
+        sender
+            .send(Err(detail.to_string()))
+            .expect("the rebuild result is queued");
+        crate::video_player::PendingSubtitleRebuild {
+            sidecar: Some(sidecar.clone()),
+            result,
+        }
+    };
+    let Some(mut solo) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+        return;
+    };
+    let Some(mut manga) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+        return;
+    };
+    let mut viewer = ImageViewer::default();
+
+    // A rebuild that failed while the user was somewhere else still has to be seen, in solo…
+    solo.pending_subtitle_rebuild = Some(failed_rebuild("solo sidecar failed"));
+    viewer.video_player = Some(solo);
+    viewer.poll_pending_subtitle_rebuilds(&ctx);
+    let (title, detail, _) = viewer.video_notice.clone().expect("a failure is shown");
+    assert_eq!(title, "Subtitle track unavailable");
+    assert_eq!(detail, "solo sidecar failed");
+    assert!(!viewer
+        .video_player
+        .as_ref()
+        .expect("solo player")
+        .has_pending_subtitle_rebuild());
+
+    // …and in manga, whose players keep their own rebuild state.
+    manga.pending_subtitle_rebuild = Some(failed_rebuild("manga sidecar failed"));
+    viewer.manga_video_players.insert(0, manga);
+    viewer.poll_pending_subtitle_rebuilds(&ctx);
+    let (title, detail, _) = viewer.video_notice.clone().expect("a failure is shown");
+    assert_eq!(title, "Subtitle track unavailable");
+    assert_eq!(detail, "manga sidecar failed");
+    assert!(!viewer.manga_video_players[&0].has_pending_subtitle_rebuild());
+}

@@ -93,6 +93,16 @@ pub struct VideoPlayer {
     pub(crate) runtime_error: Option<String>,
     /// Alpha-path decode failure seen on the bus; consumed by the opaque-fallback retry.
     pub(crate) alpha_decode_error: Option<String>,
+    /// A sidecar rebuild building a replacement on a helper thread: this pipeline keeps playing
+    /// until [`VideoPlayer::poll_pending_subtitle_rebuild`] has one to swap in.
+    pub(crate) pending_subtitle_rebuild: Option<PendingSubtitleRebuild>,
+}
+
+/// A replacement pipeline a new subtitle sidecar is being prerolled into, off the UI thread.
+pub(crate) struct PendingSubtitleRebuild {
+    /// The sidecar the replacement is built with: a later choice supersedes the whole rebuild.
+    pub(crate) sidecar: Option<PathBuf>,
+    pub(crate) result: crossbeam_channel::Receiver<Result<VideoPlayer, String>>,
 }
 
 /// The arguments [`VideoPlayer::new`] built the pipeline from.

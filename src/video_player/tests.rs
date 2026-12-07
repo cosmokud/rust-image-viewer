@@ -1353,6 +1353,153 @@ mod tests {
     }
 
     #[test]
+    pub(crate) fn migrating_an_unchanged_track_selection_never_flush_seeks() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        // A pipeline that already delivered a frame: a subtitle reload would flush-seek it.
+        player.push_test_frame(640, 360, Some(Duration::from_secs(5)));
+        assert!(player.get_frame().is_some());
+        let control = player.attach_test_control_queue();
+        player.subtitle_selection = VideoSubtitleSelection::Embedded(0);
+
+        // The LQ→HQ swap case: the incoming pipeline sits on the track LQ is already on.
+        player
+            .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                audio: VideoAudioSelection::Track(0),
+                subtitle: VideoSubtitleSelection::Embedded(0),
+            })
+            .expect("the same selection applies");
+        assert_eq!(
+            control.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "an unchanged selection must not flush-seek a warmed pipeline"
+        );
+
+        // A sidecar both pipelines were prerolled with is equally nothing to do.
+        let sidecar = PathBuf::from("movie.thai.srt");
+        player.loaded_external_subtitle = Some(sidecar.clone());
+        player.subtitle_selection = VideoSubtitleSelection::External(sidecar.clone());
+        player
+            .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                audio: VideoAudioSelection::Track(0),
+                subtitle: VideoSubtitleSelection::External(sidecar),
+            })
+            .expect("the same sidecar applies");
+        assert_eq!(
+            control.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "the same sidecar must not be reloaded"
+        );
+
+        // A track that actually differs still switches, and that one has to flush-seek.
+        player
+            .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                audio: VideoAudioSelection::Track(0),
+                subtitle: VideoSubtitleSelection::Embedded(1),
+            })
+            .expect("another embedded track applies");
+        assert_eq!(control.try_recv(), Ok(()));
+    }
+
+    #[test]
+    pub(crate) fn migrating_onto_a_not_yet_polled_pipeline_keeps_its_default_subtitle() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        player.push_test_frame(640, 360, Some(Duration::from_secs(5)));
+        assert!(player.get_frame().is_some());
+        let control = player.attach_test_control_queue();
+        // Freshly prerolled by a worker and not polled yet: still on playbin's own default.
+        player.subtitle_selection = VideoSubtitleSelection::Off;
+        player.subtitle_selection_is_default = true;
+
+        // The first embedded track is what adoption would pick anyway: no flush seek, and the
+        // default is left in place so the incoming pipeline still adopts it.
+        player
+            .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                audio: VideoAudioSelection::Track(0),
+                subtitle: VideoSubtitleSelection::Embedded(0),
+            })
+            .expect("the first embedded track applies");
+        assert_eq!(
+            control.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+        assert!(player.subtitle_selection_is_default);
+
+        // `Off` is the user's choice: it must be applied or adoption would turn text back on.
+        player
+            .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                audio: VideoAudioSelection::Track(0),
+                subtitle: VideoSubtitleSelection::Off,
+            })
+            .expect("off applies");
+        assert!(!player.subtitle_selection_is_default);
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Off
+        );
+        // Clearing the text flag needs no seek either.
+        assert_eq!(
+            control.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
+    pub(crate) fn sidecar_rebuild_runs_off_thread_and_only_the_newest_choice_lands() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        let thai = PathBuf::from("movie.thai.srt");
+        let english = PathBuf::from("movie.eng.srt");
+        // The replacement applies the decoder preference on its own thread, which rewrites the
+        // process-wide rank env: serialize with the tests that read it.
+        #[cfg(target_os = "windows")]
+        let _ranks = RANK_ENV_TEST_LOCK.lock();
+
+        // The click returns with the rebuild still running: no pipeline is built on this thread,
+        // and the live pipeline stays untouched until the replacement is ready.
+        player
+            .rebuild_with_initial_subtitle(Some(&thai))
+            .expect("the rebuild starts");
+        assert!(player.has_pending_subtitle_rebuild());
+        assert_eq!(player.loaded_external_subtitle(), None);
+
+        // A newer sidecar supersedes the one still in flight…
+        player
+            .rebuild_with_initial_subtitle(Some(&english))
+            .expect("the newer rebuild starts");
+        assert!(player.has_pending_subtitle_rebuild());
+
+        // …and the stub has no file behind it, so that replacement cannot be built: the failure
+        // is reported by the poll instead of being swallowed.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reported = None;
+        while Instant::now() < deadline && reported.is_none() {
+            if let Err(err) = player.poll_pending_subtitle_rebuild() {
+                reported = Some(err);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reported.is_some(),
+            "a failed rebuild must surface its error"
+        );
+        assert!(!player.has_pending_subtitle_rebuild());
+
+        // Any other choice cancels a rebuild in flight, so a stale sidecar can never land on it.
+        player
+            .rebuild_with_initial_subtitle(Some(&thai))
+            .expect("the rebuild starts");
+        player
+            .set_subtitle_selection(VideoSubtitleSelection::Off)
+            .expect("off");
+        assert!(!player.has_pending_subtitle_rebuild());
+    }
+
+    #[test]
     pub(crate) fn optional_property_helpers_never_read_write_only_playbin_properties() {
         if VideoPlayer::ensure_init().is_err() {
             return;

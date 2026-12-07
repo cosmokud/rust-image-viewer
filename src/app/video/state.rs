@@ -403,6 +403,33 @@ impl ImageViewer {
         }
     }
 
+    /// Swap in the replacements background sidecar rebuilds finished, in both modes.
+    ///
+    /// A rebuild runs off the UI thread and the live picture keeps playing, so its swap and its
+    /// failures are only ever seen here, next to the other per-frame player polling.
+    pub(crate) fn poll_pending_subtitle_rebuilds(&mut self, ctx: &egui::Context) {
+        let mut errors = Vec::new();
+        let mut pending = false;
+        for player in self
+            .video_player
+            .iter_mut()
+            .chain(self.manga_video_players.values_mut())
+        {
+            if let Err(err) = player.poll_pending_subtitle_rebuild() {
+                errors.push(err);
+            }
+            pending |= player.has_pending_subtitle_rebuild();
+        }
+
+        for err in errors {
+            self.queue_video_notice("Subtitle track unavailable", err);
+        }
+        if pending {
+            // Nothing else asks for the frame that swaps a paused player.
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
     pub(crate) fn queue_solo_audio_track_switch(
         &mut self,
         ctx: &egui::Context,

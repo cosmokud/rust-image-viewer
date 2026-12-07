@@ -6,7 +6,9 @@ use crate::prelude::*;
 /// Apply a subtitle choice to a live player.
 ///
 /// A sidecar the pipeline was not prerolled with is ignored by `playbin` 1.28, so that choice
-/// rebuilds the player (position, play state, volume, mute and the audio selection come along).
+/// starts a background rebuild of the player (position, play state, volume, mute and the audio
+/// selection come along). The live picture keeps playing until the replacement is ready, and a
+/// newer choice supersedes the rebuild still in flight.
 pub(crate) fn apply_video_subtitle_selection(
     player: &mut VideoPlayer,
     selection: VideoSubtitleSelection,
@@ -21,8 +23,9 @@ pub(crate) fn apply_video_subtitle_selection(
 
 /// Move the user's audio/subtitle choice onto a replacement player (LQ→HQ swap, resize reload).
 ///
-/// An external subtitle is carried by rebuilding the incoming player with that sidecar, since
-/// it has to be prerolled with it.
+/// An external subtitle is carried by rebuilding the incoming player with that sidecar, since it
+/// has to be prerolled with it; that rebuild lands on a later frame (see
+/// [`VideoPlayer::poll_pending_subtitle_rebuild`]).
 pub(crate) fn migrate_video_track_selection(
     from: &VideoPlayer,
     to: &mut VideoPlayer,
@@ -30,7 +33,11 @@ pub(crate) fn migrate_video_track_selection(
     let snapshot = from.track_selection_snapshot();
     if let VideoSubtitleSelection::External(path) = &snapshot.subtitle {
         if to.loaded_external_subtitle() != Some(path.as_path()) {
+            // The rebuild carries this player's selection into the replacement, so the audio
+            // track has to be in place before it starts.
+            let audio_error = to.set_audio_selection(snapshot.audio).err();
             to.rebuild_with_initial_subtitle(Some(path.as_path()))?;
+            return audio_error.map_or(Ok(()), Err);
         }
     }
     to.apply_track_selection_snapshot(&snapshot)

@@ -137,6 +137,7 @@ impl ImageViewer {
             self.poll_pending_manga_video_load(ctx);
         }
         self.poll_pending_audio_track_switches(ctx);
+        self.poll_pending_subtitle_rebuilds(ctx);
         self.poll_updates(ctx);
         self.poll_pending_file_size_probe(ctx);
         self.ensure_current_file_size_label();

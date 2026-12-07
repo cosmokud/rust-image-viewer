@@ -208,6 +208,7 @@ impl VideoPlayer {
             control_error: None,
             runtime_error: None,
             alpha_decode_error: None,
+            pending_subtitle_rebuild: None,
         })
     }
 
