@@ -1362,6 +1362,8 @@ mod tests {
         assert!(player.get_frame().is_some());
         let control = player.attach_test_control_queue();
         player.subtitle_selection = VideoSubtitleSelection::Embedded(0);
+        // Chosen (or already adopted) rather than still `playbin`'s default.
+        player.subtitle_selection_is_default = false;
 
         // The LQ→HQ swap case: the incoming pipeline sits on the track LQ is already on.
         player
@@ -1403,32 +1405,44 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn migrating_onto_a_not_yet_polled_pipeline_keeps_its_default_subtitle() {
+    pub(crate) fn migrating_onto_a_not_yet_polled_pipeline_settles_its_defaults() {
         let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
             return;
         };
         player.push_test_frame(640, 360, Some(Duration::from_secs(5)));
         assert!(player.get_frame().is_some());
+        assert!(player.audio_selection_is_default);
         let control = player.attach_test_control_queue();
-        // Freshly prerolled by a worker and not polled yet: still on playbin's own default.
+        // Freshly prerolled by a worker and not polled yet: no choice of its own was ever made.
         player.subtitle_selection = VideoSubtitleSelection::Off;
         player.subtitle_selection_is_default = true;
 
-        // The first embedded track is what adoption would pick anyway: no flush seek, and the
-        // default is left in place so the incoming pipeline still adopts it.
+        // The first embedded track is what adoption would pick with no known track list, but a
+        // skip here would leave the default in place for a later adoption to override: the
+        // choice has to be applied, and that costs the reload.
         player
             .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
                 audio: VideoAudioSelection::Track(0),
                 subtitle: VideoSubtitleSelection::Embedded(0),
             })
             .expect("the first embedded track applies");
+        assert!(!player.subtitle_selection_is_default);
         assert_eq!(
-            control.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Embedded(0)
         );
-        assert!(player.subtitle_selection_is_default);
+        assert_eq!(control.try_recv(), Ok(()));
+
+        // `Track(0)` is settled the same way, or a later adoption could move the audio.
+        assert!(!player.audio_selection_is_default);
+        player.adopt_default_audio_selection();
+        assert_eq!(
+            player.current_audio_selection(),
+            VideoAudioSelection::Track(0)
+        );
 
         // `Off` is the user's choice: it must be applied or adoption would turn text back on.
+        player.subtitle_selection_is_default = true;
         player
             .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
                 audio: VideoAudioSelection::Track(0),
@@ -1444,6 +1458,129 @@ mod tests {
         assert_eq!(
             control.try_recv(),
             Err(crossbeam_channel::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
+    pub(crate) fn migrating_onto_an_unpolled_playbin_adopts_before_it_compares() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Some(playbin) = gst::ElementFactory::make("playbin").build().ok() else {
+            return;
+        };
+        let Ok(pipeline) = playbin.clone().downcast::<gst::Pipeline>() else {
+            return;
+        };
+        let Some(mut player) =
+            VideoPlayer::new_test_stub_with_pipeline(pipeline, (640, 360), false, false, None)
+        else {
+            return;
+        };
+        player.push_test_frame(640, 360, Some(Duration::from_secs(5)));
+        assert!(player.get_frame().is_some());
+        let control = player.attach_test_control_queue();
+
+        // The outgoing pipeline's track list: only the counts and the offset make up the cache
+        // key, and this playbin has no stream of its own.
+        let tracks = audio_track_infos(&[0, 1]);
+        player.audio_track_cache.borrow_mut().seed(
+            TrackCacheKey {
+                raw_count: player.raw_audio_track_count().unwrap_or(-1),
+                generation: player.stream_collection_generation,
+                offset: 0,
+            },
+            tracks.clone(),
+        );
+        player.subtitle_track_cache.borrow_mut().seed(
+            TrackCacheKey {
+                raw_count: player.raw_subtitle_track_count().unwrap_or(-1),
+                generation: player.stream_collection_generation,
+                offset: 0,
+            },
+            tracks,
+        );
+        // Not polled yet: `playbin`'s own default is still the selection, and with no stream
+        // selected that default is the first embedded track.
+        assert!(player.audio_selection_is_default);
+        player.subtitle_selection_is_default = true;
+
+        player
+            .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                audio: VideoAudioSelection::Track(0),
+                subtitle: VideoSubtitleSelection::Embedded(0),
+            })
+            .expect("the carried choice applies");
+        // Adopting the default is all this needed: the warmed pipeline already renders embedded
+        // 0, so a flush seek would freeze it for a track that never changes.
+        assert_eq!(
+            control.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "a settled default must not reload the subtitle stream"
+        );
+        assert!(!player.subtitle_selection_is_default);
+        player.adopt_default_subtitle_selection();
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Embedded(0)
+        );
+
+        // The audio default is settled too, so a later adoption cannot move the track.
+        assert!(!player.audio_selection_is_default);
+        player.adopt_default_audio_selection();
+        assert_eq!(
+            player.current_audio_selection(),
+            VideoAudioSelection::Track(0)
+        );
+
+        // A track that actually differs still switches, and that one has to flush-seek.
+        player
+            .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
+                audio: VideoAudioSelection::Track(0),
+                subtitle: VideoSubtitleSelection::Embedded(1),
+            })
+            .expect("another embedded track applies");
+        assert_eq!(control.try_recv(), Ok(()));
+    }
+
+    #[test]
+    pub(crate) fn track_selection_snapshot_carries_a_sidecar_rebuild_in_flight() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        let thai = PathBuf::from("movie.thai.srt");
+        // The replacement applies the decoder preference on its own thread, which rewrites the
+        // process-wide rank env: serialize with the tests that read it.
+        #[cfg(target_os = "windows")]
+        let _ranks = RANK_ENV_TEST_LOCK.lock();
+
+        player
+            .rebuild_with_initial_subtitle(Some(&thai))
+            .expect("the rebuild starts");
+        assert!(player.has_pending_subtitle_rebuild());
+        // The live pipeline still renders the old selection; the rebuild is the user's pick,
+        // so it is what a migration has to carry.
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Off
+        );
+        assert_eq!(
+            player.track_selection_snapshot().subtitle,
+            VideoSubtitleSelection::External(thai.clone())
+        );
+        assert_eq!(
+            player.track_selection_snapshot().audio,
+            player.current_audio_selection()
+        );
+
+        // With the rebuild gone the snapshot is the live selection again.
+        player
+            .set_subtitle_selection(VideoSubtitleSelection::Off)
+            .expect("off");
+        assert!(!player.has_pending_subtitle_rebuild());
+        assert_eq!(
+            player.track_selection_snapshot().subtitle,
+            VideoSubtitleSelection::Off
         );
     }
 

@@ -91,7 +91,11 @@ pub(crate) fn set_optional_i32_or_u32_property(element: &gst::Element, name: &st
 
 pub(crate) fn get_playbin_flags(playbin: &gst::Element) -> Option<u64> {
     let pspec = playbin.find_property("flags")?;
-    if !pspec.flags().contains(gst::glib::ParamFlags::READABLE) {
+    if !pspec.flags().contains(gst::glib::ParamFlags::READABLE)
+        // A `flags` property is not necessarily a flags type: `g_value_get_flags` on anything
+        // else is a GLib critical.
+        || !pspec.value_type().is_a(gst::glib::Type::FLAGS)
+    {
         return None;
     }
 
@@ -110,6 +114,9 @@ pub(crate) fn set_playbin_flags(playbin: &gst::Element, flags: u64) {
     let Some(pspec) = writable_pspec(playbin, "flags") else {
         return;
     };
+    if !pspec.value_type().is_a(gst::glib::Type::FLAGS) {
+        return;
+    }
 
     // Keep the property's dynamic flags type and set bits through GLib flags API.
     let mut property = gst::glib::Value::from_type(pspec.value_type());
