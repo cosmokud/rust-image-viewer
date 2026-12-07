@@ -23,18 +23,32 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-pub(crate) fn set_optional_bool_property(element: &gst::Element, name: &str, value: bool) {
-    if element.find_property(name).is_none() {
-        return;
-    }
+/// The pspec of `name` when `element` can be written now.
+///
+/// Never read the property to decide: `playbin`'s `subtitle-font-desc` is write-only, and
+/// `property_value` on it panics inside `glib`.
+fn writable_pspec(element: &gst::Element, name: &str) -> Option<gst::glib::ParamSpec> {
+    element.find_property(name).filter(|pspec| {
+        let flags = pspec.flags();
+        flags.contains(gst::glib::ParamFlags::WRITABLE)
+            // The element is already constructed, so GLib would refuse these.
+            && !flags.contains(gst::glib::ParamFlags::CONSTRUCT_ONLY)
+    })
+}
 
-    if element.property_value(name).get::<bool>().is_ok() {
+pub(crate) fn set_optional_bool_property(element: &gst::Element, name: &str, value: bool) {
+    let Some(pspec) = writable_pspec(element, name) else {
+        return;
+    };
+
+    if pspec.value_type() == bool::static_type() {
         element.set_property(name, value);
     }
 }
 
 pub(crate) fn get_optional_i32_or_u32_property(element: &gst::Element, name: &str) -> Option<i32> {
-    if element.find_property(name).is_none() {
+    let pspec = element.find_property(name)?;
+    if !pspec.flags().contains(gst::glib::ParamFlags::READABLE) {
         return None;
     }
 
@@ -46,37 +60,38 @@ pub(crate) fn get_optional_i32_or_u32_property(element: &gst::Element, name: &st
 }
 
 pub(crate) fn set_optional_i64_or_u64_property(element: &gst::Element, name: &str, value: i64) {
-    if element.find_property(name).is_none() {
+    let Some(pspec) = writable_pspec(element, name) else {
         return;
-    }
+    };
 
-    let property = element.property_value(name);
-    if property.get::<i64>().is_ok() {
+    let value_type = pspec.value_type();
+    if value_type == i64::static_type() {
         element.set_property(name, value);
-    } else if property.get::<u64>().is_ok() {
+    } else if value_type == u64::static_type() {
         element.set_property(name, value.max(0) as u64);
     }
 }
 
 pub(crate) fn set_optional_i32_or_u32_property(element: &gst::Element, name: &str, value: i32) {
-    if element.find_property(name).is_none() {
+    let Some(pspec) = writable_pspec(element, name) else {
         return;
-    }
+    };
 
-    let property = element.property_value(name);
-    if property.get::<i32>().is_ok() {
+    let value_type = pspec.value_type();
+    if value_type == i32::static_type() {
         element.set_property(name, value);
-    } else if property.get::<u32>().is_ok() {
+    } else if value_type == u32::static_type() {
         element.set_property(name, value.max(0) as u32);
-    } else if property.get::<i64>().is_ok() {
+    } else if value_type == i64::static_type() {
         element.set_property(name, value as i64);
-    } else if property.get::<u64>().is_ok() {
+    } else if value_type == u64::static_type() {
         element.set_property(name, value.max(0) as u64);
     }
 }
 
 pub(crate) fn get_playbin_flags(playbin: &gst::Element) -> Option<u64> {
-    if playbin.find_property("flags").is_none() {
+    let pspec = playbin.find_property("flags")?;
+    if !pspec.flags().contains(gst::glib::ParamFlags::READABLE) {
         return None;
     }
 
@@ -92,12 +107,12 @@ pub(crate) fn get_playbin_flags(playbin: &gst::Element) -> Option<u64> {
 }
 
 pub(crate) fn set_playbin_flags(playbin: &gst::Element, flags: u64) {
-    if playbin.find_property("flags").is_none() {
+    let Some(pspec) = writable_pspec(playbin, "flags") else {
         return;
-    }
+    };
 
     // Keep the property's dynamic flags type and set bits through GLib flags API.
-    let mut property = playbin.property_value("flags");
+    let mut property = gst::glib::Value::from_type(pspec.value_type());
     unsafe {
         gst::glib::gobject_ffi::g_value_set_flags(
             gst::glib::translate::ToGlibPtrMut::to_glib_none_mut(&mut property).0,
@@ -136,14 +151,10 @@ pub(crate) fn set_optional_string_property(
     name: &str,
     value: Option<&str>,
 ) {
-    if element.find_property(name).is_none() {
+    let Some(pspec) = writable_pspec(element, name) else {
         return;
-    }
-    if element
-        .property_value(name)
-        .get::<Option<String>>()
-        .is_err()
-    {
+    };
+    if pspec.value_type() != String::static_type() {
         return;
     }
 

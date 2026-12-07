@@ -1351,4 +1351,86 @@ mod tests {
             VideoSubtitleSelection::Off
         );
     }
+
+    #[test]
+    pub(crate) fn optional_property_helpers_never_read_write_only_playbin_properties() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Some(playbin) = gst::ElementFactory::make("playbin").build().ok() else {
+            return;
+        };
+
+        // `subtitle-font-desc` is write-only: probing it with `property_value` panicked in glib.
+        let pspec = playbin
+            .find_property("subtitle-font-desc")
+            .expect("playbin exposes subtitle-font-desc");
+        assert!(!pspec.flags().contains(gst::glib::ParamFlags::READABLE));
+        assert!(pspec.flags().contains(gst::glib::ParamFlags::WRITABLE));
+
+        // Every setter must refuse it on type alone, and none may panic doing so.
+        set_optional_string_property(&playbin, "subtitle-font-desc", Some("Sans 20"));
+        set_optional_string_property(&playbin, "subtitle-font-desc", None);
+        set_optional_bool_property(&playbin, "subtitle-font-desc", true);
+        set_optional_i64_or_u64_property(&playbin, "subtitle-font-desc", 1);
+        set_optional_i32_or_u32_property(&playbin, "subtitle-font-desc", 1);
+        // Readers report "absent" instead of reading it.
+        assert_eq!(
+            get_optional_i32_or_u32_property(&playbin, "subtitle-font-desc"),
+            None
+        );
+
+        // A readable string property still round-trips, both ways.
+        set_optional_string_property(&playbin, "suburi", Some("file:///subtitle.srt"));
+        assert_eq!(
+            playbin
+                .property_value("suburi")
+                .get::<Option<String>>()
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("file:///subtitle.srt")
+        );
+        set_optional_string_property(&playbin, "suburi", None);
+        assert_eq!(
+            playbin
+                .property_value("suburi")
+                .get::<Option<String>>()
+                .ok()
+                .flatten(),
+            None
+        );
+
+        // Flags are readable, and writing them keeps the rest of the bits.
+        let before = get_playbin_flags(&playbin).expect("playbin flags are readable");
+        enable_playbin_flags(&playbin, PLAY_FLAG_DOWNLOAD);
+        assert!(playbin_flag_enabled(&playbin, PLAY_FLAG_DOWNLOAD));
+        set_playbin_flags(&playbin, before);
+        assert_eq!(get_playbin_flags(&playbin), Some(before));
+    }
+
+    #[test]
+    pub(crate) fn subtitle_font_fallback_writes_a_real_playbin() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Some(playbin) = gst::ElementFactory::make("playbin").build().ok() else {
+            return;
+        };
+        let Ok(pipeline) = playbin.downcast::<gst::Pipeline>() else {
+            return;
+        };
+        let Some(player) =
+            VideoPlayer::new_test_stub_with_pipeline(pipeline, (640, 360), false, false, None)
+        else {
+            return;
+        };
+
+        // The same call `VideoPlayer::new` makes on a freshly built playbin, which panicked
+        // before the pspec-based guard: the property cannot be read back to check it.
+        player.apply_subtitle_font_fallback_for_selection(&VideoSubtitleSelection::Off);
+        player.apply_subtitle_font_fallback_for_selection(&VideoSubtitleSelection::External(
+            PathBuf::from("movie.thai.srt"),
+        ));
+    }
 }

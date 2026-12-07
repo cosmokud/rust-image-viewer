@@ -126,8 +126,27 @@ impl VideoPlayer {
         is_playing: bool,
         last_frame_pts: Option<Duration>,
     ) -> Option<Self> {
+        // Arguments are evaluated before the call, so init before building the pipeline.
         Self::ensure_init().ok()?;
-        let pipeline = gst::Pipeline::new();
+        Self::new_test_stub_with_pipeline(
+            gst::Pipeline::new(),
+            original_dims,
+            has_output_dimensions,
+            is_playing,
+            last_frame_pts,
+        )
+    }
+
+    /// Same stub around `pipeline`, for tests that need a real `playbin` element.
+    #[cfg(test)]
+    pub(crate) fn new_test_stub_with_pipeline(
+        pipeline: gst::Pipeline,
+        original_dims: (u32, u32),
+        has_output_dimensions: bool,
+        is_playing: bool,
+        last_frame_pts: Option<Duration>,
+    ) -> Option<Self> {
+        Self::ensure_init().ok()?;
         let video_sink = gst_app::AppSink::builder().build();
         let (_tx, control_events) = crossbeam_channel::bounded(1);
         let state = Arc::new(VideoState {
