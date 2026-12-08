@@ -30,6 +30,9 @@ pub struct VideoPlayer {
     pub(crate) volume_element: Option<gst::Element>,
     pub(crate) duration: Option<Duration>,
     pub(crate) is_playing: bool,
+    /// The media is a local `file://` URI: its BUFFERING messages are pipeline churn (a
+    /// multiqueue fill/drain cycle), never a network stall worth pausing playback for.
+    pub(crate) is_local_file: bool,
     pub(crate) buffering_paused: bool,
     pub(crate) buffering_pause_suppressed_until: Option<Instant>,
     pub(crate) is_muted: bool,

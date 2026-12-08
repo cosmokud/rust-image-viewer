@@ -458,6 +458,7 @@ impl VideoPlayer {
         let uri = gst::glib::filename_to_uri(path, None)
             .map_err(|e| format!("Failed to build file URI for {:?}: {}", path, e))?
             .to_string();
+        let is_local_file = uri.starts_with("file://");
 
         // Create the pipeline.
         // Prefer `playbin` first because its legacy track-selection properties are more stable
@@ -690,6 +691,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             buffering_pause_suppressed_until: None,
             is_muted: muted,
             volume: initial_volume.clamp(0.0, 1.0),
+            is_local_file,
             original_width: source_dimensions.map_or(0, |(width, _)| width),
             original_height: source_dimensions.map_or(0, |(_, height)| height),
             has_output_dimensions: output_dimensions.is_some(),

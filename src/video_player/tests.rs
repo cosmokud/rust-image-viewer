@@ -3039,4 +3039,101 @@ mod tests {
             "a switch cleared `subtitle-font-desc` to NULL"
         );
     }
+
+    /// A local file must never be put in buffering mode: that is what made multiqueue pause and
+    /// resume the audio sink on every fill/drain cycle of a loud scene.
+    #[test]
+    pub(crate) fn local_playback_never_uses_buffering_flags() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Ok(playbin) = gst::ElementFactory::make("playbin").build() else {
+            return;
+        };
+        // `playbin3` defaults PLAY_FLAG_BUFFERING on: configuring must clear it, not just leave
+        // it unset.
+        enable_playbin_flags(&playbin, PLAY_FLAG_BUFFERING | PLAY_FLAG_DOWNLOAD);
+        configure_local_file_playback_buffering(&playbin, "file:///tmp/movie.mkv");
+        let flags = get_playbin_flags(&playbin).expect("playbin exposes flags");
+        assert_eq!(flags & PLAY_FLAG_BUFFERING, 0, "flags: {flags:#x}");
+        assert_eq!(flags & PLAY_FLAG_DOWNLOAD, 0, "flags: {flags:#x}");
+        if playbin.find_property("use-buffering").is_some() {
+            assert!(!playbin.property::<bool>("use-buffering"));
+        }
+
+        // A network URI keeps whatever its source needs.
+        enable_playbin_flags(&playbin, PLAY_FLAG_BUFFERING);
+        configure_local_file_playback_buffering(&playbin, "https://example.invalid/movie.mkv");
+        assert_ne!(
+            get_playbin_flags(&playbin).unwrap() & PLAY_FLAG_BUFFERING,
+            0
+        );
+    }
+
+    /// A local file's BUFFERING message is multiqueue churn, not a network stall: it must never
+    /// queue a pause (which restarted the audio sink and cracked the sound).
+    #[test]
+    pub(crate) fn local_buffering_messages_never_pause_playback() {
+        let Some(mut player) = VideoPlayer::new_test_stub((320, 180), false, true, None) else {
+            return;
+        };
+        let _wake_rx = player.attach_test_control_queue();
+        player.is_local_file = true;
+        let pipeline = player.pipeline().clone();
+        let bus = pipeline.bus().expect("a test pipeline exposes a bus");
+        let post = |percent| {
+            bus.post(
+                gst::message::Buffering::builder(percent)
+                    .src(&pipeline)
+                    .build(),
+            )
+            .expect("the bus accepts a buffering message");
+        };
+
+        post(40);
+        assert!(!player.is_eos());
+        assert!(!player.is_buffering_paused());
+        assert!(
+            player
+                .control_queue
+                .as_ref()
+                .expect("test queue")
+                .commands
+                .lock()
+                .is_empty(),
+            "a local BUFFERING dip must not queue a pause"
+        );
+
+        // A network stream keeps the pause/resume hysteresis.
+        player.is_local_file = false;
+        post(40);
+        assert!(!player.is_eos());
+        assert!(player.is_buffering_paused());
+    }
+
+    /// A track switch tears the text/audio pads down: the gap is not a wedged decoder.
+    #[test]
+    pub(crate) fn stall_detection_waits_out_active_track_switches() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, true, None) else {
+            return;
+        };
+        let now = Instant::now();
+        player.play_started_at.set(Some(
+            now - STALL_DETECTION_START_GRACE - Duration::from_secs(1),
+        ));
+        player.last_frame_at.set(Some(
+            now - STALL_DETECTION_NO_FRAME_TIMEOUT - Duration::from_secs(1),
+        ));
+
+        player.state.set_control_track_switch_active(true);
+        player.mark_wedged_if_stalled();
+        assert!(
+            !player.is_wedged(),
+            "a track switch is not a stalled decoder"
+        );
+
+        player.state.set_control_track_switch_active(false);
+        player.mark_wedged_if_stalled();
+        assert!(player.is_wedged(), "no frame with no switch is a wedge");
+    }
 }

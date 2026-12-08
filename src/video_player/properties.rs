@@ -173,10 +173,14 @@ pub(crate) fn configure_local_file_playback_buffering(playbin: &gst::Element, ur
         return;
     }
 
-    // Keep a bounded forward window. This absorbs short disk stalls without forcing startup or
-    // random seeks to compete with a whole-file prefetch.
-    enable_playbin_flags(playbin, PLAY_FLAG_DOWNLOAD | PLAY_FLAG_BUFFERING);
-    set_optional_bool_property(playbin, "use-buffering", true);
+    // A local file has nothing to download and nothing to buffer for: enabling these made
+    // `multiqueue` oscillate 1 <-> 100 on high-bitrate scenes, and every dip paused the audio
+    // sink. `playbin3` defaults PLAY_FLAG_BUFFERING on, so it is cleared explicitly rather
+    // than only left unset.
+    disable_playbin_flags(playbin, PLAY_FLAG_BUFFERING | PLAY_FLAG_DOWNLOAD);
+    set_optional_bool_property(playbin, "use-buffering", false);
+    // The bounded window stays as pure source read-ahead: with buffering off it caps how far
+    // ahead the source reads, but never pauses playback when it fills.
     set_optional_i32_or_u32_property(playbin, "buffer-size", LOCAL_FILE_BUFFER_SIZE_BYTES);
     set_optional_i64_or_u64_property(playbin, "buffer-duration", LOCAL_FILE_BUFFER_DURATION_NS);
     set_optional_i64_or_u64_property(

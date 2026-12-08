@@ -69,6 +69,9 @@ impl VideoPlayer {
             || self.eos_seen
             || self.buffering_pause_suppressed_until.is_some()
             || self.state.seek_in_progress()
+            // A track switch tears down and re-links the text/audio pads: no frame for a
+            // while is expected there, not a wedged decoder.
+            || self.has_active_control_work()
         {
             return;
         }
@@ -173,6 +176,7 @@ impl VideoPlayer {
             volume_element: None,
             duration: Some(Duration::from_secs(60)),
             is_playing,
+            is_local_file: false,
             buffering_paused: false,
             buffering_pause_suppressed_until: None,
             is_muted: false,
@@ -269,6 +273,13 @@ impl VideoPlayer {
                                 self.buffering_paused, self.is_playing
                             )
                         });
+                        // A local file's buffering element cycles on its own (a high-bitrate
+                        // scene fills and drains multiqueue ~1.5x/s); pausing and resuming for
+                        // every dip restarts the audio sink and cracks the sound. Local playback
+                        // is never paused for BUFFERING.
+                        if self.is_local_file {
+                            continue;
+                        }
                         // Queued, not inline: this runs from the per-frame poll, and a 1 s blocking
                         // state change here is a visible frame stall.
                         if percent >= 100 {
