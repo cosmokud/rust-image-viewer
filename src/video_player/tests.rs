@@ -177,6 +177,22 @@ mod tests {
         assert!(ranks.contains("d3d11h264dec:512"), "ranks: {ranks}");
     }
 
+    /// Subtitle switches queued for the control thread that carry a flush seek.
+    pub(crate) fn queued_subtitle_reloads(player: &VideoPlayer) -> usize {
+        player
+            .control_queue
+            .as_ref()
+            .map(|queue| {
+                queue
+                    .commands
+                    .lock()
+                    .iter()
+                    .filter(|command| matches!(command, ControlCommand::SetSubtitle(switch) if switch.reload))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     pub(crate) fn test_control_queue(wake_tx: crossbeam_channel::Sender<()>) -> ControlQueue {
         ControlQueue {
             commands: Arc::new(Mutex::new(VecDeque::new())),
@@ -1373,8 +1389,8 @@ mod tests {
             })
             .expect("the same selection applies");
         assert_eq!(
-            control.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty),
+            queued_subtitle_reloads(&player),
+            0,
             "an unchanged selection must not flush-seek a warmed pipeline"
         );
 
@@ -1389,8 +1405,8 @@ mod tests {
             })
             .expect("the same sidecar applies");
         assert_eq!(
-            control.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty),
+            queued_subtitle_reloads(&player),
+            0,
             "the same sidecar must not be reloaded"
         );
 
@@ -1455,10 +1471,7 @@ mod tests {
             VideoSubtitleSelection::Off
         );
         // Clearing the text flag needs no seek either.
-        assert_eq!(
-            control.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty)
-        );
+        assert_eq!(queued_subtitle_reloads(&player), 0);
     }
 
     #[test]
@@ -1514,8 +1527,8 @@ mod tests {
         // Adopting the default is all this needed: the warmed pipeline already renders embedded
         // 0, so a flush seek would freeze it for a track that never changes.
         assert_eq!(
-            control.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Empty),
+            queued_subtitle_reloads(&player),
+            0,
             "a settled default must not reload the subtitle stream"
         );
         assert!(!player.subtitle_selection_is_default);
@@ -1716,5 +1729,484 @@ mod tests {
         player.apply_subtitle_font_fallback_for_selection(&VideoSubtitleSelection::External(
             PathBuf::from("movie.thai.srt"),
         ));
+    }
+
+    #[test]
+    pub(crate) fn control_queue_coalesces_track_switches_and_keeps_a_pending_state_change() {
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let queue = test_control_queue(wake_tx);
+        let subtitle = |index: i32| {
+            Box::new(SubtitleSwitch {
+                selection: VideoSubtitleSelection::Embedded(index),
+                offset: 1,
+                streams: None,
+                stream_collection: None,
+                reload: true,
+                fallback_pts: None,
+            })
+        };
+
+        // Rapid picks: only the latest switch reaches the pipeline.
+        assert!(queue.send(ControlCommand::SetSubtitle(subtitle(0))));
+        assert!(queue.send(ControlCommand::SetSubtitle(subtitle(1))));
+        {
+            let queued = queue.commands.lock();
+            assert_eq!(queued.len(), 1, "a burst of picks leaves one switch queued");
+            assert!(matches!(
+                queued.front(),
+                Some(ControlCommand::SetSubtitle(switch))
+                    if switch.selection == VideoSubtitleSelection::Embedded(1)
+            ));
+        }
+
+        // An audio pick coalesces with its own kind only, leaving the subtitle switch alone.
+        let audio = |index: i32| {
+            Box::new(AudioSwitch {
+                index,
+                streams: None,
+            })
+        };
+        assert!(queue.send(ControlCommand::SetAudio(audio(0))));
+        assert!(queue.send(ControlCommand::SetAudio(audio(1))));
+        {
+            let queued = queue.commands.lock();
+            assert_eq!(queued.len(), 2);
+            assert!(matches!(
+                queued.front(),
+                Some(ControlCommand::SetSubtitle(_))
+            ));
+            assert!(matches!(
+                queued.back(),
+                Some(ControlCommand::SetAudio(switch)) if switch.index == 1
+            ));
+        }
+
+        // A pick arriving in the same frame as a play must not drop that play.
+        assert!(queue.send(ControlCommand::Play));
+        assert!(queue.send(ControlCommand::SetSubtitle(subtitle(0))));
+        {
+            let queued = queue.commands.lock();
+            assert!(
+                queued
+                    .iter()
+                    .any(|command| matches!(command, ControlCommand::Play)),
+                "the pick dropped a queued play"
+            );
+            assert_eq!(
+                queued
+                    .iter()
+                    .filter(|command| matches!(command, ControlCommand::SetSubtitle(_)))
+                    .count(),
+                1,
+                "one queued subtitle switch: {queued:?}"
+            );
+        }
+    }
+
+    #[test]
+    pub(crate) fn subtitle_and_audio_picks_never_touch_playbin_on_the_ui_thread() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Some(playbin) = gst::ElementFactory::make("playbin").build().ok() else {
+            return;
+        };
+        let Ok(pipeline) = playbin.downcast::<gst::Pipeline>() else {
+            return;
+        };
+        let Some(mut player) =
+            VideoPlayer::new_test_stub_with_pipeline(pipeline, (1920, 1080), false, false, None)
+        else {
+            return;
+        };
+        // A pipeline that already delivered a frame: the switch has to reload it afterwards.
+        player.push_test_frame(1920, 1080, Some(Duration::from_secs(2)));
+        assert!(player.get_frame().is_some());
+        let _control = player.attach_test_control_queue();
+
+        let flags_before = get_playbin_flags(player.pipeline.upcast_ref());
+        let text_before = player.raw_subtitle_track_count();
+        player
+            .set_subtitle_selection(VideoSubtitleSelection::Embedded(1))
+            .expect("the switch is queued");
+        // Nothing was written here: `current-text` and the text flag belong to the control thread.
+        assert_eq!(player.raw_subtitle_track_count(), text_before);
+        assert_eq!(
+            get_playbin_flags(player.pipeline.upcast_ref()),
+            flags_before
+        );
+
+        let audio_before =
+            get_optional_i32_or_u32_property(player.pipeline.upcast_ref(), "current-audio");
+        player
+            .set_audio_selection(VideoAudioSelection::Track(0))
+            .expect("the audio switch is queued");
+        assert_eq!(
+            get_optional_i32_or_u32_property(player.pipeline.upcast_ref(), "current-audio"),
+            audio_before,
+            "the audio pick belongs to the control thread too"
+        );
+
+        let queued = player.control_queue.as_ref().expect("control queue");
+        let queued = queued.commands.lock();
+        let Some(ControlCommand::SetSubtitle(switch)) = queued.front() else {
+            panic!("expected a queued subtitle switch: {queued:?}");
+        };
+        assert_eq!(
+            switch.selection,
+            VideoSubtitleSelection::Embedded(1),
+            "the pick itself is queued"
+        );
+        assert!(switch.reload, "frames were delivered: the switch reloads");
+        assert_eq!(switch.offset, 0, "no sidecar is loaded");
+        assert!(switch.streams.is_none(), "playbin has `current-text`");
+        assert_eq!(
+            queued
+                .get(1)
+                .map(|command| matches!(command, ControlCommand::SetAudio(_))),
+            Some(true),
+            "the audio pick is queued after it: {queued:?}"
+        );
+    }
+
+    #[test]
+    pub(crate) fn subtitle_font_fallback_never_clears_the_pango_string() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        // `None` reaches `pango_font_description_from_string` through playbin and logs a
+        // Pango-CRITICAL on every switch; `""` resets the font cleanly.
+        let pipeline = gst::Pipeline::new();
+        for selection in [
+            VideoSubtitleSelection::Off,
+            VideoSubtitleSelection::Embedded(0),
+            VideoSubtitleSelection::External(PathBuf::from("clip_0.mkv")),
+        ] {
+            assert_eq!(
+                subtitle_font_desc_for_selection(&pipeline, None, 1, &selection),
+                "",
+                "{selection:?} must reset the font desc instead of clearing it"
+            );
+        }
+
+        // A language in the sidecar name still picks its fallback font.
+        assert_eq!(
+            subtitle_font_desc_for_selection(
+                &pipeline,
+                None,
+                0,
+                &VideoSubtitleSelection::External(PathBuf::from("clip_0.thai.srt")),
+            ),
+            SUBTITLE_FONT_DESC_FALLBACK_THAI
+        );
+    }
+
+    /// Sidecars of a synthesized test file, deleted when the test that made them ends.
+    struct TempSubtitleMedia {
+        dir: PathBuf,
+        video: PathBuf,
+        sidecar: PathBuf,
+    }
+
+    impl Drop for TempSubtitleMedia {
+        fn drop(&mut self) {
+            // Windows can still hold the file it just wrote for a moment (a source element that
+            // is being torn down): retry rather than leave synthesized media in the temp
+            // directory.
+            for _ in 0..25 {
+                if std::fs::remove_dir_all(&self.dir).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+
+    const ENGLISH_SUBTITLES: &str = "1\n00:00:00,200 --> 00:00:01,200\nfirst english line\n\n2\n00:00:01,300 --> 00:00:02,000\nsecond english line\n";
+    const THAI_SIDECAR_SUBTITLES: &str = "1\n00:00:00,200 --> 00:00:01,200\nsidecar line one\n\n2\n00:00:01,300 --> 00:00:02,000\nsidecar line two\n";
+
+    /// A 1080p file with two embedded subtitle tracks, plus a sidecar next to it.
+    ///
+    /// Real media, built from the installed encoders at test time: nothing is committed, and a
+    /// box without them skips instead of failing (`None`).
+    fn synthesize_multi_subtitle_mkv() -> Option<TempSubtitleMedia> {
+        const FACTORIES: [&str; 9] = [
+            "videotestsrc",
+            "x264enc",
+            "h264parse",
+            "matroskamux",
+            "audiotestsrc",
+            "vorbisenc",
+            "filesrc",
+            "subparse",
+            "taginject",
+        ];
+        if FACTORIES
+            .iter()
+            .any(|factory| gst::ElementFactory::find(factory).is_none())
+        {
+            return None;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "riv_subtitle_switch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).ok()?;
+        let media = TempSubtitleMedia {
+            dir: dir.clone(),
+            video: dir.join("sample.mkv"),
+            sidecar: dir.join("sample.tha.srt"),
+        };
+
+        let english = dir.join("sample.en.srt");
+        std::fs::write(&english, ENGLISH_SUBTITLES).ok()?;
+        std::fs::write(&media.sidecar, THAI_SIDECAR_SUBTITLES).ok()?;
+        // `gst_parse_launch` treats `\` as an escape, so the Windows paths go in with `/`.
+        let location = |path: &Path| path.display().to_string().replace('\\', "/");
+        let description = format!(
+            "videotestsrc num-buffers=300 pattern=ball ! video/x-raw,width=1920,height=1080,framerate=30/1 \
+             ! x264enc speed-preset=ultrafast tune=zerolatency ! h264parse ! mux.video_0 \
+             audiotestsrc num-buffers=300 wave=sine ! audio/x-raw,rate=48000,channels=2 \
+             ! audioconvert ! vorbisenc ! mux.audio_0 \
+             filesrc location=\"{}\" ! subparse ! taginject tags=\"language-code=eng\" ! mux.subtitle_0 \
+             filesrc location=\"{}\" ! subparse ! taginject tags=\"language-code=tha\" ! mux.subtitle_1 \
+             matroskamux name=mux ! filesink location=\"{}\"",
+            location(&english),
+            location(&media.sidecar),
+            location(&media.video)
+        );
+        let pipeline = gst::parse::launch(&description)
+            .ok()?
+            .downcast::<gst::Pipeline>()
+            .ok()?;
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            return None;
+        }
+        let ended = pipeline
+            .bus()
+            .and_then(|bus| {
+                bus.timed_pop_filtered(
+                    gst::ClockTime::from_seconds(120),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                )
+            })
+            .is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_)));
+        let _ = pipeline.set_state(gst::State::Null);
+        ended.then_some(media)
+    }
+
+    /// Pango criticals logged by this process: a cleared `subtitle-font-desc` adds one.
+    fn pango_critical_counter() -> &'static AtomicUsize {
+        static CRITICALS: AtomicUsize = AtomicUsize::new(0);
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            gst::glib::log_set_handler(
+                Some("Pango"),
+                gst::glib::LogLevels::LEVEL_CRITICAL,
+                false,
+                false,
+                |_, _, _| {
+                    CRITICALS.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+        });
+        &CRITICALS
+    }
+
+    fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        check()
+    }
+
+    /// Drain frames until `count` more samples arrived: playback is alive, not just the queue.
+    fn wait_for_frames(player: &mut VideoPlayer, count: u64, timeout: Duration) -> bool {
+        let target = player.samples_delivered() + count;
+        wait_until(timeout, || {
+            let _ = player.get_frame();
+            player.samples_delivered() >= target
+        })
+    }
+
+    /// Keep draining the control events (and frames) while waiting for a switch to settle: a
+    /// failure the control thread reports only surfaces through the per-frame poll, and a pick
+    /// that replaces the pipeline only lands when the rebuild poll swaps it in.
+    fn wait_for_switch(
+        player: &mut VideoPlayer,
+        timeout: Duration,
+        mut settled: impl FnMut(&VideoPlayer) -> bool,
+    ) -> bool {
+        wait_until(timeout, || {
+            if let Err(err) = player.poll_pending_subtitle_rebuild() {
+                panic!("the subtitle rebuild failed: {err}");
+            }
+            let _ = player.get_frame();
+            settled(player)
+        })
+    }
+
+    fn current_raw_text_index(player: &VideoPlayer) -> Option<i32> {
+        get_optional_i32_or_u32_property(player.pipeline.upcast_ref(), "current-text")
+    }
+
+    fn debug_subtitle_state(player: &VideoPlayer) -> String {
+        format!(
+            "n-text={:?} current-text={:?} text-flag={} tracks={:?} wedged={} control-error={:?}",
+            player.raw_subtitle_track_count(),
+            current_raw_text_index(player),
+            player.subtitle_output_enabled(),
+            player.subtitle_track_cache.borrow().tracks,
+            player.is_wedged(),
+            player.control_error,
+        )
+    }
+
+    /// One subtitle pick, through the same decision the UI makes, with the per-frame poll the UI
+    /// runs right beside it.
+    fn switch_subtitles(player: &mut VideoPlayer, selection: VideoSubtitleSelection) {
+        let label = format!("{selection:?}");
+        crate::app::apply_video_subtitle_selection(player, selection)
+            .unwrap_or_else(|err| panic!("{label} was refused: {err}"));
+        let _ = player.get_frame();
+        let tracks = player.embedded_subtitle_tracks();
+        assert_eq!(
+            tracks.len(),
+            2,
+            "the track list has to stay intact through {label}: {tracks:?}"
+        );
+    }
+
+    /// The `Embedded`/`External`/`Off` sequence that used to freeze the UI thread inside
+    /// `current-text`, on a real 1080p file with two embedded subtitles and a sidecar.
+    #[test]
+    pub(crate) fn subtitle_switches_stay_live_on_a_1080p_multi_subtitle_file() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Some(media) = synthesize_multi_subtitle_mkv() else {
+            // No encoders/muxer on this box: nothing to switch on.
+            return;
+        };
+        let pango_criticals = pango_critical_counter();
+
+        let mut player = VideoPlayer::new(
+            &media.video,
+            true,
+            1.0,
+            false,
+            true,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("the synthesized file opens");
+        player.play().expect("playback starts");
+        assert!(
+            wait_for_frames(&mut player, 8, Duration::from_secs(60)),
+            "the file never delivered frames"
+        );
+        assert_eq!(
+            player.embedded_subtitle_tracks().len(),
+            2,
+            "both embedded subtitle tracks are discovered"
+        );
+
+        // A sidecar the pipeline was not prerolled with needs the rebuilt player, as the UI does.
+        player
+            .rebuild_with_initial_subtitle(Some(&media.sidecar))
+            .expect("the sidecar rebuild starts");
+        assert!(
+            wait_until(Duration::from_secs(60), || {
+                player.poll_pending_subtitle_rebuild().is_ok()
+                    && !player.has_pending_subtitle_rebuild()
+            }),
+            "the sidecar rebuild never landed"
+        );
+        assert_eq!(
+            player.loaded_external_subtitle(),
+            Some(media.sidecar.as_path())
+        );
+        assert!(
+            wait_for_frames(&mut player, 4, Duration::from_secs(60)),
+            "the rebuilt player never delivered frames"
+        );
+        // Back near the start: a switch on a pipeline sitting at end-of-stream waits for a seek
+        // that cannot finish, which is not what this test is about.
+        player
+            .seek_to_time_with_mode(1.0, VideoSeekMode::Accurate)
+            .expect("the switch phase starts near the beginning of the file");
+        assert!(
+            wait_for_frames(&mut player, 2, Duration::from_secs(60)),
+            "the player never delivered frames after seeking back"
+        );
+        assert!(!player.is_wedged(), "the pipeline wedged before any switch");
+
+        let criticals_before = pango_criticals.load(Ordering::Relaxed);
+
+        // `External -> Embedded` is the sequence that deadlocked: the pick wrote `current-text`
+        // while a flush seek held the subtitle pad, freezing the frame that drew the click.
+        switch_subtitles(
+            &mut player,
+            VideoSubtitleSelection::External(media.sidecar.clone()),
+        );
+        assert!(
+            wait_for_switch(&mut player, Duration::from_secs(10), |player| {
+                current_raw_text_index(player) == Some(0)
+            }),
+            "the sidecar never became the current text stream: {}",
+            debug_subtitle_state(&player)
+        );
+
+        switch_subtitles(&mut player, VideoSubtitleSelection::Embedded(0));
+        assert!(
+            wait_for_switch(&mut player, Duration::from_secs(10), |player| {
+                current_raw_text_index(player) == Some(1)
+            }),
+            "embedded 0 never became the current text stream (the sidecar sits at index 0): {}",
+            debug_subtitle_state(&player)
+        );
+
+        // A burst with no wait in between, the way a user clicks: every pick has to return at
+        // once, because the pipeline work belongs to the control thread, not the drawing frame.
+        // (`Off` is a one-way door in `playbin` 1.28 — it drops the text streams and the next
+        // `current-text` write is then refused or blocks — so what the burst proves is that no
+        // pick waits for the pipeline, not which track it ends on.)
+        let burst_started = Instant::now();
+        for selection in [
+            VideoSubtitleSelection::Embedded(1),
+            VideoSubtitleSelection::Off,
+            VideoSubtitleSelection::Embedded(1),
+            VideoSubtitleSelection::Embedded(0),
+        ] {
+            switch_subtitles(&mut player, selection.clone());
+            assert_eq!(
+                player.current_subtitle_selection(),
+                selection,
+                "the pick is the player's selection right away"
+            );
+        }
+        assert!(
+            burst_started.elapsed() < Duration::from_millis(250),
+            "four picks took {:?}: they waited for the pipeline",
+            burst_started.elapsed()
+        );
+
+        assert_eq!(
+            pango_criticals.load(Ordering::Relaxed),
+            criticals_before,
+            "a switch cleared `subtitle-font-desc` to NULL"
+        );
     }
 }

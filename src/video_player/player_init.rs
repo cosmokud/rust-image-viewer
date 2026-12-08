@@ -205,11 +205,11 @@ impl VideoPlayer {
     /// Start building a replacement pipeline with `subri` prerolled, off the UI thread.
     ///
     /// `playbin` only honours `suburi` before the first preroll, so a new sidecar needs a whole
-    /// new pipeline. It is created, prerolled, seeked and handed this player's track selection on
-    /// the `riv-video-rebuild` thread: this pipeline keeps playing (and the UI thread stays
-    /// responsive) until [`VideoPlayer::poll_pending_subtitle_rebuild`] swaps the replacement in.
-    /// A later call supersedes an earlier one, so a stale rebuild can never overwrite a newer
-    /// choice; the superseded replacement is dropped on the thread that built it.
+    /// new pipeline. It is created, prerolled and handed this player's track selection before it
+    /// is seeked and started, on the `riv-video-rebuild` thread: this pipeline keeps playing (and
+    /// the UI thread stays responsive) until [`VideoPlayer::poll_pending_subtitle_rebuild`] swaps
+    /// the replacement in. A later call supersedes an earlier one, so a stale rebuild can never
+    /// overwrite a newer choice; the superseded replacement is dropped on the thread that built it.
     pub fn rebuild_with_initial_subtitle(&mut self, subri: Option<&Path>) -> Result<(), String> {
         let params = self.rebuild_create_params();
         // A rebuild already running for this same sidecar is reused. Any other one is for a
@@ -256,6 +256,19 @@ impl VideoPlayer {
                     replacement.pause()?;
                     let _ = replacement.wait_for_paused_preroll(Duration::from_millis(500));
                     replacement.update_duration();
+                    // Inline, and before the seek: playbin stores the selection and applies it
+                    // once its text branch is up, while one issued after a paused seek can leave
+                    // the replacement with no text output at all.
+                    let subtitle = match &thread_subri {
+                        Some(path) => VideoSubtitleSelection::External(path.clone()),
+                        None => VideoSubtitleSelection::Off,
+                    };
+                    replacement.apply_track_selection_snapshot_sync(
+                        &VideoTrackSelectionSnapshot {
+                            audio: selection.audio,
+                            subtitle,
+                        },
+                    )?;
                     if let Some(position) =
                         position.filter(|position| position.as_secs_f64() > 0.001)
                     {
@@ -265,14 +278,6 @@ impl VideoPlayer {
                         )?;
                         let _ = replacement.wait_for_paused_preroll(Duration::from_millis(250));
                     }
-                    let subtitle = match &thread_subri {
-                        Some(path) => VideoSubtitleSelection::External(path.clone()),
-                        None => VideoSubtitleSelection::Off,
-                    };
-                    replacement.apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
-                        audio: selection.audio,
-                        subtitle,
-                    })?;
                     if playing {
                         replacement.play()?;
                     }

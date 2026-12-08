@@ -109,41 +109,6 @@ impl VideoPlayer {
         seek_result
     }
 
-    /// Re-run the current position through a flush seek.
-    ///
-    /// A `current-text` change alone silently stops subtitle rendering for the rest of the file
-    /// (GStreamer 1.28 playbin), and a flush seek is the only thing that makes `subplaybin`
-    /// re-read its stream — while playing *and* while paused. The seek runs on the control
-    /// thread so the UI thread never waits for it, and the displayed frame stays up until the
-    /// seek delivers the next one.
-    pub(crate) fn reload_subtitle_stream(&mut self) {
-        if self.samples_delivered() == 0 {
-            // Nothing decoded yet: the change applies to the very first samples, so there is no
-            // stale subparse state to flush.
-            return;
-        }
-        let Some(position) = self.displayed_position().or_else(|| self.position()) else {
-            return;
-        };
-        let target = Self::duration_to_clock_time(position);
-
-        if self
-            .control_queue
-            .as_ref()
-            .is_some_and(|queue| queue.send(ControlCommand::FlushSeek(target)))
-        {
-            self.eos_seen = false;
-            self.last_frame_at.set(None);
-            // The flush seek restarts the grace window; clearing it instead would leave the
-            // player without stall detection until the next explicit play.
-            self.play_started_at.set(Some(Instant::now()));
-            return;
-        }
-
-        // No control thread (unit-test stub): fall back to the inline seek.
-        let _ = self.seek_to_clock_time(target, VideoSeekMode::Accurate);
-    }
-
     /// Seek to a position (0.0 to 1.0) using the provided mode.
     pub fn seek_with_mode(&mut self, position: f64, mode: VideoSeekMode) -> Result<(), String> {
         let position = position.clamp(0.0, 1.0);

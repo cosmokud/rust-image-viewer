@@ -82,6 +82,12 @@ pub(crate) fn raw_index_for_embedded(index: i32, offset: i32) -> i32 {
     index + offset
 }
 
+/// `playbin` exposes `n-audio`/`n-text`/`current-audio`/`current-text`; `playbin3` does not and
+/// takes `select-streams` events instead.
+pub(crate) fn pipeline_uses_legacy_track_selection(pipeline: &gst::Pipeline) -> bool {
+    pipeline.find_property("n-audio").is_some() && pipeline.find_property("n-text").is_some()
+}
+
 /// The default audio selection: playbin's own active track when it names one of the enumerated
 /// tracks, otherwise the selection already in place.
 pub(crate) fn adopted_audio_selection(
@@ -99,8 +105,7 @@ impl VideoPlayer {
     /// `playbin` exposes `n-audio`/`n-text`/`current-audio`/`current-text`; `playbin3` does not
     /// and takes `select-streams` events instead.
     pub(crate) fn uses_legacy_track_selection(&self) -> bool {
-        self.pipeline.find_property("n-audio").is_some()
-            && self.pipeline.find_property("n-text").is_some()
+        pipeline_uses_legacy_track_selection(&self.pipeline)
     }
 
     pub(crate) fn raw_audio_track_count(&self) -> Option<i32> {
@@ -157,12 +162,6 @@ impl VideoPlayer {
             });
         }
         tracks
-    }
-
-    fn legacy_subtitle_tags(&self, embedded_index: i32) -> Option<gst::TagList> {
-        let raw_index = raw_index_for_embedded(embedded_index, self.suburi_offset());
-        self.pipeline
-            .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&raw_index])
     }
 
     fn current_raw_text_index(&self) -> Option<i32> {
@@ -250,61 +249,23 @@ impl VideoPlayer {
         playbin_flag_enabled(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT)
     }
 
-    pub(crate) fn subtitle_font_profile_for_embedded_track(
-        &self,
-        index: i32,
-    ) -> Option<SubtitleFontFallbackProfile> {
-        // The language tags only: a title such as "Thai lessons" must not pick a font.
-        self.subtitle_tags_for_embedded_track(index)
-            .as_ref()
-            .and_then(subtitle_font_fallback_profile_from_tags)
-    }
-
-    fn subtitle_tags_for_embedded_track(&self, index: i32) -> Option<gst::TagList> {
-        if self.uses_legacy_track_selection() {
-            return self.legacy_subtitle_tags(index);
-        }
-
-        let collection = self.stream_collection.as_ref()?;
-        let stream_id = self
-            .embedded_subtitle_tracks_from_collection()
-            .into_iter()
-            .find(|track| track.index == index)
-            .and_then(|track| track.stream_id)?;
-        collection
-            .iter()
-            .find(|stream| {
-                stream.stream_id().map(|id| id.to_string()).as_deref() == Some(stream_id.as_str())
-            })
-            .and_then(|stream| stream.tags())
-    }
-
-    pub(crate) fn subtitle_font_profile_for_external_subtitle(
-        &self,
-        path: &Path,
-    ) -> Option<SubtitleFontFallbackProfile> {
-        let stem = path.file_stem().and_then(|value| value.to_str())?;
-        subtitle_font_fallback_profile_from_filename_stem(stem)
-    }
-
+    /// Write the fallback font for `selection` on the calling thread.
+    ///
+    /// Only for a pipeline no switch is running on (`new`, the one-time default adoption): every
+    /// later pick goes through [`SubtitleSwitch`] instead.
     pub(crate) fn apply_subtitle_font_fallback_for_selection(
         &self,
         selection: &VideoSubtitleSelection,
     ) {
-        let profile = match selection {
-            VideoSubtitleSelection::Off => None,
-            VideoSubtitleSelection::Embedded(index) => {
-                self.subtitle_font_profile_for_embedded_track(*index)
-            }
-            VideoSubtitleSelection::External(path) => {
-                self.subtitle_font_profile_for_external_subtitle(path)
-            }
-        };
-
         set_optional_string_property(
             self.pipeline.upcast_ref(),
             "subtitle-font-desc",
-            profile.map(subtitle_font_desc_for_profile),
+            Some(subtitle_font_desc_for_selection(
+                &self.pipeline,
+                self.stream_collection.as_ref(),
+                self.suburi_offset(),
+                selection,
+            )),
         );
     }
 
@@ -318,13 +279,15 @@ impl VideoPlayer {
             .and_then(|track| track.stream_id)
     }
 
-    pub(crate) fn apply_playbin3_stream_selection(
-        &mut self,
+    /// The `select-streams` ids an audio+subtitle pick wants, carrying over the streams it does
+    /// not name; `None` when there is nothing to send.
+    pub(crate) fn desired_stream_ids(
+        &self,
         audio_stream_id: Option<&str>,
         subtitle_stream_id: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Option<Vec<String>> {
         if self.selected_stream_ids.is_empty() {
-            return Ok(false);
+            return None;
         }
 
         let audio_tracks = self.audio_tracks();
@@ -346,23 +309,9 @@ impl VideoPlayer {
             desired_stream_ids.push(stream_id.to_string());
         }
 
-        if desired_stream_ids.is_empty() {
-            // `select-streams` with no entries would also drop the video stream, so "both off"
-            // is left to the legacy playbin flag path instead of sending it.
-            return Ok(false);
-        }
-
-        let desired_stream_refs: Vec<&str> =
-            desired_stream_ids.iter().map(String::as_str).collect();
-        if !self
-            .pipeline
-            .send_event(gst::event::SelectStreams::new(&desired_stream_refs))
-        {
-            return Err("Failed to select video streams".to_string());
-        }
-
-        self.selected_stream_ids = desired_stream_ids;
-        Ok(true)
+        // `select-streams` with no entries would also drop the video stream, so "both off" is
+        // left to the legacy playbin flag path instead of sending it.
+        (!desired_stream_ids.is_empty()).then_some(desired_stream_ids)
     }
 
     /// Every audio track in the file, independent of the current selection.
@@ -402,14 +351,35 @@ impl VideoPlayer {
     }
 
     /// Select an audio track, or silence audio without tearing the audio path down.
+    ///
+    /// The pipeline writes are queued on the control thread: `current-audio` blocks on the same
+    /// stream switch a flush seek holds, which froze the UI thread drawing the pick.
     pub fn set_audio_selection(&mut self, selection: VideoAudioSelection) -> Result<(), String> {
+        self.set_audio_selection_with(selection, false)
+    }
+
+    /// Same, applied on the calling thread: a replacement pipeline gets its tracks before
+    /// [`VideoPlayer::play`], so no queued command of its own can run in between.
+    pub(crate) fn set_audio_selection_sync(
+        &mut self,
+        selection: VideoAudioSelection,
+    ) -> Result<(), String> {
+        self.set_audio_selection_with(selection, true)
+    }
+
+    fn set_audio_selection_with(
+        &mut self,
+        selection: VideoAudioSelection,
+        sync: bool,
+    ) -> Result<(), String> {
         self.audio_selection_is_default = false;
-        match selection {
+        let switch = match selection {
             VideoAudioSelection::Off => {
                 // The custom `audio-sink` bin owns the volume element: zeroing it silences the
                 // pipeline without touching the user's stored volume/mute or the audio flag.
                 self.audio_selection = VideoAudioSelection::Off;
                 self.apply_volume();
+                None
             }
             VideoAudioSelection::Track(index) => {
                 if index < 0 {
@@ -420,26 +390,42 @@ impl VideoPlayer {
                     return Err(format!("Audio track {} is not available", index + 1));
                 }
 
+                let streams = if self.uses_legacy_track_selection() {
+                    None
+                } else {
+                    let stream_id = tracks
+                        .iter()
+                        .find(|track| track.index == index)
+                        .and_then(|track| track.stream_id.clone());
+                    let subtitle_stream_id = self.current_embedded_subtitle_stream_id();
+                    stream_id.and_then(|stream_id| {
+                        self.desired_stream_ids(
+                            Some(stream_id.as_str()),
+                            subtitle_stream_id.as_deref(),
+                        )
+                    })
+                };
+
                 self.audio_selection = VideoAudioSelection::Track(index);
                 self.apply_volume();
-                enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_AUDIO);
-                if self.uses_legacy_track_selection() {
-                    set_optional_i32_or_u32_property(
-                        self.pipeline.upcast_ref(),
-                        "current-audio",
-                        index,
-                    );
-                } else if let Some(stream_id) = tracks
-                    .iter()
-                    .find(|track| track.index == index)
-                    .and_then(|track| track.stream_id.clone())
-                {
-                    let subtitle_stream_id = self.current_embedded_subtitle_stream_id();
-                    self.apply_playbin3_stream_selection(
-                        Some(stream_id.as_str()),
-                        subtitle_stream_id.as_deref(),
-                    )?;
-                }
+                Some(AudioSwitch { index, streams })
+            }
+        };
+
+        if let Some(switch) = switch {
+            if let Some(stream_ids) = &switch.streams {
+                self.selected_stream_ids = stream_ids.clone();
+            }
+            let applied = if !sync
+                && self.control_queue.as_ref().is_some_and(|queue| {
+                    queue.send(ControlCommand::SetAudio(Box::new(switch.clone())))
+                }) {
+                CommandOutcome::Done
+            } else {
+                apply_audio_switch(&self.pipeline, &switch)
+            };
+            if let CommandOutcome::Failed(err) = applied {
+                return Err(err);
             }
         }
 
@@ -496,28 +482,37 @@ impl VideoPlayer {
     /// Select subtitles: `Off` only clears `PLAY_FLAG_TEXT` (`current-text = -1` is a no-op in
     /// GStreamer 1.28 playbin), `Embedded`/`External` switch `current-text` and force a flush
     /// seek, which is what makes the switch actually render.
+    ///
+    /// The pipeline writes are queued on the control thread: run inline they deadlocked the UI
+    /// thread inside `current-text` whenever a flush seek held the subtitle pad.
     pub fn set_subtitle_selection(
         &mut self,
         selection: VideoSubtitleSelection,
     ) -> Result<(), String> {
+        self.set_subtitle_selection_with(selection, false)
+    }
+
+    /// Same, applied on the calling thread: a replacement pipeline gets its tracks before
+    /// [`VideoPlayer::play`], so no queued command of its own can run in between.
+    pub(crate) fn set_subtitle_selection_sync(
+        &mut self,
+        selection: VideoSubtitleSelection,
+    ) -> Result<(), String> {
+        self.set_subtitle_selection_with(selection, true)
+    }
+
+    fn set_subtitle_selection_with(
+        &mut self,
+        selection: VideoSubtitleSelection,
+        sync: bool,
+    ) -> Result<(), String> {
         // A rebuild that is still running was started for an older choice: this pick supersedes
         // it, so its replacement must never land on top of it.
         self.pending_subtitle_rebuild = None;
-        let legacy = self.uses_legacy_track_selection();
         self.subtitle_selection_is_default = false;
 
-        match &selection {
-            VideoSubtitleSelection::Off => {
-                self.subtitle_selection = VideoSubtitleSelection::Off;
-                disable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT);
-                if !legacy {
-                    let audio_stream_id = self.current_audio_stream_id();
-                    self.apply_playbin3_stream_selection(audio_stream_id.as_deref(), None)?;
-                }
-                // No flush seek: clearing the flag hides text immediately.
-                self.apply_subtitle_font_fallback_for_selection(&self.subtitle_selection);
-                return Ok(());
-            }
+        let tracks = match &selection {
+            VideoSubtitleSelection::Off => Vec::new(),
             VideoSubtitleSelection::Embedded(index) => {
                 if *index < 0 {
                     return Err("Subtitle track index must be non-negative".to_string());
@@ -526,25 +521,7 @@ impl VideoPlayer {
                 if !tracks.is_empty() && !tracks.iter().any(|track| track.index == *index) {
                     return Err(format!("Subtitle track {} is not available", index + 1));
                 }
-
-                enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT);
-                if legacy {
-                    set_optional_i32_or_u32_property(
-                        self.pipeline.upcast_ref(),
-                        "current-text",
-                        raw_index_for_embedded(*index, self.suburi_offset()),
-                    );
-                } else if let Some(stream_id) = tracks
-                    .iter()
-                    .find(|track| track.index == *index)
-                    .and_then(|track| track.stream_id.clone())
-                {
-                    let audio_stream_id = self.current_audio_stream_id();
-                    self.apply_playbin3_stream_selection(
-                        audio_stream_id.as_deref(),
-                        Some(stream_id.as_str()),
-                    )?;
-                }
+                tracks
             }
             VideoSubtitleSelection::External(path) => {
                 if self.loaded_external_subtitle.as_deref() != Some(path.as_path()) {
@@ -553,20 +530,73 @@ impl VideoPlayer {
                             .to_string(),
                     );
                 }
-
-                enable_playbin_flags(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT);
-                if legacy {
-                    // The sidecar is playbin index 0 when a `suburi` was prerolled.
-                    set_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "current-text", 0);
-                }
+                Vec::new()
             }
-        }
+        };
+
+        let streams = if self.uses_legacy_track_selection() {
+            None
+        } else {
+            let subtitle_stream_id = match &selection {
+                VideoSubtitleSelection::Embedded(index) => tracks
+                    .iter()
+                    .find(|track| track.index == *index)
+                    .and_then(|track| track.stream_id.clone()),
+                // The sidecar is not in the stream collection: the text flag alone shows it.
+                _ => None,
+            };
+            let audio_stream_id = self.current_audio_stream_id();
+            self.desired_stream_ids(audio_stream_id.as_deref(), subtitle_stream_id.as_deref())
+        };
+
+        // No flush seek for `Off`: clearing the flag hides text immediately. A pipeline that has
+        // not started playing needs none either: the preroll set its text branch up, and a flush
+        // seek before the first buffer can leave playbin's subtitle pad blocked for good.
+        let reload = !sync
+            && !matches!(selection, VideoSubtitleSelection::Off)
+            && self.samples_delivered() > 0;
+        let fallback_pts = if reload {
+            self.displayed_position().map(Self::duration_to_clock_time)
+        } else {
+            None
+        };
+        let switch = SubtitleSwitch {
+            reload,
+            fallback_pts,
+            offset: self.suburi_offset(),
+            streams,
+            stream_collection: self.stream_collection.clone(),
+            selection: selection.clone(),
+        };
 
         self.subtitle_selection = selection;
-        self.suppress_buffering_pause_for_track_switch();
-        self.apply_subtitle_font_fallback_for_selection(&self.subtitle_selection);
-        self.reload_subtitle_stream();
-        Ok(())
+        if let Some(stream_ids) = &switch.streams {
+            self.selected_stream_ids = stream_ids.clone();
+        }
+        if reload {
+            // The flush seek restarts the grace window; clearing it instead would leave the
+            // player without stall detection until the next explicit play.
+            self.eos_seen = false;
+            self.last_frame_at.set(None);
+            self.play_started_at.set(Some(Instant::now()));
+        }
+
+        let applied = if !sync
+            && self.control_queue.as_ref().is_some_and(|queue| {
+                queue.send(ControlCommand::SetSubtitle(Box::new(switch.clone())))
+            }) {
+            CommandOutcome::Done
+        } else {
+            apply_subtitle_switch(&self.pipeline, self.state.as_ref(), &switch)
+        };
+
+        if !matches!(switch.selection, VideoSubtitleSelection::Off) {
+            self.suppress_buffering_pause_for_track_switch();
+        }
+        match applied {
+            CommandOutcome::Failed(err) => Err(err),
+            _ => Ok(()),
+        }
     }
 
     /// Audio plus subtitle selection, for moving a user's choice onto a replacement player.
@@ -601,9 +631,31 @@ impl VideoPlayer {
         &mut self,
         snapshot: &VideoTrackSelectionSnapshot,
     ) -> Result<(), String> {
+        self.apply_track_selection_snapshot_with(snapshot, false)
+    }
+
+    /// Same, applied on the calling thread: a replacement pipeline gets its tracks before
+    /// [`VideoPlayer::play`], so no queued command of its own can run in between.
+    pub(crate) fn apply_track_selection_snapshot_sync(
+        &mut self,
+        snapshot: &VideoTrackSelectionSnapshot,
+    ) -> Result<(), String> {
+        self.apply_track_selection_snapshot_with(snapshot, true)
+    }
+
+    fn apply_track_selection_snapshot_with(
+        &mut self,
+        snapshot: &VideoTrackSelectionSnapshot,
+        sync: bool,
+    ) -> Result<(), String> {
         let mut errors = Vec::new();
         if self.audio_selection_is_default || self.current_audio_selection() != snapshot.audio {
-            if let Err(err) = self.set_audio_selection(snapshot.audio) {
+            let applied = if sync {
+                self.set_audio_selection_sync(snapshot.audio)
+            } else {
+                self.set_audio_selection(snapshot.audio)
+            };
+            if let Err(err) = applied {
                 errors.push(err);
             }
         }
@@ -613,9 +665,20 @@ impl VideoPlayer {
         if self.subtitle_selection_is_default
             || self.current_subtitle_selection() != snapshot.subtitle
         {
-            if let Err(err) = self.set_subtitle_selection(snapshot.subtitle.clone()) {
+            let selection = snapshot.subtitle.clone();
+            let applied = if sync {
+                self.set_subtitle_selection_sync(selection)
+            } else {
+                self.set_subtitle_selection(selection)
+            };
+            if let Err(err) = applied {
                 errors.push(err);
-                let _ = self.set_subtitle_selection(VideoSubtitleSelection::Off);
+                let off = VideoSubtitleSelection::Off;
+                let _ = if sync {
+                    self.set_subtitle_selection_sync(off)
+                } else {
+                    self.set_subtitle_selection(off)
+                };
             }
         }
         if errors.is_empty() {
@@ -659,4 +722,142 @@ impl VideoPlayer {
             vol.set_property("volume", effective_volume);
         }
     }
+}
+
+/// The `subtitle-font-desc` a pick needs: the fallback font for the track's language, else `""`,
+/// which resets to the default font.
+///
+/// Never `None`: playbin hands its stored desc straight to
+/// `pango_font_description_from_string`, which logs a `Pango-CRITICAL` on every switch that
+/// clears it that way.
+pub(crate) fn subtitle_font_desc_for_selection(
+    pipeline: &gst::Pipeline,
+    stream_collection: Option<&gst::StreamCollection>,
+    offset: i32,
+    selection: &VideoSubtitleSelection,
+) -> &'static str {
+    let profile = match selection {
+        VideoSubtitleSelection::Off => None,
+        // The language tags only: a title such as "Thai lessons" must not pick a font.
+        VideoSubtitleSelection::Embedded(index) => {
+            subtitle_tags_for_embedded_track(pipeline, stream_collection, offset, *index)
+                .as_ref()
+                .and_then(subtitle_font_fallback_profile_from_tags)
+        }
+        VideoSubtitleSelection::External(path) => path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(subtitle_font_fallback_profile_from_filename_stem),
+    };
+    profile.map(subtitle_font_desc_for_profile).unwrap_or("")
+}
+
+/// The tags of an embedded subtitle track: `get-text-tags` on legacy playbin, the stream
+/// collection's per-stream tags on `playbin3`.
+fn subtitle_tags_for_embedded_track(
+    pipeline: &gst::Pipeline,
+    stream_collection: Option<&gst::StreamCollection>,
+    offset: i32,
+    index: i32,
+) -> Option<gst::TagList> {
+    if pipeline_uses_legacy_track_selection(pipeline) {
+        let raw_index = raw_index_for_embedded(index, offset);
+        return pipeline.emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&raw_index]);
+    }
+
+    let collection = stream_collection?;
+    let stream_id = track_infos_from_stream_collection(
+        collection,
+        gst::StreamType::TEXT,
+        format_subtitle_track_label,
+    )
+    .into_iter()
+    .find(|track| track.index == index)
+    .and_then(|track| track.stream_id)?;
+    collection
+        .iter()
+        .find(|stream| {
+            stream.stream_id().map(|id| id.to_string()).as_deref() == Some(stream_id.as_str())
+        })
+        .and_then(|stream| stream.tags())
+}
+
+/// Every `playbin` write a subtitle pick needs, on whatever thread runs it.
+///
+/// The flush seek has to follow `current-text` in the same serialized step: on GStreamer 1.28 the
+/// property write alone silently stops subtitle rendering, and until the seek runs `subplaybin`
+/// holds the subtitle pad that the next `current-text` write would wait for.
+pub(crate) fn apply_subtitle_switch(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    switch: &SubtitleSwitch,
+) -> CommandOutcome {
+    let playbin = pipeline.upcast_ref::<gst::Element>();
+    // The font first: playbin hands `subtitle-font-desc` to the overlay when it builds the text
+    // branch, so storing it before the flag is switched on keeps the write off an overlay that
+    // is still being plugged.
+    set_optional_string_property(
+        playbin,
+        "subtitle-font-desc",
+        Some(subtitle_font_desc_for_selection(
+            pipeline,
+            switch.stream_collection.as_ref(),
+            switch.offset,
+            &switch.selection,
+        )),
+    );
+
+    match &switch.selection {
+        VideoSubtitleSelection::Off => disable_playbin_flags(playbin, PLAY_FLAG_TEXT),
+        // The flag has to be on for playbin to attach the text branch at all.
+        VideoSubtitleSelection::Embedded(_) | VideoSubtitleSelection::External(_) => {
+            enable_playbin_flags(playbin, PLAY_FLAG_TEXT)
+        }
+    }
+
+    if pipeline_uses_legacy_track_selection(pipeline) {
+        match &switch.selection {
+            VideoSubtitleSelection::Off => {}
+            VideoSubtitleSelection::Embedded(index) => set_optional_i32_or_u32_property(
+                playbin,
+                "current-text",
+                raw_index_for_embedded(*index, switch.offset),
+            ),
+            // The sidecar is playbin index 0 when a `suburi` was prerolled.
+            VideoSubtitleSelection::External(_) => {
+                set_optional_i32_or_u32_property(playbin, "current-text", 0)
+            }
+        }
+    } else if let Some(stream_ids) = switch.streams.as_deref() {
+        if !send_select_streams(pipeline, stream_ids) {
+            return CommandOutcome::Failed("Failed to select video streams".to_string());
+        }
+    }
+
+    if !switch.reload || state.samples.load(Ordering::Relaxed) == 0 {
+        return CommandOutcome::Done;
+    }
+    match live_position(pipeline).or(switch.fallback_pts) {
+        Some(target) => apply_flush_seek(pipeline, state, target),
+        None => CommandOutcome::Done,
+    }
+}
+
+/// Every `playbin` write an audio pick needs, on whatever thread runs it.
+pub(crate) fn apply_audio_switch(pipeline: &gst::Pipeline, switch: &AudioSwitch) -> CommandOutcome {
+    let playbin = pipeline.upcast_ref::<gst::Element>();
+    enable_playbin_flags(playbin, PLAY_FLAG_AUDIO);
+    if pipeline_uses_legacy_track_selection(pipeline) {
+        set_optional_i32_or_u32_property(playbin, "current-audio", switch.index);
+    } else if let Some(stream_ids) = switch.streams.as_deref() {
+        if !send_select_streams(pipeline, stream_ids) {
+            return CommandOutcome::Failed("Failed to select video streams".to_string());
+        }
+    }
+    CommandOutcome::Done
+}
+
+fn send_select_streams(pipeline: &gst::Pipeline, stream_ids: &[String]) -> bool {
+    let stream_refs: Vec<&str> = stream_ids.iter().map(String::as_str).collect();
+    pipeline.send_event(gst::event::SelectStreams::new(&stream_refs))
 }

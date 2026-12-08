@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 /// Video player using GStreamer
 /// Blocking work handed to the video control thread. Every `play`/`pause` a UI thread site
 /// issues lands here: a wedged decoder used to hold that thread for the full 5s timeout.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ControlCommand {
     /// Seek to the start and resume: the end-of-stream loop path.
     Restart,
@@ -34,9 +34,45 @@ pub(crate) enum ControlCommand {
     Play,
     /// Pause, fire-and-forget.
     Pause,
-    /// Flush seek to `target`, used to make a subtitle stream switch actually render.
-    /// Position requests are never coalesced away.
-    FlushSeek(gst::ClockTime),
+    /// Every `playbin` write a subtitle pick needs, in one serialized step: run inline on the
+    /// UI thread, `current-text` deadlocked inside `gst_play_bin_set_current_text_stream`
+    /// whenever a flush seek held the subtitle pad. The flush seek that makes a switch render is
+    /// part of this command, so a rapid burst of picks reaches the pipeline as one switch.
+    SetSubtitle(Box<SubtitleSwitch>),
+    /// The same for an audio pick (`current-audio`).
+    SetAudio(Box<AudioSwitch>),
+}
+
+/// Everything a subtitle switch writes to `playbin`, applied on whatever thread runs it.
+#[derive(Clone, Debug)]
+pub(crate) struct SubtitleSwitch {
+    pub(crate) selection: VideoSubtitleSelection,
+    /// playbin text index shift for a prerolled sidecar (`+1`).
+    pub(crate) offset: i32,
+    /// `select-streams` ids for `playbin3`; `None` on playbin's legacy `current-text` path.
+    pub(crate) streams: Option<Vec<String>>,
+    /// `playbin3` stream collection, for the per-stream tags behind the font fallback.
+    pub(crate) stream_collection: Option<gst::StreamCollection>,
+    /// Flush seek afterwards so the switch renders; a `current-text` write alone does not.
+    pub(crate) reload: bool,
+    /// Position the UI last saw, for the reload when the live query has none.
+    pub(crate) fallback_pts: Option<gst::ClockTime>,
+}
+
+/// Everything an audio switch writes to `playbin`.
+#[derive(Clone, Debug)]
+pub(crate) struct AudioSwitch {
+    pub(crate) index: i32,
+    /// `select-streams` ids for `playbin3`; `None` on the legacy `current-audio` path.
+    pub(crate) streams: Option<Vec<String>>,
+}
+
+/// What one control-thread command did, so the UI thread can report or retry it.
+pub(crate) enum CommandOutcome {
+    Done,
+    Failed(String),
+    /// The pipeline stopped answering: nothing can recover it.
+    Wedged,
 }
 
 /// What a queued state change is trying to reach, for the failure message.
@@ -57,10 +93,23 @@ impl ControlCommand {
     /// Queued state changes supersede each other (latest wins); nothing else is queued.
     /// A `Seek` is a position request, not a state, and runs synchronously through
     /// `seek_to_time` — it must never be coalesced with a different target.
-    pub(crate) fn is_state_change(self) -> bool {
+    pub(crate) fn is_state_change(&self) -> bool {
         matches!(
             self,
             ControlCommand::Restart | ControlCommand::Play | ControlCommand::Pause
+        )
+    }
+
+    /// Whether this command replaces the still-queued `pending` one: a newer subtitle pick
+    /// supersedes the previous pick (with the flush seek it would have needed), and a newer
+    /// audio pick supersedes the previous one. Only the latest choice runs.
+    fn supersedes(&self, pending: &ControlCommand) -> bool {
+        matches!(
+            (self, pending),
+            (
+                ControlCommand::SetSubtitle(_),
+                ControlCommand::SetSubtitle(_)
+            ) | (ControlCommand::SetAudio(_), ControlCommand::SetAudio(_))
         )
     }
 }
@@ -80,7 +129,12 @@ impl ControlQueue {
     pub(crate) fn send(&self, command: ControlCommand) -> bool {
         {
             let mut queued = self.commands.lock();
-            queued.retain(|pending| !pending.is_state_change());
+            if command.is_state_change() {
+                queued.retain(|pending| !pending.is_state_change());
+            } else {
+                let command = &command;
+                queued.retain(|pending| !command.supersedes(pending));
+            }
             queued.push_back(command);
         }
         // A full wake channel already has a wake pending, which drains this command too.

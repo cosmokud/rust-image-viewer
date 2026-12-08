@@ -159,31 +159,28 @@ pub(crate) fn spawn_control_thread(
                     ControlCommand::Pause => {
                         apply_queued_state_change(&pipeline, StateTarget::Paused, &event_tx);
                     }
-                    ControlCommand::FlushSeek(target) => {
-                        // Only GStreamer's seek window is marked: the displayed frame stays up
-                        // until the seek delivers the next one.
-                        state.begin_seek();
-                        let seek_pipeline = pipeline.clone();
-                        let seek =
-                            run_gst_with_timeout("control-flush-seek", SEEK_TIMEOUT, move || {
-                                seek_pipeline.seek_simple(
-                                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                                    target,
-                                )
-                            });
-                        match seek {
-                            Some(Ok(())) => {}
-                            Some(Err(err)) => {
-                                let _ = event_tx.try_send(ControlEvent::Failed(format!(
-                                    "Failed to reload the current position: {}",
-                                    err
-                                )));
-                            }
-                            None => {
-                                let _ = event_tx.try_send(ControlEvent::Wedged);
-                            }
-                        }
-                        state.end_seek();
+                    ControlCommand::SetSubtitle(switch) => {
+                        // One step, end to end: the flag write, `current-text`/`select-streams`,
+                        // the tags behind the font fallback and the flush seek that makes it
+                        // render. Serialized here, none of them can overlap a seek on the
+                        // subtitle pad, and a wedged pipeline times out instead of deadlocking.
+                        let switch_pipeline = pipeline.clone();
+                        let switch_state = Arc::clone(&state);
+                        let outcome = run_gst_with_timeout(
+                            "control-subtitle-switch",
+                            SEEK_TIMEOUT,
+                            move || apply_subtitle_switch(&switch_pipeline, &switch_state, &switch),
+                        );
+                        report_command(&event_tx, outcome.unwrap_or(CommandOutcome::Wedged));
+                    }
+                    ControlCommand::SetAudio(switch) => {
+                        let switch_pipeline = pipeline.clone();
+                        let outcome = run_gst_with_timeout(
+                            "control-audio-switch",
+                            STATE_CHANGE_TIMEOUT,
+                            move || apply_audio_switch(&switch_pipeline, &switch),
+                        );
+                        report_command(&event_tx, outcome.unwrap_or(CommandOutcome::Wedged));
                     }
                 }
             }
@@ -191,6 +188,54 @@ pub(crate) fn spawn_control_thread(
     });
 
     (ControlQueue { commands, wake_tx }, event_rx)
+}
+
+/// One flush seek on the control thread, with the stall detector's seek window opened around
+/// it: only GStreamer's seek is marked, so the displayed frame stays up until the seek delivers
+/// the next one.
+pub(crate) fn apply_flush_seek(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    target: gst::ClockTime,
+) -> CommandOutcome {
+    state.begin_seek();
+    let seek_pipeline = pipeline.clone();
+    let seek = run_gst_with_timeout("control-flush-seek", SEEK_TIMEOUT, move || {
+        seek_pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)
+    });
+    state.end_seek();
+    match seek {
+        Some(Ok(())) => CommandOutcome::Done,
+        Some(Err(err)) => {
+            CommandOutcome::Failed(format!("Failed to reload the current position: {}", err))
+        }
+        None => CommandOutcome::Wedged,
+    }
+}
+
+/// The pipeline's live position, queried on the calling thread.
+pub(crate) fn live_position(pipeline: &gst::Pipeline) -> Option<gst::ClockTime> {
+    let query_pipeline = pipeline.clone();
+    run_gst_with_timeout("control-query-position", QUERY_TIMEOUT, move || {
+        query_pipeline.query_position::<gst::ClockTime>()
+    })
+    .flatten()
+}
+
+/// Hand one command's outcome to the UI thread.
+pub(crate) fn report_command(
+    event_tx: &crossbeam_channel::Sender<ControlEvent>,
+    outcome: CommandOutcome,
+) {
+    match outcome {
+        CommandOutcome::Done => {}
+        CommandOutcome::Failed(message) => {
+            let _ = event_tx.try_send(ControlEvent::Failed(message));
+        }
+        CommandOutcome::Wedged => {
+            let _ = event_tx.try_send(ControlEvent::Wedged);
+        }
+    }
 }
 
 /// One queued `play`/`pause`: the wait lives here, the UI thread only enqueued it.
