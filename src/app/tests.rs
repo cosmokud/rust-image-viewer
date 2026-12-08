@@ -6345,6 +6345,41 @@ pub(crate) fn external_subtitle_cache_scans_only_when_the_popup_opens() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+pub(crate) fn external_subtitle_cache_closed_popup_is_not_repainted_for_a_scan() {
+    let dir = std::env::temp_dir().join(format!(
+        "riv_sidecar_closed_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let video_path = dir.join("Movie.mkv");
+    let sidecar_path = dir.join("Movie.en.srt");
+    std::fs::write(&video_path, b"placeholder").unwrap();
+    std::fs::write(&sidecar_path, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+
+    let mut cache = ExternalSubtitleCache::default();
+    // An open popup waits for the folder scan and asks for the frame that lands it.
+    let (_, scanning) = cache.options(Some(video_path.as_path()), true);
+    assert!(scanning, "an open popup waits for its sidecar scan");
+    // Closed mid-scan, nothing waits on it: the caller must not keep repainting at 16 ms.
+    let (options, scanning) = cache.options(Some(video_path.as_path()), false);
+    assert!(!scanning, "a closed popup is not repainted for a scan");
+    assert!(options.is_empty(), "a closed popup serves its cached list");
+
+    // Reopening is repainted until the scan lands, and lists the sidecar.
+    let scanned: Vec<PathBuf> = wait_for_subtitle_scan(&mut cache, video_path.as_path())
+        .iter()
+        .map(|option| option.path.clone())
+        .collect();
+    assert_eq!(scanned, vec![sidecar_path.clone()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Drive `cache` until its sidecar scan lands, and return what the popup would list then.
 fn wait_for_subtitle_scan(
     cache: &mut ExternalSubtitleCache,
@@ -6403,6 +6438,7 @@ pub(crate) fn sidecar_rebuild_failures_surface_in_both_solo_and_manga() {
             .expect("the rebuild result is queued");
         crate::video_player::PendingSubtitleRebuild {
             sidecar: Some(sidecar.clone()),
+            target_subtitle: VideoSubtitleSelection::External(sidecar.clone()),
             result,
         }
     };

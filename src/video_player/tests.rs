@@ -547,7 +547,7 @@ mod tests {
                 buffer_pool: ArrayQueue::new(4),
                 video_width: AtomicU32::new(0),
                 video_height: AtomicU32::new(0),
-                seek_in_progress: AtomicBool::new(false),
+                seek_in_progress: AtomicUsize::new(0),
                 needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
                 samples: AtomicU64::new(0),
                 d3d11_sync_fence: Mutex::new(None),
@@ -782,7 +782,7 @@ mod tests {
             buffer_pool: ArrayQueue::new(4),
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
-            seek_in_progress: AtomicBool::new(false),
+            seek_in_progress: AtomicUsize::new(0),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -2055,6 +2055,41 @@ mod tests {
         })
     }
 
+    /// `seek_to_clock_time` and a control-thread flush seek can overlap: neither may close the
+    /// stall detector's seek window while the other is still in it.
+    #[test]
+    pub(crate) fn overlapping_seeks_keep_the_seek_window_open() {
+        let state = VideoState {
+            frame_queue: Mutex::new(VecDeque::new()),
+            frame_queue_capacity: AtomicUsize::new(4),
+            buffer_pool: ArrayQueue::new(4),
+            video_width: AtomicU32::new(0),
+            video_height: AtomicU32::new(0),
+            seek_in_progress: AtomicUsize::new(0),
+            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+            samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
+        };
+        assert!(!state.seek_in_progress());
+
+        state.begin_seek();
+        state.begin_seek();
+        state.end_seek();
+        assert!(
+            state.seek_in_progress(),
+            "the seek the control thread still holds was closed by the other one"
+        );
+        state.end_seek();
+        assert!(!state.seek_in_progress());
+
+        // An end without a begin saturates instead of wrapping the counter to `usize::MAX`,
+        // which would hide every later seek from the stall detector.
+        state.end_seek();
+        assert!(!state.seek_in_progress());
+        state.begin_seek();
+        assert!(state.seek_in_progress());
+    }
+
     fn current_raw_text_index(player: &VideoPlayer) -> Option<i32> {
         get_optional_i32_or_u32_property(player.pipeline.upcast_ref(), "current-text")
     }
@@ -2087,7 +2122,8 @@ mod tests {
     }
 
     /// The `Embedded`/`External`/`Off` sequence that used to freeze the UI thread inside
-    /// `current-text`, on a real 1080p file with two embedded subtitles and a sidecar.
+    /// `current-text`, on a real 1080p file with two embedded subtitles and a sidecar: `Off`
+    /// tears the text branch down, and the `Embedded` pick after it has to render again.
     #[test]
     pub(crate) fn subtitle_switches_stay_live_on_a_1080p_multi_subtitle_file() {
         if VideoPlayer::ensure_init().is_err() {
@@ -2180,15 +2216,12 @@ mod tests {
 
         // A burst with no wait in between, the way a user clicks: every pick has to return at
         // once, because the pipeline work belongs to the control thread, not the drawing frame.
-        // (`Off` is a one-way door in `playbin` 1.28 — it drops the text streams and the next
-        // `current-text` write is then refused or blocks — so what the burst proves is that no
-        // pick waits for the pipeline, not which track it ends on.)
         let burst_started = Instant::now();
         for selection in [
             VideoSubtitleSelection::Embedded(1),
-            VideoSubtitleSelection::Off,
-            VideoSubtitleSelection::Embedded(1),
             VideoSubtitleSelection::Embedded(0),
+            VideoSubtitleSelection::External(media.sidecar.clone()),
+            VideoSubtitleSelection::Embedded(1),
         ] {
             switch_subtitles(&mut player, selection.clone());
             assert_eq!(
@@ -2202,6 +2235,73 @@ mod tests {
             "four picks took {:?}: they waited for the pipeline",
             burst_started.elapsed()
         );
+
+        // `Off` clears `PLAY_FLAG_TEXT`, and `playbin` drops the text streams with it: an
+        // `Embedded` pick after that only renders again on a rebuilt pipeline.
+        switch_subtitles(&mut player, VideoSubtitleSelection::Off);
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Off
+        );
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                !player.subtitle_output_enabled()
+            }),
+            "off never cleared the text flag: {}",
+            debug_subtitle_state(&player)
+        );
+        assert!(
+            player.needs_subtitle_rebuild_for_embedded(),
+            "off leaves the text branch unusable: {}",
+            debug_subtitle_state(&player)
+        );
+
+        let recovery_started = Instant::now();
+        crate::app::apply_video_subtitle_selection(
+            &mut player,
+            VideoSubtitleSelection::Embedded(1),
+        )
+        .expect("an embedded pick after off starts a rebuild");
+        assert!(
+            player.has_pending_subtitle_rebuild(),
+            "off -> embedded needs a rebuilt pipeline: {}",
+            debug_subtitle_state(&player)
+        );
+        assert!(
+            recovery_started.elapsed() < Duration::from_millis(250),
+            "the pick took {:?}: it waited for the pipeline",
+            recovery_started.elapsed()
+        );
+        // The pick is what a migration would carry, even before the replacement lands.
+        assert_eq!(
+            player.track_selection_snapshot().subtitle,
+            VideoSubtitleSelection::Embedded(1)
+        );
+        assert!(
+            wait_for_switch(&mut player, Duration::from_secs(60), |player| {
+                !player.has_pending_subtitle_rebuild() && current_raw_text_index(player) == Some(1)
+            }),
+            "subtitles never came back after off: {}",
+            debug_subtitle_state(&player)
+        );
+        // The replacement is built without the sidecar, so embedded index 1 is raw index 1
+        // again: with the sidecar still loaded, `Some(1)` would have been raw index 2.
+        assert_eq!(
+            player.loaded_external_subtitle(),
+            None,
+            "the rebuild sheds the sidecar the pick no longer needs"
+        );
+        assert_eq!(
+            player.embedded_subtitle_tracks().len(),
+            2,
+            "both embedded tracks survive the rebuild: {}",
+            debug_subtitle_state(&player)
+        );
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Embedded(1)
+        );
+        assert!(!player.is_wedged(), "the rebuilt player is not wedged");
 
         assert_eq!(
             pango_criticals.load(Ordering::Relaxed),

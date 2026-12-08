@@ -72,6 +72,10 @@ pub struct VideoPlayer {
     /// preroll, so a different sidecar needs a rebuilt player (see
     /// [`VideoPlayer::rebuild_with_initial_subtitle`]).
     pub(crate) loaded_external_subtitle: Option<PathBuf>,
+    /// True once `Off` cleared `PLAY_FLAG_TEXT` on a legacy `playbin`: that tears the text branch
+    /// down for good, so the next `Embedded` pick needs a rebuilt pipeline to render again (see
+    /// [`VideoPlayer::needs_subtitle_rebuild_for_embedded`]).
+    pub(crate) text_branch_disabled: bool,
     /// Track lists survived from the last successful enumeration: `n-text` can read 0 for a
     /// frame around a flag change, and an emptied list would make the popup lose its rows.
     pub(crate) audio_track_cache: RefCell<CachedTrackList>,
@@ -102,6 +106,9 @@ pub struct VideoPlayer {
 pub(crate) struct PendingSubtitleRebuild {
     /// The sidecar the replacement is built with: a later choice supersedes the whole rebuild.
     pub(crate) sidecar: Option<PathBuf>,
+    /// The subtitle selection the replacement is built with. The sidecar alone cannot express
+    /// it: the rebuild that recovers a text branch `Off` tore down targets an `Embedded` track.
+    pub(crate) target_subtitle: VideoSubtitleSelection,
     pub(crate) result: crossbeam_channel::Receiver<Result<VideoPlayer, String>>,
 }
 

@@ -249,6 +249,16 @@ impl VideoPlayer {
         playbin_flag_enabled(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT)
     }
 
+    /// Whether an `Embedded` pick needs a rebuilt pipeline to render at all.
+    ///
+    /// `Off` clears `PLAY_FLAG_TEXT`, which on legacy `playbin` drops the text streams: a later
+    /// `current-text` write is then refused or blocks. `playbin3` keeps them in its stream
+    /// collection, so `select-streams` brings text back without a rebuild.
+    pub(crate) fn needs_subtitle_rebuild_for_embedded(&self) -> bool {
+        self.uses_legacy_track_selection()
+            && (self.text_branch_disabled || !self.subtitle_output_enabled())
+    }
+
     /// Write the fallback font for `selection` on the calling thread.
     ///
     /// Only for a pipeline no switch is running on (`new`, the one-time default adoption): every
@@ -483,8 +493,9 @@ impl VideoPlayer {
     /// GStreamer 1.28 playbin), `Embedded`/`External` switch `current-text` and force a flush
     /// seek, which is what makes the switch actually render.
     ///
-    /// The pipeline writes are queued on the control thread: run inline they deadlocked the UI
-    /// thread inside `current-text` whenever a flush seek held the subtitle pad.
+    /// The pipeline writes are queued on the control thread, where they are serialized with that
+    /// thread's flush seeks and state changes: run inline they deadlocked the UI thread inside
+    /// `current-text` whenever a flush seek held the subtitle pad.
     pub fn set_subtitle_selection(
         &mut self,
         selection: VideoSubtitleSelection,
@@ -570,6 +581,13 @@ impl VideoPlayer {
         };
 
         self.subtitle_selection = selection;
+        // `Off` clears the flag that keeps `playbin`'s text branch plugged: on the legacy pipeline
+        // that branch is gone for good, so a later `Embedded` pick has to rebuild.
+        if matches!(self.subtitle_selection, VideoSubtitleSelection::Off)
+            && self.uses_legacy_track_selection()
+        {
+            self.text_branch_disabled = true;
+        }
         if let Some(stream_ids) = &switch.streams {
             self.selected_stream_ids = stream_ids.clone();
         }
@@ -605,10 +623,7 @@ impl VideoPlayer {
     /// will not render it before the swap, so it is what the snapshot carries.
     pub fn track_selection_snapshot(&self) -> VideoTrackSelectionSnapshot {
         let subtitle = match &self.pending_subtitle_rebuild {
-            Some(pending) => match &pending.sidecar {
-                Some(path) => VideoSubtitleSelection::External(path.clone()),
-                None => VideoSubtitleSelection::Off,
-            },
+            Some(pending) => pending.target_subtitle.clone(),
             None => self.current_subtitle_selection(),
         };
         VideoTrackSelectionSnapshot {
@@ -830,7 +845,7 @@ pub(crate) fn apply_subtitle_switch(
         }
     } else if let Some(stream_ids) = switch.streams.as_deref() {
         if !send_select_streams(pipeline, stream_ids) {
-            return CommandOutcome::Failed("Failed to select video streams".to_string());
+            return CommandOutcome::Failed("Failed to select track streams".to_string());
         }
     }
 
@@ -851,7 +866,7 @@ pub(crate) fn apply_audio_switch(pipeline: &gst::Pipeline, switch: &AudioSwitch)
         set_optional_i32_or_u32_property(playbin, "current-audio", switch.index);
     } else if let Some(stream_ids) = switch.streams.as_deref() {
         if !send_select_streams(pipeline, stream_ids) {
-            return CommandOutcome::Failed("Failed to select video streams".to_string());
+            return CommandOutcome::Failed("Failed to select track streams".to_string());
         }
     }
     CommandOutcome::Done

@@ -162,8 +162,9 @@ pub(crate) fn spawn_control_thread(
                     ControlCommand::SetSubtitle(switch) => {
                         // One step, end to end: the flag write, `current-text`/`select-streams`,
                         // the tags behind the font fallback and the flush seek that makes it
-                        // render. Serialized here, none of them can overlap a seek on the
-                        // subtitle pad, and a wedged pipeline times out instead of deadlocking.
+                        // render -- serialized here, in this thread's queue, so none of them can
+                        // land in the middle of a flush seek or a state change of their own, and
+                        // a wedged pipeline times out instead of deadlocking.
                         let switch_pipeline = pipeline.clone();
                         let switch_state = Arc::clone(&state);
                         let outcome = run_gst_with_timeout(

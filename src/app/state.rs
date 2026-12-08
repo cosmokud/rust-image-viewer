@@ -801,8 +801,14 @@ impl ExternalSubtitleCache {
         video_path: Option<&Path>,
         popup_open: bool,
     ) -> (&[ExternalSubtitleOption], bool) {
-        let opened = popup_open && !self.popup_was_open;
-        self.popup_was_open = popup_open;
+        // A closed popup has nothing waiting on a scan, so it is not repainted for one; reopening
+        // scans the folder again instead of keeping the frame awake at 16 ms until it lands.
+        if !popup_open {
+            self.popup_was_open = false;
+            return (&self.options, false);
+        }
+        let opened = !self.popup_was_open;
+        self.popup_was_open = true;
 
         let media_changed = self.video_path.as_deref() != video_path;
         if media_changed {
@@ -826,7 +832,7 @@ impl ExternalSubtitleCache {
             }
         }
 
-        if self.scan.is_none() && !scanned && popup_open && (opened || media_changed) {
+        if self.scan.is_none() && !scanned && (opened || media_changed) {
             if let Some(path) = video_path {
                 self.scan = Self::start_scan(path);
             }

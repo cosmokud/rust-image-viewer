@@ -211,18 +211,36 @@ impl VideoPlayer {
     /// the replacement in. A later call supersedes an earlier one, so a stale rebuild can never
     /// overwrite a newer choice; the superseded replacement is dropped on the thread that built it.
     pub fn rebuild_with_initial_subtitle(&mut self, subri: Option<&Path>) -> Result<(), String> {
+        let target = match subri {
+            Some(path) => VideoSubtitleSelection::External(path.to_path_buf()),
+            None => VideoSubtitleSelection::Off,
+        };
+        self.rebuild_for_subtitle_selection(subri, target)
+    }
+
+    /// Same, for a selection the sidecar alone cannot name: the rebuild that recovers the text
+    /// branch `Off` tore down is built without any sidecar and switched to an `Embedded` track.
+    pub(crate) fn rebuild_for_subtitle_selection(
+        &mut self,
+        subri: Option<&Path>,
+        target_subtitle: VideoSubtitleSelection,
+    ) -> Result<(), String> {
         let params = self.rebuild_create_params();
-        // A rebuild already running for this same sidecar is reused. Any other one is for a
-        // superseded choice: dropping it discards whatever it produces.
+        // A rebuild already running for this same sidecar and target is reused. Any other one is
+        // for a superseded choice: dropping it discards whatever it produces.
         let pending = self.pending_subtitle_rebuild.take();
-        if pending
-            .as_ref()
-            .is_some_and(|pending| pending.sidecar.as_deref() == subri)
-        {
+        if pending.as_ref().is_some_and(|pending| {
+            pending.sidecar.as_deref() == subri && pending.target_subtitle == target_subtitle
+        }) {
             self.pending_subtitle_rebuild = pending;
             return Ok(());
         }
-        if params.initial_suburi.as_deref() == subri {
+        // This pipeline already has the sidecar the target names, so there is nothing to rebuild
+        // for -- except the text branch `Off` tore down, which only a fresh pipeline restores.
+        if params.initial_suburi.as_deref() == subri
+            && !(matches!(target_subtitle, VideoSubtitleSelection::Embedded(_))
+                && self.needs_subtitle_rebuild_for_embedded())
+        {
             return Ok(());
         }
 
@@ -231,6 +249,7 @@ impl VideoPlayer {
         let playing = self.is_playing;
         let subri = subri.map(Path::to_path_buf);
         let thread_subri = subri.clone();
+        let thread_target = target_subtitle.clone();
         let (sender, result) = crossbeam_channel::bounded(1);
 
         // shortcut: the rebuild calls `new` directly, so it skips the decoder-fallback ladder;
@@ -259,14 +278,10 @@ impl VideoPlayer {
                     // Inline, and before the seek: playbin stores the selection and applies it
                     // once its text branch is up, while one issued after a paused seek can leave
                     // the replacement with no text output at all.
-                    let subtitle = match &thread_subri {
-                        Some(path) => VideoSubtitleSelection::External(path.clone()),
-                        None => VideoSubtitleSelection::Off,
-                    };
                     replacement.apply_track_selection_snapshot_sync(
                         &VideoTrackSelectionSnapshot {
                             audio: selection.audio,
-                            subtitle,
+                            subtitle: thread_target,
                         },
                     )?;
                     if let Some(position) =
@@ -290,6 +305,7 @@ impl VideoPlayer {
 
         self.pending_subtitle_rebuild = Some(PendingSubtitleRebuild {
             sidecar: subri,
+            target_subtitle,
             result,
         });
         Ok(())
@@ -565,7 +581,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             buffer_pool: ArrayQueue::new(FRAME_BUFFER_POOL_CAPACITY),
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
-            seek_in_progress: AtomicBool::new(false),
+            seek_in_progress: AtomicUsize::new(0),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -626,6 +642,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             subtitle_selection: VideoSubtitleSelection::Off,
             subtitle_selection_is_default: false,
             loaded_external_subtitle: initial_suburi.map(Path::to_path_buf),
+            text_branch_disabled: false,
             audio_track_cache: RefCell::default(),
             subtitle_track_cache: RefCell::default(),
             stream_collection_generation: 0,

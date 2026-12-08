@@ -31,7 +31,9 @@ pub(crate) struct VideoState {
     pub(crate) buffer_pool: ArrayQueue<BytesMut>,
     pub(crate) video_width: AtomicU32,
     pub(crate) video_height: AtomicU32,
-    pub(crate) seek_in_progress: AtomicBool,
+    /// Seeks currently in flight. A counter, not a flag: `seek_to_clock_time` and a
+    /// control-thread flush seek can overlap, and neither may clear the other's.
+    pub(crate) seek_in_progress: AtomicUsize,
     // -1 unknown, 0 full-range (no expand), 1 limited-range (expand)
     pub(crate) needs_range_expand: AtomicI8,
     /// Samples the appsink callbacks accepted; `--probe-video` reads it over a fixed window.
@@ -212,14 +214,27 @@ impl VideoState {
     }
 
     pub(crate) fn begin_seek(&self) {
-        self.seek_in_progress.store(true, Ordering::Release);
+        self.seek_in_progress.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn end_seek(&self) {
-        self.seek_in_progress.store(false, Ordering::Release);
+        // Saturating, so a seek that ended without one (or a timed-out one) cannot wrap the
+        // counter around to `usize::MAX` and hide every later seek.
+        let mut active = self.seek_in_progress.load(Ordering::Relaxed);
+        while active > 0 {
+            match self.seek_in_progress.compare_exchange_weak(
+                active,
+                active - 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(current) => active = current,
+            }
+        }
     }
 
     pub(crate) fn seek_in_progress(&self) -> bool {
-        self.seek_in_progress.load(Ordering::Acquire)
+        self.seek_in_progress.load(Ordering::Acquire) > 0
     }
 }

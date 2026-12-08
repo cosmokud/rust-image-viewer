@@ -47,7 +47,8 @@ pub(crate) enum SubtitleFontFallbackProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoSubtitleSelection {
-    /// Subtitles hidden. The pipeline keeps its streams; only `PLAY_FLAG_TEXT` is cleared.
+    /// Subtitles hidden: `PLAY_FLAG_TEXT` is cleared. On legacy `playbin` that also tears the
+    /// text branch down, so the next `Embedded` pick rebuilds the pipeline.
     Off,
     /// Embedded track by its 0-based position in [`VideoPlayer::embedded_subtitle_tracks`].
     /// With an external sidecar loaded the playbin index is this plus one.
