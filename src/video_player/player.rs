@@ -73,7 +73,7 @@ pub struct VideoPlayer {
     pub(crate) subtitle_selection_is_default: bool,
     /// Sidecar this pipeline was prerolled with. `playbin` 1.28 ignores a `suburi` set after
     /// preroll, so a different sidecar needs a rebuilt player (see
-    /// [`VideoPlayer::rebuild_with_initial_subtitle`]).
+    /// [`VideoPlayer::rebuild_for_subtitle_selection`]).
     pub(crate) loaded_external_subtitle: Option<PathBuf>,
     /// True once `Off` cleared `PLAY_FLAG_TEXT` on a legacy `playbin`: that tears the text branch
     /// down for good, so the next `Embedded` pick needs a rebuilt pipeline to render again (see

@@ -276,14 +276,19 @@ impl VideoPlayer {
 
     /// Whether picking `selection` needs a rebuilt pipeline instead of a live switch.
     ///
-    /// `Off` never does. An `Embedded` pick does once the text branch is gone. A sidecar pick
-    /// does when this pipeline was not prerolled with it, and also for the sidecar it already
-    /// has when the text branch is gone: `External -> Off -> External` used to early-return on
-    /// the sidecar match and write `current-text` onto the torn-down branch.
+    /// `Off` never does. An `Embedded` pick does once the text branch is gone, and also while
+    /// an external sidecar is loaded: switching live between a prerolled `suburi` and an
+    /// embedded `tx3g` track deadlocks `playbin` (even with no app code involved), while a
+    /// rebuild without the sidecar passes every time. A sidecar pick does when this pipeline
+    /// was not prerolled with it, and also for the sidecar it already has when the text branch
+    /// is gone: `External -> Off -> External` used to early-return on the sidecar match and
+    /// write `current-text` onto the torn-down branch.
     pub(crate) fn needs_subtitle_rebuild(&self, selection: &VideoSubtitleSelection) -> bool {
         match selection {
             VideoSubtitleSelection::Off => false,
-            VideoSubtitleSelection::Embedded(_) => self.text_branch_needs_rebuild(),
+            VideoSubtitleSelection::Embedded(_) => {
+                self.loaded_external_subtitle.is_some() || self.text_branch_needs_rebuild()
+            }
             VideoSubtitleSelection::External(path) => {
                 self.loaded_external_subtitle.as_deref() != Some(path.as_path())
                     || self.text_branch_needs_rebuild()

@@ -1765,6 +1765,9 @@ mod tests {
         // An intact text branch has everything the loaded sidecar needs, and `Off` never rebuilds.
         assert!(!player.needs_subtitle_rebuild(&VideoSubtitleSelection::External(sidecar.clone())));
         assert!(!player.needs_subtitle_rebuild(&VideoSubtitleSelection::Off));
+        // An embedded pick does, even with an intact text branch: a live switch between the
+        // prerolled `suburi` and an embedded `tx3g` track deadlocks playbin.
+        assert!(player.needs_subtitle_rebuild(&VideoSubtitleSelection::Embedded(0)));
         // A sidecar this pipeline was not prerolled with does.
         assert!(
             player.needs_subtitle_rebuild(&VideoSubtitleSelection::External(PathBuf::from(

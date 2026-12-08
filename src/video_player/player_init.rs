@@ -220,6 +220,8 @@ impl VideoPlayer {
     /// the UI thread stays responsive) until [`VideoPlayer::poll_pending_subtitle_rebuild`] swaps
     /// the replacement in. A later call supersedes an earlier one, so a stale rebuild can never
     /// overwrite a newer choice; the superseded replacement is dropped on the thread that built it.
+    /// Start a rebuild that prerolls `subri`, for the tests that only exercise the sidecar path.
+    #[cfg(test)]
     pub fn rebuild_with_initial_subtitle(&mut self, subri: Option<&Path>) -> Result<(), String> {
         let target = match subri {
             Some(path) => VideoSubtitleSelection::External(path.to_path_buf()),

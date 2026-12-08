@@ -28,22 +28,27 @@ pub(crate) fn apply_video_subtitle_selection(
 
 /// Move the user's audio/subtitle choice onto a replacement player (LQ→HQ swap, resize reload).
 ///
-/// An external subtitle is carried by rebuilding the incoming player with that sidecar, since it
-/// has to be prerolled with it; that rebuild lands on a later frame (see
-/// [`VideoPlayer::poll_pending_subtitle_rebuild`]).
+/// A selection the incoming player cannot reach with a live switch is carried by rebuilding it:
+/// an external subtitle has to be prerolled as its `suburi`, and an embedded pick over a loaded
+/// sidecar has to shed it (a live `tx3g` <-> `suburi` switch deadlocks `playbin`). That rebuild
+/// lands on a later frame (see [`VideoPlayer::poll_pending_subtitle_rebuild`]).
 pub(crate) fn migrate_video_track_selection(
     from: &VideoPlayer,
     to: &mut VideoPlayer,
 ) -> Result<(), String> {
     let snapshot = from.track_selection_snapshot();
-    if let VideoSubtitleSelection::External(path) = &snapshot.subtitle {
-        if to.loaded_external_subtitle() != Some(path.as_path()) {
-            // The rebuild carries this player's selection into the replacement, so the audio
-            // track has to be in place before it starts.
-            let audio_error = to.set_audio_selection(snapshot.audio).err();
-            to.rebuild_with_initial_subtitle(Some(path.as_path()))?;
-            return audio_error.map_or(Ok(()), Err);
-        }
+    if to.needs_subtitle_rebuild(&snapshot.subtitle) {
+        let subri = match &snapshot.subtitle {
+            VideoSubtitleSelection::External(path) => Some(path.clone()),
+            // A rebuilt pipeline with no `suburi`, which also sheds the sidecar a previous
+            // `External` pick left loaded.
+            VideoSubtitleSelection::Off | VideoSubtitleSelection::Embedded(_) => None,
+        };
+        // The rebuild carries this player's selection into the replacement, so the audio
+        // track has to be in place before it starts.
+        let audio_error = to.set_audio_selection(snapshot.audio).err();
+        to.rebuild_for_subtitle_selection(subri.as_deref(), snapshot.subtitle)?;
+        return audio_error.map_or(Ok(()), Err);
     }
     to.apply_track_selection_snapshot(&snapshot)
 }
