@@ -183,7 +183,7 @@ impl ImageViewer {
 
         if self.manga_focused_video_index == Some(index) {
             // Same stream_time clock as the texture just uploaded, for the subtitle overlay.
-            self.manga_focused_video_frame_pts = frame.pts;
+            self.manga_focused_video_frame_pts = frame.pts.map(|pts| (index, pts));
         }
 
         if let Some(path) = self.image_list.get(index).cloned() {
@@ -239,9 +239,15 @@ impl ImageViewer {
             return;
         }
 
-        // Only a frame uploaded this tick keeps the overlay frame-locked; otherwise it falls
-        // back to the player's displayed position, which is also right after a focus change.
-        self.manga_focused_video_frame_pts = None;
+        // The frame clock is locked to the texture on screen: it survives seeks and paused
+        // ticks, and is dropped only when its tile is no longer focused or its player is gone.
+        if let Some((frame_idx, _)) = self.manga_focused_video_frame_pts {
+            if self.manga_focused_video_index != Some(frame_idx)
+                || !self.manga_video_players.contains_key(&frame_idx)
+            {
+                self.manga_focused_video_frame_pts = None;
+            }
+        }
 
         // Only update the focused video's texture (to save resources)
         if let Some(focused_idx) = self.manga_focused_video_index {

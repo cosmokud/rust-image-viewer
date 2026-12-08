@@ -972,9 +972,10 @@ pub(crate) struct ImageViewer {
     /// Index of the currently focused (playing) video in manga mode.
     /// Only one video plays at a time; all others are paused.
     pub(crate) manga_focused_video_index: Option<usize>,
-    /// `stream_time` PTS of the focused manga tile's frame last uploaded, kept in step with
-    /// its subtitle overlay. `None` falls back to the player's displayed position.
-    pub(crate) manga_focused_video_frame_pts: Option<Duration>,
+    /// `stream_time` PTS of the focused manga tile's frame last uploaded, with the tile index
+    /// it belongs to: the overlay stays locked to the texture on screen across seeks. `None`
+    /// falls back to the player's displayed position.
+    pub(crate) manga_focused_video_frame_pts: Option<(usize, Duration)>,
     /// Index of a newly prerolled focused manga video whose `play_async()` is deferred until
     /// the frame after its initial frame 0 has been uploaded, painted, and presented.
     pub(crate) manga_video_pending_play_after_paint: Option<usize>,

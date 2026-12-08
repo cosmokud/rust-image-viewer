@@ -1531,6 +1531,38 @@ mod tests {
     }
 
     #[test]
+    pub(crate) fn a_failed_subtitle_pick_leaves_the_selection_untouched() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        player.subtitle_selection = VideoSubtitleSelection::Embedded(0);
+        player.subtitle_selection_is_default = true;
+
+        let missing = std::env::temp_dir().join("riv_no_such_sidecar_for_test.srt");
+        let _ = std::fs::remove_file(&missing);
+        assert!(player
+            .set_subtitle_selection(VideoSubtitleSelection::External(missing))
+            .is_err());
+        assert_eq!(
+            player.subtitle_selection,
+            VideoSubtitleSelection::Embedded(0)
+        );
+        assert!(
+            player.subtitle_selection_is_default,
+            "a rejected pick must not settle the default"
+        );
+
+        assert!(player
+            .set_subtitle_selection(VideoSubtitleSelection::Embedded(-1))
+            .is_err());
+        assert_eq!(
+            player.subtitle_selection,
+            VideoSubtitleSelection::Embedded(0)
+        );
+        assert!(player.subtitle_selection_is_default);
+    }
+
+    #[test]
     pub(crate) fn migrating_onto_a_not_yet_polled_pipeline_settles_its_defaults() {
         let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
             return;

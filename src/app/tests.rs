@@ -4845,6 +4845,39 @@ pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_start
 }
 
 #[test]
+pub(crate) fn manga_frame_clock_stays_locked_to_the_uploaded_texture() {
+    let ctx = egui::Context::default();
+    let Some(mut player) =
+        VideoPlayer::new_test_stub((320, 180), true, false, Some(Duration::from_secs(2)))
+    else {
+        return;
+    };
+    let _wake_rx = player.attach_test_control_queue();
+
+    let mut viewer = ImageViewer::default();
+    viewer.set_image_list_raw(vec![PathBuf::from("clip_0.mp4")]);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.mode_transition(ModeEvent::EnterStrip);
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer.manga_video_players.insert(0, player);
+    viewer.manga_focused_video_index = Some(0);
+    viewer.manga_focused_video_frame_pts = Some((0, Duration::from_secs(2)));
+
+    // No new frame this tick (a seek in flight, or paused): the overlay must keep reading the
+    // clock of the texture still on screen instead of the post-seek displayed position.
+    viewer.manga_update_video_textures(&ctx);
+    assert_eq!(
+        viewer.manga_focused_video_frame_pts,
+        Some((0, Duration::from_secs(2)))
+    );
+
+    // Focus moved to another tile: the stored clock no longer belongs to anything on screen.
+    viewer.manga_focused_video_index = Some(1);
+    viewer.manga_update_video_textures(&ctx);
+    assert_eq!(viewer.manga_focused_video_frame_pts, None);
+}
+
+#[test]
 pub(crate) fn deferred_manga_play_clears_on_unhover_and_resumes_on_solo_handoff() {
     let ctx = egui::Context::default();
 

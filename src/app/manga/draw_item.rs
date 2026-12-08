@@ -172,6 +172,8 @@ impl ImageViewer {
                     if let Some(player) = self.manga_video_players.get(&idx) {
                         let clock = self
                             .manga_focused_video_frame_pts
+                            .filter(|(frame_idx, _)| *frame_idx == idx)
+                            .map(|(_, pts)| pts)
                             .or_else(|| player.displayed_position());
                         let cues = clock
                             .map(|clock| player.active_external_subtitle_cues(clock))

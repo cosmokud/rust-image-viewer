@@ -555,6 +555,13 @@ impl VideoPlayer {
         self.set_subtitle_selection_with(selection, true)
     }
 
+    /// A pick that will be applied: it supersedes any rebuild started for an older choice, and
+    /// the selection is no longer `playbin`'s default.
+    fn commit_subtitle_pick(&mut self) {
+        self.pending_subtitle_rebuild = None;
+        self.subtitle_selection_is_default = false;
+    }
+
     /// The parsed sidecar for `path`, from the cache or by parsing it now.
     ///
     /// Parsing never touches the pipeline, so a missing or malformed file is an error the UI can
@@ -608,15 +615,12 @@ impl VideoPlayer {
         selection: VideoSubtitleSelection,
         sync: bool,
     ) -> Result<(), String> {
-        // A rebuild that is still running was started for an older choice: this pick supersedes
-        // it, so its replacement must never land on top of it.
-        self.pending_subtitle_rebuild = None;
-        self.subtitle_selection_is_default = false;
-
         match selection {
             VideoSubtitleSelection::External(path) => {
-                // Parse before mutating anything: a bad sidecar leaves the current selection.
+                // Parse before mutating anything: a bad sidecar leaves the current selection,
+                // the default flag and a pending rebuild exactly as they were.
                 let track = self.external_subtitle_track(&path)?;
+                self.commit_subtitle_pick();
                 self.active_external_subtitle = Some(track);
                 self.loaded_external_subtitle = Some(path.clone());
                 self.subtitle_selection = VideoSubtitleSelection::External(path);
@@ -629,6 +633,7 @@ impl VideoPlayer {
                 Ok(())
             }
             VideoSubtitleSelection::Off => {
+                self.commit_subtitle_pick();
                 self.active_external_subtitle = None;
                 self.loaded_external_subtitle = None;
                 self.subtitle_selection = VideoSubtitleSelection::Off;
@@ -645,6 +650,7 @@ impl VideoPlayer {
                 if !tracks.is_empty() && !tracks.iter().any(|track| track.index == index) {
                     return Err(format!("Subtitle track {} is not available", index + 1));
                 }
+                self.commit_subtitle_pick();
                 // The app-drawn sidecar is not part of the pipeline's text output any more.
                 self.active_external_subtitle = None;
                 self.loaded_external_subtitle = None;

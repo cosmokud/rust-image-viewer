@@ -550,9 +550,12 @@ fn parse_srt(content: &str) -> Vec<SubtitleCue> {
     for raw_line in content.lines() {
         let line = raw_line.trim_end();
         if line.contains("-->") {
-            flush(&mut pending, &mut cues);
             if let Some((start, end)) = parse_timing_pair(line) {
+                flush(&mut pending, &mut cues);
                 pending = Some((start, end, Vec::new()));
+            } else if let Some((_, _, lines)) = pending.as_mut() {
+                // A `-->` inside cue text that is not a timing header is just text.
+                lines.push(line.to_string());
             }
         } else if line.trim().is_empty() {
             flush(&mut pending, &mut cues);
@@ -693,6 +696,9 @@ pub fn parse_subtitle_str(content: &str, ext: Option<&str>) -> Result<ParsedSubt
             }
         }
     };
+    if cues.is_empty() {
+        return Err("Subtitle file contains no valid cues".to_string());
+    }
     Ok(ParsedSubtitleTrack::from_cues(cues))
 }
 
@@ -936,10 +942,26 @@ mod tests {
     }
 
     #[test]
+    fn keeps_a_dash_dash_arrow_inside_cue_text() {
+        let content =
+            "1\n00:00:01,000 --> 00:00:02,000\na --> b\n\n2\n00:00:03,000 --> 00:00:04,000\nkept\n";
+        let track = parse_subtitle_str(content, Some("srt")).expect("parsed");
+        assert_eq!(track.cue_count(), 2);
+        assert_eq!(
+            track.active_cues_at(Duration::from_millis(1_500))[0].plain_text,
+            "a --> b"
+        );
+    }
+
+    #[test]
     fn missing_and_unreadable_files_are_errors() {
         let missing = std::env::temp_dir().join("riv_missing_subtitle_for_test.srt");
         let _ = std::fs::remove_file(&missing);
         assert!(parse_subtitle_file(&missing).is_err());
         assert!(parse_subtitle_str("", None).is_err());
+        // A file that parses to no usable cue is as unreadable as a missing one.
+        assert!(parse_subtitle_str("", Some("srt")).is_err());
+        assert!(parse_subtitle_str("not subtitles at all\n", Some("srt")).is_err());
+        assert!(parse_subtitle_str("WEBVTT\n\nNOTE only a comment\n", Some("vtt")).is_err());
     }
 }
