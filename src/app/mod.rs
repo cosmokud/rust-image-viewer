@@ -604,6 +604,9 @@ pub(crate) struct ImageViewer {
     pub(crate) floating_zoom_settled_zoom: Option<f32>,
     /// Last decoded solo video frame (O(1) refcounted `Bytes`) for CPU resampling during floating zoom.
     pub(crate) last_video_frame: Option<crate::video_player::VideoFrame>,
+    /// `stream_time` PTS of the solo frame last uploaded, so the subtitle overlay reads the
+    /// same clock as the picture. `None` falls back to the player's displayed position.
+    pub(crate) solo_video_frame_pts: Option<Duration>,
     /// Reusable Win32 layered window for zero-flicker floating scroll zoom.
     #[cfg(target_os = "windows")]
     pub(crate) zoom_stage_window: Option<crate::windows_zoom_stage::ZoomStageWindow>,
@@ -969,6 +972,9 @@ pub(crate) struct ImageViewer {
     /// Index of the currently focused (playing) video in manga mode.
     /// Only one video plays at a time; all others are paused.
     pub(crate) manga_focused_video_index: Option<usize>,
+    /// `stream_time` PTS of the focused manga tile's frame last uploaded, kept in step with
+    /// its subtitle overlay. `None` falls back to the player's displayed position.
+    pub(crate) manga_focused_video_frame_pts: Option<Duration>,
     /// Index of a newly prerolled focused manga video whose `play_async()` is deferred until
     /// the frame after its initial frame 0 has been uploaded, painted, and presented.
     pub(crate) manga_video_pending_play_after_paint: Option<usize>,
@@ -1364,6 +1370,7 @@ impl ImageViewer {
             floating_zoom_inside_window_locked: false,
             floating_zoom_settled_zoom: None,
             last_video_frame: None,
+            solo_video_frame_pts: None,
             #[cfg(target_os = "windows")]
             zoom_stage_window: None,
             #[cfg(target_os = "windows")]
@@ -1550,6 +1557,7 @@ impl ImageViewer {
             manga_video_failed: HashMap::new(),
             last_video_play_refused_log: None,
             manga_focused_video_index: None,
+            manga_focused_video_frame_pts: None,
             manga_video_pending_play_after_paint: None,
             diag_hover_trace: None,
             manga_hovered_media_index: None,

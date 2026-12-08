@@ -280,6 +280,8 @@ impl ImageViewer {
             // Get new frame if available
             if let Some(frame) = player.get_frame() {
                 self.last_video_frame = Some(frame.clone());
+                // The overlay reads the same stream_time clock as the frame just uploaded.
+                self.solo_video_frame_pts = frame.pts;
                 activate_deferred_video_swap = self.defer_media_view_reset;
                 solo_displayed_video_position = frame.pts;
 
@@ -349,6 +351,7 @@ impl ImageViewer {
             }
         } else {
             self.last_video_frame = None;
+            self.solo_video_frame_pts = None;
         }
 
         if let Some(position) = solo_displayed_video_position {

@@ -3,6 +3,49 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Subtitle formats the external-sidecar discovery and popup accept.
+const SUPPORTED_EXTERNAL_SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
+/// Folder names (case-insensitive) that hold a video's sidecar subtitles.
+const EXTERNAL_SUBTITLE_SUBFOLDERS: [&str; 3] = ["subs", "subtitles", "sub"];
+
+/// Position of `path`'s extension in the supported list, lowest preferred first.
+fn external_subtitle_extension_rank(path: &Path) -> Option<usize> {
+    let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    SUPPORTED_EXTERNAL_SUBTITLE_EXTENSIONS
+        .iter()
+        .position(|supported| *supported == extension)
+}
+
+/// Supported subtitle files directly inside `dir`, alphabetically.
+fn subtitle_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+        })
+        .map(|entry| entry.path())
+        .filter(|path| external_subtitle_extension_rank(path).is_some())
+        .collect();
+    files.sort();
+    files
+}
+
+/// Whether a sidecar stem's trailing token is `flag` (`movie.en.forced`).
+fn sidecar_has_flag(stem: &str, flag: &str) -> bool {
+    stem.split(|ch: char| !ch.is_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case(flag))
+}
+
+fn stems_equal_ignore_case(left: &str, right: &str) -> bool {
+    left.trim().to_lowercase() == right.trim().to_lowercase()
+}
+
 /// Apply a subtitle choice to a live player.
 ///
 /// An embedded pick that needs a text branch the legacy pipeline no longer has starts a
@@ -129,26 +172,42 @@ impl ImageViewer {
         text.get(end..)
     }
 
-    /// Whether a sidecar file belongs to the video: the same stem, optionally followed by a
-    /// separator and its own tags. `Movie 2.srt` and `Movie Behind The Scenes.srt` are other
-    /// videos, not this one's subtitles.
+    /// Whether `rest` starts a sidecar tag: nothing, or a separator between the video stem and
+    /// its language/quality tags.
+    fn subtitle_stem_suffix_is_boundary(rest: &str) -> bool {
+        rest.is_empty()
+            || rest.starts_with(['.', '_', '-', '[', '('])
+            || rest.starts_with(" -")
+            || rest.starts_with(" [")
+            || rest.starts_with(" (")
+    }
+
+    /// Whether a sidecar file belongs to the video: either stem extends the other, at a tag
+    /// boundary. `Movie 2.srt` and `Movie Behind The Scenes.srt` are other videos, not this
+    /// one's subtitles, while a release-tagged `movie.2024.1080p.group[tag].mkv` still owns
+    /// `movie.2024.1080p.group.srt` and `movie.2024.srt`.
     pub(crate) fn subtitle_candidate_matches_video_stem(
         video_stem: &str,
         candidate_stem: &str,
     ) -> bool {
         let video_stem = video_stem.trim();
         let candidate_stem = candidate_stem.trim();
+        if video_stem.is_empty() || candidate_stem.is_empty() {
+            return false;
+        }
 
-        Self::strip_prefix_ignore_case(candidate_stem, video_stem).is_some_and(|rest| {
-            rest.is_empty()
-                || rest.starts_with(['.', '_', '-', '[', '('])
-                || rest.starts_with(" -")
-                || rest.starts_with(" [")
-                || rest.starts_with(" (")
-        })
+        if Self::strip_prefix_ignore_case(candidate_stem, video_stem)
+            .is_some_and(Self::subtitle_stem_suffix_is_boundary)
+        {
+            return true;
+        }
+        // Reverse: the video carries release tags the sidecar's stem does not.
+        Self::strip_prefix_ignore_case(video_stem, candidate_stem)
+            .is_some_and(Self::subtitle_stem_suffix_is_boundary)
     }
 
-    pub(crate) fn external_subtitle_label(video_path: &Path, subtitle_path: &Path) -> String {
+    /// Extension plus display name of a sidecar, shared by the flat and subfolder labels.
+    fn external_subtitle_label_parts(video_path: &Path, subtitle_path: &Path) -> (String, String) {
         let video_stem = video_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
@@ -167,29 +226,57 @@ impl ImageViewer {
             .unwrap_or(subtitle_stem.as_str())
             .trim_start_matches(['.', '_', '-', ' ']);
 
-        if suffix.is_empty() {
-            format!(
-                "External / {} / {}",
-                extension,
-                subtitle_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            )
+        let name = if suffix.is_empty() {
+            subtitle_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
         } else {
-            format!(
-                "External / {} / {}",
-                extension,
-                suffix.replace(['.', '_', '-'], " ")
-            )
+            suffix.replace(['.', '_', '-'], " ")
+        };
+        (extension, name)
+    }
+
+    pub(crate) fn external_subtitle_label(video_path: &Path, subtitle_path: &Path) -> String {
+        let (extension, name) = Self::external_subtitle_label_parts(video_path, subtitle_path);
+        format!("External / {} / {}", extension, name)
+    }
+
+    /// Label for a sidecar inside a subfolder, with that folder chain spelled out:
+    /// `External / SRT / Subs / en`.
+    fn external_subtitle_folder_label(video_path: &Path, subtitle_path: &Path) -> String {
+        let (extension, name) = Self::external_subtitle_label_parts(video_path, subtitle_path);
+        let folder: Vec<String> = video_path
+            .parent()
+            .zip(subtitle_path.parent())
+            .and_then(|(parent, subtitle_parent)| subtitle_parent.strip_prefix(parent).ok())
+            .map(|relative| {
+                relative
+                    .components()
+                    .filter_map(|component| match component {
+                        std::path::Component::Normal(part) => {
+                            Some(part.to_string_lossy().to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if folder.is_empty() {
+            return format!("External / {} / {}", extension, name);
         }
+        format!(
+            "External / {} / {} / {}",
+            extension,
+            folder.join(" / "),
+            name
+        )
     }
 
     pub(crate) fn external_subtitle_options_for_video(
         video_path: &Path,
     ) -> Vec<ExternalSubtitleOption> {
-        const SUPPORTED_EXTERNAL_SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
-
         let Some(parent_dir) = video_path.parent() else {
             return Vec::new();
         };
@@ -200,50 +287,123 @@ impl ImageViewer {
             return Vec::new();
         };
 
-        let mut options = Vec::new();
-        let Ok(entries) = fs::read_dir(parent_dir) else {
-            return options;
-        };
+        let mut paths: Vec<PathBuf> = Vec::new();
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path == video_path {
-                continue;
+        // Sidecars next to the video.
+        if let Ok(entries) = fs::read_dir(parent_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path == video_path
+                    || !entry
+                        .file_type()
+                        .map(|kind| kind.is_file())
+                        .unwrap_or(false)
+                    || external_subtitle_extension_rank(&path).is_none()
+                {
+                    continue;
+                }
+                let Some(candidate_stem) = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                else {
+                    continue;
+                };
+                if Self::subtitle_candidate_matches_video_stem(&video_stem, &candidate_stem) {
+                    paths.push(path);
+                }
             }
-
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if !file_type.is_file() {
-                continue;
-            }
-
-            let Some(extension) = path
-                .extension()
-                .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-            else {
-                continue;
-            };
-            if !SUPPORTED_EXTERNAL_SUBTITLE_EXTENSIONS.contains(&extension.as_str()) {
-                continue;
-            }
-
-            let Some(candidate_stem) = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().to_string())
-            else {
-                continue;
-            };
-            if !Self::subtitle_candidate_matches_video_stem(&video_stem, &candidate_stem) {
-                continue;
-            }
-
-            options.push(ExternalSubtitleOption {
-                label: Self::external_subtitle_label(video_path, &path),
-                path,
-            });
         }
 
+        // A `Subs/`-style folder next to the video, and a folder named after the video.
+        // Unlabelled files in the subtitle folder are only unambiguous when the folder holds
+        // exactly one video.
+        let single_video_in_folder = fs::read_dir(parent_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_type()
+                            .map(|kind| kind.is_file())
+                            .unwrap_or(false)
+                            && crate::image_loader::is_supported_video(&entry.path())
+                    })
+                    .count()
+                    == 1
+            })
+            .unwrap_or(false);
+
+        let mut subtitle_dirs: Vec<(PathBuf, bool)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(parent_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if EXTERNAL_SUBTITLE_SUBFOLDERS.contains(&name.as_str()) {
+                    subtitle_dirs.push((entry.path(), true));
+                } else if stems_equal_ignore_case(&name, &video_stem) {
+                    subtitle_dirs.push((entry.path(), false));
+                }
+            }
+        }
+        subtitle_dirs.sort();
+
+        for (dir, is_subtitle_container) in subtitle_dirs {
+            let files = subtitle_files_in_dir(&dir);
+            if !is_subtitle_container {
+                // `<video_stem>/English.srt`: every file is this video's.
+                paths.extend(files);
+                continue;
+            }
+
+            let matching: Vec<PathBuf> = files
+                .iter()
+                .filter(|path| {
+                    path.file_stem().is_some_and(|stem| {
+                        Self::subtitle_candidate_matches_video_stem(
+                            &video_stem,
+                            &stem.to_string_lossy(),
+                        )
+                    })
+                })
+                .cloned()
+                .collect();
+            if !matching.is_empty() {
+                paths.extend(matching);
+            } else if single_video_in_folder {
+                paths.extend(files);
+            }
+
+            // `Subs/<video_stem>/...` holds all the languages of this one video.
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                        && stems_equal_ignore_case(
+                            &entry.file_name().to_string_lossy(),
+                            &video_stem,
+                        )
+                    {
+                        paths.extend(subtitle_files_in_dir(&entry.path()));
+                    }
+                }
+            }
+        }
+
+        paths.sort();
+        paths.dedup();
+
+        let mut options: Vec<ExternalSubtitleOption> = paths
+            .into_iter()
+            .map(|path| ExternalSubtitleOption {
+                label: if path.parent() == Some(parent_dir) {
+                    Self::external_subtitle_label(video_path, &path)
+                } else {
+                    Self::external_subtitle_folder_label(video_path, &path)
+                },
+                path,
+            })
+            .collect();
         options.sort_by(|a, b| {
             a.label
                 .to_ascii_lowercase()
@@ -251,6 +411,46 @@ impl ImageViewer {
                 .then_with(|| a.path.cmp(&b.path))
         });
         options
+    }
+
+    /// The external sidecar a fresh video open should attach on its own.
+    ///
+    /// Tiers, best first: an exact stem match in the video's folder, a forward match
+    /// (`video.en.srt`), a reverse match (`video.2024.1080p.mkv` + `video.2024.srt`) and finally a
+    /// sidecar found in a subtitle subfolder. Inside a tier, non-forced English SRT wins, then
+    /// the other extensions, then the alphabetical path.
+    pub(crate) fn preferred_external_subtitle_for_video(video_path: &Path) -> Option<PathBuf> {
+        let video_stem = video_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())?;
+        let parent_dir = video_path.parent();
+
+        Self::external_subtitle_options_for_video(video_path)
+            .into_iter()
+            .min_by_key(|option| {
+                let path = &option.path;
+                let stem = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let same_dir = parent_dir.is_some_and(|parent| path.parent() == Some(parent));
+                let tier = if !same_dir {
+                    3u8
+                } else if stems_equal_ignore_case(&stem, &video_stem) {
+                    0
+                } else if Self::strip_prefix_ignore_case(&stem, &video_stem)
+                    .is_some_and(Self::subtitle_stem_suffix_is_boundary)
+                {
+                    1
+                } else {
+                    2
+                };
+                let forced = sidecar_has_flag(&stem, "forced");
+                let english = Self::short_language_button_tag(&stem).as_deref() == Some("EN");
+                let extension_rank = external_subtitle_extension_rank(path).unwrap_or(usize::MAX);
+                (tier, forced, !english, extension_rank, path.clone())
+            })
+            .map(|option| option.path)
     }
 
     pub(crate) fn compact_video_track_button_label(label: &str) -> String {

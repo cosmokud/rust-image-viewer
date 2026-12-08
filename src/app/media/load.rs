@@ -314,6 +314,7 @@ impl ImageViewer {
 
                     self.video_player = Some(handoff.player);
                     self.last_video_frame = None;
+                    self.solo_video_frame_pts = None;
                     self.current_video_path = Some(path.clone());
                     self.error_message = None;
                     self.clear_video_playback_unavailable_state();

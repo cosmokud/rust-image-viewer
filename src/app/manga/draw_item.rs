@@ -166,6 +166,26 @@ impl ImageViewer {
 
             if live_video_drawn {
                 self.manga_texture_missing_since.remove(&idx);
+
+                // The focused tile's external subtitles, on the same clock as its frame.
+                if self.manga_focused_video_index == Some(idx) {
+                    if let Some(player) = self.manga_video_players.get(&idx) {
+                        let clock = self
+                            .manga_focused_video_frame_pts
+                            .or_else(|| player.displayed_position());
+                        let cues = clock
+                            .map(|clock| player.active_external_subtitle_cues(clock))
+                            .unwrap_or_default();
+                        Self::paint_external_subtitle_overlay(
+                            ui,
+                            image_rect,
+                            &cues,
+                            true,
+                            self.show_video_controls,
+                        );
+                    }
+                }
+
                 // Draw play indicator only when not actively playing (or about to start on next frame).
                 let is_playing = self.manga_video_pending_play_after_paint == Some(idx)
                     || self

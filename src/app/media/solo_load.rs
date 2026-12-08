@@ -220,6 +220,8 @@ impl ImageViewer {
             .as_ref()
             .filter(|_| self.current_video_path.as_deref() == Some(path.as_path()))
             .and_then(|player| player.loaded_external_subtitle().map(Path::to_path_buf));
+        // Only a fresh open discovers subtitles: a reload/upgrade keeps the user's pick.
+        let auto_discover_external_subtitle = !is_upgrade && initial_suburi.is_none();
 
         self.media_load_coordinator.submit(MediaLoadRequest::Video {
             request_id,
@@ -237,6 +239,7 @@ impl ImageViewer {
             video_loop: self.config.video_loop,
             // A reload/upgrade of the same file keeps the sidecar the live player already has.
             initial_suburi,
+            auto_discover_external_subtitle,
         });
     }
 
@@ -356,6 +359,7 @@ impl ImageViewer {
                     path,
                     result,
                     upgrade_meta,
+                    subtitle_warning,
                     ..
                 } => {
                     // A deferred upgrade (the only video load that preserves the view) may only
@@ -433,9 +437,13 @@ impl ImageViewer {
 
                             self.video_player = Some(player);
                             self.last_video_frame = None;
+                            self.solo_video_frame_pts = None;
                             self.current_video_path = Some(path.clone());
                             self.error_message = None;
                             self.clear_video_playback_unavailable_state();
+                            if let Some(warning) = subtitle_warning {
+                                self.queue_video_notice("Subtitle unavailable", warning);
+                            }
 
                             if self.defer_media_view_reset {
                                 self.pending_media_layout = false;
@@ -1028,6 +1036,7 @@ impl ImageViewer {
 
         // The outgoing player tears its pipeline down on its own background thread.
         self.video_player = Some(staged.player);
+        self.solo_video_frame_pts = None;
         if let Some(old_dims) = old_dims {
             let effective_new_dims = self.media_display_dimensions().unwrap_or(new_dims);
             self.rescale_zoom_for_video_dimension_upgrade(old_dims, effective_new_dims);

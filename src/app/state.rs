@@ -1394,6 +1394,8 @@ pub(crate) enum MediaLoadRequest {
         video_loop: bool,
         /// External subtitle sidecar to preroll with (`playbin` ignores `suburi` after preroll).
         initial_suburi: Option<PathBuf>,
+        /// This is a fresh open: find and attach the best external sidecar when none was given.
+        auto_discover_external_subtitle: bool,
     },
 }
 
@@ -1408,6 +1410,8 @@ pub(crate) enum MediaLoadResult {
         request_id: u64,
         path: PathBuf,
         result: Result<VideoPlayer, String>,
+        /// Non-fatal subtitle problem to surface once the video is installed.
+        subtitle_warning: Option<String>,
         worker_elapsed: Duration,
         /// Set for a deferred solo upgrade: where the worker left the paused HQ pipeline.
         upgrade_meta: Option<SoloVideoUpgradePrepMeta>,

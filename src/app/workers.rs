@@ -77,46 +77,77 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             upgrade_sync,
             video_loop,
             initial_suburi,
+            auto_discover_external_subtitle,
         } => {
             let source_dimensions = cached_or_probe_video_dimensions(&path);
             let output_dimensions =
                 video_output_dimensions_for_bounds(source_dimensions, output_bounds);
             let prep_meta = Cell::new(None::<SoloVideoUpgradePrepMeta>);
-            let result = create_video_player_with_fallback(
-                &path,
-                muted,
-                initial_volume,
-                prefer_hardware_decode,
-                disable_hardware_decode,
-                enable_d3d12_decode,
-                prefer_zero_copy_gpu,
-                source_dimensions,
-                output_dimensions,
-                initial_suburi.as_deref(),
-                |player| {
-                    if defer_play {
-                        let meta = prepare_deferred_solo_video_upgrade(
-                            player,
-                            resume_position_secs,
-                            upgrade_sync.as_ref(),
-                            video_loop,
-                        )?;
-                        prep_meta.set(Some(meta));
-                        return Ok(());
+            // A fresh open picks the best sidecar itself; an upgrade keeps the live player's.
+            let auto_discovered = if initial_suburi.is_none() && auto_discover_external_subtitle {
+                ImageViewer::preferred_external_subtitle_for_video(&path)
+            } else {
+                None
+            };
+            let open = |subtitle: Option<&Path>| {
+                create_video_player_with_fallback(
+                    &path,
+                    muted,
+                    initial_volume,
+                    prefer_hardware_decode,
+                    disable_hardware_decode,
+                    enable_d3d12_decode,
+                    prefer_zero_copy_gpu,
+                    source_dimensions,
+                    output_dimensions,
+                    subtitle,
+                    |player| {
+                        if defer_play {
+                            let meta = prepare_deferred_solo_video_upgrade(
+                                player,
+                                resume_position_secs,
+                                upgrade_sync.as_ref(),
+                                video_loop,
+                            )?;
+                            prep_meta.set(Some(meta));
+                            return Ok(());
+                        }
+                        if let Some(seconds) = resume_position_secs {
+                            let _ = player.pause();
+                            let _ = player.seek_to_time_with_mode(seconds, VideoSeekMode::Accurate);
+                        }
+                        player.play()?;
+                        Ok(())
+                    },
+                )
+            };
+
+            let mut result = open(initial_suburi.as_deref().or(auto_discovered.as_deref()));
+            let mut subtitle_warning = None;
+            if let Some(auto) = auto_discovered.as_ref() {
+                match &result {
+                    // `VideoPlayer::new` swallows an unreadable sidecar: say so instead.
+                    Ok(player) if player.loaded_external_subtitle().is_none() => {
+                        subtitle_warning =
+                            Some(format!("Could not read subtitles from {}", auto.display()));
                     }
-                    if let Some(seconds) = resume_position_secs {
-                        let _ = player.pause();
-                        let _ = player.seek_to_time_with_mode(seconds, VideoSeekMode::Accurate);
+                    Err(_) => {
+                        // A bad sidecar must never cost the video: reopen without it.
+                        subtitle_warning = Some(format!(
+                            "Could not read subtitles from {}; opening without them",
+                            auto.display()
+                        ));
+                        result = open(initial_suburi.as_deref());
                     }
-                    player.play()?;
-                    Ok(())
-                },
-            );
+                    Ok(_) => {}
+                }
+            }
 
             MediaLoadResult::Video {
                 request_id,
                 path,
                 result,
+                subtitle_warning,
                 worker_elapsed: started_at.elapsed(),
                 upgrade_meta: prep_meta.get(),
             }
@@ -538,6 +569,8 @@ pub(crate) struct MangaFocusedVideoLoadRequest {
     pub(crate) request_id: u64,
     /// External subtitle sidecar the previous player was prerolled with, carried across a reload.
     pub(crate) initial_suburi: Option<PathBuf>,
+    /// No sidecar was carried over: find and attach the best one on disk.
+    pub(crate) auto_discover_external_subtitle: bool,
     pub(crate) index: usize,
     pub(crate) path: PathBuf,
     pub(crate) muted: bool,
@@ -557,6 +590,8 @@ pub(crate) struct MangaFocusedVideoLoadResult {
     pub(crate) index: usize,
     pub(crate) path: PathBuf,
     pub(crate) result: Result<VideoPlayer, String>,
+    /// Non-fatal subtitle problem to surface once the player is installed.
+    pub(crate) subtitle_warning: Option<String>,
     pub(crate) worker_elapsed: Duration,
     pub(crate) autoplay: bool,
     pub(crate) seamless_lod_refresh: bool,
@@ -636,39 +671,74 @@ pub(crate) fn process_manga_focused_video_load_request(
     let source_dimensions = cached_or_probe_video_dimensions(&request.path);
     let output_dimensions =
         video_output_dimensions_for_bounds(source_dimensions, request.output_bounds);
-    let result = create_video_player_with_fallback(
-        &request.path,
-        request.muted,
-        request.initial_volume,
-        request.prefer_hardware_decode,
-        request.disable_hardware_decode,
-        request.enable_d3d12_decode,
-        request.prefer_zero_copy_gpu,
-        source_dimensions,
-        output_dimensions,
-        request.initial_suburi.as_deref(),
-        |player| {
-            // Preroll in PAUSED so GStreamer decodes and queues the exact initial frame (frame 0
-            // or the resume timestamp) with the playback clock frozen. The UI thread uploads that
-            // prerolled frame and starts `play_async()` after Frame 0 paints so playback starts
-            // cleanly from t=0 without jumping past early frames.
-            player.pause()?;
-            if let Some(seconds) = request.resume_position_secs {
-                let _ = player.seek_to_time_with_mode(seconds, VideoSeekMode::Accurate);
-            }
-            if !request.muted {
-                let _ = player.wait_for_paused_preroll(Duration::from_millis(150));
-            }
-            player.update_duration();
-            Ok(())
-        },
+    let auto_discovered =
+        if request.initial_suburi.is_none() && request.auto_discover_external_subtitle {
+            ImageViewer::preferred_external_subtitle_for_video(&request.path)
+        } else {
+            None
+        };
+    let open = |subtitle: Option<&Path>| {
+        create_video_player_with_fallback(
+            &request.path,
+            request.muted,
+            request.initial_volume,
+            request.prefer_hardware_decode,
+            request.disable_hardware_decode,
+            request.enable_d3d12_decode,
+            request.prefer_zero_copy_gpu,
+            source_dimensions,
+            output_dimensions,
+            subtitle,
+            |player| {
+                // Preroll in PAUSED so GStreamer decodes and queues the exact initial frame (frame 0
+                // or the resume timestamp) with the playback clock frozen. The UI thread uploads that
+                // prerolled frame and starts `play_async()` after Frame 0 paints so playback starts
+                // cleanly from t=0 without jumping past early frames.
+                player.pause()?;
+                if let Some(seconds) = request.resume_position_secs {
+                    let _ = player.seek_to_time_with_mode(seconds, VideoSeekMode::Accurate);
+                }
+                if !request.muted {
+                    let _ = player.wait_for_paused_preroll(Duration::from_millis(150));
+                }
+                player.update_duration();
+                Ok(())
+            },
+        )
+    };
+
+    let mut result = open(
+        request
+            .initial_suburi
+            .as_deref()
+            .or(auto_discovered.as_deref()),
     );
+    let mut subtitle_warning = None;
+    if let Some(auto) = auto_discovered.as_ref() {
+        match &result {
+            // `VideoPlayer::new` swallows an unreadable sidecar: say so instead.
+            Ok(player) if player.loaded_external_subtitle().is_none() => {
+                subtitle_warning =
+                    Some(format!("Could not read subtitles from {}", auto.display()));
+            }
+            Err(_) => {
+                // A bad sidecar must never cost the video: reopen without it.
+                subtitle_warning = Some(format!(
+                    "Could not read subtitles from {}; opening without them",
+                    auto.display()
+                ));
+                result = open(request.initial_suburi.as_deref());
+            }
+            Ok(_) => {}
+        }
+    }
 
     MangaFocusedVideoLoadResult {
         request_id: request.request_id,
         index: request.index,
         path: request.path,
         result,
+        subtitle_warning,
         worker_elapsed: started_at.elapsed(),
         autoplay: request.autoplay,
         seamless_lod_refresh: request.seamless_lod_refresh,

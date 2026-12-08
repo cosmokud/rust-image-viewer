@@ -242,6 +242,7 @@ impl ImageViewer {
         if let Some(player) = self.video_player.take() {
             drop(player);
         }
+        self.solo_video_frame_pts = None;
         self.clear_staged_solo_video_upgrade();
         self.show_video_controls = false;
     }

@@ -214,6 +214,8 @@ impl ImageViewer {
         self.manga_video_load_coordinator
             .submit(MangaFocusedVideoLoadRequest {
                 request_id,
+                // A seamless LOD refresh migrates the user's pick instead of rediscovering.
+                auto_discover_external_subtitle: initial_suburi.is_none() && !seamless_lod_refresh,
                 initial_suburi,
                 index,
                 path,
@@ -316,6 +318,7 @@ impl ImageViewer {
                     autoplay,
                     seamless_lod_refresh,
                     result: Ok(player),
+                    subtitle_warning,
                     ..
                 } => {
                     if self.apply_loaded_manga_focused_video_with_timing(
@@ -328,6 +331,9 @@ impl ImageViewer {
                         Some((worker_elapsed, total_elapsed)),
                     ) {
                         pending_dimension_updates.push(index);
+                    }
+                    if let Some(warning) = subtitle_warning {
+                        self.queue_video_notice("Subtitle unavailable", warning);
                     }
                     applied_any = true;
                 }

@@ -10,6 +10,7 @@ pub(crate) mod resume;
 pub(crate) mod seek_mode;
 pub(crate) mod seekbar;
 pub(crate) mod state;
+pub(crate) mod subtitle_overlay;
 pub(crate) mod tracks;
 
 pub(crate) use controls::*;
@@ -20,4 +21,5 @@ pub(crate) use resume::*;
 pub(crate) use seek_mode::*;
 pub(crate) use seekbar::*;
 pub(crate) use state::*;
+pub(crate) use subtitle_overlay::*;
 pub(crate) use tracks::*;

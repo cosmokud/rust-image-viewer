@@ -1147,6 +1147,26 @@ impl ImageViewer {
                         }
                     }
 
+                    // External subtitles are drawn by the app, locked to the uploaded frame's
+                    // stream_time, and clipped to the visible part of a zoomed/panned video.
+                    if matches!(self.current_media_type, Some(MediaType::Video)) {
+                        if let Some(player) = self.video_player.as_ref() {
+                            let clock = self
+                                .solo_video_frame_pts
+                                .or_else(|| player.displayed_position());
+                            let cues = clock
+                                .map(|clock| player.active_external_subtitle_cues(clock))
+                                .unwrap_or_default();
+                            Self::paint_external_subtitle_overlay(
+                                ui,
+                                final_rect,
+                                &cues,
+                                false,
+                                self.show_video_controls,
+                            );
+                        }
+                    }
+
                     let folder_entry_path = self
                         .image_list
                         .get(self.current_index)

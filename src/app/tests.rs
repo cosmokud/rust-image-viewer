@@ -5786,6 +5786,7 @@ fn deliver_test_video_result(
             request_id,
             path,
             result: Ok(player),
+            subtitle_warning: None,
             worker_elapsed: Duration::from_millis(1),
             upgrade_meta: Some(SoloVideoUpgradePrepMeta::default()),
         });
@@ -6207,6 +6208,217 @@ pub(crate) fn subtitle_sidecar_matching_takes_tags_and_rejects_other_videos() {
             "{candidate} is another video, not a sidecar of Movie"
         );
     }
+}
+
+#[test]
+pub(crate) fn subtitle_sidecar_matching_is_bidirectional_at_tag_boundaries() {
+    // Reverse: a release-tagged video still owns the shorter sidecar stems.
+    let tagged = "movie.2024.1080p.group[tag]";
+    assert!(ImageViewer::subtitle_candidate_matches_video_stem(
+        tagged,
+        "movie.2024.1080p.group"
+    ));
+    assert!(ImageViewer::subtitle_candidate_matches_video_stem(
+        tagged,
+        "movie.2024"
+    ));
+    assert!(ImageViewer::subtitle_candidate_matches_video_stem(
+        tagged, "movie"
+    ));
+    // Forward matching is unchanged.
+    assert!(ImageViewer::subtitle_candidate_matches_video_stem(
+        "movie", "movie.en"
+    ));
+    // Unicode folding applies in both directions.
+    assert!(ImageViewer::subtitle_candidate_matches_video_stem(
+        "\u{c9}T\u{c9}.2024",
+        "\u{e9}t\u{e9}"
+    ));
+
+    // A longer unrelated title is still another video, never a sidecar.
+    for (video, candidate) in [
+        ("movie", "movie 2"),
+        ("movie", "movie behind the scenes"),
+        ("movie", "movieTrailer"),
+        ("movie", "other movie.en"),
+        ("movie 2", "movie"),
+        ("movie behind the scenes", "movie"),
+        ("movieTrailer", "movie"),
+    ] {
+        assert!(
+            !ImageViewer::subtitle_candidate_matches_video_stem(video, candidate),
+            "{candidate} is another video, not a sidecar of {video}"
+        );
+    }
+}
+
+/// A fresh empty temp folder, unique per test even when tests run in parallel.
+fn unique_subtitle_test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "riv_{}_{}_{}",
+        name,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+pub(crate) fn external_subtitle_discovery_scans_subs_folders() {
+    let dir = unique_subtitle_test_dir("subs_discovery");
+    let video = dir.join("movie.mkv");
+    std::fs::write(&video, b"placeholder").unwrap();
+    std::fs::write(dir.join("movie.en.srt"), b"x").unwrap();
+
+    std::fs::create_dir_all(dir.join("Subs")).unwrap();
+    std::fs::write(dir.join("Subs").join("movie.zh.ass"), b"x").unwrap();
+    std::fs::create_dir_all(dir.join("Subs").join("movie")).unwrap();
+    std::fs::write(dir.join("Subs").join("movie").join("Forced.ssa"), b"x").unwrap();
+    std::fs::create_dir_all(dir.join("Subtitles")).unwrap();
+    std::fs::write(dir.join("Subtitles").join("2_English.vtt"), b"x").unwrap();
+
+    let options = ImageViewer::external_subtitle_options_for_video(&video);
+    let paths: Vec<&Path> = options.iter().map(|option| option.path.as_path()).collect();
+    assert!(paths.contains(&dir.join("movie.en.srt").as_path()));
+    assert!(paths.contains(&dir.join("Subs").join("movie.zh.ass").as_path()));
+    assert!(paths.contains(&dir.join("Subs").join("movie").join("Forced.ssa").as_path()));
+    // The only video in the folder makes an unlabelled `Subtitles/` file unambiguous.
+    assert!(paths.contains(&dir.join("Subtitles").join("2_English.vtt").as_path()));
+    assert!(options
+        .iter()
+        .any(|option| option.label == "External / ASS / Subs / zh"));
+
+    // A second video makes the unlabelled file ambiguous: it is dropped, the matching
+    // sidecars are not.
+    std::fs::write(dir.join("other.mkv"), b"placeholder").unwrap();
+    let options = ImageViewer::external_subtitle_options_for_video(&video);
+    let paths: Vec<&Path> = options.iter().map(|option| option.path.as_path()).collect();
+    assert!(!paths.contains(&dir.join("Subtitles").join("2_English.vtt").as_path()));
+    assert!(paths.contains(&dir.join("Subs").join("movie.zh.ass").as_path()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn preferred_external_subtitle_ranks_tiers_language_and_format() {
+    let dir = unique_subtitle_test_dir("subs_preferred");
+    let video = dir.join("show.s01e01.1080p.group.mkv");
+    std::fs::write(&video, b"placeholder").unwrap();
+    std::fs::create_dir_all(dir.join("Subs")).unwrap();
+    std::fs::write(dir.join("Subs").join("English.srt"), b"x").unwrap();
+    std::fs::write(dir.join("show.s01e01.srt"), b"x").unwrap();
+    std::fs::write(dir.join("show.s01e01.1080p.group.zh.srt"), b"x").unwrap();
+    std::fs::write(dir.join("show.s01e01.1080p.group.en.forced.srt"), b"x").unwrap();
+    std::fs::write(dir.join("show.s01e01.1080p.group.en.ass"), b"x").unwrap();
+
+    // Forward match beats the reverse match and the `Subs/` folder; of the forward ones
+    // the non-forced English sidecar wins.
+    assert_eq!(
+        ImageViewer::preferred_external_subtitle_for_video(&video),
+        Some(dir.join("show.s01e01.1080p.group.en.ass"))
+    );
+
+    // SRT beats ASS inside the same tier.
+    std::fs::write(dir.join("show.s01e01.1080p.group.en.srt"), b"x").unwrap();
+    assert_eq!(
+        ImageViewer::preferred_external_subtitle_for_video(&video),
+        Some(dir.join("show.s01e01.1080p.group.en.srt"))
+    );
+
+    // An exact stem match beats every tagged sidecar.
+    std::fs::write(dir.join("show.s01e01.1080p.group.srt"), b"x").unwrap();
+    assert_eq!(
+        ImageViewer::preferred_external_subtitle_for_video(&video),
+        Some(dir.join("show.s01e01.1080p.group.srt"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn subtitle_overlay_geometry_scales_and_clears_the_controls() {
+    assert!((ImageViewer::subtitle_overlay_font_size(360.0, false) - 15.84).abs() < 1e-3);
+    assert_eq!(ImageViewer::subtitle_overlay_font_size(100.0, false), 13.0);
+    assert_eq!(ImageViewer::subtitle_overlay_font_size(4000.0, false), 44.0);
+    assert!((ImageViewer::subtitle_overlay_font_size(360.0, true) - 16.2).abs() < 1e-3);
+    assert_eq!(ImageViewer::subtitle_overlay_font_size(100.0, true), 11.0);
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+    let controls_top = screen.bottom() - ImageViewer::VIDEO_CONTROLS_BAR_HEIGHT;
+    let reaching_the_bar =
+        egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(900.0, 1000.0));
+    assert_eq!(
+        ImageViewer::subtitle_overlay_bottom_inset(reaching_the_bar, screen, true),
+        1000.0 - (controls_top - 8.0)
+    );
+    assert_eq!(
+        ImageViewer::subtitle_overlay_bottom_inset(reaching_the_bar, screen, false),
+        0.0
+    );
+    let above_the_bar =
+        egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(900.0, 900.0));
+    assert_eq!(
+        ImageViewer::subtitle_overlay_bottom_inset(above_the_bar, screen, true),
+        0.0
+    );
+}
+
+#[test]
+pub(crate) fn subtitle_overlay_splits_top_aligned_cues() {
+    let track = crate::video_player::parse_subtitle_str(
+        "1\n00:00:00,000 --> 00:00:10,000\nbottom\n\n2\n00:00:00,000 --> 00:00:10,000\n{\\an8}top\n",
+        Some("srt"),
+    )
+    .expect("parsed");
+    let active: Vec<SubtitleCue> = track
+        .active_cues_at(Duration::from_secs(1))
+        .into_iter()
+        .cloned()
+        .collect();
+    let (top, bottom) = ImageViewer::split_subtitle_cues(&active);
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].plain_text, "top");
+    assert_eq!(bottom.len(), 1);
+    assert_eq!(bottom[0].plain_text, "bottom");
+}
+
+#[test]
+pub(crate) fn cjk_font_trigger_checks_external_subtitle_text() {
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![PathBuf::from("clip.mp4")];
+    viewer.current_index = 0;
+    assert!(!viewer.current_media_needs_cjk_fonts());
+
+    // A CJK path alone already triggers it.
+    viewer.image_list = vec![PathBuf::from("\u{65e5}\u{672c}\u{8a9e}.mp4")];
+    assert!(viewer.current_media_needs_cjk_fonts());
+    viewer.image_list = vec![PathBuf::from("clip.mp4")];
+
+    // An ASCII-named video with a CJK sidecar triggers it through the subtitle track.
+    let dir = unique_subtitle_test_dir("cjk_trigger");
+    let sidecar = dir.join("clip.ja.srt");
+    std::fs::write(
+        &sidecar,
+        "1\n00:00:00,000 --> 00:00:01,000\n\u{65e5}\u{672c}\u{8a9e}\n",
+    )
+    .unwrap();
+    let Some(mut player) = VideoPlayer::new_test_stub((320, 180), false, false, None) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    if player
+        .set_subtitle_selection(VideoSubtitleSelection::External(sidecar))
+        .is_ok()
+    {
+        viewer.video_player = Some(player);
+        assert!(viewer.current_media_needs_cjk_fonts());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

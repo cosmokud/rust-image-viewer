@@ -519,6 +519,29 @@ impl ImageViewer {
         Self::text_needs_cjk_fonts(path.as_os_str().to_string_lossy().as_ref())
     }
 
+    /// Whether the current item's text or its active external subtitle needs the CJK fallback.
+    ///
+    /// An ASCII-named video with a Japanese sidecar still needs the fonts: the subtitle text is
+    /// the reason, not the path.
+    pub(crate) fn current_media_needs_cjk_fonts(&self) -> bool {
+        let path_needs = self
+            .image_list
+            .get(self.current_index)
+            .is_some_and(|path| Self::path_needs_cjk_fonts(path.as_path()));
+        if path_needs {
+            return true;
+        }
+        let solo_needs = self
+            .video_player
+            .as_ref()
+            .is_some_and(|player| player.external_subtitle_needs_cjk_fonts());
+        let manga_needs = self
+            .manga_focused_video_index
+            .and_then(|index| self.manga_video_players.get(&index))
+            .is_some_and(|player| player.external_subtitle_needs_cjk_fonts());
+        solo_needs || manga_needs
+    }
+
     pub(crate) fn ensure_windows_cjk_fonts_if_needed(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "windows")]
         {
@@ -544,13 +567,9 @@ impl ImageViewer {
                 }
             }
 
-            let Some(path) = self.image_list.get(self.current_index) else {
-                return;
-            };
-
             // Include parent directories, not just filename: breadcrumbs and child-folder popups
             // can contain CJK even when the current file name is ASCII.
-            if Self::path_needs_cjk_fonts(path.as_path()) {
+            if self.current_media_needs_cjk_fonts() {
                 let (tx, rx) = crossbeam_channel::bounded::<Vec<(String, Vec<u8>)>>(1);
                 self.pending_windows_cjk_font_load = Some(rx);
                 crate::async_runtime::spawn_blocking_or_thread(

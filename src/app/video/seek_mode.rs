@@ -513,8 +513,10 @@ impl ImageViewer {
 
         if let Some(selection) = subtitle_selection_requested {
             if let Some(player) = self.video_player.as_mut() {
-                if let Err(err) = apply_video_subtitle_selection(player, selection) {
-                    self.queue_video_notice("Subtitle track unavailable", err);
+                match apply_video_subtitle_selection(player, selection) {
+                    // A paused player paints nothing on its own: the new text needs a frame.
+                    Ok(()) => ctx.request_repaint(),
+                    Err(err) => self.queue_video_notice("Subtitle track unavailable", err),
                 }
             }
         }
