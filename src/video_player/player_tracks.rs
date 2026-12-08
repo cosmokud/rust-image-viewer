@@ -845,15 +845,6 @@ impl VideoPlayer {
         self.loaded_external_subtitle.as_deref()
     }
 
-    /// The external cues covering `time` (a frame's stream-time PTS), in track order.
-    #[allow(dead_code)] // Drawn by the app-side subtitle overlay next.
-    pub fn active_external_subtitle_cues(&self, time: Duration) -> Vec<SubtitleCue> {
-        match &self.active_external_subtitle {
-            Some(track) => track.active_cues_at(time).into_iter().cloned().collect(),
-            None => Vec::new(),
-        }
-    }
-
     /// Every cue the current subtitle selection draws at `time`.
     ///
     /// External sidecars and the embedded text tracks of a sparse container both live as
@@ -862,7 +853,10 @@ impl VideoPlayer {
     /// are rendered by `playbin` itself and return nothing here.
     pub fn active_subtitle_cues(&self, time: Duration) -> Vec<SubtitleCue> {
         match &self.subtitle_selection {
-            VideoSubtitleSelection::External(_) => self.active_external_subtitle_cues(time),
+            VideoSubtitleSelection::External(_) => match &self.active_external_subtitle {
+                Some(track) => track.active_cues_at(time).into_iter().cloned().collect(),
+                None => Vec::new(),
+            },
             VideoSubtitleSelection::Embedded(index) => {
                 if !self.embedded_track_uses_app_overlay(*index) {
                     return Vec::new();
@@ -905,14 +899,24 @@ impl VideoPlayer {
         }
     }
 
-    /// Whether the embedded subtitle scan is still running: the UI repaints until it ends.
-    #[allow(dead_code)] // The app overlay schedules its repaints from it in Step D.
+    /// Whether the embedded subtitle scan is still running.
     pub fn embedded_subtitle_scan_in_progress(&self) -> bool {
         self.embedded_subtitle_cache.scan_in_progress()
     }
 
+    /// Whether the selected embedded text track is still being extracted: the overlay keeps
+    /// repainting until it ends, so progressively published cues show on a paused video too.
+    pub fn active_embedded_subtitle_scan_in_progress(&self) -> bool {
+        match &self.subtitle_selection {
+            VideoSubtitleSelection::Embedded(index) => {
+                self.embedded_track_uses_app_overlay(*index)
+                    && self.embedded_subtitle_scan_in_progress()
+            }
+            VideoSubtitleSelection::Off | VideoSubtitleSelection::External(_) => false,
+        }
+    }
+
     /// Whether the active sidecar needs the CJK font fallback.
-    #[allow(dead_code)] // Drawn by the app-side subtitle overlay next.
     pub fn external_subtitle_needs_cjk_fonts(&self) -> bool {
         self.active_external_subtitle
             .as_ref()
@@ -920,7 +924,7 @@ impl VideoPlayer {
     }
 
     /// Whether an external sidecar is selected for rendering.
-    #[allow(dead_code)] // Drawn by the app-side subtitle overlay next.
+    #[allow(dead_code)] // Only tests ask directly: the app draws the unified `active_subtitle_cues`.
     pub fn has_active_external_subtitle(&self) -> bool {
         self.active_external_subtitle.is_some()
     }

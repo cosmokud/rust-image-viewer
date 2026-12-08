@@ -299,6 +299,34 @@ impl EmbeddedSubtitleCache {
     }
 }
 
+/// A cache holding one track at a chosen scan stage, so tests of the overlay (and of the
+/// app-overlay classification) need no real container file.
+#[cfg(test)]
+pub(crate) fn embedded_cache_for_test(
+    is_text: bool,
+    codec: &str,
+    cues: Option<Vec<SubtitleCue>>,
+    finished: bool,
+) -> EmbeddedSubtitleCache {
+    EmbeddedSubtitleCache {
+        key: Some(EmbeddedCacheKey {
+            path: PathBuf::from("movie.mkv"),
+            len: 0,
+            modified: None,
+        }),
+        shared: Arc::new(Mutex::new(EmbeddedScanShared {
+            tracks: vec![EmbeddedSubtitleTrackInfo {
+                codec: codec.to_string(),
+                is_text,
+                ..Default::default()
+            }],
+            published: vec![cues.map(|cues| Arc::new(ParsedSubtitleTrack::from_cues(cues)))],
+            finished,
+        })),
+        cancel: Arc::new(AtomicBool::new(false)),
+    }
+}
+
 /// Scan one container file into the shared cache.
 fn scan_container_file(
     path: &Path,
@@ -2169,23 +2197,7 @@ mod tests {
         };
         player.create_params.path = PathBuf::from("movie.mkv");
 
-        let seed = |is_text: bool, codec: &str| EmbeddedSubtitleCache {
-            key: Some(EmbeddedCacheKey {
-                path: PathBuf::from("movie.mkv"),
-                len: 0,
-                modified: None,
-            }),
-            shared: Arc::new(Mutex::new(EmbeddedScanShared {
-                tracks: vec![EmbeddedSubtitleTrackInfo {
-                    codec: codec.to_string(),
-                    is_text,
-                    ..Default::default()
-                }],
-                published: vec![None],
-                finished: true,
-            })),
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
+        let seed = |is_text: bool, codec: &str| embedded_cache_for_test(is_text, codec, None, true);
 
         // Text: the app draws it from the cache, so no pipeline rebuild is ever needed.
         player.embedded_subtitle_cache = seed(true, "S_TEXT/UTF8");

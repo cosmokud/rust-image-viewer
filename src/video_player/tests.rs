@@ -1883,7 +1883,7 @@ mod tests {
         assert_eq!(player.loaded_external_subtitle(), Some(sidecar.as_path()));
         assert!(player.has_active_external_subtitle());
         assert_eq!(
-            player.active_external_subtitle_cues(Duration::from_millis(500))[0].plain_text,
+            player.active_subtitle_cues(Duration::from_millis(500))[0].plain_text,
             "sidecar line"
         );
         assert!(!player.has_pending_subtitle_rebuild());
@@ -3074,5 +3074,96 @@ mod tests {
         player.state.set_control_track_switch_active(false);
         player.mark_wedged_if_stalled();
         assert!(player.is_wedged(), "no frame with no switch is a wedge");
+    }
+
+    /// The overlay has one cue list and one CJK answer for both subtitle sources: an external
+    /// sidecar and an embedded text track the sparse scan is still publishing.
+    #[test]
+    pub(crate) fn unified_subtitle_overlay_reads_external_and_embedded_tracks() {
+        let Some(mut player) = VideoPlayer::new_test_stub((320, 180), false, false, None) else {
+            return;
+        };
+        // A sparse container: its embedded text tracks are app-drawn from the scan.
+        player.create_params.path = PathBuf::from("movie.mkv");
+        let cues_of = |srt: &str| -> Vec<SubtitleCue> {
+            parse_subtitle_str(srt, Some("srt"))
+                .expect("the fixture parses")
+                .active_cues_at(Duration::ZERO)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+
+        // External: a CJK sidecar on an ASCII-named video.
+        let sidecar = std::env::temp_dir().join(format!(
+            "riv_unified_overlay_{}_{}.srt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(
+            &sidecar,
+            "1\n00:00:00,000 --> 00:00:02,000\n\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{5b57}\u{5e55}\n",
+        )
+        .expect("the sidecar is written");
+        player
+            .set_subtitle_selection(VideoSubtitleSelection::External(sidecar.clone()))
+            .expect("the sidecar loads");
+        assert_eq!(
+            player.active_subtitle_cues(Duration::from_millis(500))[0].plain_text,
+            "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{5b57}\u{5e55}"
+        );
+        assert!(player.active_subtitle_needs_cjk_fonts());
+        assert!(!player.active_embedded_subtitle_scan_in_progress());
+        let _ = std::fs::remove_file(&sidecar);
+
+        // Embedded, scan still running: cues already published are drawn, so the overlay only
+        // needs the repaint the scan flag schedules.
+        let embedded = |finished| {
+            embedded_cache_for_test(
+                true,
+                "S_TEXT/UTF8",
+                Some(cues_of(
+                    "1\n00:00:00,000 --> 00:00:02,000\n\u{d55c}\u{ad6d}\u{c5b4} \u{c790}\u{b9c9}\n",
+                )),
+                finished,
+            )
+        };
+        player.embedded_subtitle_cache = embedded(false);
+        player.subtitle_selection = VideoSubtitleSelection::Embedded(0);
+        assert!(player.active_embedded_subtitle_scan_in_progress());
+        assert_eq!(
+            player.active_subtitle_cues(Duration::from_millis(500))[0].plain_text,
+            "\u{d55c}\u{ad6d}\u{c5b4} \u{c790}\u{b9c9}"
+        );
+        assert!(player.active_subtitle_needs_cjk_fonts());
+
+        // Finished scan: the same cues and CJK answer, with no repaint left to schedule.
+        player.embedded_subtitle_cache = embedded(true);
+        assert!(!player.active_embedded_subtitle_scan_in_progress());
+        assert_eq!(
+            player
+                .active_subtitle_cues(Duration::from_millis(500))
+                .len(),
+            1
+        );
+        assert!(player.active_subtitle_needs_cjk_fonts());
+
+        // A bitmap track is never app-drawn: no cues, no CJK trigger, no scan repaint.
+        player.embedded_subtitle_cache = embedded_cache_for_test(false, "S_HDMV/PGS", None, false);
+        assert!(!player.active_embedded_subtitle_scan_in_progress());
+        assert!(player
+            .active_subtitle_cues(Duration::from_millis(500))
+            .is_empty());
+        assert!(!player.active_subtitle_needs_cjk_fonts());
+
+        // Off draws nothing at all.
+        player.subtitle_selection = VideoSubtitleSelection::Off;
+        assert!(player
+            .active_subtitle_cues(Duration::from_millis(500))
+            .is_empty());
+        assert!(!player.active_subtitle_needs_cjk_fonts());
     }
 }

@@ -888,6 +888,16 @@ impl ImageViewer {
             .manga_focused_video_index
             .and_then(|idx| self.manga_video_players.get(&idx))
             .map_or(false, |player| player.is_playing());
+        // A sparse embedded-subtitle scan publishes cues while it reads: a paused video needs
+        // repaints to draw them as they arrive.
+        let video_subtitle_scan = self
+            .video_player
+            .as_ref()
+            .is_some_and(|player| player.active_embedded_subtitle_scan_in_progress())
+            || self
+                .manga_focused_video_index
+                .and_then(|idx| self.manga_video_players.get(&idx))
+                .is_some_and(|player| player.active_embedded_subtitle_scan_in_progress());
         // A seek or track switch finishes off the draw path: poll it at frame cadence so a
         // paused seek's frame or a fresh track list paints as soon as it is ready.
         let mut video_control_work = false;
@@ -989,6 +999,10 @@ impl ImageViewer {
             // long-strip focused video mode when hardware permits.
             repaint_reason = "video-playing";
             ctx.request_repaint_after(Duration::from_millis(7));
+        } else if video_subtitle_scan {
+            // Cues land progressively from the scan thread: poll for them at frame cadence.
+            repaint_reason = "video-subtitle-scan";
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else if video_seek_frame_primed {
             // The primed frame landed after the last poll: draw it now, not on the next event.
             repaint_reason = "video-seek-frame";
