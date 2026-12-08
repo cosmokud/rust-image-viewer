@@ -1158,12 +1158,13 @@ impl ImageViewer {
                             let cues = clock
                                 .map(|clock| player.active_subtitle_cues(clock))
                                 .unwrap_or_default();
-                            Self::paint_external_subtitle_overlay(
+                            Self::paint_subtitle_overlay(
                                 ui,
                                 final_rect,
                                 &cues,
                                 false,
                                 self.show_video_controls,
+                                &SubtitleOverlayStyle::from_config(&self.config),
                             );
                         }
                     }

@@ -6374,11 +6374,12 @@ pub(crate) fn preferred_external_subtitle_ranks_tiers_language_and_format() {
 
 #[test]
 pub(crate) fn subtitle_overlay_geometry_scales_and_clears_the_controls() {
-    assert!((ImageViewer::subtitle_overlay_font_size(360.0, false) - 15.84).abs() < 1e-3);
-    assert_eq!(ImageViewer::subtitle_overlay_font_size(100.0, false), 13.0);
-    assert_eq!(ImageViewer::subtitle_overlay_font_size(4000.0, false), 44.0);
-    assert!((ImageViewer::subtitle_overlay_font_size(360.0, true) - 16.2).abs() < 1e-3);
-    assert_eq!(ImageViewer::subtitle_overlay_font_size(100.0, true), 11.0);
+    let default_style = SubtitleOverlayStyle::default();
+    assert!((default_style.font_size(360.0, false) - 15.84).abs() < 1e-3);
+    assert_eq!(default_style.font_size(100.0, false), 13.0);
+    assert_eq!(default_style.font_size(4000.0, false), 44.0);
+    assert!((default_style.font_size(360.0, true) - 16.2).abs() < 1e-3);
+    assert_eq!(default_style.font_size(100.0, true), 11.0);
 
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
     let controls_top = screen.bottom() - ImageViewer::VIDEO_CONTROLS_BAR_HEIGHT;
@@ -6715,4 +6716,231 @@ pub(crate) fn sidecar_rebuild_failures_surface_in_both_solo_and_manga() {
     assert_eq!(title, "Subtitle track unavailable");
     assert_eq!(detail, "manga sidecar failed");
     assert!(!viewer.manga_video_players[&0].has_pending_subtitle_rebuild());
+}
+
+#[test]
+pub(crate) fn subtitle_overlay_style_defaults_match_the_original_look() {
+    use crate::config::SubtitleFontFamily;
+
+    let style = SubtitleOverlayStyle::default();
+    assert_eq!(style.font_family, SubtitleFontFamily::Default);
+    assert_eq!(style.font_size_percent, 100);
+    assert_eq!(style.text_color, [255, 255, 255]);
+    assert_eq!(style.text_opacity, 100);
+    assert!(!style.bold && !style.italic && !style.underline);
+    assert_eq!(style.bg_color, [0, 0, 0]);
+    assert_eq!(style.bg_opacity, 71);
+    assert_eq!(style.bottom_margin_percent, 3);
+
+    // The historical pill was black at alpha 180; the percent mapping lands on 181.
+    assert_eq!(style.background_color().unwrap().a(), 181);
+    assert_eq!(style.text_color().a(), 255);
+    // At 100 percent the automatic size and margin are untouched.
+    assert_eq!(
+        style.font_size(400.0, false),
+        (400.0_f32 * 0.044).clamp(13.0, 44.0)
+    );
+    assert_eq!(style.bottom_margin(400.0), 12.0);
+    assert_eq!(style.bottom_margin(10_000.0), 24.0);
+
+    // Config -> style copies every field, so editing a setting reaches the overlay.
+    assert_eq!(SubtitleOverlayStyle::from_config(&Config::default()), style);
+}
+
+#[test]
+pub(crate) fn subtitle_style_scales_and_can_hide_the_pill() {
+    let scaled = SubtitleOverlayStyle {
+        font_size_percent: 200,
+        ..Default::default()
+    };
+    assert!((scaled.font_size(360.0, false) - 31.68).abs() < 1e-3);
+    assert_eq!(scaled.font_size(100.0, false), 26.0);
+    let tiny = SubtitleOverlayStyle {
+        font_size_percent: 50,
+        ..Default::default()
+    };
+    // Half of the 13 px floor is below the widened 9 px floor.
+    assert_eq!(tiny.font_size(100.0, false), 9.0);
+
+    let hidden = SubtitleOverlayStyle {
+        bg_opacity: 0,
+        ..Default::default()
+    };
+    assert!(hidden.background_color().is_none());
+    let half = SubtitleOverlayStyle {
+        bg_opacity: 50,
+        ..Default::default()
+    };
+    assert_eq!(half.background_color().unwrap().a(), 128);
+
+    let zero_margin = SubtitleOverlayStyle {
+        bottom_margin_percent: 0,
+        ..Default::default()
+    };
+    assert_eq!(zero_margin.bottom_margin(1000.0), 0.0);
+}
+
+/// Runs the Settings preview and counts the text shapes it painted.
+fn subtitle_preview_text_shapes(style: &SubtitleOverlayStyle) -> usize {
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ImageViewer::paint_subtitle_preview(ui, style);
+    });
+    // The font atlas delta is a backend concern; this test only inspects the shapes.
+    output.textures_delta.clear();
+    output
+        .shapes
+        .iter()
+        .filter(|clipped| matches!(&clipped.shape, egui::Shape::Text(_)))
+        .count()
+}
+
+#[test]
+pub(crate) fn subtitle_preview_paints_the_style_variants() {
+    use crate::config::SubtitleTextEdge;
+
+    // Two lines, one text shape each: the crisp default draws nothing behind the glyphs.
+    assert_eq!(
+        subtitle_preview_text_shapes(&SubtitleOverlayStyle::default()),
+        2
+    );
+    assert_eq!(
+        subtitle_preview_text_shapes(&SubtitleOverlayStyle {
+            text_edge: SubtitleTextEdge::Shadow,
+            ..Default::default()
+        }),
+        4
+    );
+    // Outline: eight stroke copies plus the text itself, per line.
+    assert_eq!(
+        subtitle_preview_text_shapes(&SubtitleOverlayStyle {
+            text_edge: SubtitleTextEdge::Outline,
+            ..Default::default()
+        }),
+        18
+    );
+    // The built-in face has no bold file, so bold is the subpixel double paint.
+    assert_eq!(
+        subtitle_preview_text_shapes(&SubtitleOverlayStyle {
+            bold: true,
+            ..Default::default()
+        }),
+        4
+    );
+}
+
+#[test]
+pub(crate) fn subtitle_font_families_map_to_system_faces() {
+    use crate::config::SubtitleFontFamily;
+
+    for family in [
+        SubtitleFontFamily::SansSerif,
+        SubtitleFontFamily::CleanSans,
+        SubtitleFontFamily::WideSans,
+        SubtitleFontFamily::Serif,
+    ] {
+        assert!(
+            subtitle_font_file_candidates(family).is_some(),
+            "{family:?}"
+        );
+        assert!(family.has_system_bold_face(), "{family:?}");
+    }
+    assert!(subtitle_font_file_candidates(SubtitleFontFamily::Default).is_none());
+    assert!(subtitle_font_file_candidates(SubtitleFontFamily::Monospace).is_none());
+}
+
+#[test]
+pub(crate) fn subtitle_font_set_keeps_cjk_and_default_fallbacks() {
+    use crate::config::SubtitleFontFamily;
+
+    let cjk = vec![(
+        "cjk_test".to_string(),
+        Arc::new(egui::FontData::from_owned(vec![0, 1, 2])),
+    )];
+    let regular = Arc::new(egui::FontData::from_owned(vec![3, 4, 5]));
+    let bold = Arc::new(egui::FontData::from_owned(vec![6, 7, 8]));
+    let fonts = build_font_definitions(
+        &cjk,
+        Some((SubtitleFontFamily::CleanSans, regular, Some(bold))),
+    );
+
+    let chain = &fonts.families[&egui::FontFamily::Name("subtitle:arial".into())];
+    assert_eq!(
+        chain.first().map(String::as_str),
+        Some("subtitle:arial:regular")
+    );
+    for expected in ["cjk_test", "Ubuntu-Light", "egui-icons"] {
+        assert!(
+            chain.iter().any(|name| name == expected),
+            "missing {expected} fallback"
+        );
+    }
+    let bold_chain = &fonts.families[&egui::FontFamily::Name("subtitle:arial:bold".into())];
+    assert_eq!(
+        bold_chain.first().map(String::as_str),
+        Some("subtitle:arial:bold")
+    );
+    // The proportional family keeps the CJK font first, exactly as before.
+    assert_eq!(
+        fonts.families[&egui::FontFamily::Proportional]
+            .first()
+            .map(String::as_str),
+        Some("cjk_test")
+    );
+
+    // A rebuild without a subtitle family leaves the default set untouched.
+    let plain = build_font_definitions(&[], None);
+    assert_eq!(
+        plain.families.len(),
+        egui::FontDefinitions::default().families.len()
+    );
+}
+
+/// Runs the Settings preview and returns the pill shapes: `(rect, fill alpha)` for every
+/// rounded rectangle with the pill's 6 px corner radius, in paint order (shadow, pill).
+fn subtitle_preview_pill_rects(style: &SubtitleOverlayStyle) -> Vec<(egui::Rect, u8)> {
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ImageViewer::paint_subtitle_preview(ui, style);
+    });
+    output.textures_delta.clear();
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) if rect.corner_radius.nw == 6 => {
+                Some((rect.rect, rect.fill.a()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+pub(crate) fn subtitle_preview_pill_follows_background_opacity_and_size() {
+    let default_pills = subtitle_preview_pill_rects(&SubtitleOverlayStyle::default());
+    // Shadow at half the pill alpha (the historical 90), pill at the 71% mapping (181).
+    assert_eq!(
+        default_pills
+            .iter()
+            .map(|(_, alpha)| *alpha)
+            .collect::<Vec<_>>(),
+        vec![90, 181]
+    );
+
+    let hidden = SubtitleOverlayStyle {
+        bg_opacity: 0,
+        ..Default::default()
+    };
+    assert!(subtitle_preview_pill_rects(&hidden).is_empty());
+
+    let larger = SubtitleOverlayStyle {
+        font_size_percent: 250,
+        ..Default::default()
+    };
+    let larger_pills = subtitle_preview_pill_rects(&larger);
+    assert!(
+        larger_pills[1].0.height() > default_pills[1].0.height(),
+        "a larger font must grow the pill"
+    );
 }

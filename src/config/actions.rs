@@ -242,3 +242,28 @@ impl UiTheme {
         }
     }
 }
+
+impl SubtitleFontFamily {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "default" | "builtin" | "ubuntu" => Some(Self::Default),
+            "sans_serif" | "sans" | "segoe" | "segoe_ui" => Some(Self::SansSerif),
+            "clean_sans" | "arial" | "clean" => Some(Self::CleanSans),
+            "wide_sans" | "verdana" | "wide" => Some(Self::WideSans),
+            "serif" | "georgia" | "times" => Some(Self::Serif),
+            "monospace" | "mono" | "hack" => Some(Self::Monospace),
+            _ => None,
+        }
+    }
+}
+
+impl SubtitleTextEdge {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "none" | "off" | "plain" => Some(Self::None),
+            "shadow" | "drop_shadow" => Some(Self::Shadow),
+            "outline" | "stroke" => Some(Self::Outline),
+            _ => None,
+        }
+    }
+}

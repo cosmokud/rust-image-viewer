@@ -191,8 +191,9 @@ impl ImageViewer {
         let fps_frame_dt_hint_s = ctx.input(|i| Some(i.stable_dt));
         self.update_fps_stats(self.fps_last_frame_was_active, fps_frame_dt_hint_s);
 
-        // Lazily install large CJK fonts only when we actually have a filename that needs them.
-        self.ensure_windows_cjk_fonts_if_needed(ctx);
+        // Lazily install large CJK fonts only when we actually have a filename that needs them,
+        // plus the subtitle face the user picked, in one font set.
+        self.sync_egui_subtitle_and_cjk_fonts(ctx);
 
         // Apply requested startup window mode (exactly once).
         if !self.startup_window_mode_applied {

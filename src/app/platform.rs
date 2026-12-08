@@ -3,84 +3,159 @@
 #![allow(unused_imports)]
 
 use crate::app::*;
+use crate::config::SubtitleFontFamily;
 use crate::prelude::*;
 
-#[cfg(target_os = "windows")]
+/// CJK fallback font files, in priority order, as `(font name, file name)`.
+///
+/// Only file names live here: the directory is resolved from `WINDIR` at load time, so no
+/// drive-letter path is ever baked into the binary.
 pub(crate) fn windows_cjk_font_candidates() -> [(&'static str, &'static str); 6] {
     [
         // Japanese
-        ("cjk_meiryo", r"C:\Windows\Fonts\meiryo.ttc"),
-        ("cjk_msgothic", r"C:\Windows\Fonts\msgothic.ttc"),
+        ("cjk_meiryo", "meiryo.ttc"),
+        ("cjk_msgothic", "msgothic.ttc"),
         // Simplified Chinese
-        ("cjk_msyh", r"C:\Windows\Fonts\msyh.ttc"),
+        ("cjk_msyh", "msyh.ttc"),
         // Traditional Chinese
-        ("cjk_msjh", r"C:\Windows\Fonts\msjh.ttc"),
+        ("cjk_msjh", "msjh.ttc"),
         // Korean
-        ("cjk_malgun", r"C:\Windows\Fonts\malgun.ttf"),
+        ("cjk_malgun", "malgun.ttf"),
         // Broad fallback (varies by Windows install)
-        ("cjk_segoeui", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("cjk_segoeui", "segoeui.ttf"),
     ]
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn load_windows_cjk_font_data() -> Vec<(String, Vec<u8>)> {
-    let mut loaded = Vec::new();
-    for (name, path) in windows_cjk_font_candidates() {
-        if let Ok(bytes) = std::fs::read(path) {
-            loaded.push((name.to_owned(), bytes));
-        }
-    }
-    loaded
+/// The Windows fonts directory, when the process can see `WINDIR`.
+fn windows_fonts_dir() -> Option<PathBuf> {
+    std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"))
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn apply_windows_cjk_fonts(
-    ctx: &egui::Context,
-    font_data: Vec<(String, Vec<u8>)>,
-) -> bool {
-    // egui's default font set is Latin-focused; without adding a font that contains
-    // CJK glyphs, filenames will show as tofu boxes in our custom title bar.
+/// Font file candidates for one system subtitle family: regular faces, then bold faces.
+/// The first file that exists wins, so a missing Georgia still gets Times New Roman.
+pub(crate) fn subtitle_font_file_candidates(
+    family: SubtitleFontFamily,
+) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    match family {
+        SubtitleFontFamily::Default | SubtitleFontFamily::Monospace => None,
+        SubtitleFontFamily::SansSerif => Some((&["segoeui.ttf"], &["segoeuib.ttf"])),
+        SubtitleFontFamily::CleanSans => Some((&["arial.ttf"], &["arialbd.ttf"])),
+        SubtitleFontFamily::WideSans => Some((&["verdana.ttf"], &["verdanab.ttf"])),
+        SubtitleFontFamily::Serif => Some((
+            &["georgia.ttf", "times.ttf"],
+            &["georgiab.ttf", "timesbd.ttf"],
+        )),
+    }
+}
+
+/// One subtitle family's loaded faces, already wrapped so the font set can be rebuilt cheaply.
+#[derive(Clone)]
+pub(crate) struct SubtitleFontData {
+    pub(crate) regular: Arc<egui::FontData>,
+    pub(crate) bold: Option<Arc<egui::FontData>>,
+}
+
+pub(crate) fn load_windows_cjk_font_data() -> Vec<(String, Vec<u8>)> {
+    let Some(fonts_dir) = windows_fonts_dir() else {
+        return Vec::new();
+    };
+    windows_cjk_font_candidates()
+        .iter()
+        .filter_map(|(name, file)| {
+            std::fs::read(fonts_dir.join(file))
+                .ok()
+                .map(|bytes| ((*name).to_owned(), bytes))
+        })
+        .collect()
+}
+
+/// Reads the requested family's regular face (and bold face when shipped) from the system.
+/// Blocking file IO: callers run it on a background thread.
+pub(crate) fn load_windows_subtitle_font_data(
+    family: SubtitleFontFamily,
+) -> Option<SubtitleFontData> {
+    let fonts_dir = windows_fonts_dir()?;
+    let (regular_names, bold_names) = subtitle_font_file_candidates(family)?;
+    let read_first = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| std::fs::read(fonts_dir.join(name)).ok())
+    };
+    Some(SubtitleFontData {
+        regular: Arc::new(egui::FontData::from_owned(read_first(regular_names)?)),
+        bold: read_first(bold_names).map(|bytes| Arc::new(egui::FontData::from_owned(bytes))),
+    })
+}
+
+/// Builds the complete egui font set: epaint's defaults, every loaded CJK font, and the chosen
+/// subtitle face with its bold variant.
+///
+/// Each subtitle family gets the loaded CJK fonts plus the default Latin and icon faces as
+/// fallbacks, so picking Arial, Georgia or Hack can never turn a CJK character or `♪` into
+/// tofu. The family's bold name is always registered, falling back to the regular face when
+/// the bold file is missing, so a bold run never asks for a family that does not exist.
+pub(crate) fn build_font_definitions(
+    cjk: &[(String, Arc<egui::FontData>)],
+    subtitle: Option<(
+        SubtitleFontFamily,
+        Arc<egui::FontData>,
+        Option<Arc<egui::FontData>>,
+    )>,
+) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
 
-    let mut loaded_any = false;
-    for (name, bytes) in font_data {
-        fonts
-            .font_data
-            .insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
-
-        // Put CJK fonts first so they are preferred for matching glyphs.
+    for (name, data) in cjk {
+        fonts.font_data.insert(name.clone(), data.clone());
+        // CJK fonts go first in Proportional so they win for the glyphs they contain, and last
+        // in Monospace where Hack stays the primary face.
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            if !family.iter().any(|f| f == &name) {
+            if !family.iter().any(|loaded| loaded == name) {
                 family.insert(0, name.clone());
             }
         }
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            if !family.iter().any(|f| f == &name) {
+            if !family.iter().any(|loaded| loaded == name) {
                 family.push(name.clone());
             }
         }
-
-        loaded_any = true;
     }
 
-    if loaded_any {
-        ctx.set_fonts(fonts);
+    let Some((subtitle_family, regular, bold)) = subtitle else {
+        return fonts;
+    };
+    let egui::FontFamily::Name(family_name) = subtitle_family.egui_family(false) else {
+        return fonts;
+    };
+
+    let regular_name = format!("{family_name}:regular");
+    let bold_name = format!("{family_name}:bold");
+    fonts.font_data.insert(regular_name.clone(), regular);
+    if let Some(bold) = bold.clone() {
+        fonts.font_data.insert(bold_name.clone(), bold);
     }
 
-    loaded_any
-}
+    let mut fallbacks: Vec<String> = cjk.iter().map(|(name, _)| name.clone()).collect();
+    fallbacks.push("Ubuntu-Light".to_owned());
+    fallbacks.push("egui-icons".to_owned());
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn load_windows_cjk_font_data() -> Vec<(String, Vec<u8>)> {
-    Vec::new()
-}
+    let mut regular_chain = vec![regular_name];
+    regular_chain.extend(fallbacks.iter().cloned());
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn apply_windows_cjk_fonts(
-    _ctx: &egui::Context,
-    _font_data: Vec<(String, Vec<u8>)>,
-) -> bool {
-    false
+    let mut bold_chain = Vec::with_capacity(fallbacks.len() + 2);
+    if bold.is_some() {
+        bold_chain.push(bold_name);
+    }
+    bold_chain.extend(regular_chain.iter().cloned());
+    bold_chain.extend(fallbacks);
+
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(family_name.clone()), regular_chain);
+    fonts.families.insert(
+        egui::FontFamily::Name(format!("{family_name}:bold").into()),
+        bold_chain,
+    );
+    fonts
 }
 
 pub(crate) fn open_path_in_default_app(path: &std::path::Path) -> std::io::Result<()> {
@@ -542,44 +617,131 @@ impl ImageViewer {
         solo_needs || manga_needs
     }
 
-    pub(crate) fn ensure_windows_cjk_fonts_if_needed(&mut self, ctx: &egui::Context) {
-        #[cfg(target_os = "windows")]
-        {
-            if self.windows_cjk_fonts_installed {
-                return;
-            }
+    /// Starts a background load of the CJK fallback fonts.
+    fn start_cjk_font_load(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<(String, Vec<u8>)>>(1);
+        self.pending_windows_cjk_font_load = Some(rx);
+        let ctx = ctx.clone();
+        crate::async_runtime::spawn_blocking_or_thread("windows-cjk-font-load", move || {
+            let _ = tx.send(load_windows_cjk_font_data());
+            // The idle viewer runs no frames: wake it so the loaded fonts are installed.
+            ctx.request_repaint();
+        });
+    }
 
-            if let Some(rx) = self.pending_windows_cjk_font_load.as_ref() {
-                match rx.try_recv() {
-                    Ok(font_data) => {
-                        self.pending_windows_cjk_font_load = None;
-                        let _ = apply_windows_cjk_fonts(ctx, font_data);
-                        self.windows_cjk_fonts_installed = true;
-                        self.needs_repaint = true;
-                        return;
-                    }
-                    Err(crossbeam_channel::TryRecvError::Empty) => return,
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        self.pending_windows_cjk_font_load = None;
-                        self.windows_cjk_fonts_installed = true;
-                        return;
-                    }
-                }
-            }
+    /// Starts a background load of one subtitle family's system faces.
+    fn start_subtitle_font_load(&mut self, ctx: &egui::Context, family: SubtitleFontFamily) {
+        let (tx, rx) = crossbeam_channel::bounded::<Option<SubtitleFontData>>(1);
+        self.pending_subtitle_font_load = Some((family, rx));
+        let ctx = ctx.clone();
+        crate::async_runtime::spawn_blocking_or_thread("windows-subtitle-font-load", move || {
+            let _ = tx.send(load_windows_subtitle_font_data(family));
+            ctx.request_repaint();
+        });
+    }
 
-            // Include parent directories, not just filename: breadcrumbs and child-folder popups
-            // can contain CJK even when the current file name is ASCII.
-            if self.current_media_needs_cjk_fonts() {
-                let (tx, rx) = crossbeam_channel::bounded::<Vec<(String, Vec<u8>)>>(1);
-                self.pending_windows_cjk_font_load = Some(rx);
-                crate::async_runtime::spawn_blocking_or_thread(
-                    "windows-cjk-font-load",
-                    move || {
-                        let _ = tx.send(load_windows_cjk_font_data());
-                    },
+    /// Collects a finished CJK load. A failed load is remembered as an empty list, so it is
+    /// not retried every frame.
+    fn poll_cjk_font_load(&mut self) {
+        let Some(rx) = self.pending_windows_cjk_font_load.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(font_data) => {
+                self.pending_windows_cjk_font_load = None;
+                self.windows_cjk_font_data = Some(
+                    font_data
+                        .into_iter()
+                        .map(|(name, bytes)| (name, Arc::new(egui::FontData::from_owned(bytes))))
+                        .collect(),
                 );
             }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.pending_windows_cjk_font_load = None;
+                self.windows_cjk_font_data = Some(Vec::new());
+            }
         }
+    }
+
+    /// Collects a finished subtitle font load, remembering failures too.
+    fn poll_subtitle_font_load(&mut self) {
+        let Some((family, rx)) = self.pending_subtitle_font_load.as_ref() else {
+            return;
+        };
+        let family = *family;
+        match rx.try_recv() {
+            Ok(data) => {
+                self.pending_subtitle_font_load = None;
+                self.subtitle_font_data = Some((family, data));
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.pending_subtitle_font_load = None;
+                self.subtitle_font_data = Some((family, None));
+            }
+        }
+    }
+
+    /// Loads the fonts the current media and subtitle style need, then installs the complete
+    /// egui font set whenever the result changes.
+    ///
+    /// This is the one owner of `ctx.set_fonts`: a subtitle font change rebuilds the set with
+    /// the CJK fonts still in it, and a late CJK load keeps the chosen subtitle family, so the
+    /// two can never overwrite each other.
+    pub(crate) fn sync_egui_subtitle_and_cjk_fonts(&mut self, ctx: &egui::Context) {
+        self.poll_cjk_font_load();
+        self.poll_subtitle_font_load();
+
+        let family = self.config.subtitle_font_family;
+
+        // Include parent directories, not just filename: breadcrumbs and child-folder popups
+        // can contain CJK even when the current file name is ASCII.
+        if self.current_media_needs_cjk_fonts()
+            && self.windows_cjk_font_data.is_none()
+            && self.pending_windows_cjk_font_load.is_none()
+        {
+            self.start_cjk_font_load(ctx);
+        }
+        if subtitle_font_file_candidates(family).is_some()
+            && !self
+                .subtitle_font_data
+                .as_ref()
+                .is_some_and(|(loaded, _)| *loaded == family)
+            && !self
+                .pending_subtitle_font_load
+                .as_ref()
+                .is_some_and(|(loading, _)| *loading == family)
+        {
+            self.start_subtitle_font_load(ctx, family);
+        }
+
+        let cjk_count = self.windows_cjk_font_data.as_ref().map_or(0, Vec::len);
+        let subtitle_face = self
+            .subtitle_font_data
+            .as_ref()
+            .filter(|(loaded, _)| *loaded == family)
+            .and_then(|(_, data)| data.as_ref())
+            .is_some();
+        let signature = (family, cjk_count, subtitle_face);
+        if self.installed_font_set == Some(signature) {
+            return;
+        }
+
+        let subtitle = self.subtitle_font_data.as_ref().and_then(|(loaded, data)| {
+            if *loaded != family {
+                return None;
+            }
+            let data = data.as_ref()?;
+            Some((family, data.regular.clone(), data.bold.clone()))
+        });
+        let fonts = build_font_definitions(
+            self.windows_cjk_font_data.as_deref().unwrap_or(&[]),
+            subtitle,
+        );
+        ctx.set_fonts(fonts);
+        self.installed_font_set = Some(signature);
+        self.needs_repaint = true;
     }
 
     pub(crate) fn in_floating_mode(&self) -> bool {

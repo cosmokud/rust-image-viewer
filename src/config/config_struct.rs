@@ -174,6 +174,30 @@ pub struct Config {
     /// Priority binding for play/pause while solo video playback mode is active.
     pub video_priority_play_pause_binding: Option<InputBinding>,
 
+    // ============ SUBTITLE APPEARANCE ============
+    /// Font family of the subtitle overlay text.
+    pub subtitle_font_family: SubtitleFontFamily,
+    /// Subtitle font size as a percent of the automatic size (`100` is the original look).
+    pub subtitle_font_size_percent: u16,
+    /// Subtitle text color as RGB.
+    pub subtitle_text_color: [u8; 3],
+    /// Subtitle text opacity in percent (`10`-`100`).
+    pub subtitle_text_opacity: u8,
+    /// Draw subtitle text bold on top of the cue's own bold runs.
+    pub subtitle_bold: bool,
+    /// Draw subtitle text italic on top of the cue's own italic runs.
+    pub subtitle_italic: bool,
+    /// Draw subtitle text underlined on top of the cue's own underlined runs.
+    pub subtitle_underline: bool,
+    /// Shadow or outline drawn behind subtitle glyphs.
+    pub subtitle_text_edge: SubtitleTextEdge,
+    /// Subtitle pill background color as RGB.
+    pub subtitle_bg_color: [u8; 3],
+    /// Subtitle pill background opacity in percent; `0` draws no pill and no pill shadow.
+    pub subtitle_bg_opacity: u8,
+    /// Bottom margin of the subtitle block as a percent of the video height.
+    pub subtitle_bottom_margin_percent: u8,
+
     /// Startup window mode: `floating` (default) or `fullscreen`
     pub startup_window_mode: StartupWindowMode,
 

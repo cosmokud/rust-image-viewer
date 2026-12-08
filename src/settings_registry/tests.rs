@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 136);
+        assert_eq!(SETTINGS.len(), 147);
         for (tab, expected) in [
             (SettingsTab::General, 6),
             (SettingsTab::Appearance, 6),
@@ -88,7 +88,7 @@ mod tests {
             (SettingsTab::Autoscroll, 12),
             (SettingsTab::Window, 11),
             (SettingsTab::Files, 3),
-            (SettingsTab::Video, 11),
+            (SettingsTab::Video, 22),
             (SettingsTab::Performance, 21),
             (SettingsTab::Shortcuts, 51),
         ] {
@@ -332,6 +332,7 @@ mod tests {
                 "decode_memory_guard" => Some(AppConsequence::DecodeMemoryGuard),
                 "texture_cache_vram_limit_mb" => Some(AppConsequence::TextureCacheBudget),
                 "theme" => Some(AppConsequence::Theme),
+                "subtitle_font_family" => Some(AppConsequence::SubtitleFont),
                 _ => None,
             };
             assert_eq!(app_consequence(setting.id), expected, "{}", setting.key);
@@ -946,5 +947,60 @@ mod tests {
         let (rewritten, rw_warnings) = rewrite_preset(&rendered, &capture(&roundtripped));
         assert!(rw_warnings.is_empty(), "{rw_warnings:?}");
         assert_eq!(rewritten, rendered);
+    }
+
+    /// The subtitle rows are a normal part of the registry: each one takes a non-default
+    /// value, survives a preset render/parse round-trip, and its per-row reset lands back on
+    /// the shipped default.
+    #[test]
+    pub(crate) fn subtitle_settings_roundtrip_and_reset_per_row() {
+        use super::{default_value, get, set, SettingValue};
+        let mut config = Config::default();
+        let defaults = Config::default();
+        for setting in SETTINGS
+            .iter()
+            .filter(|setting| setting.group == "Subtitles")
+        {
+            assert_eq!(setting.tab, SettingsTab::Video, "{}", setting.key);
+            let custom = match setting.kind {
+                SettingKind::Bool => SettingValue::Bool(true),
+                SettingKind::Int { min, max, .. } => {
+                    // Pick whichever bound differs from the shipped default.
+                    if get(&defaults, setting.id) == SettingValue::Num(max as f64) {
+                        SettingValue::Num(min as f64)
+                    } else {
+                        SettingValue::Num(max as f64)
+                    }
+                }
+                SettingKind::Enum { values } => {
+                    SettingValue::Text(values[values.len() - 1].to_string())
+                }
+                SettingKind::Rgb => SettingValue::Text("12, 34, 56".to_string()),
+                other => panic!("unexpected subtitle kind for {}: {other:?}", setting.key),
+            };
+            set(&mut config, setting.id, &custom).unwrap();
+            assert_ne!(
+                get(&config, setting.id),
+                get(&defaults, setting.id),
+                "{} did not take its custom value",
+                setting.key
+            );
+
+            let rendered = render_preset("subtitle", false, &capture(&config));
+            let (parsed, warnings) = parse_preset(&rendered);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut reloaded = Config::default();
+            assert!(apply_values(&mut reloaded, &parsed).is_empty());
+            assert_eq!(
+                get(&reloaded, setting.id),
+                get(&config, setting.id),
+                "{}",
+                setting.key
+            );
+
+            let reset = default_value(setting.id).unwrap().clone();
+            set(&mut config, setting.id, &reset).unwrap();
+            assert_eq!(get(&config, setting.id), get(&defaults, setting.id));
+        }
     }
 }

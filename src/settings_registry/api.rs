@@ -154,6 +154,7 @@ pub fn app_consequence(id: usize) -> Option<AppConsequence> {
         128 => Some(AppConsequence::AlphaOpaqueFallback),
         130 => Some(AppConsequence::TextureCacheBudget),
         132 => Some(AppConsequence::Theme),
+        136 => Some(AppConsequence::SubtitleFont),
         _ => None,
     }
 }

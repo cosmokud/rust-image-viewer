@@ -91,6 +91,7 @@ pub enum AppConsequence {
     DecodeMemoryGuard,
     TextureCacheBudget,
     Theme,
+    SubtitleFont,
 }
 
 /// `Text` carries the raw INI string for `Rgb`/`Key`/`Modifier`/`Binding`/`BindingList`

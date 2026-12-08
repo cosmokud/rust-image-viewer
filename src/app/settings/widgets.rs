@@ -169,6 +169,14 @@ impl ImageViewer {
             max
         };
         let number_box_width = 84.0_f32.min((controls_width * 0.45).max(56.0));
+        // Percentage settings print their unit in the box; the label stays short.
+        let suffix = match setting.key {
+            "subtitle_font_size_percent"
+            | "subtitle_text_opacity"
+            | "subtitle_bg_opacity"
+            | "subtitle_bottom_margin_percent" => "%",
+            _ => "",
+        };
         let drag_response = ui
             .scope(|ui| {
                 ui.style_mut()
@@ -179,6 +187,7 @@ impl ImageViewer {
                     egui::DragValue::new(&mut value)
                         .fixed_decimals(decimals)
                         .range(min..=typed_max)
+                        .suffix(suffix)
                         .speed(step),
                 )
             })

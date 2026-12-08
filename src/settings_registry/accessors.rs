@@ -8,8 +8,8 @@ use crate::config::{
     optional_binding_to_string, optional_mark_key_to_string, optional_shortcut_modifier_to_string,
     parse_binding_list, parse_bool, parse_optional_binding, parse_optional_mark_key,
     parse_optional_shortcut_modifier, parse_rgb_triplet, Action, Config, CopyPathSeparator,
-    FullscreenMode, ImageFilter, MangaVirtualizationBackend, StartupWindowMode, TextureFilter,
-    UiTheme, VideoSeekPolicy, WindowTitlePathMode,
+    FullscreenMode, ImageFilter, MangaVirtualizationBackend, StartupWindowMode, SubtitleFontFamily,
+    SubtitleTextEdge, TextureFilter, UiTheme, VideoSeekPolicy, WindowTitlePathMode,
 };
 use std::fs;
 use std::io;
@@ -182,6 +182,17 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         133 => SettingValue::Num(config.update_check_interval_hours as f64),
         134 => SettingValue::Text(config.copy_path_separator.as_str().to_string()),
         135 => SettingValue::Text(config.action_bindings_csv(Action::ResetZoom)),
+        136 => SettingValue::Text(config.subtitle_font_family.as_str().to_string()),
+        137 => SettingValue::Num(config.subtitle_font_size_percent as f64),
+        138 => SettingValue::Text(rgb_text(config.subtitle_text_color)),
+        139 => SettingValue::Num(config.subtitle_text_opacity as f64),
+        140 => SettingValue::Bool(config.subtitle_bold),
+        141 => SettingValue::Bool(config.subtitle_italic),
+        142 => SettingValue::Bool(config.subtitle_underline),
+        143 => SettingValue::Text(config.subtitle_text_edge.as_str().to_string()),
+        144 => SettingValue::Text(rgb_text(config.subtitle_bg_color)),
+        145 => SettingValue::Num(config.subtitle_bg_opacity as f64),
+        146 => SettingValue::Num(config.subtitle_bottom_margin_percent as f64),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -210,6 +221,9 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         128 => config.video_alpha_opaque_fallback = value,
         69 => config.decode_memory_guard = value,
         129 => config.floating_mode_remember_position = value,
+        140 => config.subtitle_bold = value,
+        141 => config.subtitle_italic = value,
+        142 => config.subtitle_underline = value,
         131 => config.check_for_updates = value,
         _ => {}
     }
@@ -259,6 +273,10 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         67 => config.large_decode_threshold_megapixels = value.max(1.0) as u32,
         68 => config.parallel_large_decodes = value as u8,
         77 => config.manga_mipmap_min_side = value as u32,
+        137 => config.subtitle_font_size_percent = value as u16,
+        139 => config.subtitle_text_opacity = value as u8,
+        145 => config.subtitle_bg_opacity = value as u8,
+        146 => config.subtitle_bottom_margin_percent = value as u8,
         _ => {}
     }
 }
@@ -331,6 +349,12 @@ pub(crate) fn set_text(config: &mut Config, setting: &Setting, text: &str) -> Re
         }
         132 => config.theme = parse_or_err(text, UiTheme::from_str(text))?,
         134 => config.copy_path_separator = parse_or_err(text, CopyPathSeparator::from_str(text))?,
+        136 => {
+            config.subtitle_font_family = parse_or_err(text, SubtitleFontFamily::from_str(text))?
+        }
+        138 => config.subtitle_text_color = parse_rgb(text)?,
+        143 => config.subtitle_text_edge = parse_or_err(text, SubtitleTextEdge::from_str(text))?,
+        144 => config.subtitle_bg_color = parse_rgb(text)?,
         _ => return Err(format!("`{}` has no text form", setting.key)),
     }
     Ok(())

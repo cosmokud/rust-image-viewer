@@ -17,7 +17,7 @@ use std::path::PathBuf;
 /// The table is per section, and a spelling may appear in more than one section only when it
 /// must route to a different key there: `[Settings] controls_hide_delay` is the controls
 /// delay, `[Video] controls_hide_delay` is the legacy name for the bottom overlay delay.
-pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 79] = [
+pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 90] = [
     (
         IniSection::Settings,
         &["controls_hide_delay"],
@@ -595,5 +595,52 @@ pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 79] = [
         IniSection::Settings,
         &["copy_path_separator"],
         "copy_path_separator",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_font_family", "subtitle_font"],
+        "subtitle_font_family",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_font_size_percent", "subtitle_font_size"],
+        "subtitle_font_size_percent",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_text_color"],
+        "subtitle_text_color",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_text_opacity"],
+        "subtitle_text_opacity",
+    ),
+    (IniSection::Video, &["subtitle_bold"], "subtitle_bold"),
+    (IniSection::Video, &["subtitle_italic"], "subtitle_italic"),
+    (
+        IniSection::Video,
+        &["subtitle_underline"],
+        "subtitle_underline",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_text_edge"],
+        "subtitle_text_edge",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_bg_color"],
+        "subtitle_bg_color",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_bg_opacity"],
+        "subtitle_bg_opacity",
+    ),
+    (
+        IniSection::Video,
+        &["subtitle_bottom_margin_percent", "subtitle_bottom_margin"],
+        "subtitle_bottom_margin_percent",
     ),
 ];

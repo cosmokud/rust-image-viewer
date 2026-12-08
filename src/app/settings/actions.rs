@@ -120,6 +120,11 @@ impl ImageViewer {
                     ctx.set_theme(self.config.theme.to_egui_theme_preference());
                     ctx.request_repaint();
                 }
+                crate::settings_registry::AppConsequence::SubtitleFont => {
+                    // Starts the face load (or installs a cached one) in the same frame the
+                    // family is picked, so the preview and the video follow immediately.
+                    self.sync_egui_subtitle_and_cjk_fonts(ctx);
+                }
             }
         }
     }

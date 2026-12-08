@@ -129,6 +129,36 @@ pub enum CopyPathSeparator {
     Native,
 }
 
+/// Font family the subtitle overlay draws its text with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleFontFamily {
+    /// The built-in proportional face (Ubuntu Light + CJK fallbacks).
+    #[default]
+    Default,
+    /// Segoe UI, the Windows UI face.
+    SansSerif,
+    /// Arial, the clean neutral sans.
+    CleanSans,
+    /// Verdana, the wide and very legible sans.
+    WideSans,
+    /// Georgia (Times New Roman when Georgia is missing).
+    Serif,
+    /// Hack, the built-in monospace face.
+    Monospace,
+}
+
+/// Decoration drawn behind subtitle glyphs to keep them readable on bright frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleTextEdge {
+    /// Crisp text on the pill, the historical look.
+    #[default]
+    None,
+    /// Soft offset drop shadow.
+    Shadow,
+    /// Thin stroke in eight directions, for a lowered background opacity.
+    Outline,
+}
+
 /// UI color theme preference for chrome, popups, Settings, Stash, and dialogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {

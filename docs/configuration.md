@@ -85,6 +85,25 @@ The settings live in the preset file `%APPDATA%\rust-image-viewer\presets\<name>
 | `priority_next_file_binding`     | `pagedown` | Priority shortcut for next file while a solo video is playing (`none` disables).                          |
 | `priority_play_pause_binding`    | `space`    | Priority shortcut for play/pause while a solo video is open (`none` disables).                            |
 
+### Subtitles
+
+Subtitle appearance applies to external sidecars and embedded text tracks, in solo video and in Long Strip/Masonry video tiles. All of it is live: the Settings preview and any playing video update as you edit.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `subtitle_font_family` | `default` | `default` (built-in face), `sans_serif` (Segoe UI), `clean_sans` (Arial), `wide_sans` (Verdana), `serif` (Georgia), or `monospace` (Hack). System faces are read lazily from the Windows fonts folder; a missing file falls back to `default`. |
+| `subtitle_font_size_percent` | `100` | Text size as a percent of the automatic size (`50`-`250`). `100` is exactly the original size. |
+| `subtitle_text_color` | `255, 255, 255` | Text color as an RGB triplet. |
+| `subtitle_text_opacity` | `100` | Text opacity in percent (`10`-`100`). |
+| `subtitle_bold` | `false` | Draw all text bold, in addition to bold runs the subtitle file marks. |
+| `subtitle_italic` | `false` | Draw all text italic, in addition to the file's italic runs. |
+| `subtitle_underline` | `false` | Underline all text, in addition to the file's underlined runs. |
+| `subtitle_text_edge` | `none` | `none`, `shadow` (soft drop shadow), or `outline` (stroke in eight directions, best with a low background opacity). |
+| `subtitle_bg_color` | `0, 0, 0` | Pill background color as an RGB triplet. |
+| `subtitle_bg_opacity` | `71` | Pill opacity in percent (`0`-`100`). `0` draws no pill and no pill shadow, so text floats over the video. |
+| `subtitle_bottom_margin_percent` | `3` | Gap between the bottom subtitle block and the video edge, as a percent of the video height (`0`-`20`). |
+
+
 ## Performance
 
 | Key                                 | Default | Meaning                                                                                                                                                                                                                                                     |

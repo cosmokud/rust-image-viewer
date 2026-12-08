@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 
+use crate::config::SubtitleFontFamily;
 use crate::prelude::*;
 
 pub(crate) mod app_loop;
@@ -660,12 +661,23 @@ pub(crate) struct ImageViewer {
     /// Whether the manual check in Settings is waiting for its result to be reported.
     pub(crate) pending_manual_update_check: bool,
 
-    /// Whether we've installed extra Windows fonts for CJK filename rendering.
-    /// These font files can be quite large, so we install them lazily only when needed.
-    pub(crate) windows_cjk_fonts_installed: bool,
+    /// CJK font bytes loaded from the system, kept so a subtitle font change can rebuild the
+    /// whole egui font set without losing them. `None` until the first load is requested.
+    pub(crate) windows_cjk_font_data: Option<Vec<(String, Arc<egui::FontData>)>>,
     /// Pending background load for Windows CJK font bytes.
     pub(crate) pending_windows_cjk_font_load:
         Option<crossbeam_channel::Receiver<Vec<(String, Vec<u8>)>>>,
+    /// System subtitle font bytes for the family they were loaded for; the inner `None`
+    /// records a family whose font files are missing, so it is not retried every frame.
+    pub(crate) subtitle_font_data: Option<(SubtitleFontFamily, Option<SubtitleFontData>)>,
+    /// Pending background load for one subtitle family.
+    pub(crate) pending_subtitle_font_load: Option<(
+        SubtitleFontFamily,
+        crossbeam_channel::Receiver<Option<SubtitleFontData>>,
+    )>,
+    /// `(subtitle family, CJK font count, system face loaded)` currently installed in egui, so
+    /// the font set is rebuilt only when one of them changes.
+    pub(crate) installed_font_set: Option<(SubtitleFontFamily, usize, bool)>,
     /// Pending background metadata probe for title-bar file size text.
     pub(crate) pending_file_size_probe:
         Option<crossbeam_channel::Receiver<(PathBuf, Option<String>)>>,
@@ -1400,8 +1412,12 @@ impl ImageViewer {
 
             update_dialog_open: false,
             pending_manual_update_check: false,
-            windows_cjk_fonts_installed: false,
+            windows_cjk_font_data: None,
             pending_windows_cjk_font_load: None,
+            subtitle_font_data: None,
+            pending_subtitle_font_load: None,
+            // egui starts with its own default set: no CJK extras, the built-in face.
+            installed_font_set: Some((SubtitleFontFamily::Default, 0, false)),
             pending_file_size_probe: None,
             pending_file_size_probe_path: None,
             current_file_size_label: None,

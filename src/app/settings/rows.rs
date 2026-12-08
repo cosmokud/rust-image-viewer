@@ -35,7 +35,11 @@ impl ImageViewer {
             }
         }
         for (group, card_ids) in grouped {
-            Self::draw_settings_group_header(ui, group);
+            if group == "Subtitles" {
+                self.draw_subtitle_group_header(ui, read_only);
+            } else {
+                Self::draw_settings_group_header(ui, group);
+            }
             let mut changed = false;
             let mut write_now = false;
             let palette = ui_palette_for_ui(ui);
@@ -53,6 +57,13 @@ impl ImageViewer {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 2.0;
+                            if group == "Subtitles" {
+                                Self::paint_subtitle_preview(
+                                    ui,
+                                    &SubtitleOverlayStyle::from_config(&self.config),
+                                );
+                                ui.add_space(6.0);
+                            }
                             for (offset, id) in card_ids.iter().enumerate() {
                                 if offset > 0 {
                                     ui.add_space(2.0);
@@ -80,6 +91,51 @@ impl ImageViewer {
             }
             ui.add_space(6.0);
         }
+    }
+
+    /// Header for the Subtitles card: the usual group label plus a reset action, since the
+    /// preview above the rows makes a one-click way back to the original look worth having.
+    pub(crate) fn draw_subtitle_group_header(&mut self, ui: &mut egui::Ui, read_only: bool) {
+        let palette = ui_palette_for_ui(ui);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("SUBTITLES")
+                    .size(11.0)
+                    .color(palette.text_faint),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = "Reset subtitle style";
+                let width = settings_button_width(ui, label);
+                if settings_button(
+                    ui,
+                    label,
+                    egui::vec2(width, 22.0),
+                    !read_only,
+                    SettingsButtonKind::Secondary,
+                )
+                .on_hover_text("Restore every subtitle appearance setting to its default.")
+                .clicked()
+                {
+                    self.reset_subtitle_style();
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// Puts every subtitle appearance setting back to its default and saves at once.
+    pub(crate) fn reset_subtitle_style(&mut self) {
+        for setting in crate::settings_registry::SETTINGS.iter().filter(|setting| {
+            setting.tab == crate::settings_registry::SettingsTab::Video
+                && setting.group == "Subtitles"
+        }) {
+            if let Some(value) = crate::settings_registry::default_value(setting.id) {
+                let _ = crate::settings_registry::set(&mut self.config, setting.id, value);
+            }
+        }
+        self.refresh_settings_mirrors();
+        self.finish_settings_edit(true);
     }
 
     /// Width of the label column that fits the longest label in `ids`, so no row in the tab

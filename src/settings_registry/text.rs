@@ -88,6 +88,15 @@ pub fn format_enum_option<'a>(setting_key: &str, raw: &'a str) -> &'a str {
             "texture_filter_static" | "texture_filter_animated" | "texture_filter_video",
             "linear",
         ) => "Linear",
+        ("subtitle_font_family", "default") => "Default (built-in)",
+        ("subtitle_font_family", "sans_serif") => "Sans serif (Segoe UI)",
+        ("subtitle_font_family", "clean_sans") => "Clean sans (Arial)",
+        ("subtitle_font_family", "wide_sans") => "Wide sans (Verdana)",
+        ("subtitle_font_family", "serif") => "Serif (Georgia)",
+        ("subtitle_font_family", "monospace") => "Monospace (Hack)",
+        ("subtitle_text_edge", "none") => "None",
+        ("subtitle_text_edge", "shadow") => "Shadow",
+        ("subtitle_text_edge", "outline") => "Outline",
         _ => raw,
     }
 }

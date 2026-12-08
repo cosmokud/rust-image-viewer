@@ -191,3 +191,26 @@ impl UiTheme {
         }
     }
 }
+
+impl SubtitleFontFamily {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::SansSerif => "sans_serif",
+            Self::CleanSans => "clean_sans",
+            Self::WideSans => "wide_sans",
+            Self::Serif => "serif",
+            Self::Monospace => "monospace",
+        }
+    }
+}
+
+impl SubtitleTextEdge {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Shadow => "shadow",
+            Self::Outline => "outline",
+        }
+    }
+}
