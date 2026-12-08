@@ -298,7 +298,12 @@ impl VideoPlayer {
 
     /// Update cached duration (call periodically)
     pub fn update_duration(&mut self) {
-        if self.duration.is_none() && !self.wedged.load(Ordering::Acquire) {
+        // Never query a wedged pipeline, nor refresh a known duration while a blocking command
+        // holds `playbin`: the query would block the calling (UI) thread for its whole timeout.
+        if self.is_wedged() || (self.duration.is_some() && !self.pipeline_reads_allowed()) {
+            return;
+        }
+        if self.duration.is_none() {
             let pipeline = self.pipeline.clone();
             let query_result = run_gst_with_timeout("query-duration", QUERY_TIMEOUT, move || {
                 pipeline

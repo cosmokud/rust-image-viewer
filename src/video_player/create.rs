@@ -48,7 +48,7 @@ fn pipeline_uses_hardware_decoder(pipeline: &gst::Pipeline) -> bool {
 ///
 /// Audio decoders and anything outside [`DECODER_FAMILIES`] are left out: only a video decoder
 /// can be swapped for another tier or another software implementation.
-fn autoplugged_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
+pub(crate) fn autoplugged_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
     let mut found = Vec::new();
     for element in pipeline.iterate_recurse().into_iter().flatten() {
         let Some(factory) = element.factory() else {
@@ -70,7 +70,7 @@ fn autoplugged_decoders(pipeline: &gst::Pipeline) -> Vec<&'static str> {
 }
 
 /// Demote one decoder that stayed silent.
-fn demote_decoder(name: &'static str) -> bool {
+pub(crate) fn demote_decoder(name: &'static str) -> bool {
     if is_software_decoder(name) {
         demote_silent_software_decoder(name)
     } else {
@@ -156,14 +156,16 @@ fn note_silent_decoders(path: &Path, decoders: &[&'static str]) {
 ///
 /// The pipeline has already autoplugged its decoders by then, so the ranks only affect other
 /// loads: a file whose decoders stay silent must not push every file of the same codec onto
-/// software decoding for the whole demotion cooldown.
-struct RestoreDecoderRanks {
-    since: Instant,
+/// software decoding for the whole demotion cooldown. Only this load's own demotions are put
+/// back: a concurrent load (or a playback wedge) keeps its ranks.
+pub(crate) struct RestoreDecoderRanks {
+    pub(crate) since: Instant,
+    pub(crate) owner: u64,
 }
 
 impl Drop for RestoreDecoderRanks {
     fn drop(&mut self) {
-        reinstate_demotions_since(self.since);
+        reinstate_demotions_since(self.since, self.owner);
     }
 }
 
@@ -264,9 +266,13 @@ where
     reinstate_stale_demotions();
     // Whatever this load demotes is undone once its pipeline exists: the ranks only steer
     // decoder selection while a pipeline prerolls, and leaving them changed would put other
-    // files of the same codec on software decoding.
+    // files of the same codec on software decoding. The owner token scopes that undo to this
+    // load: a concurrent load's demotions must survive it.
+    let load_owner = next_load_owner();
+    let _load_owner_scope = LoadOwnerScope::enter(load_owner);
     let _restore_decoder_ranks = RestoreDecoderRanks {
         since: Instant::now(),
+        owner: load_owner,
     };
     // A stream past the hardware decoders' limit never reaches one: the attempt is what faults
     // the driver, and a demotion after the fact cannot undo that. Software decoding plays these.

@@ -1,4 +1,4 @@
-//! Candidate ordering for a codec's caps, including forced software and AV1 tiers.
+//! Candidate ordering for a codec's caps, including forced software and hardware tiers.
 
 #![allow(unused_imports)]
 
@@ -96,17 +96,4 @@ pub(crate) fn demote_next_hardware_tier() -> bool {
         }
     }
     false
-}
-
-/// AV1-specific hardware decoders on Windows. A stall on an AV1 file is most likely one
-/// of these, so they are demoted to software (dav1d) without touching the D3D12/D3D11
-/// H.264/H.265/VP8/VP9 decoders that work fine on the affected machines. (On non-Windows
-/// platforms these factories do not exist and the demotion is a no-op.)
-pub(crate) const AV1_HARDWARE_DECODER_FACTORIES: &[&str] = &["d3d12av1dec", "d3d11av1dec"];
-
-pub(crate) fn demote_av1_hardware_tiers() {
-    reinstate_stale_demotions();
-    for &factory in AV1_HARDWARE_DECODER_FACTORIES {
-        demote_decoder_factory(factory);
-    }
 }

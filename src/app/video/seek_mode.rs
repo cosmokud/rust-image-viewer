@@ -87,6 +87,7 @@ impl ImageViewer {
         let mut audio_track_requested: Option<VideoAudioSelection> = None;
         let mut subtitle_selection_requested: Option<VideoSubtitleSelection> = None;
         let mut seek_committed = false;
+        let mut seek_error: Option<String> = None;
         let resume_error: Option<String> = None;
 
         ui.vertical(|ui| {
@@ -192,8 +193,11 @@ impl ImageViewer {
                             seek_fraction,
                             self.seek_last_requested_fraction,
                         );
-                        let _ =
-                            player.seek_with_mode(seek_fraction as f64, effective_drag_seek_mode);
+                        if let Err(err) =
+                            player.seek_with_mode(seek_fraction as f64, effective_drag_seek_mode)
+                        {
+                            seek_error = Some(err);
+                        }
                         seek_committed = true;
                         self.seek_last_requested_fraction = Some(seek_fraction);
                         self.last_seek_sent_at = Instant::now();
@@ -207,7 +211,10 @@ impl ImageViewer {
                 if let Some(pos) = seek_response.interact_pointer_pos() {
                     let seek_fraction =
                         ((pos.x - bar_inner.min.x) / bar_inner.width()).clamp(0.0, 1.0);
-                    let _ = player.seek_with_mode(seek_fraction as f64, commit_seek_mode);
+                    if let Err(err) = player.seek_with_mode(seek_fraction as f64, commit_seek_mode)
+                    {
+                        seek_error = Some(err);
+                    }
                     seek_committed = true;
                     ctx.request_repaint();
                 }
@@ -219,7 +226,10 @@ impl ImageViewer {
                     .or(self.seek_preview_fraction)
                     .or(self.seek_last_requested_fraction);
                 if let Some(final_fraction) = final_fraction {
-                    let _ = player.seek_with_mode(final_fraction as f64, commit_seek_mode);
+                    if let Err(err) = player.seek_with_mode(final_fraction as f64, commit_seek_mode)
+                    {
+                        seek_error = Some(err);
+                    }
                     seek_committed = true;
                 }
                 self.is_seeking = false;
@@ -479,6 +489,18 @@ impl ImageViewer {
 
         if let Some(err) = resume_error {
             self.set_video_playback_unavailable_runtime(err);
+        }
+
+        if let Some(err) = seek_error {
+            // A wedged player already raises its own wedge notice: do not repeat it on every
+            // drag frame of a scrub that cannot go anywhere.
+            if !self
+                .video_player
+                .as_ref()
+                .is_some_and(|player| player.is_wedged())
+            {
+                self.queue_video_notice("Seek failed", err);
+            }
         }
 
         if play_toggle_requested {

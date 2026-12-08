@@ -108,6 +108,21 @@ impl VideoPlayer {
         pipeline_uses_legacy_track_selection(&self.pipeline)
     }
 
+    /// Whether reading `playbin` from the UI thread is safe right now.
+    ///
+    /// A wedged pipeline never answers again, and a seek or track switch (in flight or queued on
+    /// the control thread) holds the pads those reads block on. The track lists and the position
+    /// then serve their last known value instead of freezing the frame.
+    pub(crate) fn pipeline_reads_allowed(&self) -> bool {
+        !self.is_wedged()
+            && !self.state.seek_in_progress()
+            && !self.state.track_switch_in_progress()
+            && !self
+                .control_queue
+                .as_ref()
+                .is_some_and(|queue| queue.has_pending_blocking_work())
+    }
+
     pub(crate) fn raw_audio_track_count(&self) -> Option<i32> {
         get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-audio")
     }
@@ -181,7 +196,7 @@ impl VideoPlayer {
     /// the replacement player. A user's `Off` or explicit pick clears the flag first, so their
     /// choice is never overridden here.
     pub(crate) fn adopt_default_audio_selection(&mut self) {
-        if !self.audio_selection_is_default {
+        if !self.audio_selection_is_default || !self.pipeline_reads_allowed() {
             return;
         }
         let tracks = self.audio_tracks();
@@ -201,7 +216,7 @@ impl VideoPlayer {
     /// The default stays "embedded subtitles on when present"; once adopted the selection is
     /// the single source of truth, so `Off` is never overridden again.
     pub(crate) fn adopt_default_subtitle_selection(&mut self) {
-        if !self.subtitle_selection_is_default {
+        if !self.subtitle_selection_is_default || !self.pipeline_reads_allowed() {
             return;
         }
         let tracks = self.embedded_subtitle_tracks();
@@ -343,6 +358,11 @@ impl VideoPlayer {
 
     /// Every audio track in the file, independent of the current selection.
     pub fn audio_tracks(&self) -> Vec<VideoTrackInfo> {
+        if !self.pipeline_reads_allowed() {
+            // No `n-audio`/`get-audio-tags` while `playbin` is busy or wedged: the last
+            // enumeration is what the UI shows.
+            return self.audio_track_cache.borrow().tracks.clone();
+        }
         let key = TrackCacheKey {
             raw_count: self.raw_audio_track_count().unwrap_or(-1),
             generation: self.stream_collection_generation,
@@ -475,6 +495,10 @@ impl VideoPlayer {
 
     /// Every embedded subtitle track, 0-based and never including a prerolled external sidecar.
     pub fn embedded_subtitle_tracks(&self) -> Vec<VideoTrackInfo> {
+        if !self.pipeline_reads_allowed() {
+            // No `n-text`/`get-text-tags` while `playbin` is busy or wedged.
+            return self.subtitle_track_cache.borrow().tracks.clone();
+        }
         let key = TrackCacheKey {
             raw_count: self.raw_subtitle_track_count().unwrap_or(-1),
             generation: self.stream_collection_generation,
@@ -691,6 +715,11 @@ impl VideoPlayer {
         sync: bool,
     ) -> Result<(), String> {
         let mut errors = Vec::new();
+        // Adopt playbin's own subtitle default before the audio switch is queued: adoption
+        // reads `playbin`, and a queued blocking command makes that read wait (or be skipped).
+        if self.subtitle_selection_is_default {
+            self.adopt_default_subtitle_selection();
+        }
         if self.audio_selection_is_default || self.current_audio_selection() != snapshot.audio {
             let applied = if sync {
                 self.set_audio_selection_sync(snapshot.audio)
@@ -700,9 +729,6 @@ impl VideoPlayer {
             if let Err(err) = applied {
                 errors.push(err);
             }
-        }
-        if self.subtitle_selection_is_default {
-            self.adopt_default_subtitle_selection();
         }
         if self.subtitle_selection_is_default
             || self.current_subtitle_selection() != snapshot.subtitle

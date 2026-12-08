@@ -53,8 +53,8 @@ impl VideoPlayer {
         None
     }
 
-    /// Detect a frozen decoder on the currently playing pipeline and demote the AV1
-    /// hardware decoders immediately, so the NEXT file loads without waiting for a
+    /// Detect a frozen decoder on the currently playing pipeline and demote the
+    /// decoders it actually uses immediately, so the NEXT file loads without waiting for a
     /// state-change timeout. Call once per UI frame while the video is visible.
     ///
     /// A hardware-decoder hang freezes frame delivery completely, so "no frame for a
@@ -88,10 +88,10 @@ impl VideoPlayer {
             return;
         }
 
-        // No frames while playing: the decoder (or its GPU device) is wedged.
-        // Demote the AV1 hardware decoders so subsequent loads skip the broken path.
+        // No frames while playing: the decoder (or its GPU device) is wedged. Demote the
+        // decoders this pipeline actually uses, so subsequent loads skip the broken path.
         self.wedged.store(true, Ordering::Release);
-        demote_av1_hardware_tiers();
+        demote_active_decoders(&self.pipeline);
     }
 
     /// Get square-pixel video display dimensions.
@@ -156,6 +156,7 @@ impl VideoPlayer {
             video_width: AtomicU32::new(original_dims.0),
             video_height: AtomicU32::new(original_dims.1),
             seek_in_progress: AtomicUsize::new(0),
+            track_switch_in_progress: AtomicUsize::new(0),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -218,6 +219,7 @@ impl VideoPlayer {
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         self.control_queue = Some(ControlQueue {
             commands: Arc::new(Mutex::new(VecDeque::new())),
+            pending_blocking: Arc::new(AtomicUsize::new(0)),
             wake_tx,
         });
         wake_rx
@@ -365,7 +367,11 @@ impl VideoPlayer {
             match event {
                 ControlEvent::Wedged(command) => {
                     self.wedged.store(true, Ordering::Release);
-                    demote_av1_hardware_tiers();
+                    // A wedged track switch says nothing about the video decoder: skip it
+                    // there, so a subtitle pick cannot push a working decoder out.
+                    if !matches!(command, WEDGE_SUBTITLE_SWITCH | WEDGE_AUDIO_SWITCH) {
+                        demote_active_decoders(&self.pipeline);
+                    }
                     self.report_wedged_once(Some(command));
                 }
                 ControlEvent::Failed(message) => {

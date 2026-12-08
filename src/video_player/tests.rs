@@ -115,10 +115,11 @@ mod tests {
         assert!(D3D12_DECODER_FACTORIES.contains(&"d3d12av1dec"));
         assert!(D3D11_DECODER_FACTORIES.contains(&"d3d11av1dec"));
 
-        // AV1-specific demotion list must cover every AV1 hardware decoder.
-        assert_eq!(AV1_HARDWARE_DECODER_FACTORIES.len(), 2);
-        assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"d3d12av1dec"));
-        assert!(AV1_HARDWARE_DECODER_FACTORIES.contains(&"d3d11av1dec"));
+        // The AV1 family carries both hardware AV1 decoders and the software fallbacks.
+        let av1 = family_of("d3d12av1dec").expect("AV1 is a known decoder family");
+        assert!(av1.hardware.contains(&"d3d12av1dec"));
+        assert!(av1.hardware.contains(&"d3d11av1dec"));
+        assert!(av1.software.contains(&"dav1ddec"));
     }
 
     #[cfg(target_os = "windows")]
@@ -196,6 +197,7 @@ mod tests {
     pub(crate) fn test_control_queue(wake_tx: crossbeam_channel::Sender<()>) -> ControlQueue {
         ControlQueue {
             commands: Arc::new(Mutex::new(VecDeque::new())),
+            pending_blocking: Arc::new(AtomicUsize::new(0)),
             wake_tx,
         }
     }
@@ -242,6 +244,93 @@ mod tests {
             now
         ));
         assert!(demotion_expired(now - DEMOTION_COOLDOWN, now));
+    }
+
+    /// Serializes the tests that touch the process-wide demotion list.
+    static DEMOTION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    pub(crate) fn load_owner_scope_tags_demotions_and_restores_the_previous_owner() {
+        let outer = next_load_owner();
+        let inner = next_load_owner();
+        assert_ne!(outer, inner, "every load attempt gets its own token");
+        assert_eq!(current_load_owner(), None);
+        {
+            let _outer_scope = LoadOwnerScope::enter(outer);
+            assert_eq!(current_load_owner(), Some(outer));
+            {
+                let _inner_scope = LoadOwnerScope::enter(inner);
+                assert_eq!(current_load_owner(), Some(inner));
+            }
+            assert_eq!(current_load_owner(), Some(outer));
+        }
+        assert_eq!(current_load_owner(), None);
+    }
+
+    #[test]
+    pub(crate) fn restoring_decoder_ranks_only_reinstates_its_own_owner() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let _guard = DEMOTION_TEST_LOCK.lock();
+        let since = Instant::now();
+        let owner = next_load_owner();
+        let other = next_load_owner();
+        let demotion = |factory: &'static str, owner: u64| RankDemotion {
+            factory,
+            previous_rank: gst::Rank::MARGINAL,
+            demoted_at: since,
+            fallback: "",
+            fallback_previous_rank: gst::Rank::NONE,
+            owner,
+        };
+        {
+            let mut demotions = DEMOTIONS.lock();
+            demotions.push(demotion("riv-test-owner-a", owner));
+            demotions.push(demotion("riv-test-owner-b", other));
+        }
+
+        drop(RestoreDecoderRanks { since, owner });
+
+        {
+            let demotions = DEMOTIONS.lock();
+            assert!(
+                !demotions.iter().any(|demotion| demotion.owner == owner),
+                "this load's demotion has to be reinstated"
+            );
+            assert!(
+                demotions.iter().any(|demotion| demotion.owner == other),
+                "a concurrent load's demotion was wiped out"
+            );
+        }
+        // Leave the process-wide list as the other tests expect to find it.
+        DEMOTIONS.lock().retain(|demotion| demotion.owner != other);
+    }
+
+    #[test]
+    pub(crate) fn demote_active_decoders_never_touches_av1_on_a_non_av1_pipeline() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let _guard = DEMOTION_TEST_LOCK.lock();
+        let av1 = family_of("d3d12av1dec").expect("AV1 is a known decoder family");
+        let ranks = || -> Vec<gst::Rank> {
+            av1.hardware
+                .iter()
+                .map(|name| live_decoder_rank(name))
+                .collect()
+        };
+        let before = ranks();
+
+        // This pipeline holds no decoder at all: an AV1 tier demotion here would be blind.
+        let pipeline = gst::Pipeline::new();
+        demote_active_decoders(&pipeline);
+
+        assert_eq!(
+            ranks(),
+            before,
+            "a pipeline without AV1 decoders must not demote the AV1 tiers"
+        );
     }
 
     /// Alphabet, exact strings taken from the failing bundle: `alphacombine` errors before the
@@ -548,6 +637,7 @@ mod tests {
                 video_width: AtomicU32::new(0),
                 video_height: AtomicU32::new(0),
                 seek_in_progress: AtomicUsize::new(0),
+                track_switch_in_progress: AtomicUsize::new(0),
                 needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
                 samples: AtomicU64::new(0),
                 d3d11_sync_fence: Mutex::new(None),
@@ -783,6 +873,7 @@ mod tests {
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
             seek_in_progress: AtomicUsize::new(0),
+            track_switch_in_progress: AtomicUsize::new(0),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -1736,9 +1827,6 @@ mod tests {
         let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
             return;
         };
-        // The event path demotes the AV1 tiers, which rewrites process-wide factory ranks.
-        #[cfg(target_os = "windows")]
-        let _ranks = RANK_ENV_TEST_LOCK.lock();
 
         let (events_tx, events_rx) = crossbeam_channel::bounded(2);
         player.control_events = events_rx;
@@ -1946,6 +2034,107 @@ mod tests {
                 "one queued subtitle switch: {queued:?}"
             );
         }
+    }
+
+    fn queued_subtitle(index: i32) -> ControlCommand {
+        ControlCommand::SetSubtitle(Box::new(SubtitleSwitch {
+            selection: VideoSubtitleSelection::Embedded(index),
+            offset: 0,
+            streams: None,
+            stream_collection: None,
+            reload: true,
+            fallback_pts: None,
+        }))
+    }
+
+    fn queued_seek(seconds: u64) -> ControlCommand {
+        ControlCommand::Seek {
+            target: gst::ClockTime::from_seconds(seconds),
+            mode: VideoSeekMode::Keyframe,
+            paused: true,
+        }
+    }
+
+    #[test]
+    pub(crate) fn control_queue_coalesces_seeks_without_dropping_a_track_switch() {
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let queue = test_control_queue(wake_tx);
+
+        assert!(queue.send(queued_subtitle(0)));
+        // A scrub burst is one seek, and it leaves the queued switch alone.
+        assert!(queue.send(queued_seek(1)));
+        assert!(queue.send(queued_seek(2)));
+        {
+            let queued = queue.commands.lock();
+            assert_eq!(queued.len(), 2, "a seek burst leaves one seek: {queued:?}");
+            assert!(matches!(
+                queued.front(),
+                Some(ControlCommand::SetSubtitle(_))
+            ));
+            assert!(matches!(
+                queued.back(),
+                Some(ControlCommand::Seek { target, .. })
+                    if *target == gst::ClockTime::from_seconds(2)
+            ));
+        }
+
+        // A later subtitle pick must not clobber the queued seek: it runs after it and
+        // queries the live position the seek lands on.
+        assert!(queue.send(queued_subtitle(1)));
+        {
+            let queued = queue.commands.lock();
+            assert!(
+                queued
+                    .iter()
+                    .any(|command| matches!(command, ControlCommand::Seek { .. })),
+                "the seek was dropped: {queued:?}"
+            );
+            assert_eq!(
+                queued
+                    .iter()
+                    .filter(|command| matches!(command, ControlCommand::SetSubtitle(_)))
+                    .count(),
+                1,
+                "the older subtitle pick is superseded: {queued:?}"
+            );
+        }
+    }
+
+    #[test]
+    pub(crate) fn control_queue_tracks_pending_blocking_work() {
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let queue = test_control_queue(wake_tx);
+        assert!(!queue.has_pending_blocking_work());
+
+        assert!(queue.send(ControlCommand::Play));
+        assert!(
+            !queue.has_pending_blocking_work(),
+            "a state change does not block playbin reads"
+        );
+
+        assert!(queue.send(queued_subtitle(0)));
+        assert!(queue.has_pending_blocking_work());
+        assert!(queue.send(queued_seek(1)));
+        assert!(queue.send(queued_seek(2)));
+        assert_eq!(
+            queue.pending_blocking.load(Ordering::Acquire),
+            2,
+            "the coalesced seek counts once"
+        );
+
+        assert!(matches!(queue.pop_front(), Some(ControlCommand::Play)));
+        assert!(queue.has_pending_blocking_work());
+        assert!(matches!(
+            queue.pop_front(),
+            Some(ControlCommand::SetSubtitle(_))
+        ));
+        assert!(queue.has_pending_blocking_work());
+        assert!(matches!(
+            queue.pop_front(),
+            Some(ControlCommand::Seek { .. })
+        ));
+        assert!(!queue.has_pending_blocking_work());
+        assert!(queue.pop_front().is_none());
     }
 
     #[test]
@@ -2211,6 +2400,7 @@ mod tests {
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
             seek_in_progress: AtomicUsize::new(0),
+            track_switch_in_progress: AtomicUsize::new(0),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -2233,6 +2423,130 @@ mod tests {
         assert!(!state.seek_in_progress());
         state.begin_seek();
         assert!(state.seek_in_progress());
+    }
+
+    #[test]
+    pub(crate) fn pipeline_reads_are_blocked_while_playbin_is_busy() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        assert!(player.pipeline_reads_allowed());
+
+        player.wedged.store(true, Ordering::Release);
+        assert!(
+            !player.pipeline_reads_allowed(),
+            "a wedged pipeline never answers again"
+        );
+        player.wedged.store(false, Ordering::Release);
+
+        player.state.begin_seek();
+        assert!(!player.pipeline_reads_allowed());
+        player.state.end_seek();
+        assert!(player.pipeline_reads_allowed());
+
+        player.state.begin_track_switch();
+        assert!(!player.pipeline_reads_allowed());
+        player.state.end_track_switch();
+        assert!(player.pipeline_reads_allowed());
+
+        let _control = player.attach_test_control_queue();
+        assert!(player
+            .control_queue
+            .as_ref()
+            .is_some_and(|queue| queue.send(ControlCommand::Play)));
+        assert!(
+            player.pipeline_reads_allowed(),
+            "a state change does not block playbin reads"
+        );
+        assert!(player
+            .control_queue
+            .as_ref()
+            .is_some_and(|queue| queue.send(queued_seek(3))));
+        assert!(
+            !player.pipeline_reads_allowed(),
+            "a queued blocking command blocks reads"
+        );
+
+        // The position is served from the last known value (its TTL cache is stale here)
+        // instead of spawning a query thread into playbin.
+        player.last_position.set(Some((
+            Instant::now() - Duration::from_millis(200),
+            Some(Duration::from_secs(5)),
+        )));
+        assert_eq!(player.position(), Some(Duration::from_secs(5)));
+
+        // Once the control thread drained the queue, reads are allowed again.
+        while player
+            .control_queue
+            .as_ref()
+            .is_some_and(|queue| queue.pop_front().is_some())
+        {}
+        assert!(player.pipeline_reads_allowed());
+    }
+
+    #[test]
+    pub(crate) fn blocked_track_reads_serve_the_cache_without_querying_playbin() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        let seeded_audio = audio_track_infos(&[0, 1]);
+        let seeded_subtitles = audio_track_infos(&[0, 1]);
+        // A key the live pipeline can never produce: a fresh enumeration would replace it.
+        let stale_key = TrackCacheKey {
+            raw_count: 42,
+            generation: 9,
+            offset: 0,
+        };
+        player
+            .audio_track_cache
+            .borrow_mut()
+            .seed(stale_key, seeded_audio.clone());
+        player
+            .subtitle_track_cache
+            .borrow_mut()
+            .seed(stale_key, seeded_subtitles.clone());
+
+        player.state.begin_track_switch();
+        assert_eq!(player.audio_tracks(), seeded_audio);
+        assert_eq!(player.embedded_subtitle_tracks(), seeded_subtitles);
+        // Nothing was written from the pipeline while blocked: the seeded key survives.
+        assert_eq!(player.audio_track_cache.borrow().key, Some(stale_key));
+        assert_eq!(player.subtitle_track_cache.borrow().key, Some(stale_key));
+
+        // A blocked default adoption leaves the default to a later, allowed poll.
+        let live_key = TrackCacheKey {
+            raw_count: player.raw_audio_track_count().unwrap_or(-1),
+            generation: player.stream_collection_generation,
+            offset: 0,
+        };
+        player
+            .audio_track_cache
+            .borrow_mut()
+            .seed(live_key, seeded_audio.clone());
+        player.audio_selection_is_default = true;
+        player.subtitle_selection_is_default = true;
+        player.adopt_default_audio_selection();
+        player.adopt_default_subtitle_selection();
+        assert!(
+            player.audio_selection_is_default,
+            "a blocked read must not settle the default"
+        );
+        assert!(player.subtitle_selection_is_default);
+
+        player.state.end_track_switch();
+        player.adopt_default_audio_selection();
+        assert!(!player.audio_selection_is_default);
+
+        // Once allowed again the live pipeline is enumerated and replaces the stale key.
+        let _ = player.audio_tracks();
+        assert_ne!(
+            player
+                .audio_track_cache
+                .borrow()
+                .key
+                .map(|key| key.raw_count),
+            Some(42)
+        );
     }
 
     fn current_raw_text_index(player: &VideoPlayer) -> Option<i32> {
@@ -2333,6 +2647,9 @@ mod tests {
             "the player never delivered frames after seeking back"
         );
         assert!(!player.is_wedged(), "the pipeline wedged before any switch");
+        // The UI enumerates the tracks on its first frame after a swap, which warms the cache
+        // a blocked read falls back to during a switch.
+        assert_eq!(player.embedded_subtitle_tracks().len(), 2);
 
         let criticals_before = pango_criticals.load(Ordering::Relaxed);
 

@@ -48,24 +48,7 @@ impl VideoPlayer {
         if self.is_playing {
             return;
         }
-
-        let timeout = Self::seek_preroll_timeout(mode);
-        let timeout_clock_time = Self::duration_to_clock_time(timeout);
-
-        // A flushing seek completes asynchronously. Wait for the paused pipeline to preroll
-        // before pulling the frame that should be visible at the target timestamp.
-        let _ = self.pipeline.state(timeout_clock_time);
-
-        if let Some(sample) = self.video_sink.try_pull_preroll(timeout_clock_time) {
-            self.state.clear_frames();
-            process_video_sample(sample, self.state.as_ref());
-            return;
-        }
-
-        if let Some(sample) = self.video_sink.try_pull_preroll(gst::ClockTime::ZERO) {
-            self.state.clear_frames();
-            process_video_sample(sample, self.state.as_ref());
-        }
+        prime_post_seek_frame_parts(&self.pipeline, &self.video_sink, self.state.as_ref(), mode);
     }
 
     pub(crate) fn seek_to_clock_time(
@@ -73,6 +56,36 @@ impl VideoPlayer {
         target: gst::ClockTime,
         mode: VideoSeekMode,
     ) -> Result<(), String> {
+        // The UI thread only enqueues: a seek on a wedged pipeline would freeze the drawing
+        // frame for the whole `SEEK_TIMEOUT`. The control thread runs it, closes the seek
+        // window it opens here, and primes a paused pipeline's frame afterwards.
+        if on_ui_thread() && self.control_queue.is_some() {
+            if self.is_wedged() {
+                return Err(WEDGED_PIPELINE_ERROR.to_string());
+            }
+            self.state.begin_seek();
+            self.state.clear_frames();
+            self.last_frame_pts = None;
+            self.eos_seen = false;
+            self.last_frame_at.set(None);
+            self.play_started_at.set(Some(Instant::now()));
+            let command = ControlCommand::Seek {
+                target,
+                mode,
+                paused: !self.is_playing,
+            };
+            let sent = self
+                .control_queue
+                .as_ref()
+                .is_some_and(|queue| queue.send(command));
+            if !sent {
+                // The control thread is gone (the player is being torn down).
+                self.state.end_seek();
+                return Err("The video control thread is gone".to_string());
+            }
+            return Ok(());
+        }
+
         self.state.begin_seek();
         self.state.clear_frames();
         self.last_frame_pts = None;
@@ -147,10 +160,15 @@ impl VideoPlayer {
             }
         }
 
-        // A previously timed-out call means the pipeline is wedged: skip the (leaking)
-        // helper thread entirely and keep serving the last known position.
-        if self.wedged.load(Ordering::Acquire) {
-            return self.last_position.get().map(|(_, cached)| cached).flatten();
+        // A wedged pipeline, an in-flight seek or track switch, or one queued on the control
+        // thread: never spawn a (250ms, possibly leaking) query thread into `playbin`. Serve
+        // the last known position instead.
+        if !self.pipeline_reads_allowed() {
+            return self
+                .last_position
+                .get()
+                .and_then(|(_, cached)| cached)
+                .or(self.last_frame_pts);
         }
 
         let pipeline = self.pipeline.clone();
@@ -168,5 +186,32 @@ impl VideoPlayer {
         let result = query_result.flatten();
         self.last_position.set(Some((now, result)));
         result
+    }
+}
+
+/// Prime the frame at the post-seek position into `state` for a paused pipeline, given the
+/// pipeline parts instead of a whole player (the control thread owns the seek there).
+pub(crate) fn prime_post_seek_frame_parts(
+    pipeline: &gst::Pipeline,
+    video_sink: &gst_app::AppSink,
+    state: &VideoState,
+    mode: VideoSeekMode,
+) {
+    let timeout = VideoPlayer::seek_preroll_timeout(mode);
+    let timeout_clock_time = VideoPlayer::duration_to_clock_time(timeout);
+
+    // A flushing seek completes asynchronously. Wait for the paused pipeline to preroll
+    // before pulling the frame that should be visible at the target timestamp.
+    let _ = pipeline.state(timeout_clock_time);
+
+    if let Some(sample) = video_sink.try_pull_preroll(timeout_clock_time) {
+        state.clear_frames();
+        process_video_sample(sample, state);
+        return;
+    }
+
+    if let Some(sample) = video_sink.try_pull_preroll(gst::ClockTime::ZERO) {
+        state.clear_frames();
+        process_video_sample(sample, state);
     }
 }

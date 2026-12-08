@@ -95,16 +95,20 @@ pub(crate) fn run_gst_with_timeout<T: Send + 'static>(
 pub(crate) fn spawn_control_thread(
     pipeline: gst::Pipeline,
     state: Arc<VideoState>,
+    video_sink: gst_app::AppSink,
 ) -> (ControlQueue, crossbeam_channel::Receiver<ControlEvent>) {
     let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
     let (event_tx, event_rx) = crossbeam_channel::bounded(CONTROL_QUEUE_CAPACITY);
     let commands: Arc<Mutex<VecDeque<ControlCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let pending_blocking = Arc::new(AtomicUsize::new(0));
     let worker_commands = Arc::clone(&commands);
+    let worker_pending_blocking = Arc::clone(&pending_blocking);
 
     crate::async_runtime::spawn_blocking_or_thread("video-control", move || {
         while wake_rx.recv().is_ok() {
             loop {
-                let Some(command) = worker_commands.lock().pop_front() else {
+                let Some(command) = pop_queued_command(&worker_commands, &worker_pending_blocking)
+                else {
                     break;
                 };
                 match command {
@@ -167,36 +171,91 @@ pub(crate) fn spawn_control_thread(
                         // a wedged pipeline times out instead of deadlocking.
                         let switch_pipeline = pipeline.clone();
                         let switch_state = Arc::clone(&state);
+                        state.begin_track_switch();
                         let outcome = run_gst_with_timeout(
                             "control-subtitle-switch",
                             SEEK_TIMEOUT,
                             move || apply_subtitle_switch(&switch_pipeline, &switch_state, &switch),
                         );
+                        state.end_track_switch();
                         report_command(
                             &event_tx,
                             outcome.unwrap_or(CommandOutcome::Wedged),
-                            "subtitle switch",
+                            WEDGE_SUBTITLE_SWITCH,
                         );
                     }
                     ControlCommand::SetAudio(switch) => {
                         let switch_pipeline = pipeline.clone();
+                        state.begin_track_switch();
                         let outcome = run_gst_with_timeout(
                             "control-audio-switch",
                             STATE_CHANGE_TIMEOUT,
                             move || apply_audio_switch(&switch_pipeline, &switch),
                         );
+                        state.end_track_switch();
                         report_command(
                             &event_tx,
                             outcome.unwrap_or(CommandOutcome::Wedged),
-                            "audio switch",
+                            WEDGE_AUDIO_SWITCH,
                         );
+                    }
+                    ControlCommand::Seek {
+                        target,
+                        mode,
+                        paused,
+                    } => {
+                        // A flush seek waits on whatever state change is still pending (the
+                        // initial preroll), briefly.
+                        let state_pipeline = pipeline.clone();
+                        let _ = run_gst_with_timeout(
+                            "control-seek-state",
+                            Duration::from_millis(500),
+                            move || state_pipeline.state(gst::ClockTime::from_mseconds(500)),
+                        );
+
+                        let seek_pipeline = pipeline.clone();
+                        let seek = run_gst_with_timeout("control-seek", SEEK_TIMEOUT, move || {
+                            seek_pipeline
+                                .seek_simple(VideoPlayer::seek_flags_for_mode(mode), target)
+                        });
+                        // The UI thread opened the seek window; this thread closes it.
+                        state.end_seek();
+                        match seek {
+                            Some(Ok(())) => {
+                                if paused {
+                                    // A paused pipeline shows the frame at the new position.
+                                    prime_post_seek_frame_parts(
+                                        &pipeline,
+                                        &video_sink,
+                                        &state,
+                                        mode,
+                                    );
+                                }
+                            }
+                            Some(Err(err)) => {
+                                let _ = event_tx.try_send(ControlEvent::Failed(format!(
+                                    "Failed to seek: {}",
+                                    err
+                                )));
+                            }
+                            None => {
+                                let _ = event_tx.try_send(ControlEvent::Wedged("control-seek"));
+                            }
+                        }
                     }
                 }
             }
         }
     });
 
-    (ControlQueue { commands, wake_tx }, event_rx)
+    (
+        ControlQueue {
+            commands,
+            pending_blocking,
+            wake_tx,
+        },
+        event_rx,
+    )
 }
 
 /// One flush seek on the control thread, with the stall detector's seek window opened around

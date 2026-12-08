@@ -31,6 +31,45 @@ pub(crate) struct RankDemotion {
     /// Software decoder forced ahead of the remaining hardware tier for the same window.
     pub(crate) fallback: &'static str,
     pub(crate) fallback_previous_rank: gst::Rank,
+    /// The load attempt that made this demotion (see [`next_load_owner`]), or
+    /// [`NO_LOAD_OWNER`] for a demotion made outside a load (a stall or a wedge during
+    /// playback). A load only reinstates its own demotions when it finishes.
+    pub(crate) owner: u64,
+}
+
+/// Owner of demotions made outside any load attempt.
+pub(crate) const NO_LOAD_OWNER: u64 = 0;
+
+static NEXT_LOAD_OWNER: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static CURRENT_LOAD_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A fresh token for one load attempt, so its demotions can be reinstated without touching
+/// those of a concurrent load (a sidecar rebuild next to a navigation).
+pub(crate) fn next_load_owner() -> u64 {
+    NEXT_LOAD_OWNER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The owner token of the load running on this thread, if any.
+pub(crate) fn current_load_owner() -> Option<u64> {
+    CURRENT_LOAD_OWNER.with(Cell::get)
+}
+
+/// Set the current load owner for the duration of one load attempt.
+pub(crate) struct LoadOwnerScope(Option<u64>);
+
+impl LoadOwnerScope {
+    pub(crate) fn enter(owner: u64) -> Self {
+        LoadOwnerScope(CURRENT_LOAD_OWNER.with(|current| current.replace(Some(owner))))
+    }
+}
+
+impl Drop for LoadOwnerScope {
+    fn drop(&mut self) {
+        CURRENT_LOAD_OWNER.with(|current| current.set(self.0));
+    }
 }
 
 /// A demotion is undone after this, so one wedged file cannot pin software decoding for the whole
@@ -93,18 +132,20 @@ pub(crate) fn reinstate_stale_demotions() {
     restore_newest_first(expired);
 }
 
-/// Restore the demotions made at or after `since`, leaving older ones in place.
+/// Restore the demotions made at or after `since` by `owner`, leaving every other one in place.
 ///
 /// Called once a player has been built: its pipeline already autoplugged a decoder, so putting
 /// the ranks back only affects later loads. Without this, one file whose decoders stay silent
 /// would push every other file of the same codec onto software decoding for the whole cooldown.
-pub(crate) fn reinstate_demotions_since(since: Instant) {
+/// The owner token keeps a concurrent load's demotions (or a playback wedge's) from being
+/// reinstated by this one.
+pub(crate) fn reinstate_demotions_since(since: Instant, owner: u64) {
     let target = {
         let mut demotions = DEMOTIONS.lock();
         let mut kept = Vec::with_capacity(demotions.len());
         let mut target = Vec::new();
         for demotion in demotions.drain(..) {
-            if demotion.demoted_at < since {
+            if demotion.owner != owner || demotion.demoted_at < since {
                 kept.push(demotion);
             } else {
                 target.push(demotion);
@@ -114,6 +155,18 @@ pub(crate) fn reinstate_demotions_since(since: Instant) {
         target
     };
     restore_newest_first(target);
+}
+
+/// Demote the decoders this pipeline actually autoplugged, and nothing else.
+///
+/// A stall or a wedge is evidence about the decoders in *this* pipeline: an H.264 file must
+/// never push the AV1 decoders (or any other codec's) out of the autoplug race. Cooldown-expired
+/// demotions are reinstated first, exactly as the old unconditional AV1 demotion did.
+pub(crate) fn demote_active_decoders(pipeline: &gst::Pipeline) {
+    reinstate_stale_demotions();
+    for name in autoplugged_decoders(pipeline) {
+        demote_decoder(name);
+    }
 }
 
 /// Take every hardware video decoder out of the autoplug race for one load.
@@ -154,6 +207,7 @@ pub(crate) fn demote_hardware_decoders_for_load() {
             // the codecs that have it, and an empty name is skipped by `restore_demotion`.
             fallback: "",
             fallback_previous_rank: gst::Rank::NONE,
+            owner: current_load_owner().unwrap_or(NO_LOAD_OWNER),
         });
     }
 }
@@ -217,6 +271,7 @@ pub(crate) fn demote_decoder_factory(factory_name: &'static str) -> bool {
         demoted_at: Instant::now(),
         fallback,
         fallback_previous_rank,
+        owner: current_load_owner().unwrap_or(NO_LOAD_OWNER),
     });
     true
 }
@@ -277,6 +332,7 @@ pub(crate) fn demote_silent_software_decoder(factory_name: &'static str) -> bool
         demoted_at: Instant::now(),
         fallback: replacement,
         fallback_previous_rank,
+        owner: current_load_owner().unwrap_or(NO_LOAD_OWNER),
     });
     true
 }

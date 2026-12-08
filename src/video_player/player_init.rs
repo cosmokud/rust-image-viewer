@@ -634,6 +634,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
             seek_in_progress: AtomicUsize::new(0),
+            track_switch_in_progress: AtomicUsize::new(0),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -665,8 +666,11 @@ Ensure your GStreamer installation includes the playback elements (usually from 
 
         // One control thread per player: it owns the blocking state/seek calls the UI thread used
         // to make inline (a wedged decoder froze the frame for the entire 5 s timeout).
-        let (control_queue, control_events) =
-            spawn_control_thread(pipeline.clone(), std::sync::Arc::clone(&state));
+        let (control_queue, control_events) = spawn_control_thread(
+            pipeline.clone(),
+            std::sync::Arc::clone(&state),
+            appsink.clone(),
+        );
 
         let player = VideoPlayer {
             pipeline,

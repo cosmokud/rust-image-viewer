@@ -288,7 +288,7 @@ impl Drop for VideoPlayer {
         // Close the control queue first: the worker holds pipeline/state clones and must not start
         // a new state change while the teardown below moves the pipeline to NULL.
         self.control_queue = None;
-        // If this player froze while playing, demote the AV1 hardware decoders NOW so the
+        // If this player froze while playing, demote its own decoders NOW so the
         // next navigation does not have to wait for a state-change timeout. Covers the
         // race where the user navigates before the per-frame stall detection fired.
         // Only trust the frame timestamps when this player is actively polled (solo or
@@ -309,7 +309,7 @@ impl Drop for VideoPlayer {
                     .get()
                     .is_some_and(|at| at.elapsed() > STALL_DETECTION_NO_FRAME_TIMEOUT));
         if stalled_while_playing {
-            demote_av1_hardware_tiers();
+            demote_active_decoders(&self.pipeline);
         }
 
         let pipeline = self.pipeline.clone();

@@ -34,6 +34,10 @@ pub(crate) struct VideoState {
     /// Seeks currently in flight. A counter, not a flag: `seek_to_clock_time` and a
     /// control-thread flush seek can overlap, and neither may clear the other's.
     pub(crate) seek_in_progress: AtomicUsize,
+    /// Track switches (`current-text`/`current-audio`) currently running on the control thread.
+    /// A counter for the same reason as `seek_in_progress`: the switch and the seeks it issues
+    /// overlap, and the UI must not read `playbin` while either is in flight.
+    pub(crate) track_switch_in_progress: AtomicUsize,
     // -1 unknown, 0 full-range (no expand), 1 limited-range (expand)
     pub(crate) needs_range_expand: AtomicI8,
     /// Samples the appsink callbacks accepted; `--probe-video` reads it over a fixed window.
@@ -108,7 +112,7 @@ pub(crate) const CONTROL_QUEUE_CAPACITY: usize = 8;
 
 // Stall detection: a playing pipeline that delivers no frame for this long is almost
 // certainly a wedged hardware decoder (a freeze, not a slow start). Detecting it early
-// lets us demote the broken AV1 decoder BEFORE the user navigates, so the next file
+// lets us demote the broken decoder BEFORE the user navigates, so the next file
 // loads without a state-change timeout delay.
 pub(crate) const STALL_DETECTION_NO_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -236,5 +240,30 @@ impl VideoState {
 
     pub(crate) fn seek_in_progress(&self) -> bool {
         self.seek_in_progress.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn begin_track_switch(&self) {
+        self.track_switch_in_progress
+            .fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn end_track_switch(&self) {
+        // Saturating like `end_seek`: an unbalanced end must not wrap to `usize::MAX`.
+        let mut active = self.track_switch_in_progress.load(Ordering::Relaxed);
+        while active > 0 {
+            match self.track_switch_in_progress.compare_exchange_weak(
+                active,
+                active - 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(current) => active = current,
+            }
+        }
+    }
+
+    pub(crate) fn track_switch_in_progress(&self) -> bool {
+        self.track_switch_in_progress.load(Ordering::Acquire) > 0
     }
 }

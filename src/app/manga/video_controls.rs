@@ -20,6 +20,7 @@ impl ImageViewer {
         let mut file_navigation_requested: Option<VideoFileNavigation> = None;
         let mut audio_track_requested: Option<VideoAudioSelection> = None;
         let mut subtitle_selection_requested: Option<VideoSubtitleSelection> = None;
+        let mut seek_error: Option<String> = None;
         let resume_error: Option<String> = None;
 
         if !self.manga_video_player_matches(video_idx) {
@@ -131,8 +132,11 @@ impl ImageViewer {
                                     seek_fraction,
                                     self.manga_video_seek_last_requested_fraction,
                                 );
-                            let _ = player
-                                .seek_with_mode(seek_fraction as f64, effective_drag_seek_mode);
+                            if let Err(err) = player
+                                .seek_with_mode(seek_fraction as f64, effective_drag_seek_mode)
+                            {
+                                seek_error = Some(err);
+                            }
                         }
                         self.manga_video_seek_last_requested_fraction = Some(seek_fraction);
                         self.manga_video_last_seek_sent = Instant::now();
@@ -146,7 +150,11 @@ impl ImageViewer {
                     let seek_fraction =
                         ((pos.x - bar_inner.min.x) / bar_inner.width()).clamp(0.0, 1.0);
                     if let Some(player) = self.manga_video_players.get_mut(&video_idx) {
-                        let _ = player.seek_with_mode(seek_fraction as f64, commit_seek_mode);
+                        if let Err(err) =
+                            player.seek_with_mode(seek_fraction as f64, commit_seek_mode)
+                        {
+                            seek_error = Some(err);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -158,7 +166,11 @@ impl ImageViewer {
                     .or(self.manga_video_seek_last_requested_fraction);
                 if let Some(final_fraction) = final_fraction {
                     if let Some(player) = self.manga_video_players.get_mut(&video_idx) {
-                        let _ = player.seek_with_mode(final_fraction as f64, commit_seek_mode);
+                        if let Err(err) =
+                            player.seek_with_mode(final_fraction as f64, commit_seek_mode)
+                        {
+                            seek_error = Some(err);
+                        }
                     }
                 }
                 self.manga_video_seeking = false;
@@ -377,6 +389,18 @@ impl ImageViewer {
                 if let Err(err) = apply_video_subtitle_selection(player, selection) {
                     self.queue_video_notice("Subtitle track unavailable", err);
                 }
+            }
+        }
+
+        if let Some(err) = seek_error {
+            // A wedged player already raises its own wedge notice: do not repeat it on every
+            // drag frame of a scrub that cannot go anywhere.
+            if !self
+                .manga_video_players
+                .get(&video_idx)
+                .is_some_and(|player| player.is_wedged())
+            {
+                self.queue_video_notice("Seek failed", err);
             }
         }
 

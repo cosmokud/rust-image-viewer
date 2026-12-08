@@ -41,6 +41,14 @@ pub(crate) enum ControlCommand {
     SetSubtitle(Box<SubtitleSwitch>),
     /// The same for an audio pick (`current-audio`).
     SetAudio(Box<AudioSwitch>),
+    /// A position request, run on the control thread like every other blocking `playbin` call.
+    /// `paused` is the play state the UI saw when it enqueued the seek: a paused pipeline gets
+    /// its post-seek frame primed once the seek succeeds.
+    Seek {
+        target: gst::ClockTime,
+        mode: VideoSeekMode,
+        paused: bool,
+    },
 }
 
 /// Everything a subtitle switch writes to `playbin`, applied on whatever thread runs it.
@@ -78,6 +86,11 @@ pub(crate) enum CommandOutcome {
 /// The error a caller sees when a command timed out on a pipeline that stopped answering.
 pub(crate) const WEDGED_PIPELINE_ERROR: &str = "Video pipeline is unresponsive";
 
+/// Wedge command names of the track switches. A switch that wedges says nothing about the
+/// video decoder, so the UI must not demote it for one.
+pub(crate) const WEDGE_SUBTITLE_SWITCH: &str = "subtitle switch";
+pub(crate) const WEDGE_AUDIO_SWITCH: &str = "audio switch";
+
 /// What a queued state change is trying to reach, for the failure message.
 #[derive(Clone, Copy)]
 pub(crate) enum StateTarget {
@@ -94,9 +107,9 @@ pub(crate) enum ControlEvent {
 }
 
 impl ControlCommand {
-    /// Queued state changes supersede each other (latest wins); nothing else is queued.
-    /// A `Seek` is a position request, not a state, and runs synchronously through
-    /// `seek_to_time` — it must never be coalesced with a different target.
+    /// Queued state changes supersede each other (latest wins). A `Seek` is a position request,
+    /// not a state: a newer one supersedes an older one (latest-wins scrubbing), but it never
+    /// coalesces with a state change or a track switch.
     pub(crate) fn is_state_change(&self) -> bool {
         matches!(
             self,
@@ -104,9 +117,22 @@ impl ControlCommand {
         )
     }
 
+    /// Whether running this command can block `playbin` for a whole timeout: the UI thread must
+    /// not touch `playbin` while one is queued or running.
+    pub(crate) fn blocks_pipeline(&self) -> bool {
+        matches!(
+            self,
+            ControlCommand::Restart
+                | ControlCommand::SetSubtitle(_)
+                | ControlCommand::SetAudio(_)
+                | ControlCommand::Seek { .. }
+        )
+    }
+
     /// Whether this command replaces the still-queued `pending` one: a newer subtitle pick
-    /// supersedes the previous pick (with the flush seek it would have needed), and a newer
-    /// audio pick supersedes the previous one. Only the latest choice runs.
+    /// supersedes the previous pick (with the flush seek it would have needed), a newer audio
+    /// pick supersedes the previous one, and a newer seek supersedes an older one. Only the
+    /// latest choice runs.
     fn supersedes(&self, pending: &ControlCommand) -> bool {
         matches!(
             (self, pending),
@@ -114,6 +140,7 @@ impl ControlCommand {
                 ControlCommand::SetSubtitle(_),
                 ControlCommand::SetSubtitle(_)
             ) | (ControlCommand::SetAudio(_), ControlCommand::SetAudio(_))
+                | (ControlCommand::Seek { .. }, ControlCommand::Seek { .. })
         )
     }
 }
@@ -124,6 +151,10 @@ impl ControlCommand {
 /// one, so the queue can never fill up and refuse the command that actually starts playback.
 pub(crate) struct ControlQueue {
     pub(crate) commands: Arc<Mutex<VecDeque<ControlCommand>>>,
+    /// Number of queued commands that can block `playbin`. Kept in step under the `commands`
+    /// lock, read lock-free: the UI thread asks this every frame. Shared with the control
+    /// thread, which pops from the same queue.
+    pub(crate) pending_blocking: Arc<AtomicUsize>,
     // Dropping this ends the control thread; bounded(1) so a pending wake coalesces.
     pub(crate) wake_tx: crossbeam_channel::Sender<()>,
 }
@@ -140,6 +171,7 @@ impl ControlQueue {
                 queued.retain(|pending| !command.supersedes(pending));
             }
             queued.push_back(command);
+            self.publish_blocking_count(&queued);
         }
         // A full wake channel already has a wake pending, which drains this command too.
         !matches!(
@@ -147,4 +179,46 @@ impl ControlQueue {
             Err(crossbeam_channel::TrySendError::Disconnected(()))
         )
     }
+
+    /// The command the control thread runs next, keeping the blocking count in step.
+    /// The control thread pops with [`pop_queued_command`] directly (it shares the queue, not
+    /// the `ControlQueue` object), so this is the test-facing entry point.
+    #[cfg(test)]
+    pub(crate) fn pop_front(&self) -> Option<ControlCommand> {
+        pop_queued_command(&self.commands, &self.pending_blocking)
+    }
+
+    /// Whether a blocking command is queued right now. Lock-free: the UI thread reads it per
+    /// frame to decide whether `playbin` may be touched at all.
+    pub(crate) fn has_pending_blocking_work(&self) -> bool {
+        self.pending_blocking.load(Ordering::Acquire) > 0
+    }
+
+    fn publish_blocking_count(&self, queued: &VecDeque<ControlCommand>) {
+        publish_pending_blocking(&self.pending_blocking, queued);
+    }
+}
+
+/// Pop the next command while keeping the shared blocking count in step with the queue.
+///
+/// The count is written under the `commands` lock by both the UI-side queue and the control
+/// thread, so `has_pending_blocking_work` never reads a stale value.
+pub(crate) fn pop_queued_command(
+    commands: &Mutex<VecDeque<ControlCommand>>,
+    pending_blocking: &AtomicUsize,
+) -> Option<ControlCommand> {
+    let mut queued = commands.lock();
+    let command = queued.pop_front();
+    publish_pending_blocking(pending_blocking, &queued);
+    command
+}
+
+fn publish_pending_blocking(pending: &AtomicUsize, queued: &VecDeque<ControlCommand>) {
+    pending.store(
+        queued
+            .iter()
+            .filter(|command| command.blocks_pipeline())
+            .count(),
+        Ordering::Release,
+    );
 }
