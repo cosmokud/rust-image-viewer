@@ -42,12 +42,9 @@ pub struct VideoPlayer {
     // decoder), so we run queries on a helper thread and reuse the last good value for
     // a short interval to keep per-frame UI polling cheap.
     pub(crate) last_position: Cell<Option<(Instant, Option<Duration>)>>,
-    // Set once a blocking GStreamer call has timed out: the pipeline is wedged and will
-    // not recover. Stops the per-frame position query from spawning (and leaking) helper
-    // threads until this player is replaced.
-    pub(crate) wedged: AtomicBool,
     /// True once the wedged pipeline was reported to the UI, so it surfaces once instead of
-    /// raising the same notice every frame.
+    /// raising the same notice every frame. The wedge itself lives on [`VideoState`], shared
+    /// with the control thread.
     pub(crate) wedged_reported: bool,
     // Timestamps used by `mark_wedged_if_stalled` to detect a frozen decoder while the
     // pipeline is nominally playing.

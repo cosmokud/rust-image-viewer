@@ -63,7 +63,6 @@ impl VideoPlayer {
             if self.is_wedged() {
                 return Err(WEDGED_PIPELINE_ERROR.to_string());
             }
-            self.state.begin_seek();
             self.state.clear_frames();
             self.last_frame_pts = None;
             self.eos_seen = false;
@@ -80,13 +79,14 @@ impl VideoPlayer {
                 .is_some_and(|queue| queue.send(command));
             if !sent {
                 // The control thread is gone (the player is being torn down).
-                self.state.end_seek();
                 return Err("The video control thread is gone".to_string());
             }
             return Ok(());
         }
 
-        self.state.begin_seek();
+        // Not on the UI thread (or no control queue): this seek runs here, so its window is a
+        // matched pair around the blocking call, never a count a coalesced command could leak.
+        self.state.begin_sync_seek();
         self.state.clear_frames();
         self.last_frame_pts = None;
         self.eos_seen = false;
@@ -104,7 +104,7 @@ impl VideoPlayer {
         let seek_result = match seek_result {
             Some(result) => result.map_err(|e| format!("Failed to seek: {}", e)),
             None => {
-                self.wedged.store(true, Ordering::Release);
+                self.state.mark_wedged();
                 Err(
                     "Timed out while seeking: the video pipeline is unresponsive (a hardware \
                      decoder hang)."
@@ -113,7 +113,7 @@ impl VideoPlayer {
             }
         };
 
-        self.state.end_seek();
+        self.state.end_sync_seek();
 
         if seek_result.is_ok() {
             self.prime_post_seek_frame(mode);
@@ -181,7 +181,7 @@ impl VideoPlayer {
         });
         if query_result.is_none() {
             // Query timed out: the pipeline is wedged. Stop spawning helper threads.
-            self.wedged.store(true, Ordering::Release);
+            self.state.mark_wedged();
         }
         let result = query_result.flatten();
         self.last_position.set(Some((now, result)));
@@ -207,11 +207,13 @@ pub(crate) fn prime_post_seek_frame_parts(
     if let Some(sample) = video_sink.try_pull_preroll(timeout_clock_time) {
         state.clear_frames();
         process_video_sample(sample, state);
+        state.note_seek_frame_primed();
         return;
     }
 
     if let Some(sample) = video_sink.try_pull_preroll(gst::ClockTime::ZERO) {
         state.clear_frames();
         process_video_sample(sample, state);
+        state.note_seek_frame_primed();
     }
 }

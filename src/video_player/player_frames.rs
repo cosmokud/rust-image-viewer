@@ -61,7 +61,7 @@ impl VideoPlayer {
     /// while while playing" is a reliable signal once the guards (pause, buffering,
     /// track-switch suppression, seek, EOS, slow start) are excluded.
     pub fn mark_wedged_if_stalled(&mut self) {
-        if self.wedged.load(Ordering::Acquire) {
+        if self.state.is_wedged() {
             return;
         }
         if !self.is_playing
@@ -90,7 +90,7 @@ impl VideoPlayer {
 
         // No frames while playing: the decoder (or its GPU device) is wedged. Demote the
         // decoders this pipeline actually uses, so subsequent loads skip the broken path.
-        self.wedged.store(true, Ordering::Release);
+        self.state.mark_wedged();
         demote_active_decoders(&self.pipeline);
     }
 
@@ -155,8 +155,13 @@ impl VideoPlayer {
             buffer_pool: ArrayQueue::new(1),
             video_width: AtomicU32::new(original_dims.0),
             video_height: AtomicU32::new(original_dims.1),
-            seek_in_progress: AtomicUsize::new(0),
-            track_switch_in_progress: AtomicUsize::new(0),
+            wedged: AtomicBool::new(false),
+            sync_seek_in_progress: AtomicUsize::new(0),
+            control_seek_active: AtomicBool::new(false),
+            control_track_switch_active: AtomicBool::new(false),
+            queued_seek: AtomicBool::new(false),
+            queued_track_switch: AtomicBool::new(false),
+            seek_frame_primed: AtomicBool::new(false),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -177,7 +182,6 @@ impl VideoPlayer {
             has_output_dimensions,
             last_frame_pts,
             last_position: Cell::new(None),
-            wedged: AtomicBool::new(false),
             wedged_reported: false,
             last_frame_at: Cell::new(None),
             play_started_at: Cell::new(None),
@@ -220,6 +224,7 @@ impl VideoPlayer {
         self.control_queue = Some(ControlQueue {
             commands: Arc::new(Mutex::new(VecDeque::new())),
             pending_blocking: Arc::new(AtomicUsize::new(0)),
+            state: Arc::clone(&self.state),
             wake_tx,
         });
         wake_rx
@@ -349,7 +354,6 @@ impl VideoPlayer {
         }
 
         // Mirrors what `seek_to_time(0.0)` + `play()` did inline before the queue existed.
-        self.state.begin_seek();
         self.state.clear_frames();
         self.last_frame_pts = None;
         self.eos_seen = false;
@@ -366,7 +370,7 @@ impl VideoPlayer {
         while let Ok(event) = self.control_events.try_recv() {
             match event {
                 ControlEvent::Wedged(command) => {
-                    self.wedged.store(true, Ordering::Release);
+                    self.state.mark_wedged();
                     // A wedged track switch says nothing about the video decoder: skip it
                     // there, so a subtitle pick cannot push a working decoder out.
                     if !matches!(command, WEDGE_SUBTITLE_SWITCH | WEDGE_AUDIO_SWITCH) {
@@ -377,6 +381,11 @@ impl VideoPlayer {
                 ControlEvent::Failed(message) => {
                     crate::diag::trace("video-control", &message);
                     self.control_error = Some(message);
+                }
+                ControlEvent::SeekFailed(message) => {
+                    // A seek that failed leaves a playing pipeline behind: a notice, not a teardown.
+                    crate::diag::trace("video-control", &message);
+                    self.runtime_error = Some(message);
                 }
             }
         }

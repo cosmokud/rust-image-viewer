@@ -298,7 +298,7 @@ impl Drop for VideoPlayer {
             .last_polled_at
             .get()
             .is_some_and(|at| at.elapsed() < STALL_DETECTION_NO_FRAME_TIMEOUT);
-        let stalled_while_playing = self.wedged.load(Ordering::Acquire)
+        let stalled_while_playing = self.state.is_wedged()
             || (recently_polled
                 && self.is_playing
                 && !self.buffering_paused

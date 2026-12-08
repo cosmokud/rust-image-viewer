@@ -104,9 +104,25 @@ pub(crate) enum ControlEvent {
     /// timed out, so the notice says which operation wedged instead of just "video".
     Wedged(&'static str),
     Failed(String),
+    /// A queued seek failed. Unlike [`ControlEvent::Failed`] this is transient: the pipeline
+    /// still plays, so the UI shows a notice instead of tearing the player down.
+    SeekFailed(String),
 }
 
 impl ControlCommand {
+    /// Whether running this command opens a seek window on the control thread.
+    pub(crate) fn opens_seek_window(&self) -> bool {
+        matches!(self, ControlCommand::Restart | ControlCommand::Seek { .. })
+    }
+
+    /// Whether running this command switches a track.
+    pub(crate) fn is_track_switch(&self) -> bool {
+        matches!(
+            self,
+            ControlCommand::SetSubtitle(_) | ControlCommand::SetAudio(_)
+        )
+    }
+
     /// Queued state changes supersede each other (latest wins). A `Seek` is a position request,
     /// not a state: a newer one supersedes an older one (latest-wins scrubbing), but it never
     /// coalesces with a state change or a track switch.
@@ -155,6 +171,9 @@ pub(crate) struct ControlQueue {
     /// lock, read lock-free: the UI thread asks this every frame. Shared with the control
     /// thread, which pops from the same queue.
     pub(crate) pending_blocking: Arc<AtomicUsize>,
+    /// The state the queue publishes its queued/active flags into; shared with the control
+    /// thread, which sets the active ones as it pops.
+    pub(crate) state: Arc<VideoState>,
     // Dropping this ends the control thread; bounded(1) so a pending wake coalesces.
     pub(crate) wake_tx: crossbeam_channel::Sender<()>,
 }
@@ -171,7 +190,8 @@ impl ControlQueue {
                 queued.retain(|pending| !command.supersedes(pending));
             }
             queued.push_back(command);
-            self.publish_blocking_count(&queued);
+            publish_queued_flags(&self.state, &queued);
+            publish_pending_blocking(&self.pending_blocking, &queued);
         }
         // A full wake channel already has a wake pending, which drains this command too.
         !matches!(
@@ -180,12 +200,12 @@ impl ControlQueue {
         )
     }
 
-    /// The command the control thread runs next, keeping the blocking count in step.
+    /// The command the control thread runs next, keeping the shared flags in step.
     /// The control thread pops with [`pop_queued_command`] directly (it shares the queue, not
     /// the `ControlQueue` object), so this is the test-facing entry point.
     #[cfg(test)]
     pub(crate) fn pop_front(&self) -> Option<ControlCommand> {
-        pop_queued_command(&self.commands, &self.pending_blocking)
+        pop_queued_command(&self.state, &self.commands, &self.pending_blocking)
     }
 
     /// Whether a blocking command is queued right now. Lock-free: the UI thread reads it per
@@ -193,24 +213,44 @@ impl ControlQueue {
     pub(crate) fn has_pending_blocking_work(&self) -> bool {
         self.pending_blocking.load(Ordering::Acquire) > 0
     }
-
-    fn publish_blocking_count(&self, queued: &VecDeque<ControlCommand>) {
-        publish_pending_blocking(&self.pending_blocking, queued);
-    }
 }
 
-/// Pop the next command while keeping the shared blocking count in step with the queue.
+/// Pop the next command while keeping the shared flags in step with the queue.
 ///
-/// The count is written under the `commands` lock by both the UI-side queue and the control
-/// thread, so `has_pending_blocking_work` never reads a stale value.
+/// The flags are written under the `commands` lock by both the UI-side queue and the control
+/// thread, so the UI never reads a stale value. The popped command is marked active before the
+/// lock is released: without that, the window between the pop and the blocking call itself
+/// let the UI thread read `playbin` while the control thread was about to hold it.
 pub(crate) fn pop_queued_command(
+    state: &VideoState,
     commands: &Mutex<VecDeque<ControlCommand>>,
     pending_blocking: &AtomicUsize,
 ) -> Option<ControlCommand> {
     let mut queued = commands.lock();
     let command = queued.pop_front();
+    if let Some(command) = &command {
+        if command.opens_seek_window() {
+            state.set_control_seek_active(true);
+        } else if command.is_track_switch() {
+            state.set_control_track_switch_active(true);
+        }
+    }
+    publish_queued_flags(state, &queued);
     publish_pending_blocking(pending_blocking, &queued);
     command
+}
+
+/// Publish what the remaining queue holds, from its contents, under the queue lock. The
+/// per-command state is a flag, not a counter: a coalesced burst of seeks cannot leak a count.
+fn publish_queued_flags(state: &VideoState, queued: &VecDeque<ControlCommand>) {
+    state.queued_seek.store(
+        queued.iter().any(ControlCommand::opens_seek_window),
+        Ordering::Release,
+    );
+    state.queued_track_switch.store(
+        queued.iter().any(ControlCommand::is_track_switch),
+        Ordering::Release,
+    );
 }
 
 fn publish_pending_blocking(pending: &AtomicUsize, queued: &VecDeque<ControlCommand>) {

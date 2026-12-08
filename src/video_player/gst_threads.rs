@@ -103,11 +103,13 @@ pub(crate) fn spawn_control_thread(
     let pending_blocking = Arc::new(AtomicUsize::new(0));
     let worker_commands = Arc::clone(&commands);
     let worker_pending_blocking = Arc::clone(&pending_blocking);
+    let worker_state = Arc::clone(&state);
 
     crate::async_runtime::spawn_blocking_or_thread("video-control", move || {
         while wake_rx.recv().is_ok() {
             loop {
-                let Some(command) = pop_queued_command(&worker_commands, &worker_pending_blocking)
+                let Some(command) =
+                    pop_queued_command(&worker_state, &worker_commands, &worker_pending_blocking)
                 else {
                     break;
                 };
@@ -117,12 +119,17 @@ pub(crate) fn spawn_control_thread(
                         let _ = pipeline.state(gst::ClockTime::from_mseconds(500));
 
                         let seek_pipeline = pipeline.clone();
-                        let seek = run_gst_with_timeout("control-seek", SEEK_TIMEOUT, move || {
-                            seek_pipeline.seek_simple(
-                                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                                gst::ClockTime::ZERO,
-                            )
-                        });
+                        let seek = run_control_gst(
+                            &worker_state,
+                            "control-seek",
+                            SEEK_TIMEOUT,
+                            move || {
+                                seek_pipeline.seek_simple(
+                                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                                    gst::ClockTime::ZERO,
+                                )
+                            },
+                        );
                         match seek {
                             Some(Ok(())) => {}
                             Some(Err(err)) => {
@@ -135,11 +142,10 @@ pub(crate) fn spawn_control_thread(
                                 let _ = event_tx.try_send(ControlEvent::Wedged("restart seek"));
                             }
                         }
-                        // Ends the seek window the UI thread opened; stall detection reads it.
-                        state.end_seek();
 
                         let play_pipeline = pipeline.clone();
-                        let playing = run_gst_with_timeout(
+                        let playing = run_control_gst(
+                            &worker_state,
                             "control-state-playing",
                             STATE_CHANGE_TIMEOUT,
                             move || play_pipeline.set_state(gst::State::Playing),
@@ -156,12 +162,25 @@ pub(crate) fn spawn_control_thread(
                                 let _ = event_tx.try_send(ControlEvent::Wedged("restart play"));
                             }
                         }
+                        // The seek window stays open through the state change: the UI must not
+                        // read `playbin` until playback actually resumed.
+                        worker_state.set_control_seek_active(false);
                     }
                     ControlCommand::Play => {
-                        apply_queued_state_change(&pipeline, StateTarget::Playing, &event_tx);
+                        apply_queued_state_change(
+                            &pipeline,
+                            &worker_state,
+                            StateTarget::Playing,
+                            &event_tx,
+                        );
                     }
                     ControlCommand::Pause => {
-                        apply_queued_state_change(&pipeline, StateTarget::Paused, &event_tx);
+                        apply_queued_state_change(
+                            &pipeline,
+                            &worker_state,
+                            StateTarget::Paused,
+                            &event_tx,
+                        );
                     }
                     ControlCommand::SetSubtitle(switch) => {
                         // One step, end to end: the flag write, `current-text`/`select-streams`,
@@ -170,14 +189,14 @@ pub(crate) fn spawn_control_thread(
                         // land in the middle of a flush seek or a state change of their own, and
                         // a wedged pipeline times out instead of deadlocking.
                         let switch_pipeline = pipeline.clone();
-                        let switch_state = Arc::clone(&state);
-                        state.begin_track_switch();
-                        let outcome = run_gst_with_timeout(
+                        let switch_state = Arc::clone(&worker_state);
+                        let outcome = run_control_gst(
+                            &worker_state,
                             "control-subtitle-switch",
                             SEEK_TIMEOUT,
                             move || apply_subtitle_switch(&switch_pipeline, &switch_state, &switch),
                         );
-                        state.end_track_switch();
+                        worker_state.set_control_track_switch_active(false);
                         report_command(
                             &event_tx,
                             outcome.unwrap_or(CommandOutcome::Wedged),
@@ -186,13 +205,13 @@ pub(crate) fn spawn_control_thread(
                     }
                     ControlCommand::SetAudio(switch) => {
                         let switch_pipeline = pipeline.clone();
-                        state.begin_track_switch();
-                        let outcome = run_gst_with_timeout(
+                        let outcome = run_control_gst(
+                            &worker_state,
                             "control-audio-switch",
                             STATE_CHANGE_TIMEOUT,
                             move || apply_audio_switch(&switch_pipeline, &switch),
                         );
-                        state.end_track_switch();
+                        worker_state.set_control_track_switch_active(false);
                         report_command(
                             &event_tx,
                             outcome.unwrap_or(CommandOutcome::Wedged),
@@ -207,19 +226,23 @@ pub(crate) fn spawn_control_thread(
                         // A flush seek waits on whatever state change is still pending (the
                         // initial preroll), briefly.
                         let state_pipeline = pipeline.clone();
-                        let _ = run_gst_with_timeout(
+                        let _ = run_control_gst(
+                            &worker_state,
                             "control-seek-state",
                             Duration::from_millis(500),
                             move || state_pipeline.state(gst::ClockTime::from_mseconds(500)),
                         );
 
                         let seek_pipeline = pipeline.clone();
-                        let seek = run_gst_with_timeout("control-seek", SEEK_TIMEOUT, move || {
-                            seek_pipeline
-                                .seek_simple(VideoPlayer::seek_flags_for_mode(mode), target)
-                        });
-                        // The UI thread opened the seek window; this thread closes it.
-                        state.end_seek();
+                        let seek = run_control_gst(
+                            &worker_state,
+                            "control-seek",
+                            SEEK_TIMEOUT,
+                            move || {
+                                seek_pipeline
+                                    .seek_simple(VideoPlayer::seek_flags_for_mode(mode), target)
+                            },
+                        );
                         match seek {
                             Some(Ok(())) => {
                                 if paused {
@@ -227,14 +250,16 @@ pub(crate) fn spawn_control_thread(
                                     prime_post_seek_frame_parts(
                                         &pipeline,
                                         &video_sink,
-                                        &state,
+                                        &worker_state,
                                         mode,
                                     );
                                 }
                             }
                             Some(Err(err)) => {
-                                let _ = event_tx.try_send(ControlEvent::Failed(format!(
-                                    "Failed to seek: {}",
+                                // Not fatal: playback survives a failed seek, so this is a
+                                // transient notice, never a player teardown.
+                                let _ = event_tx.try_send(ControlEvent::SeekFailed(format!(
+                                    "Seek failed: {}",
                                     err
                                 )));
                             }
@@ -242,6 +267,9 @@ pub(crate) fn spawn_control_thread(
                                 let _ = event_tx.try_send(ControlEvent::Wedged("control-seek"));
                             }
                         }
+                        // Only after the primed frame landed: the UI must not read the
+                        // pipeline while the seek's post-processing still runs.
+                        worker_state.set_control_seek_active(false);
                     }
                 }
             }
@@ -252,26 +280,27 @@ pub(crate) fn spawn_control_thread(
         ControlQueue {
             commands,
             pending_blocking,
+            state,
             wake_tx,
         },
         event_rx,
     )
 }
 
-/// One flush seek on the control thread, with the stall detector's seek window opened around
-/// it: only GStreamer's seek is marked, so the displayed frame stays up until the seek delivers
-/// the next one.
+/// One flush seek, on whatever thread the caller already holds `playbin` from. The caller's
+/// command flags (a track switch, or a synchronous seek) keep the UI off the pipeline; this
+/// marks the seek itself too, so the frame path drops the samples the flush discards.
 pub(crate) fn apply_flush_seek(
     pipeline: &gst::Pipeline,
     state: &VideoState,
     target: gst::ClockTime,
 ) -> CommandOutcome {
-    state.begin_seek();
+    state.set_control_seek_active(true);
     let seek_pipeline = pipeline.clone();
     let seek = run_gst_with_timeout("control-flush-seek", SEEK_TIMEOUT, move || {
         seek_pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)
     });
-    state.end_seek();
+    state.set_control_seek_active(false);
     match seek {
         Some(Ok(())) => CommandOutcome::Done,
         Some(Err(err)) => {
@@ -308,13 +337,29 @@ pub(crate) fn report_command(
     }
 }
 
+/// [`run_gst_with_timeout`] for the control thread: a timeout means the pipeline is wedged,
+/// and the shared state says so the instant it happens instead of one event drain later.
+fn run_control_gst<T: Send + 'static>(
+    state: &VideoState,
+    thread_name: &str,
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let result = run_gst_with_timeout(thread_name, timeout, f);
+    if result.is_none() {
+        state.mark_wedged();
+    }
+    result
+}
+
 /// One queued `play`/`pause`: the wait lives here, the UI thread only enqueued it.
 pub(crate) fn apply_queued_state_change(
     pipeline: &gst::Pipeline,
+    state: &VideoState,
     target: StateTarget,
     event_tx: &crossbeam_channel::Sender<ControlEvent>,
 ) {
-    let (name, state, verb) = match target {
+    let (name, gst_state, verb) = match target {
         StateTarget::Playing => ("control-state-playing", gst::State::Playing, "resume"),
         StateTarget::Paused => ("control-state-paused", gst::State::Paused, "pause"),
     };
@@ -323,8 +368,8 @@ pub(crate) fn apply_queued_state_change(
         StateTarget::Paused => "pause",
     };
     let pipeline = pipeline.clone();
-    match run_gst_with_timeout(name, STATE_CHANGE_TIMEOUT, move || {
-        pipeline.set_state(state)
+    match run_control_gst(state, name, STATE_CHANGE_TIMEOUT, move || {
+        pipeline.set_state(gst_state)
     }) {
         Some(Ok(_)) => {}
         Some(Err(err)) => {

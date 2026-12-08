@@ -404,7 +404,13 @@ impl VideoPlayer {
         // The outgoing pipeline tears its own threads down on drop, and the replacement's fresh
         // state is what clears a wedged one.
         *self = replacement;
-        audio_error.map_or(Ok(true), Err)
+        if let Some(err) = audio_error {
+            // The swap itself succeeded: the audio pick failed on the new pipeline, which is a
+            // transient notice (surfaced by `queue_video_notice` this frame), not a reason to
+            // report the rebuild as failed. Returning `Ok(true)` still repaints the swap.
+            self.runtime_error = Some(err);
+        }
+        Ok(true)
     }
 
     /// Whether a background sidecar rebuild is still running (the UI keeps repainting for it).
@@ -635,8 +641,13 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             buffer_pool: ArrayQueue::new(FRAME_BUFFER_POOL_CAPACITY),
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
-            seek_in_progress: AtomicUsize::new(0),
-            track_switch_in_progress: AtomicUsize::new(0),
+            wedged: AtomicBool::new(false),
+            sync_seek_in_progress: AtomicUsize::new(0),
+            control_seek_active: AtomicBool::new(false),
+            control_track_switch_active: AtomicBool::new(false),
+            queued_seek: AtomicBool::new(false),
+            queued_track_switch: AtomicBool::new(false),
+            seek_frame_primed: AtomicBool::new(false),
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
@@ -690,7 +701,6 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             has_output_dimensions: output_dimensions.is_some(),
             last_frame_pts: None,
             last_position: Cell::new(None),
-            wedged: AtomicBool::new(false),
             wedged_reported: false,
             last_frame_at: Cell::new(None),
             play_started_at: Cell::new(None),

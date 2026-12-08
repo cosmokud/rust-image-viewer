@@ -123,6 +123,17 @@ impl VideoPlayer {
                 .is_some_and(|queue| queue.has_pending_blocking_work())
     }
 
+    /// Whether a seek or track switch is running (or queued) for this player. The UI keeps
+    /// polling while it holds, so a paused seek's frame or a fresh track list paints at once.
+    pub fn has_active_control_work(&self) -> bool {
+        self.state.has_active_control_work()
+    }
+
+    /// Take the "a paused seek primed a frame" signal, if any. The caller repaints once for it.
+    pub(crate) fn take_seek_frame_primed(&self) -> bool {
+        self.state.take_seek_frame_primed()
+    }
+
     pub(crate) fn raw_audio_track_count(&self) -> Option<i32> {
         get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-audio")
     }
@@ -492,7 +503,7 @@ impl VideoPlayer {
             CommandOutcome::Done => Ok(()),
             CommandOutcome::Failed(err) => Err(err),
             CommandOutcome::Wedged => {
-                self.wedged.store(true, Ordering::Release);
+                self.state.mark_wedged();
                 Err(WEDGED_PIPELINE_ERROR.to_string())
             }
         }

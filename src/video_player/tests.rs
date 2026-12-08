@@ -198,7 +198,28 @@ mod tests {
         ControlQueue {
             commands: Arc::new(Mutex::new(VecDeque::new())),
             pending_blocking: Arc::new(AtomicUsize::new(0)),
+            state: Arc::new(test_video_state()),
             wake_tx,
+        }
+    }
+
+    fn test_video_state() -> VideoState {
+        VideoState {
+            frame_queue: Mutex::new(VecDeque::new()),
+            frame_queue_capacity: AtomicUsize::new(4),
+            buffer_pool: ArrayQueue::new(4),
+            video_width: AtomicU32::new(0),
+            video_height: AtomicU32::new(0),
+            wedged: AtomicBool::new(false),
+            sync_seek_in_progress: AtomicUsize::new(0),
+            control_seek_active: AtomicBool::new(false),
+            control_track_switch_active: AtomicBool::new(false),
+            queued_seek: AtomicBool::new(false),
+            queued_track_switch: AtomicBool::new(false),
+            seek_frame_primed: AtomicBool::new(false),
+            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+            samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
         }
     }
 
@@ -630,18 +651,7 @@ mod tests {
                 .expect("attach VideoMeta");
             }
             let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
-            let state = VideoState {
-                frame_queue: Mutex::new(VecDeque::new()),
-                frame_queue_capacity: AtomicUsize::new(4),
-                buffer_pool: ArrayQueue::new(4),
-                video_width: AtomicU32::new(0),
-                video_height: AtomicU32::new(0),
-                seek_in_progress: AtomicUsize::new(0),
-                track_switch_in_progress: AtomicUsize::new(0),
-                needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
-                samples: AtomicU64::new(0),
-                d3d11_sync_fence: Mutex::new(None),
-            };
+            let state = test_video_state();
             process_video_sample(sample, &state);
             assert_eq!(state.samples.load(Ordering::Acquire), 1);
             assert_eq!(
@@ -866,18 +876,7 @@ mod tests {
 
         // System-memory BGRA sample cannot produce a shared handle, so process_video_sample
         // must fall back cleanly to packed RGBA instead of dropping the frame.
-        let state = VideoState {
-            frame_queue: Mutex::new(VecDeque::new()),
-            frame_queue_capacity: AtomicUsize::new(4),
-            buffer_pool: ArrayQueue::new(4),
-            video_width: AtomicU32::new(0),
-            video_height: AtomicU32::new(0),
-            seek_in_progress: AtomicUsize::new(0),
-            track_switch_in_progress: AtomicUsize::new(0),
-            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
-            samples: AtomicU64::new(0),
-            d3d11_sync_fence: Mutex::new(None),
-        };
+        let state = test_video_state();
         let owned_sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
         process_video_sample(owned_sample, &state);
         let popped = state
@@ -1866,7 +1865,7 @@ mod tests {
             result,
             cancel: Arc::new(AtomicBool::new(false)),
         });
-        player.wedged.store(true, Ordering::Release);
+        player.state.mark_wedged();
         assert_eq!(player.poll_pending_subtitle_rebuild(), Ok(false));
         // The rebuild in flight is the recovery, so the wedge is not reported while it runs.
         assert_eq!(player.take_control_error(), None);
@@ -1881,6 +1880,68 @@ mod tests {
             .expect("the replacement is queued");
         assert_eq!(player.poll_pending_subtitle_rebuild(), Ok(true));
         assert!(!player.is_wedged());
+        assert_eq!(player.take_control_error(), None);
+        assert_eq!(player.dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    pub(crate) fn a_failed_queued_seek_is_a_notice_not_a_teardown() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        let (events_tx, events_rx) = crossbeam_channel::bounded(2);
+        player.control_events = events_rx;
+        events_tx
+            .send(ControlEvent::SeekFailed(
+                "Seek failed: not seekable".to_string(),
+            ))
+            .expect("the event is queued");
+
+        player.drain_control_events();
+        assert_eq!(
+            player.take_control_error(),
+            None,
+            "a failed seek must not tear the player down"
+        );
+        assert_eq!(
+            player.take_runtime_error(),
+            Some("Seek failed: not seekable".to_string()),
+            "it is shown as a transient notice instead"
+        );
+    }
+
+    #[test]
+    pub(crate) fn a_swap_with_a_failed_audio_migration_still_repaints_and_keeps_the_notice() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        // An invalid carried selection makes the replacement refuse it, which is the error
+        // path a swap must survive.
+        player.audio_selection = VideoAudioSelection::Track(-1);
+        let (sender, result) = crossbeam_channel::bounded(1);
+        player.pending_subtitle_rebuild = Some(PendingSubtitleRebuild {
+            sidecar: None,
+            target_subtitle: VideoSubtitleSelection::Off,
+            result,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let Some(replacement) = VideoPlayer::new_test_stub((1920, 1080), false, false, None) else {
+            return;
+        };
+        sender
+            .send(Ok(replacement))
+            .expect("the replacement is queued");
+
+        assert_eq!(
+            player.poll_pending_subtitle_rebuild(),
+            Ok(true),
+            "the swap still asks for a repaint"
+        );
+        assert_eq!(
+            player.take_runtime_error(),
+            Some("Audio track index must be non-negative".to_string()),
+            "the failed audio migration is kept as a notice"
+        );
         assert_eq!(player.take_control_error(), None);
         assert_eq!(player.dimensions(), (1920, 1080));
     }
@@ -2396,36 +2457,78 @@ mod tests {
     /// stall detector's seek window while the other is still in it.
     #[test]
     pub(crate) fn overlapping_seeks_keep_the_seek_window_open() {
-        let state = VideoState {
-            frame_queue: Mutex::new(VecDeque::new()),
-            frame_queue_capacity: AtomicUsize::new(4),
-            buffer_pool: ArrayQueue::new(4),
-            video_width: AtomicU32::new(0),
-            video_height: AtomicU32::new(0),
-            seek_in_progress: AtomicUsize::new(0),
-            track_switch_in_progress: AtomicUsize::new(0),
-            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
-            samples: AtomicU64::new(0),
-            d3d11_sync_fence: Mutex::new(None),
-        };
+        let state = test_video_state();
         assert!(!state.seek_in_progress());
 
-        state.begin_seek();
-        state.begin_seek();
-        state.end_seek();
+        state.begin_sync_seek();
+        state.begin_sync_seek();
+        state.end_sync_seek();
         assert!(
             state.seek_in_progress(),
             "the seek the control thread still holds was closed by the other one"
         );
-        state.end_seek();
+        state.end_sync_seek();
         assert!(!state.seek_in_progress());
 
         // An end without a begin saturates instead of wrapping the counter to `usize::MAX`,
         // which would hide every later seek from the stall detector.
-        state.end_seek();
+        state.end_sync_seek();
         assert!(!state.seek_in_progress());
-        state.begin_seek();
+        state.begin_sync_seek();
         assert!(state.seek_in_progress());
+        state.end_sync_seek();
+
+        // The control-thread window is a flag: setting it twice and clearing it once cannot
+        // leak a count the way the old begin/end counter did across coalesced commands.
+        state.set_control_seek_active(true);
+        state.set_control_seek_active(true);
+        assert!(state.seek_in_progress());
+        state.set_control_seek_active(false);
+        assert!(!state.seek_in_progress());
+    }
+
+    #[test]
+    pub(crate) fn coalesced_commands_leave_no_seek_window_behind() {
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let queue = test_control_queue(wake_tx);
+
+        // A burst of seeks coalesces to one, and two restarts supersede each other.
+        assert!(queue.send(queued_seek(1)));
+        assert!(queue.send(queued_seek(2)));
+        assert!(queue.send(ControlCommand::Restart));
+        assert!(queue.send(ControlCommand::Restart));
+        assert!(queue.state.seek_in_progress());
+
+        assert!(matches!(
+            queue.pop_front(),
+            Some(ControlCommand::Seek { .. })
+        ));
+        assert!(
+            queue.state.seek_in_progress(),
+            "the still-queued restart keeps the window open"
+        );
+        // The control thread finished the seek: one clear, no matter how many seeks coalesced.
+        queue.state.set_control_seek_active(false);
+        assert!(queue.state.seek_in_progress());
+
+        assert!(matches!(queue.pop_front(), Some(ControlCommand::Restart)));
+        assert!(!queue.has_pending_blocking_work());
+        assert!(queue.state.seek_in_progress(), "the restart is running");
+        queue.state.set_control_seek_active(false);
+        assert!(!queue.state.seek_in_progress());
+        assert!(!queue.state.has_active_control_work());
+        assert!(queue.pop_front().is_none());
+
+        // A track switch is tracked the same way.
+        assert!(queue.send(queued_subtitle(0)));
+        assert!(queue.state.track_switch_in_progress());
+        assert!(matches!(
+            queue.pop_front(),
+            Some(ControlCommand::SetSubtitle(_))
+        ));
+        queue.state.set_control_track_switch_active(false);
+        assert!(!queue.state.track_switch_in_progress());
+        assert!(!queue.has_pending_blocking_work());
     }
 
     #[test]
@@ -2435,21 +2538,21 @@ mod tests {
         };
         assert!(player.pipeline_reads_allowed());
 
-        player.wedged.store(true, Ordering::Release);
+        player.state.mark_wedged();
         assert!(
             !player.pipeline_reads_allowed(),
             "a wedged pipeline never answers again"
         );
-        player.wedged.store(false, Ordering::Release);
+        player.state.wedged.store(false, Ordering::Release);
 
-        player.state.begin_seek();
+        player.state.begin_sync_seek();
         assert!(!player.pipeline_reads_allowed());
-        player.state.end_seek();
+        player.state.end_sync_seek();
         assert!(player.pipeline_reads_allowed());
 
-        player.state.begin_track_switch();
+        player.state.set_control_track_switch_active(true);
         assert!(!player.pipeline_reads_allowed());
-        player.state.end_track_switch();
+        player.state.set_control_track_switch_active(false);
         assert!(player.pipeline_reads_allowed());
 
         let _control = player.attach_test_control_queue();
@@ -2478,12 +2581,18 @@ mod tests {
         )));
         assert_eq!(player.position(), Some(Duration::from_secs(5)));
 
-        // Once the control thread drained the queue, reads are allowed again.
-        while player
-            .control_queue
-            .as_ref()
-            .is_some_and(|queue| queue.pop_front().is_some())
-        {}
+        // Once the control thread drained the queue (finishing each command), reads are
+        // allowed again.
+        loop {
+            let popped = player
+                .control_queue
+                .as_ref()
+                .and_then(|queue| queue.pop_front());
+            if popped.is_none() {
+                break;
+            }
+            player.state.set_control_seek_active(false);
+        }
         assert!(player.pipeline_reads_allowed());
     }
 
@@ -2509,7 +2618,7 @@ mod tests {
             .borrow_mut()
             .seed(stale_key, seeded_subtitles.clone());
 
-        player.state.begin_track_switch();
+        player.state.set_control_track_switch_active(true);
         assert_eq!(player.audio_tracks(), seeded_audio);
         assert_eq!(player.embedded_subtitle_tracks(), seeded_subtitles);
         // Nothing was written from the pipeline while blocked: the seeded key survives.
@@ -2536,7 +2645,7 @@ mod tests {
         );
         assert!(player.subtitle_selection_is_default);
 
-        player.state.end_track_switch();
+        player.state.set_control_track_switch_active(false);
         player.adopt_default_audio_selection();
         assert!(!player.audio_selection_is_default);
 
@@ -2670,12 +2779,16 @@ mod tests {
             debug_subtitle_state(&player)
         );
 
+        // `External -> Embedded` used to deadlock `playbin` on a live switch: it now rebuilds
+        // without the sidecar, so the embedded index is the raw index again.
         switch_subtitles(&mut player, VideoSubtitleSelection::Embedded(0));
         assert!(
-            wait_for_switch(&mut player, Duration::from_secs(10), |player| {
-                current_raw_text_index(player) == Some(1)
+            wait_for_switch(&mut player, Duration::from_secs(60), |player| {
+                !player.has_pending_subtitle_rebuild()
+                    && player.loaded_external_subtitle().is_none()
+                    && current_raw_text_index(player) == Some(0)
             }),
-            "embedded 0 never became the current text stream (the sidecar sits at index 0): {}",
+            "embedded 0 never became the current text stream: {}",
             debug_subtitle_state(&player)
         );
 
@@ -2690,7 +2803,7 @@ mod tests {
         ] {
             switch_subtitles(&mut player, selection.clone());
             assert_eq!(
-                player.current_subtitle_selection(),
+                player.track_selection_snapshot().subtitle,
                 selection,
                 "the pick is the player's selection right away"
             );
@@ -2699,6 +2812,15 @@ mod tests {
             burst_started.elapsed() < Duration::from_millis(250),
             "four picks took {:?}: they waited for the pipeline",
             burst_started.elapsed()
+        );
+        // The last pick supersedes the sidecar rebuild the third one started, so it is a live
+        // embedded switch on the pipeline the first rebuild left.
+        assert!(
+            wait_for_switch(&mut player, Duration::from_secs(10), |player| {
+                !player.has_pending_subtitle_rebuild() && current_raw_text_index(player) == Some(1)
+            }),
+            "the burst never settled on embedded 1: {}",
+            debug_subtitle_state(&player)
         );
 
         // `Off` clears `PLAY_FLAG_TEXT`, and `playbin` drops the text streams with it: an

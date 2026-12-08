@@ -33,7 +33,7 @@ impl VideoPlayer {
         let result = match state_result {
             Some(result) => result,
             None => {
-                self.wedged.store(true, Ordering::Release);
+                self.state.mark_wedged();
                 return Err(
                     "Timed out while starting playback: the video pipeline is unresponsive \
                      (a hardware decoder hang). Try disabling hardware acceleration."
@@ -115,7 +115,7 @@ impl VideoPlayer {
         let result = match state_result {
             Some(result) => result,
             None => {
-                self.wedged.store(true, Ordering::Release);
+                self.state.mark_wedged();
                 return Err(
                     "Timed out while pausing: the video pipeline is unresponsive (a hardware \
                      decoder hang)."
@@ -239,7 +239,7 @@ impl VideoPlayer {
 
     /// True once a blocking GStreamer call timed out on this pipeline: it will not recover.
     pub fn is_wedged(&self) -> bool {
-        self.wedged.load(Ordering::Acquire)
+        self.state.is_wedged()
     }
 
     /// Frames the appsink delivered since the player was created (`--probe-video` counter).
@@ -298,23 +298,21 @@ impl VideoPlayer {
 
     /// Update cached duration (call periodically)
     pub fn update_duration(&mut self) {
-        // Never query a wedged pipeline, nor refresh a known duration while a blocking command
-        // holds `playbin`: the query would block the calling (UI) thread for its whole timeout.
-        if self.is_wedged() || (self.duration.is_some() && !self.pipeline_reads_allowed()) {
+        // Never query a wedged pipeline, nor refresh anything while a blocking command holds
+        // `playbin`: the query would block the calling (UI) thread for its whole timeout.
+        if self.duration.is_some() || !self.pipeline_reads_allowed() {
             return;
         }
-        if self.duration.is_none() {
-            let pipeline = self.pipeline.clone();
-            let query_result = run_gst_with_timeout("query-duration", QUERY_TIMEOUT, move || {
-                pipeline
-                    .query_duration::<gst::ClockTime>()
-                    .map(|dur| Duration::from_nanos(dur.nseconds()))
-            });
-            if query_result.is_none() {
-                self.wedged.store(true, Ordering::Release);
-            }
-            self.duration = query_result.flatten();
+        let pipeline = self.pipeline.clone();
+        let query_result = run_gst_with_timeout("query-duration", QUERY_TIMEOUT, move || {
+            pipeline
+                .query_duration::<gst::ClockTime>()
+                .map(|dur| Duration::from_nanos(dur.nseconds()))
+        });
+        if query_result.is_none() {
+            self.state.mark_wedged();
         }
+        self.duration = query_result.flatten();
     }
 
     /// Get current position as a fraction (0.0 to 1.0)

@@ -888,6 +888,21 @@ impl ImageViewer {
             .manga_focused_video_index
             .and_then(|idx| self.manga_video_players.get(&idx))
             .map_or(false, |player| player.is_playing());
+        // A seek or track switch finishes off the draw path: poll it at frame cadence so a
+        // paused seek's frame or a fresh track list paints as soon as it is ready.
+        let mut video_control_work = false;
+        let mut video_seek_frame_primed = false;
+        if let Some(player) = self.video_player.as_mut() {
+            video_control_work |= player.has_active_control_work();
+            video_seek_frame_primed |= player.take_seek_frame_primed();
+        }
+        if let Some(player) = self
+            .manga_focused_video_index
+            .and_then(|idx| self.manga_video_players.get_mut(&idx))
+        {
+            video_control_work |= player.has_active_control_work();
+            video_seek_frame_primed |= player.take_seek_frame_primed();
+        }
         let manga_video_pending_play = self.manga_video_pending_play_after_paint.is_some();
         let media_load_pending = self.pending_media_load.is_some();
         let manga_video_load_pending = self.pending_manga_video_load.is_some();
@@ -974,6 +989,14 @@ impl ImageViewer {
             // long-strip focused video mode when hardware permits.
             repaint_reason = "video-playing";
             ctx.request_repaint_after(Duration::from_millis(7));
+        } else if video_seek_frame_primed {
+            // The primed frame landed after the last poll: draw it now, not on the next event.
+            repaint_reason = "video-seek-frame";
+            ctx.request_repaint();
+        } else if video_control_work {
+            // A seek or track switch still holds `playbin`: keep polling until it settles.
+            repaint_reason = "video-control-work";
+            ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.video_player.is_some() && !self.mode().is_manga() {
             // A resident paused solo video player must never skip manga settle/spinner/demand wakes.
             if let Some(delay) = cursor_idle_repaint_after {

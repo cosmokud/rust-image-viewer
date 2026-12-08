@@ -31,13 +31,24 @@ pub(crate) struct VideoState {
     pub(crate) buffer_pool: ArrayQueue<BytesMut>,
     pub(crate) video_width: AtomicU32,
     pub(crate) video_height: AtomicU32,
-    /// Seeks currently in flight. A counter, not a flag: `seek_to_clock_time` and a
-    /// control-thread flush seek can overlap, and neither may clear the other's.
-    pub(crate) seek_in_progress: AtomicUsize,
-    /// Track switches (`current-text`/`current-audio`) currently running on the control thread.
-    /// A counter for the same reason as `seek_in_progress`: the switch and the seeks it issues
-    /// overlap, and the UI must not read `playbin` while either is in flight.
-    pub(crate) track_switch_in_progress: AtomicUsize,
+    /// The pipeline stopped answering: a blocking GStreamer call timed out. The control thread
+    /// sets this the instant it happens, so every reader sees it immediately.
+    pub(crate) wedged: AtomicBool,
+    /// Synchronous seeks in flight (`seek_to_clock_time` off the UI thread). A counter, and
+    /// only ever changed in matched pairs: coalescing is what leaked the old counter, so a
+    /// coalesced control-thread seek no longer touches it.
+    pub(crate) sync_seek_in_progress: AtomicUsize,
+    /// A seek-like command (`Seek`/`Restart`) is running on the control thread.
+    pub(crate) control_seek_active: AtomicBool,
+    /// A track switch (`SetSubtitle`/`SetAudio`) is running on the control thread.
+    pub(crate) control_track_switch_active: AtomicBool,
+    /// A seek-like command is still queued. Written under the control queue lock, read here.
+    pub(crate) queued_seek: AtomicBool,
+    /// A track switch is still queued. Written under the control queue lock, read here.
+    pub(crate) queued_track_switch: AtomicBool,
+    /// A paused seek primed a frame into the queue: the UI repaints once to show it, even if
+    /// the seek finished between its frame poll and its repaint scheduling.
+    pub(crate) seek_frame_primed: AtomicBool,
     // -1 unknown, 0 full-range (no expand), 1 limited-range (expand)
     pub(crate) needs_range_expand: AtomicI8,
     /// Samples the appsink callbacks accepted; `--probe-video` reads it over a fixed window.
@@ -217,16 +228,16 @@ impl VideoState {
         }
     }
 
-    pub(crate) fn begin_seek(&self) {
-        self.seek_in_progress.fetch_add(1, Ordering::Release);
+    pub(crate) fn begin_sync_seek(&self) {
+        self.sync_seek_in_progress.fetch_add(1, Ordering::Release);
     }
 
-    pub(crate) fn end_seek(&self) {
+    pub(crate) fn end_sync_seek(&self) {
         // Saturating, so a seek that ended without one (or a timed-out one) cannot wrap the
         // counter around to `usize::MAX` and hide every later seek.
-        let mut active = self.seek_in_progress.load(Ordering::Relaxed);
+        let mut active = self.sync_seek_in_progress.load(Ordering::Relaxed);
         while active > 0 {
-            match self.seek_in_progress.compare_exchange_weak(
+            match self.sync_seek_in_progress.compare_exchange_weak(
                 active,
                 active - 1,
                 Ordering::Release,
@@ -238,32 +249,49 @@ impl VideoState {
         }
     }
 
+    /// Set by the control thread when it starts or finishes a seek-like command.
+    pub(crate) fn set_control_seek_active(&self, active: bool) {
+        self.control_seek_active.store(active, Ordering::Release);
+    }
+
+    /// Set by the control thread when it starts or finishes a track switch.
+    pub(crate) fn set_control_track_switch_active(&self, active: bool) {
+        self.control_track_switch_active
+            .store(active, Ordering::Release);
+    }
+
+    pub(crate) fn mark_wedged(&self) {
+        self.wedged.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_wedged(&self) -> bool {
+        self.wedged.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_seek_frame_primed(&self) {
+        self.seek_frame_primed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_seek_frame_primed(&self) -> bool {
+        self.seek_frame_primed.swap(false, Ordering::Acquire)
+    }
+
+    /// Whether a seek is in flight anywhere: synchronous, running, or still queued.
     pub(crate) fn seek_in_progress(&self) -> bool {
-        self.seek_in_progress.load(Ordering::Acquire) > 0
-    }
-
-    pub(crate) fn begin_track_switch(&self) {
-        self.track_switch_in_progress
-            .fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn end_track_switch(&self) {
-        // Saturating like `end_seek`: an unbalanced end must not wrap to `usize::MAX`.
-        let mut active = self.track_switch_in_progress.load(Ordering::Relaxed);
-        while active > 0 {
-            match self.track_switch_in_progress.compare_exchange_weak(
-                active,
-                active - 1,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(current) => active = current,
-            }
-        }
+        self.sync_seek_in_progress.load(Ordering::Acquire) > 0
+            || self.control_seek_active.load(Ordering::Acquire)
+            || self.queued_seek.load(Ordering::Acquire)
     }
 
     pub(crate) fn track_switch_in_progress(&self) -> bool {
-        self.track_switch_in_progress.load(Ordering::Acquire) > 0
+        self.control_track_switch_active.load(Ordering::Acquire)
+            || self.queued_track_switch.load(Ordering::Acquire)
+    }
+
+    /// Whether the control thread has blocking work running or queued. The UI keeps polling
+    /// (and repainting) while this holds, so a seek's primed frame or a fresh track list paints
+    /// as soon as it is ready.
+    pub(crate) fn has_active_control_work(&self) -> bool {
+        self.seek_in_progress() || self.track_switch_in_progress()
     }
 }
