@@ -69,7 +69,7 @@ pub struct ParsedSubtitleTrack {
 
 #[allow(dead_code)]
 impl ParsedSubtitleTrack {
-    fn from_cues(mut cues: Vec<SubtitleCue>) -> Self {
+    pub(crate) fn from_cues(mut cues: Vec<SubtitleCue>) -> Self {
         cues.retain(|cue| cue.end > cue.start);
         // Stable sort: cues that start together keep their file order.
         cues.sort_by_key(|cue| cue.start);
@@ -503,7 +503,11 @@ fn parse_markup_line(line: &str) -> (Vec<SubtitleSpan>, bool) {
 }
 
 /// Build a cue from its raw text lines, dropping empty lines and degenerate ranges.
-fn cue_from_text_lines(start: Duration, end: Duration, lines: &[String]) -> Option<SubtitleCue> {
+pub(crate) fn cue_from_text_lines(
+    start: Duration,
+    end: Duration,
+    lines: &[String],
+) -> Option<SubtitleCue> {
     if end <= start {
         return None;
     }
@@ -606,6 +610,17 @@ fn strip_prefix_ignore_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> 
         .map(|_| &line[prefix.len()..])
 }
 
+/// The display lines of one ASS dialogue text: its `\N`/`\n` line breaks and `\h` spaces
+/// resolved, override blocks left in for [`parse_markup_line`] to style.
+pub(crate) fn ass_text_lines(text: &str) -> Vec<String> {
+    text.replace("\\N", "\n")
+        .replace("\\n", "\n")
+        .replace("\\h", " ")
+        .split('\n')
+        .map(str::to_string)
+        .collect()
+}
+
 fn parse_ass(content: &str) -> Vec<SubtitleCue> {
     // (start, end, text, field count) of the `[Events]` dialogue format.
     let mut format: Option<(usize, usize, usize, usize)> = None;
@@ -651,11 +666,8 @@ fn parse_ass(content: &str) -> Vec<SubtitleCue> {
         ) else {
             continue;
         };
-        let text = fields[text_index]
-            .replace("\\N", "\n")
-            .replace("\\n", "\n")
-            .replace("\\h", " ");
-        let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let text = fields[text_index];
+        let lines = ass_text_lines(text);
         if let Some(cue) = cue_from_text_lines(start, end, &lines) {
             cues.push(cue);
         }

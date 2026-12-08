@@ -167,7 +167,7 @@ impl ImageViewer {
             if live_video_drawn {
                 self.manga_texture_missing_since.remove(&idx);
 
-                // The focused tile's external subtitles, on the same clock as its frame.
+                // The focused tile's subtitles, on the same clock as its frame.
                 if self.manga_focused_video_index == Some(idx) {
                     if let Some(player) = self.manga_video_players.get(&idx) {
                         let clock = self
@@ -176,7 +176,7 @@ impl ImageViewer {
                             .map(|(_, pts)| pts)
                             .or_else(|| player.displayed_position());
                         let cues = clock
-                            .map(|clock| player.active_external_subtitle_cues(clock))
+                            .map(|clock| player.active_subtitle_cues(clock))
                             .unwrap_or_default();
                         Self::paint_external_subtitle_overlay(
                             ui,

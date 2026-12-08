@@ -198,6 +198,7 @@ impl VideoPlayer {
             active_external_subtitle: None,
             loaded_external_subtitle: None,
             external_subtitle_cache: HashMap::new(),
+            embedded_subtitle_cache: EmbeddedSubtitleCache::default(),
             text_branch_disabled: false,
             audio_track_cache: RefCell::default(),
             subtitle_track_cache: RefCell::default(),

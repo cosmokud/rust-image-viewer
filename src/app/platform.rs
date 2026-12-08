@@ -534,11 +534,11 @@ impl ImageViewer {
         let solo_needs = self
             .video_player
             .as_ref()
-            .is_some_and(|player| player.external_subtitle_needs_cjk_fonts());
+            .is_some_and(|player| player.active_subtitle_needs_cjk_fonts());
         let manga_needs = self
             .manga_focused_video_index
             .and_then(|index| self.manga_video_players.get(&index))
-            .is_some_and(|player| player.external_subtitle_needs_cjk_fonts());
+            .is_some_and(|player| player.active_subtitle_needs_cjk_fonts());
         solo_needs || manga_needs
     }
 

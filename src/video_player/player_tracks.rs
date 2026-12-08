@@ -217,17 +217,23 @@ impl VideoPlayer {
             return;
         }
         self.subtitle_selection_is_default = false;
-        if !self.subtitle_output_enabled() {
+
+        // With `PLAY_FLAG_TEXT` off for app-drawn embedded tracks, `current-text` can read 0
+        // or -1: the first track is then the default, and a bitmap one (which only playbin
+        // can render) leaves subtitles off rather than claiming a track that shows nothing.
+        let current = self
+            .current_raw_text_index()
+            .filter(|index| tracks.iter().any(|track| track.index == *index));
+        let chosen = current.unwrap_or(tracks[0].index);
+        if !self.subtitle_output_enabled() && !self.embedded_track_uses_app_overlay(chosen) {
             self.subtitle_selection = VideoSubtitleSelection::Off;
             return;
         }
 
-        let current = self
-            .current_raw_text_index()
-            .filter(|index| tracks.iter().any(|track| track.index == *index));
-        self.subtitle_selection =
-            VideoSubtitleSelection::Embedded(current.unwrap_or_else(|| tracks[0].index));
-        self.apply_subtitle_font_fallback_for_selection(&self.subtitle_selection);
+        self.subtitle_selection = VideoSubtitleSelection::Embedded(chosen);
+        if !self.embedded_track_uses_app_overlay(chosen) {
+            self.apply_subtitle_font_fallback_for_selection(&self.subtitle_selection);
+        }
     }
 
     fn embedded_subtitle_tracks_from_collection(&self) -> Vec<VideoTrackInfo> {
@@ -265,17 +271,38 @@ impl VideoPlayer {
             && (self.text_branch_disabled || !self.subtitle_output_enabled())
     }
 
+    /// Whether an embedded track is drawn by the app from the sparse cache instead of by
+    /// `playbin`'s text overlay.
+    ///
+    /// True for a text track of a container this module can scan. A bitmap track (`PGS`,
+    /// `VobSub`, `DVB`) stays on playbin's path, and so does any other container. Before the
+    /// container header lands, text is assumed: it is the common case, and a bitmap track
+    /// picked in that window still falls back to a rebuild.
+    pub(crate) fn embedded_track_uses_app_overlay(&self, index: i32) -> bool {
+        if index < 0 || !container_supports_sparse_subtitle_extraction(&self.create_params.path) {
+            return false;
+        }
+        !self
+            .embedded_subtitle_cache
+            .track_is_bitmap(index as usize)
+            .unwrap_or(false)
+    }
+
     /// Whether picking `selection` needs a rebuilt pipeline instead of a live switch.
     ///
     /// Never for `Off` or `External`: an external sidecar is parsed into memory and drawn from
-    /// its cues, so selecting one is an in-memory swap that touches no pipeline at all. Only an
-    /// `Embedded` pick does, once the text branch is gone (`Off` cleared `PLAY_FLAG_TEXT` and
-    /// legacy `playbin` dropped the text streams with it); `playbin3` keeps the streams in its
-    /// collection, so `select-streams` brings text back there without a rebuild.
+    /// its cues, so selecting one is an in-memory swap that touches no pipeline at all. An
+    /// embedded text track of a sparse container is drawn the same way, so it also never
+    /// rebuilds. Only a bitmap/unsupported embedded track does, once the text branch is gone
+    /// (`Off` cleared `PLAY_FLAG_TEXT` and legacy `playbin` dropped the text streams with it);
+    /// `playbin3` keeps the streams in its collection, so `select-streams` brings text back
+    /// there without a rebuild.
     pub(crate) fn needs_subtitle_rebuild(&self, selection: &VideoSubtitleSelection) -> bool {
         match selection {
             VideoSubtitleSelection::Off | VideoSubtitleSelection::External(_) => false,
-            VideoSubtitleSelection::Embedded(_) => self.text_branch_needs_rebuild(),
+            VideoSubtitleSelection::Embedded(index) => {
+                !self.embedded_track_uses_app_overlay(*index) && self.text_branch_needs_rebuild()
+            }
         }
     }
 
@@ -650,6 +677,21 @@ impl VideoPlayer {
                 if !tracks.is_empty() && !tracks.iter().any(|track| track.index == index) {
                     return Err(format!("Subtitle track {} is not available", index + 1));
                 }
+
+                // A text track of a sparse container is drawn from the parsed cues: the swap
+                // is in memory, with no playbin write, no flush seek and no rebuild. Only a
+                // text branch left on (from a bitmap pick) is switched off.
+                if self.embedded_track_uses_app_overlay(index) {
+                    self.commit_subtitle_pick();
+                    self.active_external_subtitle = None;
+                    self.loaded_external_subtitle = None;
+                    self.subtitle_selection = VideoSubtitleSelection::Embedded(index);
+                    if self.subtitle_output_enabled() {
+                        self.disable_embedded_subtitle_output(sync)?;
+                    }
+                    return Ok(());
+                }
+
                 self.commit_subtitle_pick();
                 // The app-drawn sidecar is not part of the pipeline's text output any more.
                 self.active_external_subtitle = None;
@@ -810,6 +852,63 @@ impl VideoPlayer {
             Some(track) => track.active_cues_at(time).into_iter().cloned().collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Every cue the current subtitle selection draws at `time`.
+    ///
+    /// External sidecars and the embedded text tracks of a sparse container both live as
+    /// parsed cues in memory, on the same `stream_time` clock as [`VideoFrame::pts`], so the
+    /// overlay needs no pipeline call and a switch is a plain in-memory swap. Bitmap tracks
+    /// are rendered by `playbin` itself and return nothing here.
+    pub fn active_subtitle_cues(&self, time: Duration) -> Vec<SubtitleCue> {
+        match &self.subtitle_selection {
+            VideoSubtitleSelection::External(_) => self.active_external_subtitle_cues(time),
+            VideoSubtitleSelection::Embedded(index) => {
+                if !self.embedded_track_uses_app_overlay(*index) {
+                    return Vec::new();
+                }
+                match self
+                    .embedded_subtitle_cache
+                    .state_for_track(*index as usize)
+                {
+                    EmbeddedTrackCacheState::Ready(track)
+                    | EmbeddedTrackCacheState::Loading(Some(track)) => {
+                        track.active_cues_at(time).into_iter().cloned().collect()
+                    }
+                    EmbeddedTrackCacheState::Loading(None)
+                    | EmbeddedTrackCacheState::BitmapOrUnsupported => Vec::new(),
+                }
+            }
+            VideoSubtitleSelection::Off => Vec::new(),
+        }
+    }
+
+    /// Whether the text of the current subtitle selection needs the CJK font fallback.
+    pub fn active_subtitle_needs_cjk_fonts(&self) -> bool {
+        match &self.subtitle_selection {
+            VideoSubtitleSelection::External(_) => self.external_subtitle_needs_cjk_fonts(),
+            VideoSubtitleSelection::Embedded(index) => {
+                if !self.embedded_track_uses_app_overlay(*index) {
+                    return false;
+                }
+                match self
+                    .embedded_subtitle_cache
+                    .state_for_track(*index as usize)
+                {
+                    EmbeddedTrackCacheState::Ready(track)
+                    | EmbeddedTrackCacheState::Loading(Some(track)) => track.contains_cjk(),
+                    EmbeddedTrackCacheState::Loading(None)
+                    | EmbeddedTrackCacheState::BitmapOrUnsupported => false,
+                }
+            }
+            VideoSubtitleSelection::Off => false,
+        }
+    }
+
+    /// Whether the embedded subtitle scan is still running: the UI repaints until it ends.
+    #[allow(dead_code)] // The app overlay schedules its repaints from it in Step D.
+    pub fn embedded_subtitle_scan_in_progress(&self) -> bool {
+        self.embedded_subtitle_cache.scan_in_progress()
     }
 
     /// Whether the active sidecar needs the CJK font fallback.

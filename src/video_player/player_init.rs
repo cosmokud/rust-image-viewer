@@ -441,6 +441,10 @@ impl VideoPlayer {
         );
         Self::ensure_init()?;
 
+        // The embedded-text scan starts before the pipeline so its header (track order and
+        // codecs) is ready by the first pick. It only reads subtitle payloads, never video.
+        let embedded_subtitle_cache = EmbeddedSubtitleCache::start(path);
+
         // External subtitles are parsed and drawn by the app, never handed to `playbin` as a
         // `suburi`: `subparse`/`streamsynchronizer` shifted them against the video clock and a
         // switch meant rebuilding the pipeline. An unreadable sidecar must not cost the video.
@@ -490,8 +494,10 @@ Ensure your GStreamer installation includes the playback elements (usually from 
         configure_local_file_playback_buffering(&playbin, uri.as_str());
         configure_local_file_source_read_behavior(&playbin, uri.as_str());
 
-        // Embedded text stays off while an external sidecar is selected: both would render.
-        if initial_external.is_some() {
+        // Embedded text is drawn by the app from parsed cues whenever the container can be
+        // scanned sparsely (and always while a sidecar is selected): leaving playbin's own
+        // text output on would double-render and cost a flush seek per switch.
+        if initial_external.is_some() || container_supports_sparse_subtitle_extraction(path) {
             disable_playbin_flags(playbin.upcast_ref(), PLAY_FLAG_TEXT);
         }
 
@@ -714,6 +720,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
                 .map(|(_, track)| Arc::clone(track)),
             loaded_external_subtitle: initial_external.as_ref().map(|(path, _)| path.clone()),
             external_subtitle_cache: initial_external.iter().cloned().collect(),
+            embedded_subtitle_cache,
             text_branch_disabled: false,
             audio_track_cache: RefCell::default(),
             subtitle_track_cache: RefCell::default(),

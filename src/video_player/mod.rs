@@ -23,6 +23,7 @@
 //! | Seeking | [`player_seek`] |
 //! | Volume/mute | [`player_volume`] |
 //! | Track selection | [`player_tracks`] |
+//! | Sparse embedded-subtitle extraction from local containers | [`container_subtitles`] |
 //! | Frames, EOS, stall detection, shutdown | [`player_frames`] |
 //! | Bus error draining | [`bus_errors`] |
 
@@ -33,6 +34,7 @@ pub(crate) mod bus_errors;
 pub(crate) mod candidates;
 pub(crate) mod caps;
 pub(crate) mod container_guard;
+pub(crate) mod container_subtitles;
 pub(crate) mod control;
 pub(crate) mod create;
 pub(crate) mod d3d11;
@@ -62,6 +64,7 @@ pub(crate) use bus_errors::*;
 pub(crate) use candidates::*;
 pub(crate) use caps::*;
 pub(crate) use container_guard::*;
+pub(crate) use container_subtitles::*;
 pub(crate) use control::*;
 pub(crate) use create::*;
 pub(crate) use d3d11::*;

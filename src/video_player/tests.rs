@@ -2545,23 +2545,6 @@ mod tests {
         })
     }
 
-    /// Keep draining the control events (and frames) while waiting for a switch to settle: a
-    /// failure the control thread reports only surfaces through the per-frame poll, and a pick
-    /// that replaces the pipeline only lands when the rebuild poll swaps it in.
-    fn wait_for_switch(
-        player: &mut VideoPlayer,
-        timeout: Duration,
-        mut settled: impl FnMut(&VideoPlayer) -> bool,
-    ) -> bool {
-        wait_until(timeout, || {
-            if let Err(err) = player.poll_pending_subtitle_rebuild() {
-                panic!("the subtitle rebuild failed: {err}");
-            }
-            let _ = player.get_frame();
-            settled(player)
-        })
-    }
-
     #[test]
     pub(crate) fn seeks_and_restarts_clear_the_position_cache() {
         let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, true, None) else {
@@ -2810,24 +2793,9 @@ mod tests {
         )
     }
 
-    /// One subtitle pick, through the same decision the UI makes, with the per-frame poll the UI
-    /// runs right beside it.
-    fn switch_subtitles(player: &mut VideoPlayer, selection: VideoSubtitleSelection) {
-        let label = format!("{selection:?}");
-        crate::app::apply_video_subtitle_selection(player, selection)
-            .unwrap_or_else(|err| panic!("{label} was refused: {err}"));
-        let _ = player.get_frame();
-        let tracks = player.embedded_subtitle_tracks();
-        assert_eq!(
-            tracks.len(),
-            2,
-            "the track list has to stay intact through {label}: {tracks:?}"
-        );
-    }
-
-    /// The `Embedded`/`External`/`Off` sequence that used to freeze the UI thread inside
-    /// `current-text`, on a real 1080p file with two embedded subtitles and a sidecar: `Off`
-    /// tears the text branch down, and the `Embedded` pick after it has to render again.
+    /// The `Embedded`/`External`/`Off` sequence on a real 1080p file with two embedded text
+    /// subtitles and a sidecar: every pick is an in-memory cue swap, with no pipeline rebuild,
+    /// no flush seek and no frame starvation, and the app gets each track's exact cues.
     #[test]
     pub(crate) fn subtitle_switches_stay_live_on_a_1080p_multi_subtitle_file() {
         if VideoPlayer::ensure_init().is_err() {
@@ -2862,18 +2830,40 @@ mod tests {
             2,
             "both embedded subtitle tracks are discovered"
         );
+        assert!(
+            !player.subtitle_output_enabled(),
+            "a sparse container keeps playbin's text output off: {}",
+            debug_subtitle_state(&player)
+        );
+
+        // The sparse scan runs on its own thread: its cues are what an embedded pick draws.
+        assert!(
+            wait_until(Duration::from_secs(30), || !player
+                .embedded_subtitle_scan_in_progress()),
+            "the embedded subtitle scan never finished"
+        );
 
         // Back near the start: a switch on a pipeline sitting at end-of-stream waits for a seek
         // that cannot finish, which is not what this test is about.
         player
-            .seek_to_time_with_mode(1.0, VideoSeekMode::Accurate)
-            .expect("the switch phase starts near the beginning of the file");
+            .seek_to_time_with_mode(0.5, VideoSeekMode::Accurate)
+            .expect("the switch phase starts inside the first cues");
         assert!(
             wait_for_frames(&mut player, 2, Duration::from_secs(60)),
             "the player never delivered frames after seeking back"
         );
         assert!(!player.is_wedged(), "the pipeline wedged before any switch");
         assert_eq!(player.embedded_subtitle_tracks().len(), 2);
+
+        // The first embedded track is adopted as the default, without writing to playbin.
+        let _ = player.get_frame();
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Embedded(0),
+            "{}",
+            debug_subtitle_state(&player)
+        );
+        let frame_pts = player.last_frame_pts.expect("a frame with a time");
 
         let criticals_before = pango_criticals.load(Ordering::Relaxed);
         let timed_pick = |player: &mut VideoPlayer, selection: VideoSubtitleSelection| {
@@ -2882,157 +2872,106 @@ mod tests {
                 .expect("the pick applies");
             started.elapsed()
         };
+        let assert_no_pipeline_work = |player: &VideoPlayer, label: &str| {
+            assert!(
+                !player.has_pending_subtitle_rebuild(),
+                "{label} rebuilt the pipeline: {}",
+                debug_subtitle_state(player)
+            );
+            assert_eq!(queued_subtitle_reloads(player), 0, "{label} flush-seeked");
+        };
+        let cues_now = |player: &VideoPlayer| player.active_subtitle_cues(frame_pts);
 
-        // 1) A sidecar pick is instant: parsed cues, no rebuild, no flush seek.
+        // 1) Embedded -> Embedded -> Off: instant swaps between parsed cue tracks.
+        let picked = timed_pick(&mut player, VideoSubtitleSelection::Embedded(0));
+        assert!(
+            picked < Duration::from_millis(25),
+            "embedded 0 took {picked:?}"
+        );
+        assert_no_pipeline_work(&player, "embedded 0");
+        assert!(
+            cues_now(&player)
+                .iter()
+                .any(|cue| cue.plain_text.contains("first english line")),
+            "embedded 0 has no cue at {frame_pts:?}: {:?}",
+            cues_now(&player)
+        );
+
+        let picked = timed_pick(&mut player, VideoSubtitleSelection::Embedded(1));
+        assert!(
+            picked < Duration::from_millis(25),
+            "embedded 1 took {picked:?}"
+        );
+        assert_no_pipeline_work(&player, "embedded 1");
+        assert!(
+            cues_now(&player)
+                .iter()
+                .any(|cue| cue.plain_text.contains("sidecar line one")),
+            "embedded 1 has no cue at {frame_pts:?}: {:?}",
+            cues_now(&player)
+        );
+
+        let picked = timed_pick(&mut player, VideoSubtitleSelection::Off);
+        assert!(picked < Duration::from_millis(25), "off took {picked:?}");
+        assert_no_pipeline_work(&player, "off");
+        assert!(cues_now(&player).is_empty(), "off still draws cues");
+
+        // 2) External -> External is the same in-memory swap, and its cues line up with the
+        // frame clock: the frame's own stream-time PTS falls inside the SRT cue for that moment.
         let picked = timed_pick(
             &mut player,
             VideoSubtitleSelection::External(media.sidecar.clone()),
         );
         assert!(
-            picked < Duration::from_millis(100),
-            "the sidecar pick took {picked:?}: it waited for the pipeline"
+            picked < Duration::from_millis(25),
+            "sidecar took {picked:?}"
         );
-        assert!(!player.has_pending_subtitle_rebuild());
-        assert_eq!(
-            queued_subtitle_reloads(&player),
-            0,
-            "a sidecar pick must not flush-seek"
-        );
-        assert!(player.has_active_external_subtitle());
-        assert_eq!(
-            player.loaded_external_subtitle(),
-            Some(media.sidecar.as_path())
-        );
-
-        // …and its cues line up with the frame clock: the frame's own stream-time PTS falls
-        // inside the cue the SRT file declares for that moment.
-        player
-            .seek_to_time_with_mode(0.5, VideoSeekMode::Accurate)
-            .expect("seek into the first cue");
-        assert!(wait_for_frames(&mut player, 2, Duration::from_secs(60)));
-        let frame_pts = player.last_frame_pts.expect("a frame with a time");
-        let cues = player.active_external_subtitle_cues(frame_pts);
+        assert_no_pipeline_work(&player, "sidecar");
         assert!(
-            cues.iter()
+            cues_now(&player)
+                .iter()
                 .any(|cue| cue.plain_text.contains("sidecar line one")),
-            "no sidecar cue at the frame time {frame_pts:?}: {cues:?}"
+            "no sidecar cue at the frame time {frame_pts:?}: {:?}",
+            cues_now(&player)
         );
-
-        // 2) External -> External -> Off is a pure in-memory swap.
-        let swapped = timed_pick(
+        let picked = timed_pick(
             &mut player,
             VideoSubtitleSelection::External(media.sidecar2.clone()),
         );
-        let cleared = timed_pick(&mut player, VideoSubtitleSelection::Off);
         assert!(
-            swapped < Duration::from_millis(10),
-            "the second sidecar took {swapped:?}"
+            picked < Duration::from_millis(25),
+            "second sidecar took {picked:?}"
         );
-        assert!(cleared < Duration::from_millis(10), "off took {cleared:?}");
-        assert_eq!(queued_subtitle_reloads(&player), 0);
-        assert!(!player.has_active_external_subtitle());
-        assert!(!player.has_pending_subtitle_rebuild());
+        assert_no_pipeline_work(&player, "second sidecar");
 
-        // 3) External -> Embedded recovers the text branch by rebuilding without the sidecar.
-        timed_pick(
-            &mut player,
-            VideoSubtitleSelection::External(media.sidecar.clone()),
-        );
-        let recovery_started = Instant::now();
-        crate::app::apply_video_subtitle_selection(
-            &mut player,
-            VideoSubtitleSelection::Embedded(0),
-        )
-        .expect("an embedded pick over a sidecar starts a rebuild");
+        // 3) An embedded pick over a sidecar is still instant: no rebuild, no flush seek.
+        let picked = timed_pick(&mut player, VideoSubtitleSelection::Embedded(0));
         assert!(
-            player.has_pending_subtitle_rebuild(),
-            "embedded over a sidecar needs a rebuilt pipeline: {}",
-            debug_subtitle_state(&player)
+            picked < Duration::from_millis(25),
+            "embedded over a sidecar took {picked:?}"
         );
+        assert_no_pipeline_work(&player, "embedded over a sidecar");
+        assert_eq!(player.loaded_external_subtitle(), None);
         assert!(
-            recovery_started.elapsed() < Duration::from_millis(250),
-            "the pick took {:?}: it waited for the pipeline",
-            recovery_started.elapsed()
-        );
-        assert!(
-            wait_for_switch(&mut player, Duration::from_secs(60), |player| {
-                !player.has_pending_subtitle_rebuild() && current_raw_text_index(player) == Some(0)
-            }),
-            "embedded 0 never became the current text stream: {}",
-            debug_subtitle_state(&player)
-        );
-        assert_eq!(
-            player.loaded_external_subtitle(),
-            None,
-            "the rebuild sheds the sidecar the pick no longer needs"
+            cues_now(&player)
+                .iter()
+                .any(|cue| cue.plain_text.contains("first english line")),
+            "embedded 0 after a sidecar has no cue: {:?}",
+            cues_now(&player)
         );
 
-        // `Off` clears `PLAY_FLAG_TEXT`, and `playbin` drops the text streams with it: an
-        // `Embedded` pick after that only renders again on a rebuilt pipeline.
-        switch_subtitles(&mut player, VideoSubtitleSelection::Off);
-        assert_eq!(
-            player.current_subtitle_selection(),
-            VideoSubtitleSelection::Off
-        );
+        // Playback is alive after every switch: no frame starvation from a hidden pause/seek.
         assert!(
-            wait_until(Duration::from_secs(10), || {
-                !player.subtitle_output_enabled()
-            }),
-            "off never cleared the text flag: {}",
-            debug_subtitle_state(&player)
+            wait_for_frames(&mut player, 2, Duration::from_secs(60)),
+            "playback starved after the switches"
         );
-        assert!(
-            player.text_branch_needs_rebuild(),
-            "off leaves the text branch unusable: {}",
-            debug_subtitle_state(&player)
-        );
-
-        let recovery_started = Instant::now();
-        crate::app::apply_video_subtitle_selection(
-            &mut player,
-            VideoSubtitleSelection::Embedded(1),
-        )
-        .expect("an embedded pick after off starts a rebuild");
-        assert!(
-            player.has_pending_subtitle_rebuild(),
-            "off -> embedded needs a rebuilt pipeline: {}",
-            debug_subtitle_state(&player)
-        );
-        assert!(
-            recovery_started.elapsed() < Duration::from_millis(250),
-            "the pick took {:?}: it waited for the pipeline",
-            recovery_started.elapsed()
-        );
-        // The pick is what a migration would carry, even before the replacement lands.
-        assert_eq!(
-            player.track_selection_snapshot().subtitle,
-            VideoSubtitleSelection::Embedded(1)
-        );
-        assert!(
-            wait_for_switch(&mut player, Duration::from_secs(60), |player| {
-                !player.has_pending_subtitle_rebuild() && current_raw_text_index(player) == Some(1)
-            }),
-            "subtitles never came back after off: {}",
-            debug_subtitle_state(&player)
-        );
-        // The replacement is built without the sidecar and selects embedded index 1 directly.
-        assert_eq!(
-            player.loaded_external_subtitle(),
-            None,
-            "the rebuild sheds the sidecar the pick no longer needs"
-        );
+        assert!(!player.is_wedged(), "{}", debug_subtitle_state(&player));
         assert_eq!(
             player.embedded_subtitle_tracks().len(),
             2,
-            "both embedded tracks survive the rebuild: {}",
+            "{}",
             debug_subtitle_state(&player)
         );
-        assert_eq!(
-            player.current_subtitle_selection(),
-            VideoSubtitleSelection::Embedded(1)
-        );
-        assert!(!player.is_wedged(), "the rebuilt player is not wedged");
-
         assert_eq!(
             pango_criticals.load(Ordering::Relaxed),
             criticals_before,

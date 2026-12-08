@@ -80,6 +80,9 @@ pub struct VideoPlayer {
     /// Parsed sidecars by path: switching between them (or carrying one across a player swap)
     /// is an in-memory lookup, never a pipeline rebuild.
     pub(crate) external_subtitle_cache: HashMap<PathBuf, Arc<ParsedSubtitleTrack>>,
+    /// Sparse extraction of this file's embedded text subtitles, on its own thread: an
+    /// embedded pick is then the same in-memory swap as a sidecar one.
+    pub(crate) embedded_subtitle_cache: EmbeddedSubtitleCache,
     /// True once `Off` cleared `PLAY_FLAG_TEXT` on a legacy `playbin`: that tears the text branch
     /// down for good, so the next `Embedded` pick needs a rebuilt pipeline to render again (see
     /// [`VideoPlayer::needs_subtitle_rebuild`]).
