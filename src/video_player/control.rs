@@ -75,6 +75,9 @@ pub(crate) enum CommandOutcome {
     Wedged,
 }
 
+/// The error a caller sees when a command timed out on a pipeline that stopped answering.
+pub(crate) const WEDGED_PIPELINE_ERROR: &str = "Video pipeline is unresponsive";
+
 /// What a queued state change is trying to reach, for the failure message.
 #[derive(Clone, Copy)]
 pub(crate) enum StateTarget {
@@ -84,8 +87,9 @@ pub(crate) enum StateTarget {
 
 /// Outcome of a queued command, drained by the UI thread once per frame.
 pub(crate) enum ControlEvent {
-    /// The pipeline stopped answering; nothing can recover it.
-    Wedged,
+    /// The pipeline stopped answering; nothing can recover it. Carries the command that
+    /// timed out, so the notice says which operation wedged instead of just "video".
+    Wedged(&'static str),
     Failed(String),
 }
 

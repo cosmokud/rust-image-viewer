@@ -81,18 +81,6 @@ impl ImageViewer {
     ) {
         if let Some(player) = &self.video_player {
             if let Some(path) = &self.current_video_path {
-                // Note: Use your actual method for fetching position, e.g., player.position_secs()
-                // Assuming it returns an f64 representing seconds:
-                if let Some(current_pos) = player.position() {
-                    self.manga_video_preview_resume_by_path
-                        .insert(path.clone(), current_pos.as_secs_f64());
-                }
-            }
-        }
-        if let Some(player) = &self.video_player {
-            if let Some(path) = &self.current_video_path {
-                // Note: Use your actual method for fetching position, e.g., player.position_secs()
-                // Assuming it returns an f64 representing seconds:
                 if let Some(current_pos) = player.position() {
                     self.manga_video_preview_resume_by_path
                         .insert(path.clone(), current_pos.as_secs_f64());
@@ -410,19 +398,26 @@ impl ImageViewer {
     pub(crate) fn poll_pending_subtitle_rebuilds(&mut self, ctx: &egui::Context) {
         let mut errors = Vec::new();
         let mut pending = false;
+        let mut swapped = false;
         for player in self
             .video_player
             .iter_mut()
             .chain(self.manga_video_players.values_mut())
         {
-            if let Err(err) = player.poll_pending_subtitle_rebuild() {
-                errors.push(err);
+            match player.poll_pending_subtitle_rebuild() {
+                Ok(true) => swapped = true,
+                Ok(false) => {}
+                Err(err) => errors.push(err),
             }
             pending |= player.has_pending_subtitle_rebuild();
         }
 
         for err in errors {
             self.queue_video_notice("Subtitle track unavailable", err);
+        }
+        if swapped {
+            // A paused player only uploads and draws the replacement's frame when asked to.
+            ctx.request_repaint();
         }
         if pending {
             // Nothing else asks for the frame that swaps a paused player.

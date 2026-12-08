@@ -23,6 +23,16 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// One heavy subtitle rebuild at a time: each one builds, prerolls and starts a whole pipeline,
+/// so a burst of picks must not stack several of them on the decoders. A superseded rebuild
+/// holds it only until its next cancel check, which is right after acquiring it.
+static SUBTITLE_REBUILD_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What a rebuild attempt returns once it was superseded. Deliberately not timeout-like: the
+/// decoder-fallback ladder treats any other error as final, so a cancelled attempt is never
+/// retried and never demotes a decoder.
+const REBUILD_CANCELLED: &str = "The subtitle rebuild was superseded by a newer choice";
+
 /// Selects the preferred Windows zero-copy GPU converter backend when DX12 zero-copy is enabled
 /// and hardware decoding is not disabled (both native-resolution and GPU-downscaled tile previews).
 pub(crate) fn select_zero_copy_backend(
@@ -227,7 +237,8 @@ impl VideoPlayer {
     ) -> Result<(), String> {
         let params = self.rebuild_create_params();
         // A rebuild already running for this same sidecar and target is reused. Any other one is
-        // for a superseded choice: dropping it discards whatever it produces.
+        // for a superseded choice: dropping it sets its cancel flag, so its thread stops at the
+        // next checkpoint instead of finishing a pipeline nobody will swap in.
         let pending = self.pending_subtitle_rebuild.take();
         if pending.as_ref().is_some_and(|pending| {
             pending.sidecar.as_deref() == subri && pending.target_subtitle == target_subtitle
@@ -235,12 +246,11 @@ impl VideoPlayer {
             self.pending_subtitle_rebuild = pending;
             return Ok(());
         }
-        // This pipeline already has the sidecar the target names, so there is nothing to rebuild
-        // for -- except the text branch `Off` tore down, which only a fresh pipeline restores.
-        if params.initial_suburi.as_deref() == subri
-            && !(matches!(target_subtitle, VideoSubtitleSelection::Embedded(_))
-                && self.needs_subtitle_rebuild_for_embedded())
-        {
+        // This pipeline already has what the target names, with a live text branch, so there is
+        // nothing to rebuild for. `Off` never needs one. The sidecar match alone is not enough:
+        // after `Off` tore the branch down, `External -> Off -> External` with the same sidecar
+        // must still rebuild instead of writing `current-text` onto a dead branch.
+        if !self.needs_subtitle_rebuild(&target_subtitle) {
             return Ok(());
         }
 
@@ -250,15 +260,71 @@ impl VideoPlayer {
         let subri = subri.map(Path::to_path_buf);
         let thread_subri = subri.clone();
         let thread_target = target_subtitle.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
         let (sender, result) = crossbeam_channel::bounded(1);
 
-        // shortcut: the rebuild calls `new` directly, so it skips the decoder-fallback ladder;
-        // the file just played on this machine, so retry once a sidecar switch hits a demotion.
         std::thread::Builder::new()
             .name("riv-video-rebuild".to_string())
             .spawn(move || {
-                let built = (|| -> Result<VideoPlayer, String> {
-                    let mut replacement = VideoPlayer::new(
+                let cancelled = || thread_cancel.load(Ordering::Acquire);
+                // `None` = superseded: nothing is sent, and whatever was built is dropped here.
+                let built = (|| -> Option<Result<VideoPlayer, String>> {
+                    if cancelled() {
+                        return None;
+                    }
+                    // Serialized with every other rebuild: two heavy pipelines prerolling at
+                    // once is what piled a burst of picks up on the decoders.
+                    let _gate = SUBTITLE_REBUILD_GATE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if cancelled() {
+                        return None;
+                    }
+                    let start = |replacement: &mut VideoPlayer| -> Result<(), String> {
+                        if cancelled() {
+                            return Err(REBUILD_CANCELLED.to_string());
+                        }
+                        // Preroll first: `suburi` has to be in place before it and the seek
+                        // needs streams.
+                        replacement.pause()?;
+                        let _ = replacement.wait_for_paused_preroll(Duration::from_millis(500));
+                        replacement.update_duration();
+                        if cancelled() {
+                            return Err(REBUILD_CANCELLED.to_string());
+                        }
+                        // Inline, and before the seek: playbin stores the selection and applies
+                        // it once its text branch is up, while one issued after a paused seek
+                        // can leave the replacement with no text output at all.
+                        replacement.apply_track_selection_snapshot_sync(
+                            &VideoTrackSelectionSnapshot {
+                                audio: selection.audio,
+                                subtitle: thread_target.clone(),
+                            },
+                        )?;
+                        if cancelled() {
+                            return Err(REBUILD_CANCELLED.to_string());
+                        }
+                        if let Some(position) =
+                            position.filter(|position| position.as_secs_f64() > 0.001)
+                        {
+                            replacement.seek_to_time_with_mode(
+                                position.as_secs_f64(),
+                                VideoSeekMode::Accurate,
+                            )?;
+                            let _ = replacement.wait_for_paused_preroll(Duration::from_millis(250));
+                        }
+                        if cancelled() {
+                            return Err(REBUILD_CANCELLED.to_string());
+                        }
+                        if playing {
+                            replacement.play()?;
+                        }
+                        Ok(())
+                    };
+                    // The same decoder-fallback ladder a normal load uses: a sidecar switch
+                    // must not be the one path that gives up on the first failed decoder.
+                    let created = create_video_player_with_fallback(
                         &params.path,
                         params.muted,
                         params.initial_volume,
@@ -269,37 +335,19 @@ impl VideoPlayer {
                         params.source_dimensions,
                         params.output_dimensions,
                         thread_subri.as_deref(),
-                    )?;
-                    // Preroll first: `suburi` has to be in place before it and the seek needs
-                    // streams.
-                    replacement.pause()?;
-                    let _ = replacement.wait_for_paused_preroll(Duration::from_millis(500));
-                    replacement.update_duration();
-                    // Inline, and before the seek: playbin stores the selection and applies it
-                    // once its text branch is up, while one issued after a paused seek can leave
-                    // the replacement with no text output at all.
-                    replacement.apply_track_selection_snapshot_sync(
-                        &VideoTrackSelectionSnapshot {
-                            audio: selection.audio,
-                            subtitle: thread_target,
-                        },
-                    )?;
-                    if let Some(position) =
-                        position.filter(|position| position.as_secs_f64() > 0.001)
-                    {
-                        replacement.seek_to_time_with_mode(
-                            position.as_secs_f64(),
-                            VideoSeekMode::Accurate,
-                        )?;
-                        let _ = replacement.wait_for_paused_preroll(Duration::from_millis(250));
+                        start,
+                    );
+                    // Cancellation wins over whatever the ladder reported: a superseded
+                    // rebuild must not surface an error either.
+                    if cancelled() {
+                        return None;
                     }
-                    if playing {
-                        replacement.play()?;
-                    }
-                    Ok(replacement)
+                    Some(created)
                 })();
-                // A superseded rebuild finds no receiver: its replacement is dropped here.
-                let _ = sender.send(built);
+                if let Some(built) = built {
+                    // A superseded rebuild finds no receiver: its replacement is dropped here.
+                    let _ = sender.send(built);
+                }
             })
             .map_err(|err| format!("Failed to start the subtitle rebuild: {}", err))?;
 
@@ -307,6 +355,7 @@ impl VideoPlayer {
             sidecar: subri,
             target_subtitle,
             result,
+            cancel,
         });
         Ok(())
     }
@@ -314,15 +363,17 @@ impl VideoPlayer {
     /// Swap in the replacement a background sidecar rebuild finished, if one is ready.
     ///
     /// Called once per frame: the swap never happens at the click that started the rebuild, so a
-    /// failure is reported here instead. The live volume, mute, play state and audio track come
-    /// along, since the user can change any of them while the rebuild runs.
-    pub fn poll_pending_subtitle_rebuild(&mut self) -> Result<(), String> {
+    /// failure is reported here instead. `Ok(true)` means a replacement landed (and the caller
+    /// should repaint: a paused player would otherwise keep the old frame on screen). The live
+    /// volume, mute, play state and audio track come along, since the user can change any of
+    /// them while the rebuild runs.
+    pub fn poll_pending_subtitle_rebuild(&mut self) -> Result<bool, String> {
         let Some(pending) = self.pending_subtitle_rebuild.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let built = match pending.result.try_recv() {
             Ok(built) => built,
-            Err(crossbeam_channel::TryRecvError::Empty) => return Ok(()),
+            Err(crossbeam_channel::TryRecvError::Empty) => return Ok(false),
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 self.pending_subtitle_rebuild = None;
                 return Err("The subtitle rebuild stopped without a player".to_string());
@@ -348,9 +399,10 @@ impl VideoPlayer {
 
         // shortcut: the replacement sits at the position the rebuild captured, so a seek made
         // while it ran is lost; re-seek here once a rebuild can outlast a user seek.
-        // The outgoing pipeline tears its own threads down on drop.
+        // The outgoing pipeline tears its own threads down on drop, and the replacement's fresh
+        // state is what clears a wedged one.
         *self = replacement;
-        audio_error.map_or(Ok(()), Err)
+        audio_error.map_or(Ok(true), Err)
     }
 
     /// Whether a background sidecar rebuild is still running (the UI keeps repainting for it).
@@ -633,6 +685,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             last_frame_pts: None,
             last_position: Cell::new(None),
             wedged: AtomicBool::new(false),
+            wedged_reported: false,
             last_frame_at: Cell::new(None),
             play_started_at: Cell::new(None),
             last_polled_at: Cell::new(None),
@@ -656,7 +709,6 @@ Ensure your GStreamer installation includes the playback elements (usually from 
                 prefer_zero_copy_gpu,
                 source_dimensions,
                 output_dimensions,
-                initial_suburi: initial_suburi.map(Path::to_path_buf),
             },
             stream_collection: None,
             selected_stream_ids: Vec::new(),

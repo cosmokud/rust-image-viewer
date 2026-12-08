@@ -6440,6 +6440,7 @@ pub(crate) fn sidecar_rebuild_failures_surface_in_both_solo_and_manga() {
             sidecar: Some(sidecar.clone()),
             target_subtitle: VideoSubtitleSelection::External(sidecar.clone()),
             result,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     };
     let Some(mut solo) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {

@@ -128,7 +128,7 @@ pub(crate) fn spawn_control_thread(
                                 )));
                             }
                             None => {
-                                let _ = event_tx.try_send(ControlEvent::Wedged);
+                                let _ = event_tx.try_send(ControlEvent::Wedged("restart seek"));
                             }
                         }
                         // Ends the seek window the UI thread opened; stall detection reads it.
@@ -149,7 +149,7 @@ pub(crate) fn spawn_control_thread(
                                 )));
                             }
                             None => {
-                                let _ = event_tx.try_send(ControlEvent::Wedged);
+                                let _ = event_tx.try_send(ControlEvent::Wedged("restart play"));
                             }
                         }
                     }
@@ -172,7 +172,11 @@ pub(crate) fn spawn_control_thread(
                             SEEK_TIMEOUT,
                             move || apply_subtitle_switch(&switch_pipeline, &switch_state, &switch),
                         );
-                        report_command(&event_tx, outcome.unwrap_or(CommandOutcome::Wedged));
+                        report_command(
+                            &event_tx,
+                            outcome.unwrap_or(CommandOutcome::Wedged),
+                            "subtitle switch",
+                        );
                     }
                     ControlCommand::SetAudio(switch) => {
                         let switch_pipeline = pipeline.clone();
@@ -181,7 +185,11 @@ pub(crate) fn spawn_control_thread(
                             STATE_CHANGE_TIMEOUT,
                             move || apply_audio_switch(&switch_pipeline, &switch),
                         );
-                        report_command(&event_tx, outcome.unwrap_or(CommandOutcome::Wedged));
+                        report_command(
+                            &event_tx,
+                            outcome.unwrap_or(CommandOutcome::Wedged),
+                            "audio switch",
+                        );
                     }
                 }
             }
@@ -223,10 +231,12 @@ pub(crate) fn live_position(pipeline: &gst::Pipeline) -> Option<gst::ClockTime> 
     .flatten()
 }
 
-/// Hand one command's outcome to the UI thread.
+/// Hand one command's outcome to the UI thread. `command_name` labels a wedge, so the notice
+/// names the operation that stopped answering.
 pub(crate) fn report_command(
     event_tx: &crossbeam_channel::Sender<ControlEvent>,
     outcome: CommandOutcome,
+    command_name: &'static str,
 ) {
     match outcome {
         CommandOutcome::Done => {}
@@ -234,7 +244,7 @@ pub(crate) fn report_command(
             let _ = event_tx.try_send(ControlEvent::Failed(message));
         }
         CommandOutcome::Wedged => {
-            let _ = event_tx.try_send(ControlEvent::Wedged);
+            let _ = event_tx.try_send(ControlEvent::Wedged(command_name));
         }
     }
 }
@@ -249,6 +259,10 @@ pub(crate) fn apply_queued_state_change(
         StateTarget::Playing => ("control-state-playing", gst::State::Playing, "resume"),
         StateTarget::Paused => ("control-state-paused", gst::State::Paused, "pause"),
     };
+    let command_name = match target {
+        StateTarget::Playing => "play",
+        StateTarget::Paused => "pause",
+    };
     let pipeline = pipeline.clone();
     match run_gst_with_timeout(name, STATE_CHANGE_TIMEOUT, move || {
         pipeline.set_state(state)
@@ -261,7 +275,7 @@ pub(crate) fn apply_queued_state_change(
             )));
         }
         None => {
-            let _ = event_tx.try_send(ControlEvent::Wedged);
+            let _ = event_tx.try_send(ControlEvent::Wedged(command_name));
         }
     }
 }

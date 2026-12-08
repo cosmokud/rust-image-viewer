@@ -5,27 +5,23 @@ use crate::prelude::*;
 
 /// Apply a subtitle choice to a live player.
 ///
-/// A sidecar the pipeline was not prerolled with is ignored by `playbin` 1.28, so that choice
-/// starts a background rebuild of the player (position, play state, volume, mute and the audio
-/// selection come along). An `Embedded` pick after `Off` needs the same rebuild to get a text
-/// branch back. The live picture keeps playing until the replacement is ready, and a newer
-/// choice supersedes the rebuild still in flight.
+/// A sidecar the pipeline was not prerolled with is ignored by `playbin` 1.28, and a pick after
+/// `Off` needs a text branch the legacy pipeline no longer has, so both start a background
+/// rebuild of the player (position, play state, volume, mute and the audio selection come
+/// along). The live picture keeps playing until the replacement is ready, and a newer choice
+/// supersedes the rebuild still in flight.
 pub(crate) fn apply_video_subtitle_selection(
     player: &mut VideoPlayer,
     selection: VideoSubtitleSelection,
 ) -> Result<(), String> {
-    if let VideoSubtitleSelection::External(path) = &selection {
-        if player.loaded_external_subtitle() != Some(path.as_path()) {
-            let path = path.clone();
-            return player.rebuild_for_subtitle_selection(Some(path.as_path()), selection);
-        }
-    }
-    if matches!(selection, VideoSubtitleSelection::Embedded(_))
-        && player.needs_subtitle_rebuild_for_embedded()
-    {
-        // A rebuilt pipeline with no `suburi`, which also sheds the sidecar a previous `External`
-        // pick left loaded.
-        return player.rebuild_for_subtitle_selection(None, selection);
+    if player.needs_subtitle_rebuild(&selection) {
+        let subri = match &selection {
+            VideoSubtitleSelection::External(path) => Some(path.clone()),
+            // A rebuilt pipeline with no `suburi`, which also sheds the sidecar a previous
+            // `External` pick left loaded.
+            VideoSubtitleSelection::Off | VideoSubtitleSelection::Embedded(_) => None,
+        };
+        return player.rebuild_for_subtitle_selection(subri.as_deref(), selection);
     }
     player.set_subtitle_selection(selection)
 }

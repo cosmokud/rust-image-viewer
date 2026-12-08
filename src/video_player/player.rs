@@ -46,6 +46,9 @@ pub struct VideoPlayer {
     // not recover. Stops the per-frame position query from spawning (and leaking) helper
     // threads until this player is replaced.
     pub(crate) wedged: AtomicBool,
+    /// True once the wedged pipeline was reported to the UI, so it surfaces once instead of
+    /// raising the same notice every frame.
+    pub(crate) wedged_reported: bool,
     // Timestamps used by `mark_wedged_if_stalled` to detect a frozen decoder while the
     // pipeline is nominally playing.
     pub(crate) last_frame_at: Cell<Option<Instant>>,
@@ -74,7 +77,7 @@ pub struct VideoPlayer {
     pub(crate) loaded_external_subtitle: Option<PathBuf>,
     /// True once `Off` cleared `PLAY_FLAG_TEXT` on a legacy `playbin`: that tears the text branch
     /// down for good, so the next `Embedded` pick needs a rebuilt pipeline to render again (see
-    /// [`VideoPlayer::needs_subtitle_rebuild_for_embedded`]).
+    /// [`VideoPlayer::needs_subtitle_rebuild`]).
     pub(crate) text_branch_disabled: bool,
     /// Track lists survived from the last successful enumeration: `n-text` can read 0 for a
     /// frame around a flag change, and an emptied list would make the popup lose its rows.
@@ -110,6 +113,15 @@ pub(crate) struct PendingSubtitleRebuild {
     /// it: the rebuild that recovers a text branch `Off` tore down targets an `Embedded` track.
     pub(crate) target_subtitle: VideoSubtitleSelection,
     pub(crate) result: crossbeam_channel::Receiver<Result<VideoPlayer, String>>,
+    /// Set when this rebuild is superseded (dropped): its thread stops at the next checkpoint
+    /// instead of finishing a pipeline nobody will swap in.
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PendingSubtitleRebuild {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 
 /// The arguments [`VideoPlayer::new`] built the pipeline from.
@@ -124,5 +136,4 @@ pub(crate) struct VideoCreateParams {
     pub(crate) prefer_zero_copy_gpu: bool,
     pub(crate) source_dimensions: Option<(u32, u32)>,
     pub(crate) output_dimensions: Option<(u32, u32)>,
-    pub(crate) initial_suburi: Option<PathBuf>,
 }

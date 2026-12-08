@@ -249,14 +249,31 @@ impl VideoPlayer {
         playbin_flag_enabled(self.pipeline.upcast_ref(), PLAY_FLAG_TEXT)
     }
 
-    /// Whether an `Embedded` pick needs a rebuilt pipeline to render at all.
+    /// Whether the text branch is gone and only a rebuilt pipeline brings it back.
     ///
     /// `Off` clears `PLAY_FLAG_TEXT`, which on legacy `playbin` drops the text streams: a later
     /// `current-text` write is then refused or blocks. `playbin3` keeps them in its stream
     /// collection, so `select-streams` brings text back without a rebuild.
-    pub(crate) fn needs_subtitle_rebuild_for_embedded(&self) -> bool {
+    pub(crate) fn text_branch_needs_rebuild(&self) -> bool {
         self.uses_legacy_track_selection()
             && (self.text_branch_disabled || !self.subtitle_output_enabled())
+    }
+
+    /// Whether picking `selection` needs a rebuilt pipeline instead of a live switch.
+    ///
+    /// `Off` never does. An `Embedded` pick does once the text branch is gone. A sidecar pick
+    /// does when this pipeline was not prerolled with it, and also for the sidecar it already
+    /// has when the text branch is gone: `External -> Off -> External` used to early-return on
+    /// the sidecar match and write `current-text` onto the torn-down branch.
+    pub(crate) fn needs_subtitle_rebuild(&self, selection: &VideoSubtitleSelection) -> bool {
+        match selection {
+            VideoSubtitleSelection::Off => false,
+            VideoSubtitleSelection::Embedded(_) => self.text_branch_needs_rebuild(),
+            VideoSubtitleSelection::External(path) => {
+                self.loaded_external_subtitle.as_deref() != Some(path.as_path())
+                    || self.text_branch_needs_rebuild()
+            }
+        }
     }
 
     /// Write the fallback font for `selection` on the calling thread.
@@ -434,13 +451,26 @@ impl VideoPlayer {
             } else {
                 apply_audio_switch(&self.pipeline, &switch)
             };
-            if let CommandOutcome::Failed(err) = applied {
-                return Err(err);
-            }
+            self.note_command_outcome(applied)?;
         }
 
         self.suppress_buffering_pause_for_track_switch();
         Ok(())
+    }
+
+    /// Turn one command outcome into the caller's result, marking the pipeline when it wedged.
+    ///
+    /// A wedged pipeline never answers again: the flag stops further queries (and the helper
+    /// threads they leak) and lets the UI replace it with a rebuilt one.
+    pub(crate) fn note_command_outcome(&mut self, outcome: CommandOutcome) -> Result<(), String> {
+        match outcome {
+            CommandOutcome::Done => Ok(()),
+            CommandOutcome::Failed(err) => Err(err),
+            CommandOutcome::Wedged => {
+                self.wedged.store(true, Ordering::Release);
+                Err(WEDGED_PIPELINE_ERROR.to_string())
+            }
+        }
     }
 
     /// Every embedded subtitle track, 0-based and never including a prerolled external sidecar.
@@ -611,10 +641,7 @@ impl VideoPlayer {
         if !matches!(switch.selection, VideoSubtitleSelection::Off) {
             self.suppress_buffering_pause_for_track_switch();
         }
-        match applied {
-            CommandOutcome::Failed(err) => Err(err),
-            _ => Ok(()),
-        }
+        self.note_command_outcome(applied)
     }
 
     /// Audio plus subtitle selection, for moving a user's choice onto a replacement player.

@@ -203,8 +203,33 @@ impl VideoPlayer {
     }
 
     /// Take the last state-change failure reported by the control thread, if any.
+    ///
+    /// A pipeline can also wedge outside a queued command (a timed-out seek, position query or
+    /// a stalled decoder), so the wedge itself is surfaced here too: once, not every frame,
+    /// instead of leaving the UI with a silently frozen picture.
     pub fn take_control_error(&mut self) -> Option<String> {
+        if self.is_wedged() {
+            self.report_wedged_once(None);
+        }
         self.control_error.take()
+    }
+
+    /// Store one control error for a wedged pipeline, at most once per player.
+    ///
+    /// A subtitle rebuild in flight is the recovery: it replaces this player wholesale, so the
+    /// wedge is not reported while it runs (a teardown now would only discard the rebuild). If
+    /// that rebuild fails, the next poll reports the wedge.
+    pub(crate) fn report_wedged_once(&mut self, command: Option<&'static str>) {
+        if self.wedged_reported || self.pending_subtitle_rebuild.is_some() {
+            return;
+        }
+        self.wedged_reported = true;
+        if self.control_error.is_none() {
+            self.control_error = Some(match command {
+                Some(command) => format!("{WEDGED_PIPELINE_ERROR} ({command})"),
+                None => WEDGED_PIPELINE_ERROR.to_string(),
+            });
+        }
     }
 
     /// Check if currently playing

@@ -218,7 +218,7 @@ pub(crate) fn alpha_attempt<F>(
     alpha_error: &mut Option<String>,
 ) -> Result<VideoPlayer, String>
 where
-    F: Fn(&mut VideoPlayer) -> Result<(), String> + Copy,
+    F: Fn(&mut VideoPlayer) -> Result<(), String>,
 {
     let mut player = VideoPlayer::new(
         path,

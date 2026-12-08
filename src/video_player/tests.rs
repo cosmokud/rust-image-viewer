@@ -1624,8 +1624,9 @@ mod tests {
         assert!(player.has_pending_subtitle_rebuild());
 
         // …and the stub has no file behind it, so that replacement cannot be built: the failure
-        // is reported by the poll instead of being swallowed.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // is reported by the poll instead of being swallowed. The ladder may spend a few
+        // first-frame windows on it, hence the generous deadline.
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut reported = None;
         while Instant::now() < deadline && reported.is_none() {
             if let Err(err) = player.poll_pending_subtitle_rebuild() {
@@ -1647,6 +1648,150 @@ mod tests {
             .set_subtitle_selection(VideoSubtitleSelection::Off)
             .expect("off");
         assert!(!player.has_pending_subtitle_rebuild());
+    }
+
+    #[test]
+    pub(crate) fn a_sidecar_pick_after_off_rebuilds_even_the_sidecar_already_loaded() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Some(playbin) = gst::ElementFactory::make("playbin").build().ok() else {
+            return;
+        };
+        let Ok(pipeline) = playbin.downcast::<gst::Pipeline>() else {
+            return;
+        };
+        let Some(mut player) =
+            VideoPlayer::new_test_stub_with_pipeline(pipeline, (640, 360), false, false, None)
+        else {
+            return;
+        };
+        assert!(player.uses_legacy_track_selection());
+        let sidecar = PathBuf::from("movie.thai.srt");
+        player.loaded_external_subtitle = Some(sidecar.clone());
+        player.subtitle_selection = VideoSubtitleSelection::External(sidecar.clone());
+
+        // An intact text branch has everything the loaded sidecar needs, and `Off` never rebuilds.
+        assert!(!player.needs_subtitle_rebuild(&VideoSubtitleSelection::External(sidecar.clone())));
+        assert!(!player.needs_subtitle_rebuild(&VideoSubtitleSelection::Off));
+        // A sidecar this pipeline was not prerolled with does.
+        assert!(
+            player.needs_subtitle_rebuild(&VideoSubtitleSelection::External(PathBuf::from(
+                "movie.eng.srt"
+            )))
+        );
+
+        // `Off` clears the text flag, which tears the legacy text branch down…
+        player
+            .set_subtitle_selection(VideoSubtitleSelection::Off)
+            .expect("off applies");
+        assert!(player.text_branch_needs_rebuild());
+        // …so the very same sidecar needs a rebuild now, and `Off` still does not.
+        assert!(player.needs_subtitle_rebuild(&VideoSubtitleSelection::External(sidecar)));
+        assert!(player.needs_subtitle_rebuild(&VideoSubtitleSelection::Embedded(0)));
+        assert!(!player.needs_subtitle_rebuild(&VideoSubtitleSelection::Off));
+    }
+
+    #[test]
+    pub(crate) fn dropping_a_pending_rebuild_cancels_its_thread() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_sender, result) = crossbeam_channel::bounded(1);
+        let pending = PendingSubtitleRebuild {
+            sidecar: None,
+            target_subtitle: VideoSubtitleSelection::Off,
+            result,
+            cancel: Arc::clone(&cancel),
+        };
+        assert!(!cancel.load(Ordering::Acquire));
+        drop(pending);
+        assert!(
+            cancel.load(Ordering::Acquire),
+            "a superseded rebuild must stop at its next checkpoint"
+        );
+    }
+
+    #[test]
+    pub(crate) fn a_wedged_command_outcome_is_an_error_and_marks_the_player() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        assert_eq!(player.note_command_outcome(CommandOutcome::Done), Ok(()));
+        assert!(!player.is_wedged());
+        assert_eq!(
+            player.note_command_outcome(CommandOutcome::Failed("switch failed".to_string())),
+            Err("switch failed".to_string())
+        );
+        assert_eq!(
+            player.note_command_outcome(CommandOutcome::Wedged),
+            Err("Video pipeline is unresponsive".to_string())
+        );
+        assert!(
+            player.is_wedged(),
+            "a wedged outcome has to mark the pipeline"
+        );
+    }
+
+    #[test]
+    pub(crate) fn a_wedged_event_names_its_command_and_is_reported_once() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        // The event path demotes the AV1 tiers, which rewrites process-wide factory ranks.
+        #[cfg(target_os = "windows")]
+        let _ranks = RANK_ENV_TEST_LOCK.lock();
+
+        let (events_tx, events_rx) = crossbeam_channel::bounded(2);
+        player.control_events = events_rx;
+        events_tx
+            .send(ControlEvent::Wedged("subtitle switch"))
+            .expect("the event is queued");
+
+        player.drain_control_events();
+        assert!(player.is_wedged());
+        let first = player.take_control_error().expect("the wedge is surfaced");
+        assert!(first.contains("subtitle switch"), "notice: {first}");
+
+        // A second wedge on the same player is not a second notice.
+        events_tx
+            .send(ControlEvent::Wedged("audio switch"))
+            .expect("the event is queued");
+        player.drain_control_events();
+        assert_eq!(player.take_control_error(), None);
+    }
+
+    #[test]
+    pub(crate) fn polling_a_rebuild_reports_the_swap_and_clears_a_wedged_player() {
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
+            return;
+        };
+        // Idle: nothing pending.
+        assert_eq!(player.poll_pending_subtitle_rebuild(), Ok(false));
+
+        // Pending but not finished: still no swap.
+        let (sender, result) = crossbeam_channel::bounded(1);
+        player.pending_subtitle_rebuild = Some(PendingSubtitleRebuild {
+            sidecar: None,
+            target_subtitle: VideoSubtitleSelection::Off,
+            result,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        player.wedged.store(true, Ordering::Release);
+        assert_eq!(player.poll_pending_subtitle_rebuild(), Ok(false));
+        // The rebuild in flight is the recovery, so the wedge is not reported while it runs.
+        assert_eq!(player.take_control_error(), None);
+        assert!(player.is_wedged());
+
+        // The replacement lands: the swap is reported, and its fresh state clears the wedge.
+        let Some(replacement) = VideoPlayer::new_test_stub((1920, 1080), false, false, None) else {
+            return;
+        };
+        sender
+            .send(Ok(replacement))
+            .expect("the replacement is queued");
+        assert_eq!(player.poll_pending_subtitle_rebuild(), Ok(true));
+        assert!(!player.is_wedged());
+        assert_eq!(player.take_control_error(), None);
+        assert_eq!(player.dimensions(), (1920, 1080));
     }
 
     #[test]
@@ -2251,7 +2396,7 @@ mod tests {
             debug_subtitle_state(&player)
         );
         assert!(
-            player.needs_subtitle_rebuild_for_embedded(),
+            player.text_branch_needs_rebuild(),
             "off leaves the text branch unusable: {}",
             debug_subtitle_state(&player)
         );

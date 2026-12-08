@@ -258,7 +258,7 @@ pub fn create_video_player_with_fallback<F>(
     start: F,
 ) -> Result<VideoPlayer, String>
 where
-    F: Fn(&mut VideoPlayer) -> Result<(), String> + Copy,
+    F: Fn(&mut VideoPlayer) -> Result<(), String> + Clone,
 {
     // Every new player gets a fresh chance at hardware decoding once the cooldown elapsed.
     reinstate_stale_demotions();
@@ -314,7 +314,7 @@ where
                 source_dimensions,
                 output_dimensions,
                 initial_suburi,
-                start,
+                start.clone(),
                 &mut alpha_error,
             )
         };

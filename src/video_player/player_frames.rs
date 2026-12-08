@@ -177,6 +177,7 @@ impl VideoPlayer {
             last_frame_pts,
             last_position: Cell::new(None),
             wedged: AtomicBool::new(false),
+            wedged_reported: false,
             last_frame_at: Cell::new(None),
             play_started_at: Cell::new(None),
             last_polled_at: Cell::new(None),
@@ -200,7 +201,6 @@ impl VideoPlayer {
                 prefer_zero_copy_gpu: false,
                 source_dimensions: Some(original_dims),
                 output_dimensions: None,
-                initial_suburi: None,
             },
             stream_collection: None,
             selected_stream_ids: Vec::new(),
@@ -363,9 +363,10 @@ impl VideoPlayer {
     pub(crate) fn drain_control_events(&mut self) {
         while let Ok(event) = self.control_events.try_recv() {
             match event {
-                ControlEvent::Wedged => {
+                ControlEvent::Wedged(command) => {
                     self.wedged.store(true, Ordering::Release);
                     demote_av1_hardware_tiers();
+                    self.report_wedged_once(Some(command));
                 }
                 ControlEvent::Failed(message) => {
                     crate::diag::trace("video-control", &message);
