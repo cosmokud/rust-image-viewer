@@ -773,13 +773,16 @@ pub(crate) struct ExternalSubtitleOption {
 
 /// Sidecar subtitles of the video the track popup lists, kept between frames.
 ///
-/// The folder is scanned when the popup opens or the media changes, so the frames an open popup
-/// is drawn on never touch the filesystem.
+/// The folder is scanned when the popup opens or the media changes, on a short helper thread: the
+/// frames an open popup is drawn on never touch the filesystem, and a folder listing cannot stall
+/// the draw thread either.
 #[derive(Default)]
 pub(crate) struct ExternalSubtitleCache {
     video_path: Option<PathBuf>,
     options: Vec<ExternalSubtitleOption>,
     popup_was_open: bool,
+    /// A folder scan still running for `video_path`: its options land on a later frame.
+    scan: Option<crossbeam_channel::Receiver<Vec<ExternalSubtitleOption>>>,
 }
 
 impl ExternalSubtitleCache {
@@ -788,14 +791,16 @@ impl ExternalSubtitleCache {
         self.video_path = None;
         self.options.clear();
         self.popup_was_open = false;
+        self.scan = None;
     }
 
-    /// The sidecars of `video_path` for a popup that is `popup_open` this frame.
+    /// The sidecars of `video_path` for a popup that is `popup_open` this frame, plus whether a
+    /// folder scan for it is still running (the caller repaints until it lands).
     pub(crate) fn options(
         &mut self,
         video_path: Option<&Path>,
         popup_open: bool,
-    ) -> &[ExternalSubtitleOption] {
+    ) -> (&[ExternalSubtitleOption], bool) {
         let opened = popup_open && !self.popup_was_open;
         self.popup_was_open = popup_open;
 
@@ -803,14 +808,51 @@ impl ExternalSubtitleCache {
         if media_changed {
             self.video_path = video_path.map(Path::to_path_buf);
             self.options.clear();
+            self.scan = None;
         }
-        if popup_open && (opened || media_changed) {
-            if let Some(path) = video_path {
-                self.options = ImageViewer::external_subtitle_options_for_video(path);
+
+        // A finished scan is taken here, once. One for a video that changed since is dropped.
+        let mut scanned = false;
+        if let Some(scan) = self.scan.take() {
+            match scan.try_recv() {
+                Ok(options) => {
+                    self.options = options;
+                    scanned = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.scan = Some(scan);
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
             }
         }
 
-        &self.options
+        if self.scan.is_none() && !scanned && popup_open && (opened || media_changed) {
+            if let Some(path) = video_path {
+                self.scan = Self::start_scan(path);
+            }
+        }
+
+        (&self.options, self.scan.is_some())
+    }
+
+    /// Scan the folder on a short helper thread.
+    fn start_scan(path: &Path) -> Option<crossbeam_channel::Receiver<Vec<ExternalSubtitleOption>>> {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let video_path = path.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("riv-subtitle-scan".to_string())
+            .spawn(move || {
+                let _ = sender.send(ImageViewer::external_subtitle_options_for_video(
+                    &video_path,
+                ));
+            });
+        if spawned.is_err() {
+            // No helper thread: scanning inline beats a popup with no sidecar rows at all.
+            let (sender, receiver) = crossbeam_channel::bounded(1);
+            let _ = sender.send(ImageViewer::external_subtitle_options_for_video(path));
+            return Some(receiver);
+        }
+        Some(receiver)
     }
 }
 

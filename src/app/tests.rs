@@ -6317,17 +6317,15 @@ pub(crate) fn external_subtitle_cache_scans_only_when_the_popup_opens() {
     std::fs::write(&sidecar_path, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
 
     let mut cache = ExternalSubtitleCache::default();
-    let cached: Vec<PathBuf> = cache
-        .options(Some(video_path.as_path()), true)
-        .iter()
-        .map(|option| option.path.clone())
-        .collect();
+    // The scan runs on a helper thread: the first frames of an open popup serve the cached list.
+    let scanned = wait_for_subtitle_scan(&mut cache, video_path.as_path());
+    let cached: Vec<PathBuf> = scanned.iter().map(|option| option.path.clone()).collect();
     assert_eq!(cached, vec![sidecar_path.clone()]);
 
     // The folder changed behind the open popup: the cached list is served, no scan happens.
     std::fs::remove_file(&sidecar_path).unwrap();
     assert_eq!(
-        cache.options(Some(video_path.as_path()), true).len(),
+        cache.options(Some(video_path.as_path()), true).0.len(),
         1,
         "an open popup never rescans the folder"
     );
@@ -6335,16 +6333,32 @@ pub(crate) fn external_subtitle_cache_scans_only_when_the_popup_opens() {
     // Reopening (or a new video) scans again.
     let _ = cache.options(Some(video_path.as_path()), false);
     assert!(
-        cache.options(Some(video_path.as_path()), true).is_empty(),
+        wait_for_subtitle_scan(&mut cache, video_path.as_path()).is_empty(),
         "reopening the popup picks up a sidecar that disappeared"
     );
     cache.clear();
     assert!(
-        cache.options(Some(video_path.as_path()), true).is_empty()
-            && cache.options(None, false).is_empty()
+        cache.options(Some(video_path.as_path()), true).0.is_empty()
+            && cache.options(None, false).0.is_empty()
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Drive `cache` until its sidecar scan lands, and return what the popup would list then.
+fn wait_for_subtitle_scan(
+    cache: &mut ExternalSubtitleCache,
+    video_path: &Path,
+) -> Vec<crate::app::ExternalSubtitleOption> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (options, scanning) = cache.options(Some(video_path), true);
+        if !scanning {
+            return options.to_vec();
+        }
+        assert!(Instant::now() < deadline, "the sidecar scan never landed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

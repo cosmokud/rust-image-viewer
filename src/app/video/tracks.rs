@@ -590,7 +590,11 @@ impl ImageViewer {
         }
 
         let subtitle_open = egui::Popup::is_id_open(&ctx, subtitle_popup_id);
-        let external_tracks = cache.options(data.video_path, subtitle_open);
+        let (external_tracks, scanning) = cache.options(data.video_path, subtitle_open);
+        if scanning {
+            // The sidecar rows land on a later frame: keep drawing until they do.
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
 
         let mut controls = VideoTrackControls::default();
         if subtitle_open {
