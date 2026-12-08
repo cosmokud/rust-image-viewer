@@ -1634,9 +1634,9 @@ impl ImageViewer {
 
     pub(crate) const MANGA_HUD_PANEL_WIDTH: f32 = 224.0;
 
-    /// Lucide box for the transport volume glyph. The SVG grid is 24px, so a
-    /// 16px box keeps its stroke weight in line with the drawn transport glyphs.
-    pub(crate) const VIDEO_VOLUME_ICON_SIZE: f32 = 16.0;
+    /// Lucide box for the transport icons. The SVG grid is 24px, so a 16px box
+    /// keeps their stroke weight in line with the drawn transport glyphs.
+    pub(crate) const VIDEO_LUCIDE_ICON_SIZE: f32 = 16.0;
 
     pub(crate) const MANGA_HUD_PANEL_HEIGHT: f32 = 32.0;
 

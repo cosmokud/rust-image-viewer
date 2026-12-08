@@ -71,75 +71,6 @@ impl ImageViewer {
                 ];
                 Self::fill_round_polygon(painter, &triangle, width * 0.07, color);
             }
-            VideoControlIcon::AudioTracks => {
-                // A small speaker plus its track list: deliberately not the volume icon's
-                // speaker-with-waves sitting right next to it.
-                let speaker_points = vec![
-                    egui::pos2(rect.left() + 0.5, rect.center().y - 2.2),
-                    egui::pos2(rect.left() + 3.6, rect.center().y - 2.2),
-                    egui::pos2(rect.left() + 7.4, rect.center().y - 4.8),
-                    egui::pos2(rect.left() + 7.4, rect.center().y + 4.8),
-                    egui::pos2(rect.left() + 3.6, rect.center().y + 2.2),
-                    egui::pos2(rect.left() + 0.5, rect.center().y + 2.2),
-                ];
-                painter.add(egui::Shape::convex_polygon(
-                    speaker_points,
-                    color,
-                    egui::Stroke::NONE,
-                ));
-
-                let stroke = egui::Stroke::new(1.5_f32, color);
-                for offset in [-2.6_f32, 2.6] {
-                    painter.line_segment(
-                        [
-                            egui::pos2(rect.left() + 9.6, rect.center().y + offset),
-                            egui::pos2(rect.right() - 0.5, rect.center().y + offset),
-                        ],
-                        stroke,
-                    );
-                }
-            }
-            VideoControlIcon::SubtitleTracks => {
-                let bubble_rect = egui::Rect::from_center_size(
-                    rect.center() + egui::vec2(0.0, -1.0),
-                    egui::vec2(rect.width() - 2.0, rect.height() - 5.0),
-                );
-                let stroke = egui::Stroke::new(1.4_f32, color);
-                painter.rect_stroke(bubble_rect, 4.0, stroke, egui::StrokeKind::Middle);
-
-                let tail_tip = egui::pos2(bubble_rect.left() + 5.0, bubble_rect.bottom() + 3.0);
-                painter.line_segment(
-                    [
-                        egui::pos2(bubble_rect.left() + 6.5, bubble_rect.bottom() - 0.4),
-                        tail_tip,
-                    ],
-                    stroke,
-                );
-                painter.line_segment(
-                    [
-                        tail_tip,
-                        egui::pos2(bubble_rect.left() + 11.2, bubble_rect.bottom() - 0.4),
-                    ],
-                    stroke,
-                );
-
-                let line_one_y = bubble_rect.center().y - 2.5;
-                let line_two_y = bubble_rect.center().y + 1.4;
-                painter.line_segment(
-                    [
-                        egui::pos2(bubble_rect.left() + 4.0, line_one_y),
-                        egui::pos2(bubble_rect.right() - 4.0, line_one_y),
-                    ],
-                    stroke,
-                );
-                painter.line_segment(
-                    [
-                        egui::pos2(bubble_rect.left() + 4.0, line_two_y),
-                        egui::pos2(bubble_rect.right() - 7.0, line_two_y),
-                    ],
-                    stroke,
-                );
-            }
             _ => {}
         }
     }
@@ -244,21 +175,23 @@ impl ImageViewer {
             icon_size,
         );
 
-        // Volume uses the Lucide speaker artwork (plain, or crossed out when
-        // muted); every other transport glyph is drawn from primitives below.
+        // Volume and track buttons use Lucide artwork; every other transport
+        // glyph is drawn from primitives below.
         let text_color = visuals.fg_stroke.color;
-        if matches!(
-            icon,
-            VideoControlIcon::VolumeOn | VideoControlIcon::VolumeOff
-        ) {
-            let muted = matches!(icon, VideoControlIcon::VolumeOff);
-            let volume_rect = egui::Rect::from_center_size(
-                icon_rect.center(),
-                egui::Vec2::splat(Self::VIDEO_VOLUME_ICON_SIZE),
-            );
-            Self::paint_volume_lucide_icon(ui, volume_rect, muted, text_color);
-        } else {
-            Self::draw_video_control_vector_icon(painter, icon, icon_rect, text_color);
+        let lucide_rect = egui::Rect::from_center_size(
+            icon_rect.center(),
+            egui::Vec2::splat(Self::VIDEO_LUCIDE_ICON_SIZE),
+        );
+        match icon {
+            VideoControlIcon::VolumeOn | VideoControlIcon::VolumeOff => {
+                let muted = matches!(icon, VideoControlIcon::VolumeOff);
+                Self::paint_volume_lucide_icon(ui, lucide_rect, muted, text_color);
+            }
+            VideoControlIcon::AudioTracks | VideoControlIcon::SubtitleTracks => {
+                let subtitles = matches!(icon, VideoControlIcon::SubtitleTracks);
+                Self::paint_track_lucide_icon(ui, lucide_rect, subtitles, text_color);
+            }
+            _ => Self::draw_video_control_vector_icon(painter, icon, icon_rect, text_color),
         }
 
         if let Some(label_galley) = label_galley {

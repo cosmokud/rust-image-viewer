@@ -46,6 +46,21 @@ impl ImageViewer {
         Self::paint_lucide_icon(ui, rect, source, color);
     }
 
+    /// Lucide artwork for the audio/subtitle track buttons.
+    pub(crate) fn paint_track_lucide_icon(
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        subtitles: bool,
+        color: egui::Color32,
+    ) {
+        let source = if subtitles {
+            egui::include_image!("../../../assets/lucide/closed-caption.svg")
+        } else {
+            egui::include_image!("../../../assets/lucide/speaker.svg")
+        };
+        Self::paint_lucide_icon(ui, rect, source, color);
+    }
+
     pub(crate) fn paint_menu_action_icon(
         ui: &egui::Ui,
         rect: egui::Rect,
