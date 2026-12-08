@@ -226,8 +226,7 @@ pub(crate) fn spawn_control_thread(
                         // A flush seek waits on whatever state change is still pending (the
                         // initial preroll), briefly.
                         let state_pipeline = pipeline.clone();
-                        let _ = run_control_gst(
-                            &worker_state,
+                        let _ = run_gst_with_timeout(
                             "control-seek-state",
                             Duration::from_millis(500),
                             move || state_pipeline.state(gst::ClockTime::from_mseconds(500)),
@@ -297,7 +296,7 @@ pub(crate) fn apply_flush_seek(
 ) -> CommandOutcome {
     state.set_control_seek_active(true);
     let seek_pipeline = pipeline.clone();
-    let seek = run_gst_with_timeout("control-flush-seek", SEEK_TIMEOUT, move || {
+    let seek = run_control_gst(state, "control-flush-seek", SEEK_TIMEOUT, move || {
         seek_pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)
     });
     state.set_control_seek_active(false);
