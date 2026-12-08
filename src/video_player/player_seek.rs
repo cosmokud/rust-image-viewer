@@ -64,6 +64,7 @@ impl VideoPlayer {
                 return Err(WEDGED_PIPELINE_ERROR.to_string());
             }
             self.state.clear_frames();
+            self.last_position.set(None);
             self.last_frame_pts = None;
             self.eos_seen = false;
             self.last_frame_at.set(None);
@@ -88,6 +89,7 @@ impl VideoPlayer {
         // matched pair around the blocking call, never a count a coalesced command could leak.
         self.state.begin_sync_seek();
         self.state.clear_frames();
+        self.last_position.set(None);
         self.last_frame_pts = None;
         self.eos_seen = false;
         self.last_frame_at.set(None);

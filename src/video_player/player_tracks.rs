@@ -24,12 +24,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// What a cached track list was enumerated from. `raw_count` is playbin's `n-audio`/`n-text`
-/// (`-1` for playbin3, which has neither); `offset` is the external-sidecar index shift.
+/// (`-1` for playbin3, which has neither); `generation` identifies the stream collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TrackCacheKey {
     pub(crate) raw_count: i32,
     pub(crate) generation: u64,
-    pub(crate) offset: i32,
 }
 
 /// Last successful track enumeration, so per-frame polls never repeat the `get-*-tags`
@@ -51,9 +50,9 @@ impl CachedTrackList {
     pub(crate) fn store(&mut self, key: TrackCacheKey, tracks: Vec<VideoTrackInfo>) {
         if tracks.is_empty()
             && !self.tracks.is_empty()
-            && self.key.is_some_and(|cached| {
-                cached.generation == key.generation && cached.offset == key.offset
-            })
+            && self
+                .key
+                .is_some_and(|cached| cached.generation == key.generation)
         {
             self.key = Some(key);
             return;
@@ -67,19 +66,6 @@ impl CachedTrackList {
         self.key = Some(key);
         self.tracks = tracks;
     }
-}
-
-/// Exposed 0-based embedded index for a playbin text index.
-///
-/// A prerolled external sidecar sits at playbin index 0, so it maps to `None` and never shows
-/// up a second time as an embedded row.
-pub(crate) fn embedded_index_from_raw(raw_index: i32, offset: i32) -> Option<i32> {
-    (raw_index >= offset).then(|| raw_index - offset)
-}
-
-/// playbin text index that selects an exposed embedded index (`+1` with a sidecar loaded).
-pub(crate) fn raw_index_for_embedded(index: i32, offset: i32) -> i32 {
-    index + offset
 }
 
 /// `playbin` exposes `n-audio`/`n-text`/`current-audio`/`current-text`; `playbin3` does not and
@@ -138,14 +124,9 @@ impl VideoPlayer {
         get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-audio")
     }
 
-    /// `n-text` including the external sidecar at index 0 when one was prerolled.
+    /// `n-text`: every embedded subtitle stream. No external sidecar is ever part of it.
     pub(crate) fn raw_subtitle_track_count(&self) -> Option<i32> {
         get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-text")
-    }
-
-    /// playbin index shift for embedded subtitles: the external sidecar occupies index 0.
-    pub(crate) fn suburi_offset(&self) -> i32 {
-        i32::from(self.loaded_external_subtitle.is_some())
     }
 
     fn legacy_audio_tracks(&self) -> Vec<VideoTrackInfo> {
@@ -172,15 +153,11 @@ impl VideoPlayer {
             return Vec::new();
         };
 
-        let offset = self.suburi_offset();
         let mut tracks = Vec::with_capacity(track_count.max(0) as usize);
-        for raw_index in 0..track_count.max(0) {
-            let Some(index) = embedded_index_from_raw(raw_index, offset) else {
-                continue;
-            };
+        for index in 0..track_count.max(0) {
             let tags = self
                 .pipeline
-                .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&raw_index]);
+                .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&index]);
             tracks.push(VideoTrackInfo {
                 index,
                 label: format_subtitle_track_label(index, tags.as_ref()),
@@ -227,7 +204,12 @@ impl VideoPlayer {
     /// The default stays "embedded subtitles on when present"; once adopted the selection is
     /// the single source of truth, so `Off` is never overridden again.
     pub(crate) fn adopt_default_subtitle_selection(&mut self) {
-        if !self.subtitle_selection_is_default || !self.pipeline_reads_allowed() {
+        // Only the untouched initial `Off` is replaced by the embedded default: a user's `Off`
+        // or `External` pick clears the flag, and anything else is already a choice.
+        if !self.subtitle_selection_is_default
+            || !matches!(self.subtitle_selection, VideoSubtitleSelection::Off)
+            || !self.pipeline_reads_allowed()
+        {
             return;
         }
         let tracks = self.embedded_subtitle_tracks();
@@ -240,10 +222,8 @@ impl VideoPlayer {
             return;
         }
 
-        let offset = self.suburi_offset();
         let current = self
             .current_raw_text_index()
-            .and_then(|raw| embedded_index_from_raw(raw, offset))
             .filter(|index| tracks.iter().any(|track| track.index == *index));
         self.subtitle_selection =
             VideoSubtitleSelection::Embedded(current.unwrap_or_else(|| tracks[0].index));
@@ -287,23 +267,15 @@ impl VideoPlayer {
 
     /// Whether picking `selection` needs a rebuilt pipeline instead of a live switch.
     ///
-    /// `Off` never does. An `Embedded` pick does once the text branch is gone, and also while
-    /// an external sidecar is loaded: switching live between a prerolled `suburi` and an
-    /// embedded `tx3g` track deadlocks `playbin` (even with no app code involved), while a
-    /// rebuild without the sidecar passes every time. A sidecar pick does when this pipeline
-    /// was not prerolled with it, and also for the sidecar it already has when the text branch
-    /// is gone: `External -> Off -> External` used to early-return on the sidecar match and
-    /// write `current-text` onto the torn-down branch.
+    /// Never for `Off` or `External`: an external sidecar is parsed into memory and drawn from
+    /// its cues, so selecting one is an in-memory swap that touches no pipeline at all. Only an
+    /// `Embedded` pick does, once the text branch is gone (`Off` cleared `PLAY_FLAG_TEXT` and
+    /// legacy `playbin` dropped the text streams with it); `playbin3` keeps the streams in its
+    /// collection, so `select-streams` brings text back there without a rebuild.
     pub(crate) fn needs_subtitle_rebuild(&self, selection: &VideoSubtitleSelection) -> bool {
         match selection {
-            VideoSubtitleSelection::Off => false,
-            VideoSubtitleSelection::Embedded(_) => {
-                self.loaded_external_subtitle.is_some() || self.text_branch_needs_rebuild()
-            }
-            VideoSubtitleSelection::External(path) => {
-                self.loaded_external_subtitle.as_deref() != Some(path.as_path())
-                    || self.text_branch_needs_rebuild()
-            }
+            VideoSubtitleSelection::Off | VideoSubtitleSelection::External(_) => false,
+            VideoSubtitleSelection::Embedded(_) => self.text_branch_needs_rebuild(),
         }
     }
 
@@ -321,7 +293,6 @@ impl VideoPlayer {
             Some(subtitle_font_desc_for_selection(
                 &self.pipeline,
                 self.stream_collection.as_ref(),
-                self.suburi_offset(),
                 selection,
             )),
         );
@@ -382,7 +353,6 @@ impl VideoPlayer {
         let key = TrackCacheKey {
             raw_count: self.raw_audio_track_count().unwrap_or(-1),
             generation: self.stream_collection_generation,
-            offset: 0,
         };
         if let Some(cached) = self.audio_track_cache.borrow().get(key) {
             return cached;
@@ -509,7 +479,7 @@ impl VideoPlayer {
         }
     }
 
-    /// Every embedded subtitle track, 0-based and never including a prerolled external sidecar.
+    /// Every embedded subtitle track, 0-based and never including an external sidecar.
     pub fn embedded_subtitle_tracks(&self) -> Vec<VideoTrackInfo> {
         if !self.pipeline_reads_allowed() {
             // No `n-text`/`get-text-tags` while `playbin` is busy or wedged.
@@ -518,7 +488,6 @@ impl VideoPlayer {
         let key = TrackCacheKey {
             raw_count: self.raw_subtitle_track_count().unwrap_or(-1),
             generation: self.stream_collection_generation,
-            offset: self.suburi_offset(),
         };
         if let Some(cached) = self.subtitle_track_cache.borrow().get(key) {
             return cached;
@@ -543,8 +512,8 @@ impl VideoPlayer {
                 if self.loaded_external_subtitle.as_deref() == Some(path.as_path()) {
                     VideoSubtitleSelection::External(path.clone())
                 } else {
-                    // A different sidecar needs a rebuilt pipeline; until then nothing external
-                    // is rendering, so do not claim it is.
+                    // The sidecar is not the active one (it failed to parse, or was cleared):
+                    // nothing external is rendering, so do not claim it is.
                     VideoSubtitleSelection::Off
                 }
             }
@@ -559,9 +528,13 @@ impl VideoPlayer {
         }
     }
 
-    /// Select subtitles: `Off` only clears `PLAY_FLAG_TEXT` (`current-text = -1` is a no-op in
-    /// GStreamer 1.28 playbin), `Embedded`/`External` switch `current-text` and force a flush
-    /// seek, which is what makes the switch actually render.
+    /// Select subtitles.
+    ///
+    /// `External` parses the sidecar (or reuses its parsed cues) and swaps it in memory: the app
+    /// draws it, so no rebuild, no flush seek and no video pause is involved. It only turns
+    /// `playbin`'s own text output off when that output is actually on, so switching between two
+    /// sidecars writes nothing to the pipeline at all. `Off` clears the text flag, and
+    /// `Embedded` switches `current-text` and forces the flush seek that makes it render.
     ///
     /// The pipeline writes are queued on the control thread, where they are serialized with that
     /// thread's flush seeks and state changes: run inline they deadlocked the UI thread inside
@@ -582,6 +555,54 @@ impl VideoPlayer {
         self.set_subtitle_selection_with(selection, true)
     }
 
+    /// The parsed sidecar for `path`, from the cache or by parsing it now.
+    ///
+    /// Parsing never touches the pipeline, so a missing or malformed file is an error the UI can
+    /// show as a transient notice instead of a reason to rebuild anything.
+    fn external_subtitle_track(&mut self, path: &Path) -> Result<Arc<ParsedSubtitleTrack>, String> {
+        if let Some(track) = self.external_subtitle_cache.get(path) {
+            return Ok(Arc::clone(track));
+        }
+        let track = Arc::new(subtitles::parse_subtitle_file(path)?);
+        self.external_subtitle_cache
+            .insert(path.to_path_buf(), Arc::clone(&track));
+        Ok(track)
+    }
+
+    /// Turn `playbin`'s own text output off without a flush seek or a video pause.
+    ///
+    /// Only called when it is actually on: an external pick over another external one is a pure
+    /// in-memory swap with no pipeline write at all.
+    fn disable_embedded_subtitle_output(&mut self, sync: bool) -> Result<(), String> {
+        let switch = SubtitleSwitch {
+            selection: VideoSubtitleSelection::Off,
+            streams: if self.uses_legacy_track_selection() {
+                None
+            } else {
+                let audio_stream_id = self.current_audio_stream_id();
+                self.desired_stream_ids(audio_stream_id.as_deref(), None)
+            },
+            stream_collection: self.stream_collection.clone(),
+            reload: false,
+            fallback_pts: None,
+        };
+        if let Some(stream_ids) = &switch.streams {
+            self.selected_stream_ids = stream_ids.clone();
+        }
+        if self.uses_legacy_track_selection() {
+            self.text_branch_disabled = true;
+        }
+        let applied = if !sync
+            && self.control_queue.as_ref().is_some_and(|queue| {
+                queue.send(ControlCommand::SetSubtitle(Box::new(switch.clone())))
+            }) {
+            CommandOutcome::Done
+        } else {
+            apply_subtitle_switch(&self.pipeline, self.state.as_ref(), &switch)
+        };
+        self.note_command_outcome(applied)
+    }
+
     fn set_subtitle_selection_with(
         &mut self,
         selection: VideoSubtitleSelection,
@@ -592,101 +613,100 @@ impl VideoPlayer {
         self.pending_subtitle_rebuild = None;
         self.subtitle_selection_is_default = false;
 
-        let tracks = match &selection {
-            VideoSubtitleSelection::Off => Vec::new(),
+        match selection {
+            VideoSubtitleSelection::External(path) => {
+                // Parse before mutating anything: a bad sidecar leaves the current selection.
+                let track = self.external_subtitle_track(&path)?;
+                self.active_external_subtitle = Some(track);
+                self.loaded_external_subtitle = Some(path.clone());
+                self.subtitle_selection = VideoSubtitleSelection::External(path);
+                // The sidecar is drawn by the app: playbin's text branch, when it is on, would
+                // double-render the embedded track under it. It being off is not a reason to
+                // touch the pipeline.
+                if self.subtitle_output_enabled() {
+                    self.disable_embedded_subtitle_output(sync)?;
+                }
+                Ok(())
+            }
+            VideoSubtitleSelection::Off => {
+                self.active_external_subtitle = None;
+                self.loaded_external_subtitle = None;
+                self.subtitle_selection = VideoSubtitleSelection::Off;
+                if self.subtitle_output_enabled() {
+                    self.disable_embedded_subtitle_output(sync)?;
+                }
+                Ok(())
+            }
             VideoSubtitleSelection::Embedded(index) => {
-                if *index < 0 {
+                if index < 0 {
                     return Err("Subtitle track index must be non-negative".to_string());
                 }
                 let tracks = self.embedded_subtitle_tracks();
-                if !tracks.is_empty() && !tracks.iter().any(|track| track.index == *index) {
+                if !tracks.is_empty() && !tracks.iter().any(|track| track.index == index) {
                     return Err(format!("Subtitle track {} is not available", index + 1));
                 }
-                tracks
-            }
-            VideoSubtitleSelection::External(path) => {
-                if self.loaded_external_subtitle.as_deref() != Some(path.as_path()) {
-                    return Err(
-                        "A new external subtitle needs the player rebuilt with that sidecar"
-                            .to_string(),
-                    );
+                // The app-drawn sidecar is not part of the pipeline's text output any more.
+                self.active_external_subtitle = None;
+                self.loaded_external_subtitle = None;
+
+                let streams = if self.uses_legacy_track_selection() {
+                    None
+                } else {
+                    let subtitle_stream_id = tracks
+                        .iter()
+                        .find(|track| track.index == index)
+                        .and_then(|track| track.stream_id.clone());
+                    let audio_stream_id = self.current_audio_stream_id();
+                    self.desired_stream_ids(
+                        audio_stream_id.as_deref(),
+                        subtitle_stream_id.as_deref(),
+                    )
+                };
+                // No flush seek before the first buffer: the preroll set the text branch up, and
+                // a flush seek there can leave playbin's subtitle pad blocked for good.
+                let reload = !sync && self.samples_delivered() > 0;
+                let fallback_pts = if reload {
+                    self.displayed_position().map(Self::duration_to_clock_time)
+                } else {
+                    None
+                };
+                let switch = SubtitleSwitch {
+                    reload,
+                    fallback_pts,
+                    streams,
+                    stream_collection: self.stream_collection.clone(),
+                    selection: VideoSubtitleSelection::Embedded(index),
+                };
+
+                self.subtitle_selection = VideoSubtitleSelection::Embedded(index);
+                if let Some(stream_ids) = &switch.streams {
+                    self.selected_stream_ids = stream_ids.clone();
                 }
-                Vec::new()
+                if reload {
+                    // The flush seek restarts the grace window; clearing it instead would leave
+                    // the player without stall detection until the next explicit play.
+                    self.eos_seen = false;
+                    self.last_frame_at.set(None);
+                    self.play_started_at.set(Some(Instant::now()));
+                }
+
+                let applied = if !sync
+                    && self.control_queue.as_ref().is_some_and(|queue| {
+                        queue.send(ControlCommand::SetSubtitle(Box::new(switch.clone())))
+                    }) {
+                    CommandOutcome::Done
+                } else {
+                    apply_subtitle_switch(&self.pipeline, self.state.as_ref(), &switch)
+                };
+                self.suppress_buffering_pause_for_track_switch();
+                self.note_command_outcome(applied)
             }
-        };
-
-        let streams = if self.uses_legacy_track_selection() {
-            None
-        } else {
-            let subtitle_stream_id = match &selection {
-                VideoSubtitleSelection::Embedded(index) => tracks
-                    .iter()
-                    .find(|track| track.index == *index)
-                    .and_then(|track| track.stream_id.clone()),
-                // The sidecar is not in the stream collection: the text flag alone shows it.
-                _ => None,
-            };
-            let audio_stream_id = self.current_audio_stream_id();
-            self.desired_stream_ids(audio_stream_id.as_deref(), subtitle_stream_id.as_deref())
-        };
-
-        // No flush seek for `Off`: clearing the flag hides text immediately. A pipeline that has
-        // not started playing needs none either: the preroll set its text branch up, and a flush
-        // seek before the first buffer can leave playbin's subtitle pad blocked for good.
-        let reload = !sync
-            && !matches!(selection, VideoSubtitleSelection::Off)
-            && self.samples_delivered() > 0;
-        let fallback_pts = if reload {
-            self.displayed_position().map(Self::duration_to_clock_time)
-        } else {
-            None
-        };
-        let switch = SubtitleSwitch {
-            reload,
-            fallback_pts,
-            offset: self.suburi_offset(),
-            streams,
-            stream_collection: self.stream_collection.clone(),
-            selection: selection.clone(),
-        };
-
-        self.subtitle_selection = selection;
-        // `Off` clears the flag that keeps `playbin`'s text branch plugged: on the legacy pipeline
-        // that branch is gone for good, so a later `Embedded` pick has to rebuild.
-        if matches!(self.subtitle_selection, VideoSubtitleSelection::Off)
-            && self.uses_legacy_track_selection()
-        {
-            self.text_branch_disabled = true;
         }
-        if let Some(stream_ids) = &switch.streams {
-            self.selected_stream_ids = stream_ids.clone();
-        }
-        if reload {
-            // The flush seek restarts the grace window; clearing it instead would leave the
-            // player without stall detection until the next explicit play.
-            self.eos_seen = false;
-            self.last_frame_at.set(None);
-            self.play_started_at.set(Some(Instant::now()));
-        }
-
-        let applied = if !sync
-            && self.control_queue.as_ref().is_some_and(|queue| {
-                queue.send(ControlCommand::SetSubtitle(Box::new(switch.clone())))
-            }) {
-            CommandOutcome::Done
-        } else {
-            apply_subtitle_switch(&self.pipeline, self.state.as_ref(), &switch)
-        };
-
-        if !matches!(switch.selection, VideoSubtitleSelection::Off) {
-            self.suppress_buffering_pause_for_track_switch();
-        }
-        self.note_command_outcome(applied)
     }
 
     /// Audio plus subtitle selection, for moving a user's choice onto a replacement player.
     ///
-    /// A sidecar rebuild still in flight is the user's latest pick even though this pipeline
+    /// A text-branch rebuild still in flight is the user's latest pick even though this player
     /// will not render it before the swap, so it is what the snapshot carries.
     pub fn track_selection_snapshot(&self) -> VideoTrackSelectionSnapshot {
         let subtitle = match &self.pending_subtitle_rebuild {
@@ -700,7 +720,7 @@ impl VideoPlayer {
     }
 
     /// Apply a snapshot on a freshly created player. Subtitle failures (a track the new stream
-    /// does not have, a sidecar this pipeline was not built with) are reported, not silent.
+    /// does not have, a sidecar that cannot be read) are reported, not silent.
     ///
     /// A selection the incoming player already has is left alone: `set_subtitle_selection`
     /// flush-seeks to make a switch render, which would otherwise freeze a freshly warmed
@@ -772,9 +792,32 @@ impl VideoPlayer {
         }
     }
 
-    /// The sidecar this pipeline was prerolled with, if any.
+    /// The sidecar currently selected for rendering, if any.
     pub fn loaded_external_subtitle(&self) -> Option<&Path> {
         self.loaded_external_subtitle.as_deref()
+    }
+
+    /// The external cues covering `time` (a frame's stream-time PTS), in track order.
+    #[allow(dead_code)] // Drawn by the app-side subtitle overlay next.
+    pub fn active_external_subtitle_cues(&self, time: Duration) -> Vec<SubtitleCue> {
+        match &self.active_external_subtitle {
+            Some(track) => track.active_cues_at(time).into_iter().cloned().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether the active sidecar needs the CJK font fallback.
+    #[allow(dead_code)] // Drawn by the app-side subtitle overlay next.
+    pub fn external_subtitle_needs_cjk_fonts(&self) -> bool {
+        self.active_external_subtitle
+            .as_ref()
+            .is_some_and(|track| track.contains_cjk())
+    }
+
+    /// Whether an external sidecar is selected for rendering.
+    #[allow(dead_code)] // Drawn by the app-side subtitle overlay next.
+    pub fn has_active_external_subtitle(&self) -> bool {
+        self.active_external_subtitle.is_some()
     }
 
     /// Set muted state
@@ -817,14 +860,13 @@ impl VideoPlayer {
 pub(crate) fn subtitle_font_desc_for_selection(
     pipeline: &gst::Pipeline,
     stream_collection: Option<&gst::StreamCollection>,
-    offset: i32,
     selection: &VideoSubtitleSelection,
 ) -> &'static str {
     let profile = match selection {
         VideoSubtitleSelection::Off => None,
         // The language tags only: a title such as "Thai lessons" must not pick a font.
         VideoSubtitleSelection::Embedded(index) => {
-            subtitle_tags_for_embedded_track(pipeline, stream_collection, offset, *index)
+            subtitle_tags_for_embedded_track(pipeline, stream_collection, *index)
                 .as_ref()
                 .and_then(subtitle_font_fallback_profile_from_tags)
         }
@@ -841,12 +883,10 @@ pub(crate) fn subtitle_font_desc_for_selection(
 fn subtitle_tags_for_embedded_track(
     pipeline: &gst::Pipeline,
     stream_collection: Option<&gst::StreamCollection>,
-    offset: i32,
     index: i32,
 ) -> Option<gst::TagList> {
     if pipeline_uses_legacy_track_selection(pipeline) {
-        let raw_index = raw_index_for_embedded(index, offset);
-        return pipeline.emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&raw_index]);
+        return pipeline.emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&index]);
     }
 
     let collection = stream_collection?;
@@ -886,31 +926,21 @@ pub(crate) fn apply_subtitle_switch(
         Some(subtitle_font_desc_for_selection(
             pipeline,
             switch.stream_collection.as_ref(),
-            switch.offset,
             &switch.selection,
         )),
     );
 
     match &switch.selection {
-        VideoSubtitleSelection::Off => disable_playbin_flags(playbin, PLAY_FLAG_TEXT),
-        // The flag has to be on for playbin to attach the text branch at all.
-        VideoSubtitleSelection::Embedded(_) | VideoSubtitleSelection::External(_) => {
-            enable_playbin_flags(playbin, PLAY_FLAG_TEXT)
+        // No pipeline text output: the app draws the sidecar from its parsed cues.
+        VideoSubtitleSelection::Off | VideoSubtitleSelection::External(_) => {
+            disable_playbin_flags(playbin, PLAY_FLAG_TEXT)
         }
+        VideoSubtitleSelection::Embedded(_) => enable_playbin_flags(playbin, PLAY_FLAG_TEXT),
     }
 
     if pipeline_uses_legacy_track_selection(pipeline) {
-        match &switch.selection {
-            VideoSubtitleSelection::Off => {}
-            VideoSubtitleSelection::Embedded(index) => set_optional_i32_or_u32_property(
-                playbin,
-                "current-text",
-                raw_index_for_embedded(*index, switch.offset),
-            ),
-            // The sidecar is playbin index 0 when a `suburi` was prerolled.
-            VideoSubtitleSelection::External(_) => {
-                set_optional_i32_or_u32_property(playbin, "current-text", 0)
-            }
+        if let VideoSubtitleSelection::Embedded(index) = &switch.selection {
+            set_optional_i32_or_u32_property(playbin, "current-text", *index);
         }
     } else if let Some(stream_ids) = switch.streams.as_deref() {
         if !send_select_streams(pipeline, stream_ids) {

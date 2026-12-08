@@ -6430,15 +6430,13 @@ pub(crate) fn video_notice_panel_survives_a_viewport_smaller_than_its_inset() {
 #[test]
 pub(crate) fn sidecar_rebuild_failures_surface_in_both_solo_and_manga() {
     let ctx = egui::Context::default();
-    let sidecar = PathBuf::from("clip_0.thai.srt");
     let failed_rebuild = |detail: &str| {
         let (sender, result) = crossbeam_channel::bounded(1);
         sender
             .send(Err(detail.to_string()))
             .expect("the rebuild result is queued");
         crate::video_player::PendingSubtitleRebuild {
-            sidecar: Some(sidecar.clone()),
-            target_subtitle: VideoSubtitleSelection::External(sidecar.clone()),
+            target_subtitle: VideoSubtitleSelection::Embedded(0),
             result,
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }

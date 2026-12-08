@@ -55,8 +55,6 @@ pub(crate) enum ControlCommand {
 #[derive(Clone, Debug)]
 pub(crate) struct SubtitleSwitch {
     pub(crate) selection: VideoSubtitleSelection,
-    /// playbin text index shift for a prerolled sidecar (`+1`).
-    pub(crate) offset: i32,
     /// `select-streams` ids for `playbin3`; `None` on playbin's legacy `current-text` path.
     pub(crate) streams: Option<Vec<String>>,
     /// `playbin3` stream collection, for the per-stream tags behind the font fallback.

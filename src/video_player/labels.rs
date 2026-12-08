@@ -675,7 +675,15 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
         0,
     );
 
-    let pts = buffer.pts().map(|pts| Duration::from_nanos(pts.nseconds()));
+    // Stream time, not the raw buffer PTS: a container start_time or an edit list shifts the
+    // raw PTS away from the 0-based timeline a subtitle file is written on.
+    let pts = buffer.pts();
+    let pts = sample
+        .segment()
+        .and_then(|segment| segment.downcast_ref::<gst::ClockTime>())
+        .and_then(|segment| pts.and_then(|position| segment.to_stream_time(position)))
+        .or(pts)
+        .map(|clock_time| Duration::from_nanos(clock_time.nseconds()));
 
     #[cfg(target_os = "windows")]
     if video_info.format() == gst_video::VideoFormat::Bgra {

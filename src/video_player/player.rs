@@ -15,7 +15,7 @@ use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -68,10 +68,15 @@ pub struct VideoPlayer {
     /// True until the user (or a migration) picks subtitles: the first embedded track is then
     /// adopted as the selection once the stream is actually known.
     pub(crate) subtitle_selection_is_default: bool,
-    /// Sidecar this pipeline was prerolled with. `playbin` 1.28 ignores a `suburi` set after
-    /// preroll, so a different sidecar needs a rebuilt player (see
-    /// [`VideoPlayer::rebuild_for_subtitle_selection`]).
+    /// The sidecar selected for app-side rendering. `playbin` never gets a `suburi`: the
+    /// cues are parsed here and drawn against the frame clock.
+    pub(crate) active_external_subtitle: Option<Arc<ParsedSubtitleTrack>>,
+    /// The path of [`VideoPlayer::active_external_subtitle`], kept separate so the selection
+    /// enum can carry it without cloning the whole parsed track.
     pub(crate) loaded_external_subtitle: Option<PathBuf>,
+    /// Parsed sidecars by path: switching between them (or carrying one across a player swap)
+    /// is an in-memory lookup, never a pipeline rebuild.
+    pub(crate) external_subtitle_cache: HashMap<PathBuf, Arc<ParsedSubtitleTrack>>,
     /// True once `Off` cleared `PLAY_FLAG_TEXT` on a legacy `playbin`: that tears the text branch
     /// down for good, so the next `Embedded` pick needs a rebuilt pipeline to render again (see
     /// [`VideoPlayer::needs_subtitle_rebuild`]).
@@ -82,8 +87,8 @@ pub struct VideoPlayer {
     pub(crate) subtitle_track_cache: RefCell<CachedTrackList>,
     /// Bumped on every stream-collection update; part of the track cache key.
     pub(crate) stream_collection_generation: u64,
-    /// Everything [`VideoPlayer::new`] was called with, so a sidecar switch can rebuild the
-    /// same pipeline shape.
+    /// Everything [`VideoPlayer::new`] was called with, so a text-branch rebuild can recreate
+    /// the same pipeline shape.
     pub(crate) create_params: VideoCreateParams,
     pub(crate) stream_collection: Option<gst::StreamCollection>,
     pub(crate) selected_stream_ids: Vec<String>,
@@ -97,17 +102,15 @@ pub struct VideoPlayer {
     pub(crate) runtime_error: Option<String>,
     /// Alpha-path decode failure seen on the bus; consumed by the opaque-fallback retry.
     pub(crate) alpha_decode_error: Option<String>,
-    /// A sidecar rebuild building a replacement on a helper thread: this pipeline keeps playing
-    /// until [`VideoPlayer::poll_pending_subtitle_rebuild`] has one to swap in.
+    /// A text-branch rebuild building a replacement on a helper thread: this pipeline keeps
+    /// playing until [`VideoPlayer::poll_pending_subtitle_rebuild`] has one to swap in.
     pub(crate) pending_subtitle_rebuild: Option<PendingSubtitleRebuild>,
 }
 
-/// A replacement pipeline a new subtitle sidecar is being prerolled into, off the UI thread.
+/// A replacement pipeline for an embedded text branch, being built off the UI thread.
 pub(crate) struct PendingSubtitleRebuild {
-    /// The sidecar the replacement is built with: a later choice supersedes the whole rebuild.
-    pub(crate) sidecar: Option<PathBuf>,
-    /// The subtitle selection the replacement is built with. The sidecar alone cannot express
-    /// it: the rebuild that recovers a text branch `Off` tore down targets an `Embedded` track.
+    /// The subtitle selection the replacement is built with. Only recovering an embedded text
+    /// branch needs a rebuild; external sidecars never do.
     pub(crate) target_subtitle: VideoSubtitleSelection,
     pub(crate) result: crossbeam_channel::Receiver<Result<VideoPlayer, String>>,
     /// Set when this rebuild is superseded (dropped): its thread stops at the next checkpoint

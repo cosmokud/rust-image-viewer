@@ -53,6 +53,7 @@ pub(crate) mod player_transport;
 pub(crate) mod player_volume;
 pub(crate) mod properties;
 pub(crate) mod state;
+pub(crate) mod subtitles;
 pub(crate) mod tests;
 pub(crate) mod types;
 
@@ -81,5 +82,6 @@ pub(crate) use player_transport::*;
 pub(crate) use player_volume::*;
 pub(crate) use properties::*;
 pub(crate) use state::*;
+pub(crate) use subtitles::*;
 pub(crate) use tests::*;
 pub(crate) use types::*;

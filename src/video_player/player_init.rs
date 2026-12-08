@@ -212,46 +212,35 @@ impl VideoPlayer {
             .clone()
     }
 
-    /// Start building a replacement pipeline with `subri` prerolled, off the UI thread.
+    /// Start a replacement pipeline for an `Embedded` pick that needs a live text branch, off
+    /// the UI thread.
     ///
-    /// `playbin` only honours `suburi` before the first preroll, so a new sidecar needs a whole
-    /// new pipeline. It is created, prerolled and handed this player's track selection before it
-    /// is seeked and started, on the `riv-video-rebuild` thread: this pipeline keeps playing (and
-    /// the UI thread stays responsive) until [`VideoPlayer::poll_pending_subtitle_rebuild`] swaps
-    /// the replacement in. A later call supersedes an earlier one, so a stale rebuild can never
-    /// overwrite a newer choice; the superseded replacement is dropped on the thread that built it.
-    /// Start a rebuild that prerolls `subri`, for the tests that only exercise the sidecar path.
-    #[cfg(test)]
-    pub fn rebuild_with_initial_subtitle(&mut self, subri: Option<&Path>) -> Result<(), String> {
-        let target = match subri {
-            Some(path) => VideoSubtitleSelection::External(path.to_path_buf()),
-            None => VideoSubtitleSelection::Off,
-        };
-        self.rebuild_for_subtitle_selection(subri, target)
-    }
-
-    /// Same, for a selection the sidecar alone cannot name: the rebuild that recovers the text
-    /// branch `Off` tore down is built without any sidecar and switched to an `Embedded` track.
+    /// Only recovering an embedded text branch needs this: `Off` clears `PLAY_FLAG_TEXT` and on
+    /// legacy `playbin` that tears the text streams down, while an external sidecar is rendered
+    /// from parsed cues and never touches `playbin` at all. The replacement is created,
+    /// prerolled and handed this player's track selection before it is seeked and started, on
+    /// the `riv-video-rebuild` thread: this pipeline keeps playing (and the UI thread stays
+    /// responsive) until [`VideoPlayer::poll_pending_subtitle_rebuild`] swaps the replacement
+    /// in. A later call supersedes an earlier one, so a stale rebuild can never overwrite a
+    /// newer choice; the superseded replacement is dropped on the thread that built it.
     pub(crate) fn rebuild_for_subtitle_selection(
         &mut self,
-        subri: Option<&Path>,
         target_subtitle: VideoSubtitleSelection,
     ) -> Result<(), String> {
         let params = self.rebuild_create_params();
-        // A rebuild already running for this same sidecar and target is reused. Any other one is
-        // for a superseded choice: dropping it sets its cancel flag, so its thread stops at the
-        // next checkpoint instead of finishing a pipeline nobody will swap in.
+        // A rebuild already running for this same target is reused. Any other one is for a
+        // superseded choice: dropping it sets its cancel flag, so its thread stops at the next
+        // checkpoint instead of finishing a pipeline nobody will swap in.
         let pending = self.pending_subtitle_rebuild.take();
-        if pending.as_ref().is_some_and(|pending| {
-            pending.sidecar.as_deref() == subri && pending.target_subtitle == target_subtitle
-        }) {
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.target_subtitle == target_subtitle)
+        {
             self.pending_subtitle_rebuild = pending;
             return Ok(());
         }
         // This pipeline already has what the target names, with a live text branch, so there is
-        // nothing to rebuild for. `Off` never needs one. The sidecar match alone is not enough:
-        // after `Off` tore the branch down, `External -> Off -> External` with the same sidecar
-        // must still rebuild instead of writing `current-text` onto a dead branch.
+        // nothing to rebuild for. `Off` and `External` never need one.
         if !self.needs_subtitle_rebuild(&target_subtitle) {
             return Ok(());
         }
@@ -259,8 +248,6 @@ impl VideoPlayer {
         let position = self.displayed_position();
         let selection = self.track_selection_snapshot();
         let playing = self.is_playing;
-        let subri = subri.map(Path::to_path_buf);
-        let thread_subri = subri.clone();
         let thread_target = target_subtitle.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
@@ -287,8 +274,7 @@ impl VideoPlayer {
                         if cancelled() {
                             return Err(REBUILD_CANCELLED.to_string());
                         }
-                        // Preroll first: `suburi` has to be in place before it and the seek
-                        // needs streams.
+                        // Preroll first: the seek needs streams.
                         replacement.pause()?;
                         let _ = replacement.wait_for_paused_preroll(Duration::from_millis(500));
                         replacement.update_duration();
@@ -324,8 +310,8 @@ impl VideoPlayer {
                         }
                         Ok(())
                     };
-                    // The same decoder-fallback ladder a normal load uses: a sidecar switch
-                    // must not be the one path that gives up on the first failed decoder.
+                    // The same decoder-fallback ladder a normal load uses: recovering a text
+                    // branch must not be the one path that gives up on the first failed decoder.
                     let created = create_video_player_with_fallback(
                         &params.path,
                         params.muted,
@@ -336,7 +322,7 @@ impl VideoPlayer {
                         params.prefer_zero_copy_gpu,
                         params.source_dimensions,
                         params.output_dimensions,
-                        thread_subri.as_deref(),
+                        None,
                         start,
                     );
                     // Cancellation wins over whatever the ladder reported: a superseded
@@ -354,7 +340,6 @@ impl VideoPlayer {
             .map_err(|err| format!("Failed to start the subtitle rebuild: {}", err))?;
 
         self.pending_subtitle_rebuild = Some(PendingSubtitleRebuild {
-            sidecar: subri,
             target_subtitle,
             result,
             cancel,
@@ -362,7 +347,7 @@ impl VideoPlayer {
         Ok(())
     }
 
-    /// Swap in the replacement a background sidecar rebuild finished, if one is ready.
+    /// Swap in the replacement a background text-branch rebuild finished, if one is ready.
     ///
     /// Called once per frame: the swap never happens at the click that started the rebuild, so a
     /// failure is reported here instead. `Ok(true)` means a replacement landed (and the caller
@@ -413,14 +398,14 @@ impl VideoPlayer {
         Ok(true)
     }
 
-    /// Whether a background sidecar rebuild is still running (the UI keeps repainting for it).
+    /// Whether a background text-branch rebuild is still running (the UI keeps repainting for it).
     pub fn has_pending_subtitle_rebuild(&self) -> bool {
         self.pending_subtitle_rebuild.is_some()
     }
 
     /// [`VideoPlayer::create_params`] with the volume and mute this player is at now, so a
-    /// rebuild does not reset them to what this pipeline started with (a sidecar switch or a
-    /// migration right after `set_volume`/`set_muted` would otherwise lose both).
+    /// rebuild does not reset them to what this pipeline started with (a rebuild right after
+    /// `set_volume`/`set_muted` would otherwise lose both).
     pub(crate) fn rebuild_create_params(&self) -> VideoCreateParams {
         let mut params = self.create_params.clone();
         params.muted = self.is_muted;
@@ -430,8 +415,9 @@ impl VideoPlayer {
 
     /// Create a new video player for the given file.
     ///
-    /// `initial_suburi` is an external subtitle sidecar: `playbin` 1.28 only honours `suburi`
-    /// when it is set before the first preroll, so it cannot be attached to a live player.
+    /// `initial_suburi` is an external subtitle sidecar, parsed here and rendered from its cues:
+    /// `playbin` is never given a `suburi` (see [`subtitles`]). An unreadable sidecar is logged
+    /// and left unselected instead of failing the video.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         path: &Path,
@@ -454,6 +440,18 @@ impl VideoPlayer {
             enable_d3d12_decode,
         );
         Self::ensure_init()?;
+
+        // External subtitles are parsed and drawn by the app, never handed to `playbin` as a
+        // `suburi`: `subparse`/`streamsynchronizer` shifted them against the video clock and a
+        // switch meant rebuilding the pipeline. An unreadable sidecar must not cost the video.
+        let initial_external =
+            initial_suburi.and_then(|path| match subtitles::parse_subtitle_file(path) {
+                Ok(track) => Some((path.to_path_buf(), Arc::new(track))),
+                Err(err) => {
+                    crate::diag::trace("video-subtitles", &err);
+                    None
+                }
+            });
 
         // Build a correct file:// URI (including percent-encoding for spaces, etc.).
         // Using a raw `file:///C:/path with spaces.mp4` string is not a valid URI.
@@ -491,15 +489,9 @@ Ensure your GStreamer installation includes the playback elements (usually from 
         configure_local_file_playback_buffering(&playbin, uri.as_str());
         configure_local_file_source_read_behavior(&playbin, uri.as_str());
 
-        // Must be set before the first preroll: playbin 1.28 ignores a later `suburi`.
-        if let Some(subri) = initial_suburi {
-            let subtitle_uri = gst::glib::filename_to_uri(subri, None)
-                .map_err(|err| format!("Failed to build subtitle URI: {}", err))?;
-            set_optional_string_property(
-                playbin.upcast_ref(),
-                "suburi",
-                Some(subtitle_uri.as_str()),
-            );
+        // Embedded text stays off while an external sidecar is selected: both would render.
+        if initial_external.is_some() {
+            disable_playbin_flags(playbin.upcast_ref(), PLAY_FLAG_TEXT);
         }
 
         let pipeline = playbin
@@ -669,6 +661,8 @@ Ensure your GStreamer installation includes the playback elements (usually from 
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .new_preroll(move |sink| {
+                    // Deliberately not gated on `seek_in_progress`: the primed post-seek
+                    // frame is pulled with `try_pull_preroll` (see `prime_post_seek_frame_parts`).
                     if let Ok(sample) = sink.pull_preroll() {
                         process_video_sample(sample, state_clone_preroll.as_ref());
                     }
@@ -708,9 +702,16 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             eos_seen: false,
             audio_selection: VideoAudioSelection::Track(0),
             audio_selection_is_default: true,
-            subtitle_selection: VideoSubtitleSelection::Off,
-            subtitle_selection_is_default: false,
-            loaded_external_subtitle: initial_suburi.map(Path::to_path_buf),
+            subtitle_selection: initial_external
+                .as_ref()
+                .map(|(path, _)| VideoSubtitleSelection::External(path.clone()))
+                .unwrap_or(VideoSubtitleSelection::Off),
+            subtitle_selection_is_default: initial_external.is_none(),
+            active_external_subtitle: initial_external
+                .as_ref()
+                .map(|(_, track)| Arc::clone(track)),
+            loaded_external_subtitle: initial_external.as_ref().map(|(path, _)| path.clone()),
+            external_subtitle_cache: initial_external.iter().cloned().collect(),
             text_branch_disabled: false,
             audio_track_cache: RefCell::default(),
             subtitle_track_cache: RefCell::default(),
@@ -736,14 +737,6 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             pending_subtitle_rebuild: None,
         };
 
-        let mut player = player;
-        if let Some(subri) = &player.loaded_external_subtitle {
-            player.subtitle_selection = VideoSubtitleSelection::External(subri.clone());
-        } else {
-            // Embedded subtitles stay auto-selected once the stream is known (post-preroll).
-            player.subtitle_selection = VideoSubtitleSelection::Off;
-            player.subtitle_selection_is_default = true;
-        }
         player.apply_subtitle_font_fallback_for_selection(&player.subtitle_selection);
 
         // Apply initial volume/mute settings

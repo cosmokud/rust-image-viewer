@@ -5,23 +5,17 @@ use crate::prelude::*;
 
 /// Apply a subtitle choice to a live player.
 ///
-/// A sidecar the pipeline was not prerolled with is ignored by `playbin` 1.28, and a pick after
-/// `Off` needs a text branch the legacy pipeline no longer has, so both start a background
-/// rebuild of the player (position, play state, volume, mute and the audio selection come
-/// along). The live picture keeps playing until the replacement is ready, and a newer choice
-/// supersedes the rebuild still in flight.
+/// An embedded pick that needs a text branch the legacy pipeline no longer has starts a
+/// background rebuild of the player (position, play state, volume, mute and the audio selection
+/// come along). External sidecars need none: they are parsed into memory and drawn by the app,
+/// so the pick is an instant in-memory swap. The live picture keeps playing until the
+/// replacement is ready, and a newer choice supersedes the rebuild still in flight.
 pub(crate) fn apply_video_subtitle_selection(
     player: &mut VideoPlayer,
     selection: VideoSubtitleSelection,
 ) -> Result<(), String> {
     if player.needs_subtitle_rebuild(&selection) {
-        let subri = match &selection {
-            VideoSubtitleSelection::External(path) => Some(path.clone()),
-            // A rebuilt pipeline with no `suburi`, which also sheds the sidecar a previous
-            // `External` pick left loaded.
-            VideoSubtitleSelection::Off | VideoSubtitleSelection::Embedded(_) => None,
-        };
-        return player.rebuild_for_subtitle_selection(subri.as_deref(), selection);
+        return player.rebuild_for_subtitle_selection(selection);
     }
     player.set_subtitle_selection(selection)
 }
@@ -29,25 +23,19 @@ pub(crate) fn apply_video_subtitle_selection(
 /// Move the user's audio/subtitle choice onto a replacement player (LQ→HQ swap, resize reload).
 ///
 /// A selection the incoming player cannot reach with a live switch is carried by rebuilding it:
-/// an external subtitle has to be prerolled as its `suburi`, and an embedded pick over a loaded
-/// sidecar has to shed it (a live `tx3g` <-> `suburi` switch deadlocks `playbin`). That rebuild
-/// lands on a later frame (see [`VideoPlayer::poll_pending_subtitle_rebuild`]).
+/// an embedded pick after `Off` tore the text branch down needs a pipeline that has one again.
+/// External sidecars never do: they are parsed cues, carried onto the replacement in memory.
+/// That rebuild lands on a later frame (see [`VideoPlayer::poll_pending_subtitle_rebuild`]).
 pub(crate) fn migrate_video_track_selection(
     from: &VideoPlayer,
     to: &mut VideoPlayer,
 ) -> Result<(), String> {
     let snapshot = from.track_selection_snapshot();
     if to.needs_subtitle_rebuild(&snapshot.subtitle) {
-        let subri = match &snapshot.subtitle {
-            VideoSubtitleSelection::External(path) => Some(path.clone()),
-            // A rebuilt pipeline with no `suburi`, which also sheds the sidecar a previous
-            // `External` pick left loaded.
-            VideoSubtitleSelection::Off | VideoSubtitleSelection::Embedded(_) => None,
-        };
         // The rebuild carries this player's selection into the replacement, so the audio
         // track has to be in place before it starts.
         let audio_error = to.set_audio_selection(snapshot.audio).err();
-        to.rebuild_for_subtitle_selection(subri.as_deref(), snapshot.subtitle)?;
+        to.rebuild_for_subtitle_selection(snapshot.subtitle)?;
         return audio_error.map_or(Ok(()), Err);
     }
     to.apply_track_selection_snapshot(&snapshot)

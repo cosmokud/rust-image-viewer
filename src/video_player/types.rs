@@ -51,9 +51,9 @@ pub enum VideoSubtitleSelection {
     /// text branch down, so the next `Embedded` pick rebuilds the pipeline.
     Off,
     /// Embedded track by its 0-based position in [`VideoPlayer::embedded_subtitle_tracks`].
-    /// With an external sidecar loaded the playbin index is this plus one.
     Embedded(i32),
-    /// External sidecar file. Only applies to a pipeline prerolled with that `suburi`.
+    /// External sidecar file, parsed and drawn by the app against the frame clock. Selecting
+    /// one never rebuilds or flush-seeks the pipeline.
     External(PathBuf),
 }
 

@@ -15,7 +15,7 @@ use image_simd::u16x8;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -191,7 +191,9 @@ impl VideoPlayer {
             audio_selection_is_default: true,
             subtitle_selection: VideoSubtitleSelection::Off,
             subtitle_selection_is_default: false,
+            active_external_subtitle: None,
             loaded_external_subtitle: None,
+            external_subtitle_cache: HashMap::new(),
             text_branch_disabled: false,
             audio_track_cache: RefCell::default(),
             subtitle_track_cache: RefCell::default(),
@@ -355,6 +357,9 @@ impl VideoPlayer {
 
         // Mirrors what `seek_to_time(0.0)` + `play()` did inline before the queue existed.
         self.state.clear_frames();
+        // The 100ms position cache still holds the pre-seek time: a stalled-window check right
+        // after the restart would otherwise read the old position.
+        self.last_position.set(None);
         self.last_frame_pts = None;
         self.eos_seen = false;
         self.last_frame_at.set(None);
