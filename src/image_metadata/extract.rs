@@ -179,7 +179,9 @@ fn extract_jpeg<R: Read + Seek>(
     let want_exif = opts.exif || opts.makernotes;
     let want_xmp = opts.xmp;
     let mut icc_parts: Vec<(u8, u8, Vec<u8>)> = Vec::new();
-    let mut jumbf_parts: Vec<(u16, Vec<u8>)> = Vec::new();
+    // (box instance, packet sequence, fragment): a JUMBF stream is split across APP11
+    // segments and must be reassembled in sequence order.
+    let mut jumbf_parts: Vec<(u16, u32, Vec<u8>)> = Vec::new();
     let mut pos = 2u64;
 
     loop {
@@ -271,10 +273,13 @@ fn extract_jpeg<R: Read + Seek>(
             }
             0xEB if opts.c2pa => {
                 if let Some(data) = read_bounded(reader, payload_len, MAX_C2PA_BYTES)? {
+                    // ISO 19566-5: "JP", 2-byte box instance, 4-byte packet sequence,
+                    // then a fragment of the JUMBF stream.
                     if let Some(rest) = data.strip_prefix(b"JP") {
-                        if rest.len() >= 2 {
-                            let seq = u16::from_be_bytes([rest[0], rest[1]]);
-                            jumbf_parts.push((seq, rest[2..].to_vec()));
+                        if rest.len() >= 6 {
+                            let instance = u16::from_be_bytes([rest[0], rest[1]]);
+                            let seq = u32::from_be_bytes([rest[2], rest[3], rest[4], rest[5]]);
+                            jumbf_parts.push((instance, seq, rest[6..].to_vec()));
                         }
                     }
                 }
@@ -289,20 +294,45 @@ fn extract_jpeg<R: Read + Seek>(
         out.icc = assemble_icc(&mut icc_parts);
     }
     if opts.c2pa {
-        jumbf_parts.sort_by_key(|(seq, _)| *seq);
-        let mut data = Vec::new();
-        for (_, part) in jumbf_parts {
-            if data.len() + part.len() > MAX_C2PA_BYTES {
-                data.clear();
-                break;
-            }
-            data.extend_from_slice(&part);
-        }
-        if !data.is_empty() {
-            out.c2pa = Some(data);
-        }
+        out.c2pa = assemble_jumbf(&mut jumbf_parts);
     }
     Ok(())
+}
+
+/// Reassembles a JUMBF stream split over JPEG APP11 segments.
+///
+/// Each segment repeats the 8-byte box header of the stream it belongs to, so only the first
+/// fragment keeps it; the last segment may also be padded to an even length, so the stream is
+/// cut back to the size its header declares.
+fn assemble_jumbf(parts: &mut [(u16, u32, Vec<u8>)]) -> Option<Vec<u8>> {
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by_key(|(instance, sequence, _)| (*instance, *sequence));
+    let mut data = Vec::new();
+    let mut header: Option<[u8; 8]> = None;
+    for (_, _, part) in parts.iter() {
+        let repeated_header = header.is_some_and(|known| part.starts_with(&known));
+        let payload = if repeated_header {
+            &part[8..]
+        } else {
+            &part[..]
+        };
+        if header.is_none() && part.len() >= 8 {
+            header = part[..8].try_into().ok();
+        }
+        if data.len() + payload.len() > MAX_C2PA_BYTES {
+            return None;
+        }
+        data.extend_from_slice(payload);
+    }
+    if let Some(header) = header {
+        let declared = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        if declared >= 8 && declared <= data.len() {
+            data.truncate(declared);
+        }
+    }
+    (!data.is_empty()).then_some(data)
 }
 
 fn assemble_icc(parts: &mut [(u8, u8, Vec<u8>)]) -> Option<Vec<u8>> {

@@ -58,6 +58,8 @@ pub struct ProbedImageDims {
     /// Display size the XMP crop keeps, when there is one.
     pub crop_width: u32,
     pub crop_height: u32,
+    /// Only filled by [`probe_image`] (decoders that apply the profile): a pure dimension
+    /// probe never reads ICC and always reports `false`.
     pub has_icc_profile: bool,
     /// The [`crate::image_metadata::probe_flags`] bits this probe consulted.
     pub probed_flags: u8,

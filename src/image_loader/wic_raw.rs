@@ -1078,6 +1078,37 @@ mod tests {
                 }
             }
         }
+        // The orientation is applied exactly once by the display path: zero times with the
+        // toggles off, and once (source dims swapped) with EXIF on.
+        if let Ok(frame) = load_wic_raw_rgba(&temp, 0, false) {
+            let off = crate::image_metadata::MetadataOptions::none();
+            let (_, _, off_w, off_h, _) =
+                LoadedImage::load_static_raw_rgba_with_options(&temp, None, &off, false)
+                    .expect("tiled decode with metadata off");
+            assert_eq!(
+                (off_w, off_h),
+                (frame.width, frame.height),
+                "orientation off must not rotate WIC pixels"
+            );
+            let exif_on = crate::image_metadata::MetadataOptions {
+                exif: true,
+                ..crate::image_metadata::MetadataOptions::none()
+            };
+            let orientation = metadata.orientation.unwrap_or(1);
+            let (expected_w, expected_h) = crate::image_metadata::apply_orientation_dims(
+                frame.width,
+                frame.height,
+                orientation,
+            );
+            let (_, _, on_w, on_h, _) =
+                LoadedImage::load_static_raw_rgba_with_options(&temp, None, &exif_on, false)
+                    .expect("tiled decode with EXIF on");
+            assert_eq!(
+                (on_w, on_h),
+                (expected_w, expected_h),
+                "EXIF orientation {orientation} must be applied exactly once"
+            );
+        }
         let _ = std::fs::remove_file(&temp);
         assert!(rotated.is_ok(), "patched DNG must still decode");
         assert_eq!(

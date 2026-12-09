@@ -7372,3 +7372,114 @@ fn metadata_change_invalidation_drops_layout_and_loader_state() {
     assert!(viewer.manga_layout_offsets.is_empty());
     assert!(viewer.image_cached_dims_memo.get().is_none());
 }
+
+#[test]
+fn metadata_toggles_are_live_in_every_viewing_mode() {
+    let dir = unique_subtitle_test_dir("metadata_live_modes");
+    let path = dir.join("multi.jpg");
+    std::fs::write(&path, crate::image_metadata::multi_tests::multi_jpeg()).unwrap();
+    // The dimension cache is process-global; a record probed under other options must not
+    // answer this test's lookups.
+    set_metadata_cache_enabled(false);
+
+    for mode in Mode::ALL {
+        let mut viewer = ImageViewer::default();
+        set_test_mode(&mut viewer, mode);
+        viewer.image_list = vec![path.clone()];
+        viewer.current_index = 0;
+
+        // EXIF off: the stored frame size.
+        viewer.config.metadata_exif = false;
+        let opts = viewer.metadata_options();
+        assert!(!opts.any_enabled(), "{mode:?}");
+        assert_eq!(
+            viewer.solo_known_media_dimensions(&path, MediaType::Image, true),
+            Some((96, 64)),
+            "{mode:?}: stored frame size with every toggle off"
+        );
+
+        // EXIF on: Orientation 6 swaps the sides.
+        viewer.config.metadata_exif = true;
+        let opts = viewer.metadata_options();
+        assert_eq!(opts, MetadataOptions::default(), "{mode:?}");
+        assert_eq!(
+            viewer.solo_known_media_dimensions(&path, MediaType::Image, true),
+            Some((64, 96)),
+            "{mode:?}: EXIF orientation is applied live"
+        );
+
+        // The strip/grid loader probes with the same live options.
+        viewer.ensure_manga_loader();
+        assert_eq!(
+            viewer.manga_loader.as_ref().unwrap().metadata_options,
+            opts,
+            "{mode:?}"
+        );
+        assert_eq!(
+            MangaLoader::probe_image_dimensions_cached(&path, &opts),
+            Some((64, 96)),
+            "{mode:?}"
+        );
+
+        viewer.config.metadata_icc = true;
+        viewer.ensure_manga_loader();
+        assert!(
+            viewer.manga_loader.as_ref().unwrap().metadata_options.icc,
+            "{mode:?}: a later toggle reaches the loader without a restart"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metadata_change_invalidates_every_viewing_mode() {
+    for mode in Mode::ALL {
+        let mut viewer = ImageViewer::default();
+        set_test_mode(&mut viewer, mode);
+        viewer.config.metadata_xmp = true;
+        viewer.config.metadata_xmp_adjustments = true;
+
+        let mut loader = MangaLoader::without_workers();
+        loader
+            .dimension_cache
+            .insert(0, (10, 20, MangaMediaType::StaticImage));
+        let generation = loader.current_generation;
+        let dim_generation = loader.current_dim_generation;
+        viewer.manga_loader = Some(loader);
+
+        viewer.masonry_layout_valid = true;
+        viewer
+            .masonry_layout_items
+            .push(MasonryItemLayout::default());
+        viewer.manga_total_height_cache_valid = true;
+        viewer.manga_layout_offsets = vec![0.0, 10.0];
+        viewer.image_cached_dims_memo.set(Some(ImageCachedDimsMemo {
+            list_signature: 1,
+            index: 0,
+            texture_dims: None,
+            value: Some((5, 6)),
+        }));
+
+        viewer.invalidate_for_metadata_change();
+
+        let loader = viewer.manga_loader.as_ref().expect("loader stays");
+        assert_eq!(
+            loader.metadata_options,
+            viewer.metadata_options(),
+            "{mode:?}"
+        );
+        assert!(loader.metadata_options.xmp_adjustments, "{mode:?}");
+        assert!(loader.dimension_cache.is_empty(), "{mode:?}");
+        assert!(loader.current_generation > generation, "{mode:?}");
+        assert!(loader.current_dim_generation > dim_generation, "{mode:?}");
+        assert!(!viewer.masonry_layout_valid, "{mode:?}");
+        assert!(viewer.masonry_layout_items.is_empty(), "{mode:?}");
+        assert!(!viewer.manga_total_height_cache_valid, "{mode:?}");
+        assert!(viewer.manga_layout_offsets.is_empty(), "{mode:?}");
+        assert!(viewer.image_cached_dims_memo.get().is_none(), "{mode:?}");
+        assert!(viewer.pending_media_layout, "{mode:?}");
+        assert!(viewer.image_changed, "{mode:?}");
+        assert!(viewer.needs_repaint, "{mode:?}");
+    }
+}

@@ -19,6 +19,8 @@ mod types;
 mod xmp;
 
 #[cfg(test)]
+pub(crate) mod multi_tests;
+#[cfg(test)]
 mod tests;
 
 pub use apply::{

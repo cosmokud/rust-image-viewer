@@ -193,7 +193,8 @@ fn icc_app2(icc: &[u8]) -> (u8, Vec<u8>) {
 
 fn c2pa_app11(jumbf: &[u8]) -> (u8, Vec<u8>) {
     let mut payload = b"JP".to_vec();
-    payload.extend(0u16.to_be_bytes());
+    payload.extend(0x0211u16.to_be_bytes()); // box instance
+    payload.extend(1u32.to_be_bytes()); // packet sequence
     payload.extend_from_slice(jumbf);
     (0xEB, payload)
 }

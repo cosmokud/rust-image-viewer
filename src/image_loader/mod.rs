@@ -41,6 +41,8 @@ pub(crate) mod loaded;
 pub(crate) mod memory_budget;
 #[cfg(test)]
 mod metadata_tests;
+#[cfg(test)]
+mod multi_metadata_tests;
 pub(crate) mod probe;
 pub(crate) mod reader;
 pub(crate) mod rotate;
