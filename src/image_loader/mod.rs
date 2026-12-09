@@ -39,6 +39,8 @@ pub(crate) mod large_decode;
 pub(crate) mod load;
 pub(crate) mod loaded;
 pub(crate) mod memory_budget;
+#[cfg(test)]
+mod metadata_tests;
 pub(crate) mod probe;
 pub(crate) mod reader;
 pub(crate) mod rotate;

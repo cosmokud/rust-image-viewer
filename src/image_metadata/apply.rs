@@ -27,32 +27,76 @@ pub fn effective_display_dims(
         return (1, 1);
     }
     if let Some(adj) = &visual.xmp_adjustments {
-        if adj.has_crop {
-            if let Some((left, top, right, bottom)) = normalized_crop(adj) {
-                let cw = ((f64::from(w) * f64::from(right - left)).round() as u32).max(1);
-                let ch = ((f64::from(h) * f64::from(bottom - top)).round() as u32).max(1);
-                return (cw.min(w), ch.min(h));
-            }
+        if let Some(dims) = xmp_crop_display_dims(raw_w, raw_h, visual.orientation, adj) {
+            return dims;
         }
     }
     (w, h)
 }
 
+/// Final display dimensions for an orientation plus a valid XMP crop, or `None` when the
+/// adjustments carry no usable crop.
+pub fn xmp_crop_display_dims(
+    raw_w: u32,
+    raw_h: u32,
+    orientation: u8,
+    adj: &XmpAdjustments,
+) -> Option<(u32, u32)> {
+    if !adj.has_crop {
+        return None;
+    }
+    let (w, h) = apply_orientation_dims(raw_w, raw_h, orientation);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (left, top, right, bottom) = normalized_crop(adj)?;
+    let cw = ((f64::from(w) * f64::from(right - left)).round() as u32).max(1);
+    let ch = ((f64::from(h) * f64::from(bottom - top)).round() as u32).max(1);
+    Some((cw.min(w), ch.min(h)))
+}
+
 /// Applies orientation 1..=8 to an RGBA8 buffer, returning `(pixels, width, height)`.
 ///
-/// Delegates to the EXIF thumbnail path's transform so both use one implementation.
+/// The one implementation of the EXIF transform: the thumbnail fast-path and the static
+/// decoders all go through it.
 pub fn apply_orientation_rgba8(
     pixels: Vec<u8>,
     w: u32,
     h: u32,
     orientation: u8,
 ) -> (Vec<u8>, u32, u32) {
-    if !(1..=8).contains(&orientation) || w == 0 || h == 0 {
-        return (pixels, w, h);
+    let w = w as usize;
+    let h = h as usize;
+    if orientation <= 1 || orientation > 8 || w == 0 || h == 0 || pixels.len() != w * h * 4 {
+        return (pixels, w as u32, h as u32);
     }
-    let (new_w, new_h, out) =
-        crate::image_loader::apply_exif_orientation(w, h, pixels, u32::from(orientation));
-    (out, new_w, new_h)
+
+    let (new_w, new_h) = if matches!(orientation, 5..=8) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut out = vec![0u8; new_w * new_h * 4];
+
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            let src = (y * w + x) * 4;
+            let dst = (ny * new_w + nx) * 4;
+            out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+        }
+    }
+
+    (out, new_w as u32, new_h as u32)
 }
 
 /// Transforms RGBA8 pixels from an embedded ICC profile into sRGB.
@@ -133,20 +177,44 @@ pub fn apply_xmp_adjustments_rgba8(
     h: u32,
     adj: &XmpAdjustments,
 ) -> (Vec<u8>, u32, u32) {
+    let (pixels, w, h) = apply_xmp_crop_rgba8(pixels, w, h, adj);
+    apply_xmp_tonal_rgba8(pixels, w, h, adj)
+}
+
+/// The crop half of the XMP adjustments, meant to run on full-resolution pixels so the kept
+/// region keeps its detail before any downscale.
+pub fn apply_xmp_crop_rgba8(
+    pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    adj: &XmpAdjustments,
+) -> (Vec<u8>, u32, u32) {
+    if w == 0 || h == 0 || pixels.len() != (w as usize) * (h as usize) * 4 {
+        return (pixels, w, h);
+    }
+    if !adj.has_crop {
+        return (pixels, w, h);
+    }
+    let Some((left, top, right, bottom)) = normalized_crop(adj) else {
+        return (pixels, w, h);
+    };
+    crop_rgba(&pixels, w, h, left, top, right, bottom)
+}
+
+/// The tonal (and small-angle rotation) half of the XMP adjustments. Cheap enough to run after
+/// a downscale, where it touches far fewer pixels.
+pub fn apply_xmp_tonal_rgba8(
+    pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    adj: &XmpAdjustments,
+) -> (Vec<u8>, u32, u32) {
     if w == 0 || h == 0 || pixels.len() != (w as usize) * (h as usize) * 4 {
         return (pixels, w, h);
     }
     let mut out = pixels;
     apply_tonal_adjustments(&mut out, adj);
     let (mut width, mut height) = (w, h);
-    if adj.has_crop {
-        if let Some((left, top, right, bottom)) = normalized_crop(adj) {
-            let (cropped, cw, ch) = crop_rgba(&out, width, height, left, top, right, bottom);
-            out = cropped;
-            width = cw;
-            height = ch;
-        }
-    }
     if let Some(angle) = adj.crop_angle {
         if angle.is_finite() && angle.abs() > 0.01 {
             if let Some((rotated, rw, rh)) =

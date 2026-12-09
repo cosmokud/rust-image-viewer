@@ -4,6 +4,7 @@
 
 use super::*;
 
+use crate::image_metadata::{probe_effective_visual_from_path, MetadataOptions};
 use crate::image_resize::resize_rgba;
 use image::imageops::FilterType;
 use jwalk::WalkDir;
@@ -39,23 +40,56 @@ impl LoadedImage {
     ///
     /// `downscale_filter` - Filter used when downscaling images to fit max texture size
     /// `gif_filter` - Filter used when resizing GIF frames
+    #[allow(dead_code)]
     pub fn load_with_max_texture_side(
         path: &Path,
         max_texture_side: Option<u32>,
         downscale_filter: FilterType,
         gif_filter: FilterType,
     ) -> Result<Self, String> {
+        Self::load_with_max_texture_side_and_options(
+            path,
+            max_texture_side,
+            downscale_filter,
+            gif_filter,
+            &MetadataOptions::default(),
+            false,
+        )
+    }
+
+    /// [`Self::load_with_max_texture_side`] with metadata options and the RAW thumbnail
+    /// preference.
+    pub fn load_with_max_texture_side_and_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        downscale_filter: FilterType,
+        gif_filter: FilterType,
+        opts: &MetadataOptions,
+        prefer_raw_thumbnail_or_scaled: bool,
+    ) -> Result<Self, String> {
         if extension_is(path, "gif") {
-            Self::load_gif(path, max_texture_side, gif_filter)
+            Self::load_gif_with_options(path, max_texture_side, gif_filter, opts)
         } else if extension_is(path, "webp") {
             // Try loading as animated WEBP; fall back to static if decoding
             // fails or the file contains only a single frame.
-            match Self::load_animated_webp(path, max_texture_side, gif_filter) {
+            match Self::load_animated_webp_with_options(path, max_texture_side, gif_filter, opts) {
                 Ok(img) if img.frame_count() > 1 => Ok(img),
-                _ => Self::load_static(path, max_texture_side, downscale_filter),
+                _ => Self::load_static_with_options(
+                    path,
+                    max_texture_side,
+                    downscale_filter,
+                    opts,
+                    prefer_raw_thumbnail_or_scaled,
+                ),
             }
         } else {
-            Self::load_static(path, max_texture_side, downscale_filter)
+            Self::load_static_with_options(
+                path,
+                max_texture_side,
+                downscale_filter,
+                opts,
+                prefer_raw_thumbnail_or_scaled,
+            )
         }
     }
 
@@ -65,26 +99,69 @@ impl LoadedImage {
     /// first (a 35 MB / 144-frame GIF costs ~0.6 s of CPU per tile). Thumbnails only ever draw
     /// frame one, and the full animation is loaded separately by the focused-item path, so this
     /// reads the header and decodes exactly one frame.
+    #[allow(dead_code)]
     pub fn load_first_frame_thumbnail(
         path: &Path,
         max_texture_side: Option<u32>,
         downscale_filter: FilterType,
         gif_filter: FilterType,
     ) -> Result<Self, String> {
+        Self::load_first_frame_thumbnail_with_options(
+            path,
+            max_texture_side,
+            downscale_filter,
+            gif_filter,
+            &MetadataOptions::default(),
+            false,
+        )
+    }
+
+    /// [`Self::load_first_frame_thumbnail`] with metadata options and the RAW thumbnail
+    /// preference.
+    pub fn load_first_frame_thumbnail_with_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        downscale_filter: FilterType,
+        gif_filter: FilterType,
+        opts: &MetadataOptions,
+        prefer_raw_thumbnail_or_scaled: bool,
+    ) -> Result<Self, String> {
         if extension_is(path, "gif") {
-            Self::load_gif_first_frame(path, max_texture_side, gif_filter)
+            Self::load_gif_first_frame_with_options(path, max_texture_side, gif_filter, opts)
         } else {
-            Self::load_first_frame_only(path, max_texture_side, downscale_filter, gif_filter)
+            Self::load_first_frame_only_with_options(
+                path,
+                max_texture_side,
+                downscale_filter,
+                gif_filter,
+                opts,
+                prefer_raw_thumbnail_or_scaled,
+            )
         }
     }
 
     /// Read the GIF header and composite its first frame. `total_frames` stays unknown (1):
     /// the caller detects animation from the extension, and the seekbar comes from the
     /// full-animation load.
+    #[allow(dead_code)]
     pub(crate) fn load_gif_first_frame(
         path: &Path,
         max_texture_side: Option<u32>,
         gif_filter: FilterType,
+    ) -> Result<Self, String> {
+        Self::load_gif_first_frame_with_options(
+            path,
+            max_texture_side,
+            gif_filter,
+            &MetadataOptions::default(),
+        )
+    }
+
+    pub(crate) fn load_gif_first_frame_with_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        gif_filter: FilterType,
+        opts: &MetadataOptions,
     ) -> Result<Self, String> {
         use gif::DecodeOptions;
         use gif_dispose::Screen;
@@ -102,8 +179,11 @@ impl LoadedImage {
             return Err(err);
         }
 
+        let visual = probe_effective_visual_from_path(path, opts);
+        let (source_width, source_height) =
+            crate::image_metadata::effective_display_dims(width, height, &visual);
         let (target_width, target_height) =
-            Self::target_dimensions(width, height, max_texture_side);
+            Self::target_dimensions(source_width, source_height, max_texture_side);
         let mut screen = Screen::new_decoder(&decoder);
         let frame = decoder
             .read_next_frame()
@@ -114,12 +194,13 @@ impl LoadedImage {
             .blit_frame(frame)
             .map_err(|e| format!("Failed to composite GIF frame: {}", e))?;
 
-        let frame = Self::screen_frame(
+        let frame = Self::screen_frame_with_visual(
             &mut screen,
             target_width,
             target_height,
             gif_filter,
             delay_ms,
+            &visual,
         )?;
 
         Ok(LoadedImage {
@@ -127,8 +208,8 @@ impl LoadedImage {
             frames: vec![frame],
             current_frame: 0,
             last_frame_time: Instant::now(),
-            original_width: target_width,
-            original_height: target_height,
+            original_width: source_width,
+            original_height: source_height,
             animation_storage: AnimationStorage::FullyDecoded,
         })
     }

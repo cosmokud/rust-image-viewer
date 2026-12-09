@@ -63,7 +63,8 @@ pub(crate) fn cache_write_loop(
         let batch: Vec<(String, CachedRecord)> = pending
             .into_iter()
             .filter_map(|op| {
-                let record = resolve_record(&op.path, op.media_kind, op.width, op.height)?;
+                let record =
+                    resolve_record(&op.path, op.media_kind, op.width, op.height, op.probed)?;
                 Some((op.key, record))
             })
             .collect();

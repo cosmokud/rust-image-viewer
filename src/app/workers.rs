@@ -41,12 +41,16 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             max_texture_side,
             downscale_filter,
             gif_filter,
+            metadata_options,
         } => {
-            let result = LoadedImage::load_first_frame_only(
+            // Primary Solo/Floating load: never trade the frame for an embedded RAW preview.
+            let result = LoadedImage::load_first_frame_only_with_options(
                 &path,
                 Some(max_texture_side),
                 downscale_filter,
                 gif_filter,
+                &metadata_options,
+                false,
             )
             .map(|image| AsyncImageLoad {
                 image,
@@ -344,12 +348,16 @@ pub(crate) fn process_solo_probe_request(request: SoloProbeRequest) -> SoloProbe
             downscale_filter,
             gif_filter,
             texture_preload,
+            metadata_options,
         } => SoloProbeResult::Image {
-            cached: load_solo_probe_image(
+            cached: load_solo_probe_image_with_options(
                 path.as_path(),
                 max_texture_side,
                 downscale_filter,
                 gif_filter,
+                &metadata_options,
+                // Neighbour probe: a thumbnail-grade decode, so RAW may serve a preview.
+                true,
             ),
             path,
             max_texture_side,
@@ -468,15 +476,35 @@ pub(crate) fn load_solo_probe_image(
     downscale_filter: FilterType,
     gif_filter: FilterType,
 ) -> Option<CachedDecodedImage> {
+    load_solo_probe_image_with_options(
+        path,
+        max_texture_side,
+        downscale_filter,
+        gif_filter,
+        &MetadataOptions::default(),
+        true,
+    )
+}
+
+pub(crate) fn load_solo_probe_image_with_options(
+    path: &Path,
+    max_texture_side: u32,
+    downscale_filter: FilterType,
+    gif_filter: FilterType,
+    opts: &MetadataOptions,
+    prefer_raw_thumbnail_or_scaled: bool,
+) -> Option<CachedDecodedImage> {
     let stamp = file_stamp_for_path(path)?;
 
     // Thumbnail-grade load: one frame for every animated format. The full animation is loaded
     // separately when the media is actually shown.
-    let mut image = LoadedImage::load_first_frame_thumbnail(
+    let mut image = LoadedImage::load_first_frame_thumbnail_with_options(
         path,
         Some(max_texture_side),
         downscale_filter,
         gif_filter,
+        opts,
+        prefer_raw_thumbnail_or_scaled,
     )
     .ok()?;
     image.reset_animation_to_first_frame();

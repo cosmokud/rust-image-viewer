@@ -9,6 +9,7 @@
 
 mod apply;
 mod c2pa;
+mod cache;
 mod exif_parse;
 mod extract;
 mod icc;
@@ -22,15 +23,18 @@ mod tests;
 
 pub use apply::{
     apply_icc_to_srgb_rgba8, apply_orientation_dims, apply_orientation_rgba8,
-    apply_xmp_adjustments_rgba8, effective_display_dims,
+    apply_xmp_adjustments_rgba8, apply_xmp_crop_rgba8, apply_xmp_tonal_rgba8,
+    effective_display_dims, xmp_crop_display_dims,
 };
+pub use cache::{clear_metadata_summary_cache, probe_metadata_cached};
 pub use extract::{
     extract_metadata_chunks_from_bytes, extract_metadata_chunks_from_path,
     extract_metadata_chunks_from_reader, RawMetadataChunks,
 };
 pub use types::{
-    C2paSummary, EffectiveVisualMetadata, ExifSummary, IccSummary, ImageMetadataSummary,
-    IptcSummary, MakerNoteBlob, MakerNotesSummary, MetadataOptions, XmpAdjustments, XmpSummary,
+    probe_flags, C2paSummary, EffectiveVisualMetadata, ExifSummary, IccSummary,
+    ImageMetadataSummary, IptcSummary, MakerNoteBlob, MakerNotesSummary, MetadataOptions,
+    XmpAdjustments, XmpSummary,
 };
 
 use std::path::Path;
@@ -256,8 +260,61 @@ fn effective_from_summary(
     visual
 }
 
+/// The display-affecting subset of a probed summary, gated by `opts`.
+pub fn effective_visual_metadata(
+    summary: &ImageMetadataSummary,
+    opts: &MetadataOptions,
+) -> EffectiveVisualMetadata {
+    effective_from_summary(summary, opts)
+}
+
+/// The orientation a summary describes, without applying it.
+///
+/// Returns `(exif_orientation, xmp_orientation)` where `0` means absent and EXIF wins unless
+/// XMP orientation is enabled in `opts`.
+pub fn summary_orientations(summary: &ImageMetadataSummary, opts: &MetadataOptions) -> (u8, u8) {
+    let exif = summary
+        .exif
+        .as_ref()
+        .and_then(|exif| exif.orientation)
+        .filter(|value| (1..=8).contains(value))
+        .unwrap_or(0);
+    let xmp = summary
+        .xmp
+        .as_ref()
+        .and_then(|xmp| {
+            xmp.tiff_orientation
+                .or_else(|| xmp.crs_orientation.map(orientation_from_degrees))
+        })
+        .filter(|value| (1..=8).contains(value))
+        .unwrap_or(0);
+    let exif = if opts.exif { exif } else { 0 };
+    let xmp = if opts.xmp && opts.xmp_orientation {
+        xmp
+    } else {
+        0
+    };
+    (exif, xmp)
+}
+
+/// The crop rectangle a summary carries, as final `(width, height)` after orientation,
+/// or `None` when no usable crop is present (or XMP adjustments are disabled).
+pub fn summary_crop_display_dims(
+    summary: &ImageMetadataSummary,
+    opts: &MetadataOptions,
+    raw_w: u32,
+    raw_h: u32,
+) -> Option<(u32, u32)> {
+    if !opts.xmp_adjustments {
+        return None;
+    }
+    let adjustments = summary.xmp.as_ref()?.adjustments.as_ref()?;
+    let orientation = effective_from_summary(summary, opts).orientation;
+    xmp_crop_display_dims(raw_w, raw_h, orientation, adjustments)
+}
+
 /// Maps a `crs:Orientation` rotation in degrees onto an EXIF orientation.
-fn orientation_from_degrees(degrees: u8) -> u8 {
+pub fn orientation_from_degrees(degrees: u8) -> u8 {
     match u16::from(degrees) {
         90 => 6,
         180 => 3,

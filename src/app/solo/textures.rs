@@ -207,9 +207,12 @@ impl ImageViewer {
         self.error_message = None;
 
         if cached.is_animated_webp {
-            if let Some(rx) =
-                LoadedImage::start_streaming_webp(path, Some(max_texture_side), gif_filter)
-            {
+            if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
+                path,
+                Some(max_texture_side),
+                gif_filter,
+                &self.metadata_options(),
+            ) {
                 self.anim_stream_rx = Some(rx);
                 self.anim_stream_path = Some(path.clone());
                 self.anim_stream_done = false;
@@ -306,21 +309,39 @@ impl ImageViewer {
         media_type: MediaType,
         allow_sync_image_probe: bool,
     ) -> Option<(u32, u32)> {
+        let opts = self.metadata_options();
         match media_type {
             MediaType::Image => {
-                lookup_cached_dimensions(path, CachedMediaKind::Image).or_else(|| {
-                    if !allow_sync_image_probe {
-                        return None;
-                    }
+                lookup_cached_dimensions_with_options(path, CachedMediaKind::Image, &opts).or_else(
+                    || {
+                        if !allow_sync_image_probe {
+                            return None;
+                        }
 
-                    let dims = probe_image_dimensions(path);
-                    if let Some((width, height)) = dims {
-                        store_cached_dimensions(path, CachedMediaKind::Image, width, height);
-                    }
-                    dims
-                })
+                        let probed = probe_image(path, &opts)?;
+                        let (file_size, modified_nanos) =
+                            crate::cache_key::file_identity(path).unwrap_or((0, 0));
+                        store_probed_dimensions(
+                            path,
+                            CachedProbedDims {
+                                raw_width: probed.dims.raw_width,
+                                raw_height: probed.dims.raw_height,
+                                exif_orientation: probed.dims.exif_orientation,
+                                xmp_orientation: probed.dims.xmp_orientation,
+                                crop_width: probed.dims.crop_width,
+                                crop_height: probed.dims.crop_height,
+                                probed_flags: probed.dims.probed_flags,
+                                file_size,
+                                modified_nanos,
+                            },
+                        );
+                        Some((probed.dims.display_width, probed.dims.display_height))
+                    },
+                )
             }
-            MediaType::Video => lookup_cached_dimensions(path, CachedMediaKind::Video),
+            MediaType::Video => {
+                lookup_cached_dimensions_with_options(path, CachedMediaKind::Video, &opts)
+            }
         }
     }
 }

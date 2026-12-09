@@ -6944,3 +6944,41 @@ pub(crate) fn subtitle_preview_pill_follows_background_opacity_and_size() {
         "a larger font must grow the pill"
     );
 }
+
+#[test]
+fn metadata_change_invalidation_drops_layout_and_loader_state() {
+    let mut viewer = ImageViewer::default();
+    let mut loader = MangaLoader::without_workers();
+    loader
+        .dimension_cache
+        .insert(0, (10, 20, MangaMediaType::StaticImage));
+    let generation = loader.current_generation;
+    let dim_generation = loader.current_dim_generation;
+    viewer.manga_loader = Some(loader);
+
+    viewer.masonry_layout_valid = true;
+    viewer
+        .masonry_layout_items
+        .push(MasonryItemLayout::default());
+    viewer.manga_total_height_cache_valid = true;
+    viewer.manga_layout_offsets = vec![0.0, 10.0];
+    viewer.image_cached_dims_memo.set(Some(ImageCachedDimsMemo {
+        list_signature: 1,
+        index: 0,
+        texture_dims: None,
+        value: Some((5, 6)),
+    }));
+
+    viewer.invalidate_for_metadata_change();
+
+    assert_eq!(viewer.metadata_options(), MetadataOptions::default());
+    let loader = viewer.manga_loader.as_ref().expect("loader stays");
+    assert!(loader.dimension_cache.is_empty());
+    assert!(loader.current_generation > generation);
+    assert!(loader.current_dim_generation > dim_generation);
+    assert!(!viewer.masonry_layout_valid);
+    assert!(viewer.masonry_layout_items.is_empty());
+    assert!(!viewer.manga_total_height_cache_valid);
+    assert!(viewer.manga_layout_offsets.is_empty());
+    assert!(viewer.image_cached_dims_memo.get().is_none());
+}

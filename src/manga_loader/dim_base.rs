@@ -141,7 +141,7 @@ impl MangaLoader {
                     }
                 }
             } else {
-                Self::probe_image_dimensions_cached(&path)
+                Self::probe_image_dimensions_cached(&path, &req.metadata_options)
             };
 
             let (w, h, is_fallback) = if let Some((w, h)) = dims {
@@ -280,6 +280,7 @@ impl MangaLoader {
             last_layout: MangaLayoutMode::LongStrip,
             last_visible_indices_count: 1,
             last_masonry_rows: 2,
+            metadata_options: crate::image_metadata::MetadataOptions::default(),
             probe: Some(LoaderProbe {
                 scheduler,
                 dim_requests: channels.dim_request_rx,
@@ -326,6 +327,7 @@ impl MangaLoader {
             .try_send(DimRequest {
                 generation: self.current_dim_generation,
                 is_visible: true,
+                metadata_options: self.metadata_options,
                 items,
             })
             .is_ok()
@@ -409,6 +411,7 @@ impl MangaLoader {
         match request_tx.try_send(DimRequest {
             generation: self.current_dim_generation,
             is_visible: false,
+            metadata_options: self.metadata_options,
             items,
         }) {
             Ok(()) => {

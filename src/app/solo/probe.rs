@@ -254,6 +254,7 @@ impl ImageViewer {
                         max_texture_side: target_side,
                         downscale_filter,
                         gif_filter,
+                        metadata_options: self.metadata_options(),
                         texture_preload: Self::solo_offset_within_depths(
                             offset,
                             texture_ready_behind_count,

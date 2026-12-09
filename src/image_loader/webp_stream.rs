@@ -4,6 +4,7 @@
 
 use super::*;
 
+use crate::image_metadata::{probe_effective_visual_from_path, MetadataOptions};
 use crate::image_resize::resize_rgba;
 use image::imageops::FilterType;
 use jwalk::WalkDir;
@@ -41,10 +42,26 @@ impl LoadedImage {
     /// unrecoverable error, but partial frames are still usable).
     ///
     /// Returns `None` if the file is not an animated WebP or cannot be opened.
+    #[allow(dead_code)]
     pub fn start_streaming_webp(
         path: &Path,
         max_texture_side: Option<u32>,
         filter: FilterType,
+    ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
+        Self::start_streaming_webp_with_options(
+            path,
+            max_texture_side,
+            filter,
+            &MetadataOptions::default(),
+        )
+    }
+
+    /// [`Self::start_streaming_webp`] with metadata options applied to every frame.
+    pub fn start_streaming_webp_with_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        filter: FilterType,
+        opts: &MetadataOptions,
     ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
         if !Self::is_animated_webp(path) {
             return None;
@@ -52,9 +69,10 @@ impl LoadedImage {
 
         let (tx, rx) = crossbeam_channel::bounded::<ImageFrame>(WEBP_STREAM_CHANNEL_CAPACITY);
         let path = path.to_path_buf();
+        let opts = *opts;
 
         crate::async_runtime::spawn_blocking_or_thread("webp-stream", move || {
-            Self::stream_webp_frames(&path, max_texture_side, filter, &tx);
+            Self::stream_webp_frames(&path, max_texture_side, filter, &tx, &opts);
         });
 
         Some(rx)
@@ -65,6 +83,7 @@ impl LoadedImage {
         max_texture_side: Option<u32>,
         filter: FilterType,
         tx: &crossbeam_channel::Sender<ImageFrame>,
+        opts: &MetadataOptions,
     ) {
         use webp_animation::Decoder;
 
@@ -72,6 +91,7 @@ impl LoadedImage {
             return;
         }
 
+        let visual = probe_effective_visual_from_path(path, opts);
         let buffer = match read_webp_animation_buffer(path) {
             Ok(b) => b,
             Err(_) => return,
@@ -107,32 +127,26 @@ impl LoadedImage {
             }
 
             if target_width.is_none() {
-                if let Some(max_side) = max_texture_side {
-                    if max_side > 0 && (width > max_side || height > max_side) {
-                        let scale =
-                            (max_side as f64 / width as f64).min(max_side as f64 / height as f64);
-                        target_width = Some(((width as f64) * scale).round().max(1.0) as u32);
-                        target_height = Some(((height as f64) * scale).round().max(1.0) as u32);
-                    } else {
-                        target_width = Some(width);
-                        target_height = Some(height);
-                    }
-                } else {
-                    target_width = Some(width);
-                    target_height = Some(height);
-                }
+                let (display_w, display_h) =
+                    crate::image_metadata::effective_display_dims(width, height, &visual);
+                let (tw, th) = Self::target_dimensions(display_w, display_h, max_texture_side);
+                target_width = Some(tw);
+                target_height = Some(th);
             }
 
             let tw = target_width.unwrap_or(width);
             let th = target_height.unwrap_or(height);
 
-            let (final_w, final_h, pixels) = if tw != width || th != height {
-                match resize_rgba(width, height, data, tw, th, filter) {
-                    Ok(resized) => (tw, th, resized),
-                    Err(_) => (width, height, data.to_vec()),
-                }
-            } else {
-                (width, height, data.to_vec())
+            let (final_w, final_h, pixels) = match apply_visual_metadata(
+                data.to_vec(),
+                width,
+                height,
+                Some(tw.max(th).max(1)),
+                filter,
+                &visual,
+            ) {
+                Ok(result) => result,
+                Err(_) => (width, height, data.to_vec()),
             };
 
             // Skip the first frame — the caller already has it.
@@ -181,10 +195,25 @@ impl LoadedImage {
         (bytes[20] & 0x02) != 0
     }
 
+    #[allow(dead_code)]
     pub(crate) fn load_webp_first_frame(
         path: &Path,
         max_texture_side: Option<u32>,
         filter: FilterType,
+    ) -> Result<Self, String> {
+        Self::load_webp_first_frame_with_options(
+            path,
+            max_texture_side,
+            filter,
+            &MetadataOptions::default(),
+        )
+    }
+
+    pub(crate) fn load_webp_first_frame_with_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        filter: FilterType,
+        opts: &MetadataOptions,
     ) -> Result<Self, String> {
         use webp_animation::Decoder;
 
@@ -192,6 +221,7 @@ impl LoadedImage {
             return Err("WEBP is not animated".to_string());
         }
 
+        let visual = probe_effective_visual_from_path(path, opts);
         let buffer = read_webp_animation_buffer(path)?;
         // A truncated animation keeps the frames that are complete instead of refusing them all.
         let sanitized = sanitize_truncated_animated_webp(&buffer);
@@ -214,36 +244,25 @@ impl LoadedImage {
         }
         check_decoded_buffer_len(data.len())?;
 
-        // Downscale if necessary
-        let (tw, th) = if let Some(max_side) = max_texture_side {
-            if max_side > 0 && (width > max_side || height > max_side) {
-                let scale = (max_side as f64 / width as f64).min(max_side as f64 / height as f64);
-                (
-                    ((width as f64) * scale).round().max(1.0) as u32,
-                    ((height as f64) * scale).round().max(1.0) as u32,
-                )
-            } else {
-                (width, height)
-            }
-        } else {
-            (width, height)
-        };
-
-        let (final_w, final_h, pixels) = if tw != width || th != height {
-            let resized = resize_rgba(width, height, data, tw, th, filter)
-                .map_err(|e| format!("Failed to resize WEBP first frame: {}", e))?;
-            (tw, th, resized)
-        } else {
-            (width, height, data.to_vec())
-        };
+        let (display_w, display_h) =
+            crate::image_metadata::effective_display_dims(width, height, &visual);
+        let (target_w, target_h) = Self::target_dimensions(display_w, display_h, max_texture_side);
+        let (final_w, final_h, pixels) = apply_visual_metadata(
+            data.to_vec(),
+            width,
+            height,
+            Some(target_w.max(target_h).max(1)),
+            filter,
+            &visual,
+        )?;
 
         Ok(LoadedImage {
             path: path.to_path_buf(),
             frames: vec![ImageFrame::from_rgba(pixels, final_w, final_h, delay_ms)],
             current_frame: 0,
             last_frame_time: Instant::now(),
-            original_width: final_w,
-            original_height: final_h,
+            original_width: display_w,
+            original_height: display_h,
             animation_storage: AnimationStorage::FullyDecoded,
         })
     }

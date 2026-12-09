@@ -82,8 +82,9 @@ impl LoadedImage {
                     let max_start = state.total_frames.saturating_sub(state.window_size);
                     let new_window_start = desired_start.min(max_start);
                     let truncated = state.truncated;
+                    let visual = state.visual.clone();
 
-                    if let Ok(mut decoded) = Self::decode_gif_disposal_range(
+                    if let Ok(mut decoded) = Self::decode_gif_disposal_range_with_visual(
                         &state.path,
                         state.target_width,
                         state.target_height,
@@ -91,6 +92,7 @@ impl LoadedImage {
                         new_window_start,
                         state.window_size,
                         truncated,
+                        &visual,
                     ) {
                         decoded.shrink_to_fit();
                         // A truncated file ends at the cut: the frames decoded here are all

@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
+/// On-disk record schema. Bumped whenever the encoded record changes shape: an older
+/// database then fails to decode and is rebuilt on open instead of serving wrong dimensions.
+pub(crate) const SCHEMA_VERSION: u8 = 2;
+
 pub(crate) fn open_database_with_size_limit(
     path: &Path,
     max_size_bytes: u64,

@@ -62,8 +62,10 @@ pub(crate) fn static_zune_decoder_options(
 
 pub(crate) fn decode_static_with_zune_limits(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     // Size decode limits from the container header (fast, no full decode) to keep
-    // throughput high while still bounding decode memory.
-    let (w, h) = probe_image_dimensions(path).unwrap_or((0, 0));
+    // throughput high while still bounding decode memory. These are the *stored* frame
+    // dimensions: the decoder sees the unrotated bitstream, so an oriented display size
+    // would reject a portrait-tagged landscape image.
+    let (w, h) = probe_raw_dimensions(path).unwrap_or((0, 0));
 
     // Reject a bomb from the header alone: the allocation happens inside zune.
     if let Some(err) = decode_budget_error(w, h) {

@@ -81,6 +81,20 @@ impl MangaLoader {
         self.clear_with_dimension_policy(true);
     }
 
+    /// Applies new metadata options to every future probe and decode.
+    ///
+    /// In-RAM dimensions and pending probes were computed under the old standards, so they are
+    /// dropped and both generations are bumped. The app clears the texture cache and layout
+    /// caches alongside this: they are keyed by the dimensions this invalidates.
+    #[allow(dead_code)]
+    pub fn set_metadata_options(&mut self, opts: crate::image_metadata::MetadataOptions) {
+        if self.metadata_options == opts {
+            return;
+        }
+        self.metadata_options = opts;
+        self.clear();
+    }
+
     /// Forget loaded/retry bookkeeping for evicted indices so they can be re-requested.
     /// In-flight requests are untouched; only `reset_index_state` clears those.
     pub fn forget_indices<I>(&mut self, indices: I)

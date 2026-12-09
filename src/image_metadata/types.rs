@@ -89,6 +89,37 @@ impl MetadataOptions {
     pub fn any_enabled(&self) -> bool {
         self.options_mask() != 0
     }
+
+    /// The `probe_flags` bits a cached dimension record must carry to answer a lookup made
+    /// with these options: a record probed with EXIF off cannot serve an EXIF-on lookup.
+    pub fn dimension_probe_flags(&self) -> u8 {
+        let opts = self.for_dimension_probe();
+        let mut flags = 0_u8;
+        if opts.exif {
+            flags |= probe_flags::EXIF_ORIENTATION;
+        }
+        if opts.xmp && opts.xmp_orientation {
+            flags |= probe_flags::XMP_ORIENTATION;
+        }
+        if opts.xmp && opts.xmp_adjustments {
+            flags |= probe_flags::XMP_CROP;
+        }
+        if opts.makernotes {
+            flags |= probe_flags::MAKERNOTES;
+        }
+        flags
+    }
+}
+
+/// Bits stored in the metadata cache recording which standards a dimension probe consulted.
+/// A lookup only trusts a record whose bits satisfy its own [`MetadataOptions`].
+pub mod probe_flags {
+    pub const EXIF_ORIENTATION: u8 = 1 << 0;
+    pub const XMP_ORIENTATION: u8 = 1 << 1;
+    pub const XMP_CROP: u8 = 1 << 2;
+    pub const MAKERNOTES: u8 = 1 << 3;
+
+    pub const ALL: u8 = EXIF_ORIENTATION | XMP_ORIENTATION | XMP_CROP | MAKERNOTES;
 }
 
 /// A maker note blob together with where it sat inside the original TIFF stream.

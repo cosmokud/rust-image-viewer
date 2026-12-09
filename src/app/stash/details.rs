@@ -102,11 +102,14 @@ impl ImageViewer {
         }
         self.stash.details_preview_pending = None;
 
-        let decoded = load_solo_probe_image(
+        let decoded = load_solo_probe_image_with_options(
             path.as_path(),
             needed,
             self.config.downscale_filter.to_image_filter(),
             self.config.gif_resize_filter.to_image_filter(),
+            &self.metadata_options(),
+            // Details preview: a preview-grade decode.
+            true,
         )?;
         let policy = base_upload_policy_inputs(self)
             .policy(crate::texture_upload::UploadKind::StaticThumbnail);

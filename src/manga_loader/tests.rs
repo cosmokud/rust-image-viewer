@@ -1913,6 +1913,7 @@ mod tests {
         loader.enqueue_load(
             PRIORITY_OFF_SCREEN_BASE + 50,
             LoadRequest {
+                metadata_options: crate::image_metadata::MetadataOptions::default(),
                 generation: 0,
                 index: 10,
                 path: list[10].clone(),
@@ -1927,6 +1928,7 @@ mod tests {
         loader.enqueue_load(
             PRIORITY_OFF_SCREEN_BASE + 1,
             LoadRequest {
+                metadata_options: crate::image_metadata::MetadataOptions::default(),
                 generation: 0,
                 index: 11,
                 path: list[11].clone(),
@@ -2066,6 +2068,7 @@ mod tests {
         });
 
         let make_req = |index: usize| LoadRequest {
+            metadata_options: crate::image_metadata::MetadataOptions::default(),
             generation: 0,
             index,
             path: PathBuf::from(format!("nonexistent_test_{index}.png")),
@@ -2137,6 +2140,7 @@ mod tests {
         // Stale-generation requests must be rejected without inserting into `loading_indices`.
         let stale_gen = loader.current_generation + 99;
         let stale_req = LoadRequest {
+            metadata_options: crate::image_metadata::MetadataOptions::default(),
             generation: stale_gen,
             index: 0,
             path: files[0].clone(),
@@ -2169,6 +2173,7 @@ mod tests {
 
         MangaLoader::run_dim_request(
             DimRequest {
+                metadata_options: crate::image_metadata::MetadataOptions::default(),
                 generation: loader.current_dim_generation,
                 is_visible: false,
                 items: vec![(7, path)],
@@ -2414,5 +2419,142 @@ mod tests {
         assert!(!loader.is_retry_settled(0, true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Metadata options
+    // ---------------------------------------------------------------------------
+
+    fn write_oriented_jpeg(path: &Path, width: u32, height: u32, orientation: u16) {
+        use zune_core::colorspace::ColorSpace;
+        use zune_image::codecs::jpeg::JpegEncoder;
+        use zune_image::image::Image as ZuneImage;
+        use zune_image::traits::EncoderTrait;
+
+        let (w, h) = (width as usize, height as usize);
+        let rgb = vec![180u8; w * h * 3];
+        let img = ZuneImage::from_u8(&rgb, w, h, ColorSpace::RGB);
+        let mut jpeg = Vec::new();
+        JpegEncoder::new()
+            .encode(&img, &mut jpeg)
+            .expect("encode jpeg");
+
+        // Minimal little-endian TIFF: one Orientation SHORT in IFD0.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend(8u32.to_le_bytes());
+        tiff.extend(1u16.to_le_bytes());
+        tiff.extend(0x0112u16.to_le_bytes());
+        tiff.extend(3u16.to_le_bytes());
+        tiff.extend(1u32.to_le_bytes());
+        tiff.extend(orientation.to_le_bytes());
+        tiff.extend([0u8, 0]);
+        tiff.extend(0u32.to_le_bytes());
+
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend(tiff);
+        let mut out = jpeg[..2].to_vec();
+        out.extend([0xFF, 0xE1]);
+        out.extend(((payload.len() + 2) as u16).to_be_bytes());
+        out.extend(payload);
+        out.extend_from_slice(&jpeg[2..]);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    pub(crate) fn set_metadata_options_drops_dimensions_and_bumps_generations() {
+        let mut loader = MangaLoader::without_workers();
+        loader
+            .dimension_cache
+            .insert(0, (100, 200, MangaMediaType::StaticImage));
+        loader.fallback_dimension_indices.insert(0);
+        loader.dim_pending.insert(0);
+
+        let generation = loader.current_generation;
+        let dim_generation = loader.current_dim_generation;
+        let opts = crate::image_metadata::MetadataOptions {
+            xmp: true,
+            xmp_adjustments: true,
+            ..crate::image_metadata::MetadataOptions::none()
+        };
+        loader.set_metadata_options(opts);
+
+        assert_eq!(loader.metadata_options, opts);
+        assert!(loader.dimension_cache.is_empty());
+        assert!(loader.fallback_dimension_indices.is_empty());
+        assert!(loader.dim_pending.is_empty());
+        assert!(loader.current_generation > generation);
+        assert!(loader.current_dim_generation > dim_generation);
+
+        // Setting the same options again is a no-op.
+        let generation = loader.current_generation;
+        loader.set_metadata_options(opts);
+        assert_eq!(loader.current_generation, generation);
+    }
+
+    #[test]
+    pub(crate) fn probe_image_dimensions_cached_respects_metadata_options() {
+        let dir = crate::image_loader::tests::unique_temp_dir("riv_manga_meta_probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oriented.jpg");
+        write_oriented_jpeg(&path, 120, 80, 6);
+
+        let off = crate::image_metadata::MetadataOptions::none();
+        assert_eq!(
+            MangaLoader::probe_image_dimensions_cached(&path, &off),
+            Some((120, 80))
+        );
+
+        let on = crate::image_metadata::MetadataOptions {
+            exif: true,
+            ..crate::image_metadata::MetadataOptions::none()
+        };
+        assert_eq!(
+            MangaLoader::probe_image_dimensions_cached(&path, &on),
+            Some((80, 120))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RAW thumbnail/tile decoding goes through WIC and needs a real sample. Samples are
+    /// untracked files in `.scratch/test-samples/raw/` (or `RIV_RAW_SAMPLES_DIR`).
+    #[test]
+    #[ignore = "needs real RAW samples in .scratch/test-samples/raw (download from raw.pixls.us)"]
+    pub(crate) fn raw_thumbnail_and_tiled_decode_respect_metadata_options() {
+        let dir = std::env::var_os("RIV_RAW_SAMPLES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch/test-samples/raw")
+            });
+        let Some(sample) = std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .find(|path| crate::image_loader::is_raw_image(path))
+        }) else {
+            eprintln!("no RAW sample in {}; skipping", dir.display());
+            return;
+        };
+
+        let opts = crate::image_metadata::MetadataOptions::all_enabled();
+        // Thumbnail-grade decode: previews are allowed.
+        let thumbnail = LoadedImage::load_first_frame_thumbnail_with_options(
+            &sample,
+            Some(256),
+            FilterType::Triangle,
+            FilterType::Nearest,
+            &opts,
+            true,
+        )
+        .expect("RAW thumbnail decodes");
+        assert!(thumbnail.original_width > 0 && thumbnail.original_height > 0);
+
+        // Tiled path: metadata is applied before tiles are sliced, so the buffer is the
+        // oriented display size, not the stored frame size.
+        let (source_w, source_h, _, _, pixels) =
+            LoadedImage::load_static_raw_rgba_with_options(&sample, Some(512), &opts, true)
+                .expect("RAW tiled decode");
+        assert!(source_w > 0 && source_h > 0);
+        assert!(!pixels.is_empty());
     }
 }

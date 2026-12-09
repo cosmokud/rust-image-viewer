@@ -5,6 +5,7 @@
 use super::*;
 
 use crate::app_dirs;
+use crate::image_metadata::MetadataOptions;
 use parking_lot::RwLock;
 use redb::backends::FileBackend;
 use redb::{Database, DatabaseError, ReadableTable, StorageBackend, TableDefinition, TableHandle};
@@ -17,6 +18,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 pub fn lookup_cached_dimensions(path: &Path, expected_kind: CachedMediaKind) -> Option<(u32, u32)> {
+    lookup_cached_dimensions_with_options(path, expected_kind, &MetadataOptions::default())
+}
+
+/// Cached display dimensions for `path` under `opts`, or `None` when the record is missing,
+/// stale or was probed with fewer standards than `opts` enables.
+pub fn lookup_cached_dimensions_with_options(
+    path: &Path,
+    expected_kind: CachedMediaKind,
+    opts: &MetadataOptions,
+) -> Option<(u32, u32)> {
     if !metadata_cache_access_enabled() {
         return None;
     }
@@ -26,7 +37,7 @@ pub fn lookup_cached_dimensions(path: &Path, expected_kind: CachedMediaKind) -> 
         return None;
     };
 
-    let result = cache.lookup_dimensions(path, expected_kind);
+    let result = cache.lookup_dimensions_with_options(path, expected_kind, opts);
     if result.is_some() {
         DIMENSION_HITS.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -36,8 +47,16 @@ pub fn lookup_cached_dimensions(path: &Path, expected_kind: CachedMediaKind) -> 
     result
 }
 
+#[allow(dead_code)]
 pub fn lookup_cached_dimensions_batch(
     items: &[(PathBuf, CachedMediaKind)],
+) -> Vec<Option<(u32, u32)>> {
+    lookup_cached_dimensions_batch_with_options(items, &MetadataOptions::default())
+}
+
+pub fn lookup_cached_dimensions_batch_with_options(
+    items: &[(PathBuf, CachedMediaKind)],
+    opts: &MetadataOptions,
 ) -> Vec<Option<(u32, u32)>> {
     if items.is_empty() {
         return Vec::new();
@@ -52,7 +71,7 @@ pub fn lookup_cached_dimensions_batch(
         return vec![None; items.len()];
     };
 
-    let results = cache.lookup_dimensions_batch(items);
+    let results = cache.lookup_dimensions_batch_with_options(items, opts);
     let hits = results.iter().filter(|result| result.is_some()).count() as u64;
     let misses = items.len() as u64 - hits;
     if hits > 0 {
@@ -66,6 +85,39 @@ pub fn lookup_cached_dimensions_batch(
 }
 
 pub fn store_cached_dimensions(path: &Path, media_kind: CachedMediaKind, width: u32, height: u32) {
+    enqueue_dimension_store(
+        path,
+        PendingDimension {
+            key: String::new(),
+            path: path.to_path_buf(),
+            media_kind,
+            width,
+            height,
+            probed: None,
+        },
+    );
+}
+
+/// Stores the result of a metadata probe: the raw frame size and the orientation/crop it was
+/// probed with, so later lookups can answer for any enabled subset of the standards.
+pub fn store_probed_dimensions(path: &Path, info: CachedProbedDims) {
+    if info.raw_width == 0 || info.raw_height == 0 {
+        return;
+    }
+    enqueue_dimension_store(
+        path,
+        PendingDimension {
+            key: String::new(),
+            path: path.to_path_buf(),
+            media_kind: CachedMediaKind::Image,
+            width: info.raw_width,
+            height: info.raw_height,
+            probed: Some(info),
+        },
+    );
+}
+
+fn enqueue_dimension_store(path: &Path, mut op: PendingDimension) {
     if !metadata_cache_access_enabled() {
         return;
     }
@@ -77,30 +129,23 @@ pub fn store_cached_dimensions(path: &Path, media_kind: CachedMediaKind, width: 
     let Some(key) = crate::cache_key::key(path, crate::cache_key::KeyScope::Bare) else {
         return;
     };
+    op.key = key;
 
     let Some(tx) = cache_write_tx() else {
         return;
     };
 
-    let _ = enqueue_dimension_write(
-        tx,
-        PendingDimension {
-            key,
-            path: path.to_path_buf(),
-            media_kind,
-            width,
-            height,
-        },
-    );
+    let _ = enqueue_dimension_write(tx, op);
 }
 
-/// Writer thread only. Resolves the disk facts the record needs (file type, animated):
+/// Writer thread only. Resolves the disk facts the record needs (file type, animated, stamp):
 /// [`store_cached_dimensions`] can run on the frame loop, so it must not open media files.
 pub(crate) fn resolve_record(
     path: &Path,
     media_kind: CachedMediaKind,
     width: u32,
     height: u32,
+    probed: Option<CachedProbedDims>,
 ) -> Option<CachedRecord> {
     if width == 0 || height == 0 {
         return None;
@@ -111,11 +156,26 @@ pub(crate) fn resolve_record(
         return None;
     }
 
+    let (file_size, modified_nanos) = probed
+        .filter(|probed| probed.file_size != 0 || probed.modified_nanos != 0)
+        .map(|probed| (probed.file_size, probed.modified_nanos))
+        .or_else(|| crate::cache_key::file_identity(path))
+        .unwrap_or((0, 0));
+
+    let probed = probed.unwrap_or_default();
+
     Some(CachedRecord {
         width,
         height,
         file_type,
         animated: detect_animated(path, file_type),
         epoch: DIMENSION_RECORD_EPOCH,
+        exif_orientation: probed.exif_orientation,
+        xmp_orientation: probed.xmp_orientation,
+        crop_width: probed.crop_width,
+        crop_height: probed.crop_height,
+        probed_flags: probed.probed_flags,
+        file_size,
+        modified_nanos,
     })
 }

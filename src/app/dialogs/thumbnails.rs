@@ -391,11 +391,14 @@ impl ImageViewer {
 
         let (color_image, pixels, width, height, policy) = match media_type {
             MediaType::Image => {
-                let cached = match load_solo_probe_image(
+                let cached = match load_solo_probe_image_with_options(
                     path,
                     target_side,
                     self.config.downscale_filter.to_image_filter(),
                     self.config.gif_resize_filter.to_image_filter(),
+                    &self.metadata_options(),
+                    // Dialog thumbnail: a preview-grade decode.
+                    true,
                 ) {
                     Some(cached) => cached,
                     None => {

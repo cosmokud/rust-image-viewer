@@ -18,8 +18,9 @@ pub(crate) use crate::folder_travel_cache::{
 pub(crate) use hashbrown::{HashMap, HashSet};
 
 pub(crate) use crate::image_loader::{
-    get_media_in_directory, get_media_type, is_supported_video, probe_image_dimensions,
-    resolve_folder_shortcut_target, ImageFrame, LoadedImage, MediaType, FOLDER_UP_ENTRY_NAME,
+    get_media_in_directory, get_media_type, is_supported_video, probe_image,
+    probe_image_dimensions, probe_image_dimensions_with_options, resolve_folder_shortcut_target,
+    ImageFrame, LoadedImage, MediaType, FOLDER_UP_ENTRY_NAME,
 };
 
 pub(crate) use crate::image_resize::downscale_rgba_if_needed;
@@ -37,9 +38,13 @@ pub(crate) use crate::manga_spatial::{MangaSpatialIndex, SpatialRect, STRIP_QUER
 pub(crate) use crate::media_index::{DirectoryScanResult, MediaDirectoryIndex};
 
 pub(crate) use crate::metadata_cache::{
-    configure_metadata_cache_size_limit, lookup_cached_dimensions, metadata_cache_stats,
-    set_metadata_cache_enabled, store_cached_dimensions, CachedMediaKind,
+    configure_metadata_cache_size_limit, lookup_cached_dimensions,
+    lookup_cached_dimensions_batch_with_options, lookup_cached_dimensions_with_options,
+    metadata_cache_stats, set_metadata_cache_enabled, store_cached_dimensions,
+    store_probed_dimensions, CachedMediaKind, CachedProbedDims,
 };
+
+pub(crate) use crate::image_metadata::{probe_metadata_cached, MetadataOptions};
 
 pub(crate) use crate::perf_metrics::{Metric, PerfMetrics};
 

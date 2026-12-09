@@ -1338,6 +1338,7 @@ pub(crate) enum SoloProbeRequest {
         downscale_filter: FilterType,
         gif_filter: FilterType,
         texture_preload: bool,
+        metadata_options: crate::image_metadata::MetadataOptions,
     },
     Video {
         path: PathBuf,
@@ -1374,6 +1375,7 @@ pub(crate) enum MediaLoadRequest {
         max_texture_side: u32,
         downscale_filter: FilterType,
         gif_filter: FilterType,
+        metadata_options: crate::image_metadata::MetadataOptions,
     },
     Video {
         request_id: u64,

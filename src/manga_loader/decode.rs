@@ -6,13 +6,14 @@ use super::*;
 
 use crate::first_frame::FirstFrame;
 use crate::image_loader::{
-    get_media_type, is_supported_image, is_supported_video, probe_image_dimensions, LoadedImage,
-    MediaType,
+    get_media_type, is_supported_image, is_supported_video, probe_image, probe_image_dimensions,
+    LoadedImage, MediaType,
 };
 use crate::image_resize::downscale_rgba_if_needed;
 use crate::metadata_cache::{
-    lookup_cached_dimensions, lookup_cached_dimensions_batch, store_cached_dimensions,
-    CachedMediaKind,
+    lookup_cached_dimensions, lookup_cached_dimensions_batch,
+    lookup_cached_dimensions_with_options, store_cached_dimensions, store_probed_dimensions,
+    CachedMediaKind, CachedProbedDims,
 };
 use crate::video_player::gstreamer_runtime_available;
 use crate::video_thumbnail::{
@@ -33,17 +34,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    pub(crate) fn probe_image_dimensions_cached(path: &std::path::Path) -> Option<(u32, u32)> {
-        if let Some((w, h)) = lookup_cached_dimensions(path, CachedMediaKind::Image) {
+    pub(crate) fn probe_image_dimensions_cached(
+        path: &std::path::Path,
+        opts: &crate::image_metadata::MetadataOptions,
+    ) -> Option<(u32, u32)> {
+        if let Some((w, h)) =
+            lookup_cached_dimensions_with_options(path, CachedMediaKind::Image, opts)
+        {
             return Some((w, h));
         }
 
-        let dims = probe_image_dimensions(path);
-        if let Some((w, h)) = dims {
-            store_cached_dimensions(path, CachedMediaKind::Image, w, h);
-        }
+        let probed = probe_image(path, opts)?;
+        let (file_size, modified_nanos) = crate::cache_key::file_identity(path).unwrap_or((0, 0));
+        store_probed_dimensions(
+            path,
+            CachedProbedDims {
+                raw_width: probed.dims.raw_width,
+                raw_height: probed.dims.raw_height,
+                exif_orientation: probed.dims.exif_orientation,
+                xmp_orientation: probed.dims.xmp_orientation,
+                crop_width: probed.dims.crop_width,
+                crop_height: probed.dims.crop_height,
+                probed_flags: probed.dims.probed_flags,
+                file_size,
+                modified_nanos,
+            },
+        );
 
-        dims
+        Some((probed.dims.display_width, probed.dims.display_height))
     }
 
     pub(crate) fn path_is_webp(path: &std::path::Path) -> bool {
@@ -93,7 +111,7 @@ impl MangaLoader {
         // Diag forensics wrap: a failed decode returns `None` from several depths, and the log has
         // to name the file, so wrap the whole thing instead of instrumenting each exit.
         let started = Instant::now();
-        let declared = Self::probe_image_dimensions_cached(&req.path);
+        let declared = Self::probe_image_dimensions_cached(&req.path, &req.metadata_options);
         // Breadcrumb: a hard kill leaves the offending file as the last line in the log.
         crate::diag::note_file(req.index, "decode-start", || {
             format!(
@@ -235,7 +253,7 @@ impl MangaLoader {
             MediaType::Image => {
                 // Get original dimensions from file header first (fast, no decode)
                 let (original_width, original_height) =
-                    Self::probe_image_dimensions_cached(&req.path)?;
+                    Self::probe_image_dimensions_cached(&req.path, &req.metadata_options)?;
 
                 // Animated media (GIF and animated WebP) only decode their first frame here:
                 // a tile needs one frame, and the full animation is loaded lazily by
@@ -269,8 +287,16 @@ impl MangaLoader {
                     } else {
                         None
                     };
+                    // Tiles pass the RAW thumbnail preference: `thumbnail_is_useful` still
+                    // rejects a preview too small for the requested side.
                     let (source_width, source_height, dec_w, dec_h, pixels) =
-                        LoadedImage::load_static_raw_rgba(&req.path, decode_max_side).ok()?;
+                        LoadedImage::load_static_raw_rgba_with_options(
+                            &req.path,
+                            decode_max_side,
+                            &req.metadata_options,
+                            true,
+                        )
+                        .ok()?;
 
                     let resize_started = Instant::now();
                     let (final_w, final_h) = compute_tall_tiled_dimensions(
@@ -326,20 +352,26 @@ impl MangaLoader {
                     });
                 }
 
+                // Grid/manga tiles are thumbnail requests: RAW may serve a preview or a
+                // codec-scaled decode instead of a full demosaic.
                 let mut img = if is_animated_webp || is_gif {
-                    LoadedImage::load_first_frame_thumbnail(
+                    LoadedImage::load_first_frame_thumbnail_with_options(
                         &req.path,
                         Some(effective_texture_side),
                         downscale_filter,
                         gif_filter,
+                        &req.metadata_options,
+                        true,
                     )
                     .ok()?
                 } else {
-                    LoadedImage::load_with_max_texture_side(
+                    LoadedImage::load_with_max_texture_side_and_options(
                         &req.path,
                         Some(effective_texture_side),
                         downscale_filter,
                         gif_filter,
+                        &req.metadata_options,
+                        true,
                     )
                     .ok()?
                 };

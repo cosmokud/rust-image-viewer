@@ -1258,3 +1258,50 @@ fn gray_icc_profile_is_applied() {
     assert_eq!(pixels[7], 255);
     assert_ne!(&pixels[0..3], &[128, 128, 128]);
 }
+
+// ---------------------------------------------------------------------------
+// Summary cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn summary_cache_keys_on_options_and_file_identity() {
+    let dir = std::env::temp_dir().join(format!(
+        "riv-metadata-summary-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cached.jpg");
+    std::fs::write(&path, full_jpeg()).unwrap();
+
+    let exif_only = MetadataOptions::default();
+    let first = probe_metadata_cached(&path, &exif_only);
+    let second = probe_metadata_cached(&path, &exif_only);
+    assert!(first.exif.is_some(), "EXIF is on by default");
+    assert!(first.xmp.is_none(), "XMP is off by default");
+    assert_eq!(
+        first.exif.as_ref().and_then(|exif| exif.orientation),
+        second.exif.as_ref().and_then(|exif| exif.orientation)
+    );
+
+    // Same file, different options: the option mask is part of the key, so XMP appears.
+    let with_xmp = MetadataOptions {
+        xmp: true,
+        ..exif_only
+    };
+    let xmp = probe_metadata_cached(&path, &with_xmp);
+    assert!(
+        xmp.xmp.is_some(),
+        "the XMP-enabled probe is not served by the EXIF-only entry"
+    );
+
+    // Rewriting the file changes its identity: the cached EXIF summary must not survive.
+    std::fs::write(&path, jpeg_with_segments(Vec::new())).unwrap();
+    let after = probe_metadata_cached(&path, &exif_only);
+    assert!(after.exif.is_none(), "stale summary after the file changed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
