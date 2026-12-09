@@ -253,14 +253,19 @@ impl ImageViewer {
         let mut write_now = false;
 
         let palette = ui_palette_for_ui(ui);
+        // A sub-toggle is indented a full tab stop under its parent. The label is centered in
+        // its slot, so the glyphs only move by half the space added: 56 pt of space is what
+        // puts the text itself one tab stop (~28 pt) right of where it sits level with the
+        // parent, which the old 18 pt (a ~9 pt shift, XMP vs Orientation) never read as.
+        let indent = if parent.is_some() { 56.0 } else { 0.0 };
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             if parent.is_some() {
-                ui.add_space(18.0);
+                ui.add_space(indent);
             }
             // The label takes the row height so the row itself is tall enough to right-click.
             let label_response = ui.add_sized(
-                [(label_slot - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
+                [(label_slot - indent - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
                 egui::Label::new(egui::RichText::new(setting.label).size(13.0).color(
                     if row_enabled {
                         palette.text
