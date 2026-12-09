@@ -1296,6 +1296,8 @@ impl ImageViewer {
                             egui::FontId::proportional(16.0),
                             egui::Color32::LIGHT_GRAY,
                         );
+                    } else if self.solo_audio_only_active() {
+                        self.draw_solo_audio_only_placeholder(ui);
                     } else if self.image.is_none() && self.video_player.is_none() {
                         ui.centered_and_justified(|ui| {
                             ui.label(
@@ -1582,5 +1584,38 @@ impl ImageViewer {
         });
 
         self.solo_error_panel_rect = panel_rect;
+    }
+
+    /// Whether solo is showing a video player that has no video stream at all (an audio-only
+    /// container): no frame will ever become a texture, only the bottom bar has controls.
+    pub(crate) fn solo_audio_only_active(&self) -> bool {
+        matches!(self.current_media_type, Some(MediaType::Video))
+            && self
+                .video_player
+                .as_ref()
+                .is_some_and(|player| player.is_audio_only())
+    }
+
+    /// Centered indicator for an audio-only video, so the empty canvas reads as "this file has
+    /// no picture" instead of a stuck load. The seekbar, mute and volume keep working below.
+    fn draw_solo_audio_only_placeholder(&mut self, ui: &mut egui::Ui) {
+        let palette = ui_palette_for_ui(ui);
+        let rect = ui.available_rect_before_wrap();
+        let center = rect.center();
+        let icon_rect =
+            egui::Rect::from_center_size(center - egui::vec2(0.0, 20.0), egui::Vec2::splat(40.0));
+        Self::paint_lucide_icon(
+            ui,
+            icon_rect,
+            egui::include_image!("../../../assets/lucide/volume-2.svg"),
+            palette.text_strong,
+        );
+        ui.painter().text(
+            center + egui::vec2(0.0, 26.0),
+            egui::Align2::CENTER_CENTER,
+            "Audio only",
+            egui::FontId::proportional(16.0),
+            palette.text,
+        );
     }
 }

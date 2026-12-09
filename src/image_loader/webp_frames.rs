@@ -31,6 +31,78 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
+/// Trim a truncated animated WebP to its complete RIFF chunks, so the frames that made it to
+/// disk still decode.
+///
+/// A partial download or a copy cut short leaves the RIFF header declaring the original full
+/// length while the bytes stop inside a chunk. `libwebp`'s animation decoder has partial
+/// decoding off and refuses the whole file, which silently falls back to a static first frame.
+/// Keeping only the complete chunks (and fixing the declared length) turns it into a valid,
+/// shorter animation. `None` when the bytes are not truncated, not an animation, or hold fewer
+/// than two complete `ANMF` frames.
+pub(crate) fn sanitize_truncated_animated_webp(bytes: &[u8]) -> Option<Vec<u8>> {
+    // RIFF layout: "RIFF", total size minus 8, "WEBP".
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let declared_total =
+        8usize.checked_add(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize)?;
+    if declared_total <= bytes.len() || !LoadedImage::is_animated_webp_bytes(bytes) {
+        return None;
+    }
+
+    // Walk the chunks: fourcc, little-endian payload size, payload, then one pad byte when the
+    // payload is odd. The first chunk running past the end stops the walk: everything before
+    // it is intact.
+    let mut offset = 12usize;
+    let mut complete_end = offset;
+    let mut complete_anmf = 0usize;
+    while offset + 8 <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let Some(payload_end) = offset
+            .checked_add(8)
+            .and_then(|start| start.checked_add(size))
+        else {
+            break;
+        };
+        let padded_end = payload_end + (size & 1);
+        if padded_end > bytes.len() {
+            // All the payload but not the RIFF pad byte: the data is complete, the pad is
+            // appended below.
+            if payload_end == bytes.len() && size & 1 == 1 {
+                complete_end = payload_end;
+                if fourcc == b"ANMF" {
+                    complete_anmf += 1;
+                }
+            }
+            break;
+        }
+        offset = padded_end;
+        complete_end = offset;
+        if fourcc == b"ANMF" {
+            complete_anmf += 1;
+        }
+    }
+    if complete_anmf < 2 {
+        return None;
+    }
+
+    let mut trimmed = bytes[..complete_end].to_vec();
+    // RIFF payloads are even-padded: keep the whole file even as well.
+    if trimmed.len() & 1 == 1 {
+        trimmed.push(0);
+    }
+    let riff_size = ((trimmed.len() - 8) as u32).to_le_bytes();
+    trimmed[4..8].copy_from_slice(&riff_size);
+    Some(trimmed)
+}
+
 impl LoadedImage {
     pub(crate) fn load_animated_webp(
         path: &Path,
@@ -44,8 +116,10 @@ impl LoadedImage {
         }
 
         let buffer = read_webp_animation_buffer(path)?;
-        let decoder =
-            Decoder::new(&buffer).map_err(|e| format!("Failed to decode animated WEBP: {}", e))?;
+        // A truncated animation keeps the frames that are complete instead of refusing them all.
+        let sanitized = sanitize_truncated_animated_webp(&buffer);
+        let decoder = Decoder::new(sanitized.as_deref().unwrap_or(&buffer))
+            .map_err(|e| format!("Failed to decode animated WEBP: {}", e))?;
 
         let mut frames = Vec::new();
 

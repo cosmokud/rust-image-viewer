@@ -2979,6 +2979,127 @@ mod tests {
         );
     }
 
+    /// A synthesized audio-only WebM, deleted when its test ends.
+    struct TempAudioOnlyMedia {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Drop for TempAudioOnlyMedia {
+        fn drop(&mut self) {
+            for _ in 0..25 {
+                if std::fs::remove_dir_all(&self.dir).is_ok() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+
+    /// A WebM with one audio stream and no video stream at all, or `None` when this box lacks
+    /// the encoders/muxer to make one.
+    fn synthesize_audio_only_webm() -> Option<TempAudioOnlyMedia> {
+        const FACTORIES: [&str; 5] = [
+            "audiotestsrc",
+            "audioconvert",
+            "vorbisenc",
+            "webmmux",
+            "filesink",
+        ];
+        if FACTORIES
+            .iter()
+            .any(|factory| gst::ElementFactory::find(factory).is_none())
+        {
+            return None;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "riv_audio_only_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).ok()?;
+        let media = TempAudioOnlyMedia {
+            path: dir.join("audio_only.webm"),
+            dir,
+        };
+        // `gst_parse_launch` treats `\` as an escape, so the path goes in with `/`.
+        let location = media.path.display().to_string().replace('\\', "/");
+        let description = format!(
+            "audiotestsrc num-buffers=100 wave=sine ! audio/x-raw,rate=48000,channels=2 \
+             ! audioconvert ! vorbisenc ! webmmux ! filesink location=\"{}\"",
+            location
+        );
+        let pipeline = gst::parse::launch(&description)
+            .ok()?
+            .downcast::<gst::Pipeline>()
+            .ok()?;
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            return None;
+        }
+        let ended = pipeline
+            .bus()
+            .and_then(|bus| {
+                bus.timed_pop_filtered(
+                    gst::ClockTime::from_seconds(60),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                )
+            })
+            .is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_)));
+        let _ = pipeline.set_state(gst::State::Null);
+        ended.then_some(media)
+    }
+
+    /// An audio-only container has no video stream to deliver: it must be accepted as audio
+    /// (no demotion, no "decoder produced no frames" error), while a video stream that stays
+    /// silent is still caught by the same helper.
+    #[test]
+    pub(crate) fn audio_only_container_is_not_a_silent_decoder() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Some(media) = synthesize_audio_only_webm() else {
+            // No encoders/muxer on this box: nothing to play.
+            return;
+        };
+
+        let mut player = VideoPlayer::new(
+            &media.path,
+            true,
+            1.0,
+            false,
+            true,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("the audio-only file opens");
+        player.play().expect("playback starts");
+
+        // Streams are discovered while the pipeline prerolls.
+        assert!(
+            wait_until(Duration::from_secs(10), || player.is_audio_only()),
+            "the audio stream was never discovered"
+        );
+        assert_eq!(
+            player.has_video_stream(),
+            Some(false),
+            "the file has no video stream"
+        );
+        // The audio path really is up: the pipeline reached playback with a track.
+        assert!(!player.audio_tracks().is_empty());
+        assert!(
+            !delivers_no_frames_with_timeout(&mut player, Duration::from_secs(2)),
+            "an audio-only container must not be treated as a silent decoder"
+        );
+        let _ = player.pipeline().set_state(gst::State::Null);
+    }
+
     /// A local file must never be put in buffering mode: that is what made multiqueue pause and
     /// resume the audio sink on every fill/drain cycle of a loud scene.
     #[test]

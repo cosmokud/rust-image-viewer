@@ -694,3 +694,96 @@ pub(crate) fn rotate_updates_both_pixels_and_color_image() {
         egui::Color32::from_rgba_unmultiplied(200, 10, 10, 128)
     );
 }
+
+/// A real animated WebP, built by libwebp's animation encoder at test time.
+fn animated_webp_bytes(frames: usize) -> Option<Vec<u8>> {
+    use webp_animation::prelude::*;
+
+    let mut encoder = Encoder::new((16, 16)).ok()?;
+    for index in 0..frames {
+        let shade = (index * 60) as u8;
+        let pixels = [shade, 255 - shade, shade, 255].repeat(16 * 16);
+        encoder.add_frame(&pixels, index as i32 * 100).ok()?;
+    }
+    encoder
+        .finalize(frames as i32 * 100)
+        .ok()
+        .map(|data| data.to_vec())
+}
+
+/// Start offsets of every `ANMF` chunk in a WebP.
+fn anmf_chunk_offsets(bytes: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        if &bytes[offset..offset + 4] == b"ANMF" {
+            offsets.push(offset);
+        }
+        offset += 8 + size + (size & 1);
+    }
+    offsets
+}
+
+#[test]
+pub(crate) fn complete_animated_webp_is_not_sanitized() {
+    let Some(bytes) = animated_webp_bytes(3) else {
+        return;
+    };
+    assert!(sanitize_truncated_animated_webp(&bytes).is_none());
+}
+
+#[test]
+pub(crate) fn truncated_animated_webp_keeps_its_complete_frames() {
+    let Some(bytes) = animated_webp_bytes(4) else {
+        return;
+    };
+    let anmf = anmf_chunk_offsets(&bytes);
+    assert!(
+        anmf.len() >= 3,
+        "the encoder produced {} ANMF chunks",
+        anmf.len()
+    );
+    // Cut in the middle of the third ANMF payload: two frames stay complete.
+    let truncated = &bytes[..anmf[2] + 20];
+    assert!(
+        u32::from_le_bytes([truncated[4], truncated[5], truncated[6], truncated[7]]) as usize + 8
+            > truncated.len()
+    );
+
+    let trimmed = sanitize_truncated_animated_webp(truncated).expect("two complete frames");
+    assert!(trimmed.len() <= truncated.len());
+    assert_eq!(
+        8 + u32::from_le_bytes([trimmed[4], trimmed[5], trimmed[6], trimmed[7]]) as usize,
+        trimmed.len(),
+        "the RIFF length must match the trimmed bytes"
+    );
+
+    // The trimmed buffer decodes as a shorter animation instead of being refused.
+    let decoder = webp_animation::Decoder::new(&trimmed).expect("the trimmed WebP decodes");
+    let frames: Vec<_> = decoder.into_iter().collect();
+    assert!(
+        frames.len() >= 2,
+        "only {} frames decoded from the trimmed WebP",
+        frames.len()
+    );
+}
+
+#[test]
+pub(crate) fn truncated_webp_with_a_single_complete_frame_is_left_alone() {
+    let Some(bytes) = animated_webp_bytes(3) else {
+        return;
+    };
+    let anmf = anmf_chunk_offsets(&bytes);
+    assert!(anmf.len() >= 2);
+    // Cut in the middle of the second ANMF payload: one complete frame only.
+    let truncated = &bytes[..anmf[1] + 20];
+    assert!(sanitize_truncated_animated_webp(truncated).is_none());
+    // Decoding it directly may fail, but it must never panic.
+    let _ = webp_animation::Decoder::new(truncated);
+}

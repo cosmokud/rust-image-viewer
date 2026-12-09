@@ -93,7 +93,7 @@ impl VideoPlayer {
         });
 
         let deadline = Instant::now() + window;
-        while Instant::now() < deadline && self.samples_delivered() == 0 {
+        while Instant::now() < deadline && self.samples_delivered() == 0 && !self.is_audio_only() {
             if seen.lock().is_some() {
                 break;
             }

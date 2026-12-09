@@ -198,6 +198,14 @@ pub(crate) fn delivers_no_frames_with_timeout(player: &mut VideoPlayer, timeout:
         if player.samples_delivered() > 0 {
             return false;
         }
+        // An audio-only container never fills the video sink: nothing is broken, there is
+        // simply no video to deliver, so it must not be retried or rejected as a silent
+        // decoder. Only trusted once the pipeline prerolled, when its stream set is final:
+        // mid-discovery a video file can read as audio-only for a moment.
+        let (_, current, _) = player.pipeline().state(gst::ClockTime::ZERO);
+        if matches!(current, gst::State::Paused | gst::State::Playing) && player.is_audio_only() {
+            return false;
+        }
     }
     true
 }

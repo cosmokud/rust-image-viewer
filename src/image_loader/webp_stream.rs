@@ -76,7 +76,9 @@ impl LoadedImage {
             Ok(b) => b,
             Err(_) => return,
         };
-        let decoder = match Decoder::new(&buffer) {
+        // A truncated animation keeps the frames that are complete instead of refusing them all.
+        let sanitized = sanitize_truncated_animated_webp(&buffer);
+        let decoder = match Decoder::new(sanitized.as_deref().unwrap_or(&buffer)) {
             Ok(d) => d,
             Err(_) => return,
         };
@@ -154,7 +156,6 @@ impl LoadedImage {
             return false;
         }
 
-        // WebP animation is signaled by VP8X feature bit 0x02 at byte 20.
         // Read only the first 21 bytes instead of initializing a full decoder.
         let mut file = match File::open(path) {
             Ok(f) => f,
@@ -164,13 +165,20 @@ impl LoadedImage {
         if file.read_exact(&mut header).is_err() {
             return false;
         }
-        if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        Self::is_animated_webp_bytes(&header)
+    }
+
+    /// Same check on an in-memory WebP header (at least its first 21 bytes).
+    ///
+    /// WebP animation is signaled by VP8X feature bit 0x02 at byte 20.
+    pub(crate) fn is_animated_webp_bytes(bytes: &[u8]) -> bool {
+        if bytes.len() < 21 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
             return false;
         }
-        if &header[12..16] != b"VP8X" {
+        if &bytes[12..16] != b"VP8X" {
             return false;
         }
-        (header[20] & 0x02) != 0
+        (bytes[20] & 0x02) != 0
     }
 
     pub(crate) fn load_webp_first_frame(
@@ -185,8 +193,10 @@ impl LoadedImage {
         }
 
         let buffer = read_webp_animation_buffer(path)?;
-        let decoder =
-            Decoder::new(&buffer).map_err(|e| format!("Failed to decode animated WEBP: {}", e))?;
+        // A truncated animation keeps the frames that are complete instead of refusing them all.
+        let sanitized = sanitize_truncated_animated_webp(&buffer);
+        let decoder = Decoder::new(sanitized.as_deref().unwrap_or(&buffer))
+            .map_err(|e| format!("Failed to decode animated WEBP: {}", e))?;
 
         // Get the first frame from the animation iterator.
         let frame = decoder

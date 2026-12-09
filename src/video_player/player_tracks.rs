@@ -129,6 +129,38 @@ impl VideoPlayer {
         get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), "n-text")
     }
 
+    /// The number of streams of `stream_type` the pipeline knows about, when it can say: the
+    /// legacy `n-video`/`n-audio` properties, or the stream collection on `playbin3`.
+    fn raw_stream_count(&self, stream_type: gst::StreamType, property: &str) -> Option<i32> {
+        get_optional_i32_or_u32_property(self.pipeline.upcast_ref(), property).or_else(|| {
+            self.stream_collection.as_ref().map(|collection| {
+                collection
+                    .iter()
+                    .filter(|stream| stream.stream_type().contains(stream_type))
+                    .count() as i32
+            })
+        })
+    }
+
+    /// Whether the container has a video stream, when the pipeline can say.
+    ///
+    /// `Some(false)` is an audio-only file. A video stream that delivers nothing still counts
+    /// as present, so its silence stays a broken decoder rather than "audio only".
+    pub fn has_video_stream(&self) -> Option<bool> {
+        self.raw_stream_count(gst::StreamType::VIDEO, "n-video")
+            .map(|count| count > 0)
+    }
+
+    /// True for an audio-only container: no video stream at all, at least one audio stream.
+    ///
+    /// Its video sink never fills, which is expected, not a silent decoder to demote.
+    pub fn is_audio_only(&self) -> bool {
+        self.has_video_stream() == Some(false)
+            && self
+                .raw_stream_count(gst::StreamType::AUDIO, "n-audio")
+                .is_some_and(|count| count > 0)
+    }
+
     fn legacy_audio_tracks(&self) -> Vec<VideoTrackInfo> {
         let Some(track_count) = self.raw_audio_track_count() else {
             return Vec::new();

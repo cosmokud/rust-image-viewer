@@ -527,7 +527,24 @@ impl AssPipeline {
 
 impl Drop for AssPipeline {
     fn drop(&mut self) {
+        // End both branches before the state change: setting Null while the video branch is
+        // still chaining a frame makes `assrender`'s FLUSH_STOP free the pending subtitle
+        // under `chain_video`'s unlocked reference (heap corruption). EOS is queued behind
+        // every buffer already pushed, so both streaming threads finish what they hold first.
+        let _ = self.video_appsrc.end_of_stream();
+        let _ = self.text_appsrc.end_of_stream();
+        // Drain the sink until the video branch reports EOS: that is the only proof
+        // `chain_video` returned for the last frame. Bounded, so a stuck pipeline still dies.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.appsink.is_eos() && Instant::now() < deadline {
+            let _ = self
+                .appsink
+                .try_pull_sample(gst::ClockTime::from_mseconds(50));
+        }
         let _ = self.pipeline.set_state(gst::State::Null);
+        // Wait for the state change itself, so the pipeline is fully torn down before its
+        // elements are unref'd by the field drops that follow.
+        let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
     }
 }
 
@@ -830,6 +847,106 @@ mod tests {
             rendered,
             "a backward seek after a font tag did not render: {:?}",
             renderer.last_error()
+        );
+    }
+
+    /// GStreamer criticals logged while the ASS stress test runs, filtered to the teardown
+    /// race's signature: the rest of the test binary runs other GStreamer tests in parallel.
+    fn with_ass_critical_capture<T>(body: impl FnOnce() -> T) -> (T, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CRITICALS: AtomicUsize = AtomicUsize::new(0);
+        CRITICALS.store(0, Ordering::Relaxed);
+        let handler = gst::glib::log_set_handler(
+            Some("GStreamer"),
+            gst::glib::LogLevels::LEVEL_CRITICAL,
+            false,
+            false,
+            |_, _, message| {
+                if message.contains("ass") || message.contains("mini_object") {
+                    CRITICALS.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        let value = body();
+        gst::glib::log_remove_handler(Some("GStreamer"), handler);
+        (value, CRITICALS.load(Ordering::Relaxed))
+    }
+
+    /// Push one blank video frame without pulling the result back.
+    fn push_blank_frame(appsrc: &gst_app::AppSrc, canvas: (u32, u32), time: Duration) {
+        let size = (canvas.0 as usize) * (canvas.1 as usize) * 4;
+        let mut buffer = gst::Buffer::with_size(size).expect("a frame");
+        {
+            let buffer = buffer.get_mut().expect("writable");
+            buffer.set_pts(Some(clock_time(time)));
+            buffer.set_duration(Some(gst::ClockTime::from_mseconds(33)));
+            let mut map = buffer.map_writable().expect("map");
+            map.as_mut_slice().fill(0);
+        }
+        appsrc.push_buffer(buffer).expect("the frame is pushed");
+    }
+
+    /// The teardown race: dropping a pipeline whose streaming thread still chains a frame
+    /// corrupted the heap (`gst_mini_object_unref` on the pending subtitle `assrender` freed on
+    /// FLUSH_STOP). Rapid build -> push ASS event + in-flight video frame -> backward seek
+    /// (rebuild) -> drop cycles must stay silent.
+    #[test]
+    fn rapid_ass_rebuild_and_drop_cycles_do_not_corrupt_the_heap() {
+        if !gst_ready() {
+            return;
+        }
+        let payload = sample_payload();
+        let (cycles, criticals) = with_ass_critical_capture(|| {
+            let mut cycles = 0usize;
+            for iteration in 0..120u32 {
+                let canvas = (640, 360);
+                let mut pipeline =
+                    AssPipeline::build(canvas, &payload).expect("the ASS pipeline builds");
+                let mut heavy = payload.clone();
+                heavy.events = (0..40)
+                    .map(|index| AssRawEvent {
+                        start: Duration::from_millis(100),
+                        end: Duration::from_secs(30),
+                        payload: format!(
+                            "0,0,Default,,0,0,0,,{{\\pos({},{})\\bord20}}Overlapping line {}",
+                            (index * 37) % 620,
+                            (index * 23) % 340,
+                            index
+                        ),
+                    })
+                    .collect();
+                pipeline
+                    .push_events(&heavy, Duration::from_secs(10))
+                    .expect("the ASS events are consumed");
+                // Never pulled: the video streaming thread is still inside `chain_video` with
+                // the subtitle it took when the pipeline is torn down below.
+                // Four frames: the appsink holds two, so the third push blocks inside
+                // `chain_video` while it still holds the pending subtitle.
+                for index in 0..4u64 {
+                    push_blank_frame(
+                        &pipeline.video_appsrc,
+                        canvas,
+                        Duration::from_millis(10_000 + index * 33),
+                    );
+                }
+                if iteration % 2 == 0 {
+                    drop(pipeline);
+                } else {
+                    // A backward seek rebuilds the pipeline: the old one drops in flight.
+                    let mut renderer = AssOverlayRenderer {
+                        pipeline: Some(pipeline),
+                        ..Default::default()
+                    };
+                    let _ = renderer.render_frame(&payload, canvas, Duration::from_millis(1500));
+                }
+                cycles += 1;
+            }
+            cycles
+        });
+        assert_eq!(cycles, 120);
+        assert_eq!(
+            criticals, 0,
+            "the ASS pipeline teardown logged GStreamer criticals"
         );
     }
 
