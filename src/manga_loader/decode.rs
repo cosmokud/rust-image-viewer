@@ -33,6 +33,93 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// One completed dimension probe: display dims plus the file identity they answer for.
+struct DimProbeMemoEntry {
+    dims: (u32, u32),
+    file_size: u64,
+    modified_nanos: u64,
+}
+
+/// In-flight dimension probe shared by concurrent callers (the dimension worker in
+/// `dim_base.rs` and a decode worker must not probe the same header twice at once).
+struct DimProbeFlight {
+    state: std::sync::Mutex<Option<Option<(u32, u32)>>>,
+    ready: std::sync::Condvar,
+}
+
+type DimProbeMemoMap = HashMap<(PathBuf, u16), DimProbeMemoEntry>;
+type DimProbeInflightMap = HashMap<(PathBuf, u16), Arc<DimProbeFlight>>;
+
+fn dim_probe_memo() -> &'static std::sync::Mutex<DimProbeMemoMap> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<DimProbeMemoMap>> =
+        std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn dim_probe_inflight() -> &'static std::sync::Mutex<DimProbeInflightMap> {
+    static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<DimProbeInflightMap>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn dim_probe_memo_get(path: &Path, mask: u16) -> Option<(u32, u32)> {
+    let (file_size, modified_nanos) = crate::cache_key::file_identity(path)?;
+    let memo = dim_probe_memo().lock().ok()?;
+    memo.get(&(path.to_path_buf(), mask)).and_then(|entry| {
+        (entry.file_size == file_size && entry.modified_nanos == modified_nanos)
+            .then_some(entry.dims)
+    })
+}
+
+fn dim_probe_memo_store(path: &Path, mask: u16, dims: (u32, u32)) {
+    let Some((file_size, modified_nanos)) = crate::cache_key::file_identity(path) else {
+        return;
+    };
+    if let Ok(mut memo) = dim_probe_memo().lock() {
+        if memo.len() >= 4096 {
+            memo.clear();
+        }
+        memo.insert(
+            (path.to_path_buf(), mask),
+            DimProbeMemoEntry {
+                dims,
+                file_size,
+                modified_nanos,
+            },
+        );
+    }
+}
+
+/// Completes a claimed [`DimProbeFlight`] exactly once, on drop too (owner panic),
+/// so waiters can never park forever on a dead probe.
+struct DimProbeFlightGuard {
+    key: (PathBuf, u16),
+    flight: Arc<DimProbeFlight>,
+    done: bool,
+}
+
+impl DimProbeFlightGuard {
+    fn complete(&mut self, result: Option<(u32, u32)>) {
+        if self.done {
+            return;
+        }
+        if let Ok(mut state) = self.flight.state.lock() {
+            *state = Some(result);
+        }
+        self.flight.ready.notify_all();
+        if let Ok(mut inflight) = dim_probe_inflight().lock() {
+            inflight.remove(&self.key);
+        }
+        self.done = true;
+    }
+}
+
+impl Drop for DimProbeFlightGuard {
+    fn drop(&mut self) {
+        self.complete(None);
+    }
+}
+
 impl MangaLoader {
     pub(crate) fn probe_image_dimensions_cached(
         path: &std::path::Path,
@@ -44,24 +131,70 @@ impl MangaLoader {
             return Some((w, h));
         }
 
-        let probed = probe_image_dim_info(path, opts)?;
-        let (file_size, modified_nanos) = crate::cache_key::file_identity(path).unwrap_or((0, 0));
-        store_probed_dimensions(
-            path,
-            CachedProbedDims {
-                raw_width: probed.raw_width,
-                raw_height: probed.raw_height,
-                exif_orientation: probed.exif_orientation,
-                xmp_orientation: probed.xmp_orientation,
-                crop_width: probed.crop_width,
-                crop_height: probed.crop_height,
-                probed_flags: probed.probed_flags,
-                file_size,
-                modified_nanos,
-            },
-        );
+        let mask = opts.options_mask();
+        if let Some(dims) = dim_probe_memo_get(path, mask) {
+            return Some(dims);
+        }
 
-        Some((probed.display_width, probed.display_height))
+        // Claim or join the single in-flight probe for (path, options): the dim worker
+        // and a decode worker racing the same file share one header probe, and the
+        // waiter takes the owner's result (or its failure) instead of probing again.
+        let key = (path.to_path_buf(), mask);
+        let (flight, is_owner) = {
+            let mut inflight = dim_probe_inflight().lock().expect("dim probe lock");
+            match inflight.get(&key) {
+                Some(existing) => (Arc::clone(existing), false),
+                None => {
+                    let flight = Arc::new(DimProbeFlight {
+                        state: std::sync::Mutex::new(None),
+                        ready: std::sync::Condvar::new(),
+                    });
+                    inflight.insert(key.clone(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+        if !is_owner {
+            let mut state = flight.state.lock().expect("dim flight lock");
+            while state.is_none() {
+                state = flight.ready.wait(state).expect("dim flight wait");
+            }
+            return state.expect("completed flight");
+        }
+
+        // Owner: probe, publish to the flight + memo so waiters and later callers
+        // never re-open the same header (the metadata cache still absorbs stores).
+        let mut guard = DimProbeFlightGuard {
+            key,
+            flight: Arc::clone(&flight),
+            done: false,
+        };
+
+        let probed = probe_image_dim_info(path, opts);
+        let result = probed.map(|probed| {
+            let (file_size, modified_nanos) =
+                crate::cache_key::file_identity(path).unwrap_or((0, 0));
+            store_probed_dimensions(
+                path,
+                CachedProbedDims {
+                    raw_width: probed.raw_width,
+                    raw_height: probed.raw_height,
+                    exif_orientation: probed.exif_orientation,
+                    xmp_orientation: probed.xmp_orientation,
+                    crop_width: probed.crop_width,
+                    crop_height: probed.crop_height,
+                    probed_flags: probed.probed_flags,
+                    file_size,
+                    modified_nanos,
+                },
+            );
+            (probed.display_width, probed.display_height)
+        });
+        if let Some(dims) = result {
+            dim_probe_memo_store(path, mask, dims);
+        }
+        guard.complete(result);
+        result
     }
 
     pub(crate) fn path_is_webp(path: &std::path::Path) -> bool {

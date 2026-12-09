@@ -102,10 +102,19 @@ impl ImageViewer {
         let video_playback_runtime_available = !is_video || gstreamer_runtime_available();
         let video_thumbnail_retry_allowed =
             !is_video || video_playback_runtime_available || cfg!(target_os = "windows");
-        let (fill_retry_target_side, final_retry_target_side) =
-            self.manga_retry_target_sides_for_rect(idx, image_rect, retry_media_type);
-        let final_retry_dims =
-            self.manga_bucket_dimensions_for_side(idx, final_retry_target_side, image_rect.size());
+        // Full-source cached texture: skip the 15-bucket LOD scans entirely; the retry
+        // targets are the texture's own dims and no upgrade can be pending.
+        let (fill_retry_target_side, final_retry_target_side, final_retry_dims) =
+            match self.manga_full_source_retry_targets(idx) {
+                Some((fill, final_side, dims)) => (fill, final_side, dims),
+                None => {
+                    let (fill, final_side) =
+                        self.manga_retry_target_sides_for_rect(idx, image_rect, retry_media_type);
+                    let dims =
+                        self.manga_bucket_dimensions_for_side(idx, final_side, image_rect.size());
+                    (fill, final_side, dims)
+                }
+            };
 
         let video_load_pending = video_playback_runtime_available
             && is_video

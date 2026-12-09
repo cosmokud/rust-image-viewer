@@ -105,6 +105,13 @@ pub fn exact_rotation_steps_from_degrees(degrees: f32) -> Option<u8> {
     }
 }
 
+/// Destination pixels above which the 121-169-tap Lanczos3 downscale cannot hold a
+/// 144 Hz frame budget (1440p and up), so minification falls back to cheaper filters.
+const LANCZOS3_MAX_DST_PIXELS: f32 = 1_500_000.0;
+
+/// Minify ratio (src/dst) at which the destination scale drops below 0.90.
+const MIP_TRILINEAR_MIN_RATIO: f32 = 1.0 / 0.90;
+
 /// Chooses the appropriate scaling filter mode from user filter preference, texture dimensions,
 /// physical destination dimensions, and 90-degree rotation step.
 pub fn select_scaling_filter_mode(
@@ -112,6 +119,7 @@ pub fn select_scaling_filter_mode(
     tex_size: (u32, u32),
     dst_size_px: (f32, f32),
     rotation_steps: u8,
+    has_mipmaps: bool,
 ) -> ScalingFilterMode {
     if texture_filter == TextureFilter::Nearest {
         return ScalingFilterMode::Nearest;
@@ -132,6 +140,18 @@ pub fn select_scaling_filter_mode(
 
     let minify_ratio = (src_w / dst_size_px.0).max(src_h / dst_size_px.1);
     if minify_ratio <= 1.0 {
+        ScalingFilterMode::CatmullRom
+    } else if has_mipmaps && minify_ratio >= MIP_TRILINEAR_MIN_RATIO {
+        // Hardware trilinear sampling one mip level down replaces the 121-169 tap
+        // Lanczos3 kernel: at 1440p/4K that kernel alone cannot hold 144 FPS.
+        ScalingFilterMode::ExtremeMinify
+    } else if !has_mipmaps
+        && dst_size_px.0 * dst_size_px.1 > LANCZOS3_MAX_DST_PIXELS
+        && minify_ratio <= 4.0
+    {
+        // No mip chain to lean on, but the surface is too large for Lanczos3:
+        // 16-tap Catmull-Rom keeps 144 Hz headroom (mipmapped textures take the
+        // branch above instead).
         ScalingFilterMode::CatmullRom
     } else if minify_ratio <= 4.0 {
         ScalingFilterMode::Lanczos3
@@ -588,6 +608,7 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
             (tex_w, tex_h),
             dst_size_px,
             self.rotation_steps,
+            self.texture.mip_level_count() > 1,
         );
 
         let uniforms = ScalingUniforms {
@@ -774,51 +795,179 @@ mod tests {
     fn scaling_filter_mode_selection_covers_all_regimes() {
         // Exact 1:1 -> fast path (including 0.5px rounding tolerance & 90° rotation)
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (1920, 1080), (1920.0, 1080.0), 0),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (1920, 1080),
+                (1920.0, 1080.0),
+                0,
+                false
+            ),
             ScalingFilterMode::Exact1To1
         );
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (1920, 1080), (1080.4, 1919.6), 1),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (1920, 1080),
+                (1080.4, 1919.6),
+                1,
+                false
+            ),
             ScalingFilterMode::Exact1To1
         );
 
         // Magnification -> Catmull-Rom
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (800, 600), (1600.0, 1200.0), 0),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (800, 600),
+                (1600.0, 1200.0),
+                0,
+                false
+            ),
             ScalingFilterMode::CatmullRom
         );
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (800, 600), (1200.0, 1600.0), 3),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (800, 600),
+                (1200.0, 1600.0),
+                3,
+                false
+            ),
             ScalingFilterMode::CatmullRom
         );
 
-        // Downscaling (1x < r <= 4x) -> Adaptive Lanczos3
+        // Mild downscaling on a small surface without mipmaps -> Adaptive Lanczos3
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (2000, 1000), (1000.0, 500.0), 0),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (2000, 1000),
+                (1000.0, 500.0),
+                0,
+                false
+            ),
             ScalingFilterMode::Lanczos3
         );
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (4000, 2000), (1000.0, 500.0), 2),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (4000, 2000),
+                (1000.0, 500.0),
+                2,
+                false
+            ),
             ScalingFilterMode::Lanczos3
         );
 
         // Extreme minification (> 4x) -> Mipmapped linear / Lanczos2 fallback
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (4001, 2000), (1000.0, 500.0), 0),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (4001, 2000),
+                (1000.0, 500.0),
+                0,
+                false
+            ),
             ScalingFilterMode::ExtremeMinify
         );
         assert_eq!(
-            select_scaling_filter_mode(TextureFilter::Linear, (8000, 4000), (500.0, 1000.0), 1),
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (8000, 4000),
+                (500.0, 1000.0),
+                1,
+                false
+            ),
             ScalingFilterMode::ExtremeMinify
         );
 
         // Nearest user setting overrides everything
         for dst in [(1920.0, 1080.0), (3840.0, 2160.0), (200.0, 100.0)] {
             assert_eq!(
-                select_scaling_filter_mode(TextureFilter::Nearest, (1920, 1080), dst, 0),
+                select_scaling_filter_mode(TextureFilter::Nearest, (1920, 1080), dst, 0, false),
                 ScalingFilterMode::Nearest
             );
         }
+    }
+
+    #[test]
+    fn scaling_filter_mode_caps_lanczos3_on_large_or_mipmapped_minification() {
+        // Mipmapped texture minified past scale 0.90 -> hardware trilinear, not Lanczos3,
+        // even at ratios the old code spent 121-169 taps on (a fitted 7968x5320 RAW).
+        assert_eq!(
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (7968, 5320),
+                (2560.0, 1440.0),
+                0,
+                true
+            ),
+            ScalingFilterMode::ExtremeMinify
+        );
+        assert_eq!(
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (2000, 1000),
+                (1000.0, 500.0),
+                0,
+                true
+            ),
+            ScalingFilterMode::ExtremeMinify
+        );
+        // Just under the 0.90 scale threshold (ratio 1.05) keeps Lanczos3 with mipmaps.
+        assert_eq!(
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (1050, 525),
+                (1000.0, 500.0),
+                0,
+                true
+            ),
+            ScalingFilterMode::Lanczos3
+        );
+        // No mipmaps on a >1.5MP surface: capped to 16-tap Catmull-Rom at 1440p/4K.
+        assert_eq!(
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (7968, 5320),
+                (2560.0, 1440.0),
+                0,
+                false
+            ),
+            ScalingFilterMode::CatmullRom
+        );
+        assert_eq!(
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (7968, 5320),
+                (3840.0, 2160.0),
+                0,
+                false
+            ),
+            ScalingFilterMode::CatmullRom
+        );
+        // The same minification on a small surface keeps Lanczos3 without mipmaps.
+        assert_eq!(
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (2000, 1000),
+                (1000.0, 500.0),
+                0,
+                false
+            ),
+            ScalingFilterMode::Lanczos3
+        );
+        // Magnification is unaffected by mipmaps or surface size.
+        assert_eq!(
+            select_scaling_filter_mode(
+                TextureFilter::Linear,
+                (800, 600),
+                (2560.0, 1440.0),
+                0,
+                true
+            ),
+            ScalingFilterMode::CatmullRom
+        );
     }
 
     #[test]
@@ -992,5 +1141,218 @@ mod tests {
         output.textures_delta.clear();
 
         assert!(fallback_triggered);
+    }
+
+    /// Headless `wgpu` render-pass timing: a 7968x5320 texture drawn full-screen at
+    /// 1440p and 4K for 100 frames, mip-trilinear (new minification path) vs the old
+    /// Lanczos3 kernel. The frame budget at 144 Hz is 6.94 ms.
+    ///
+    /// Run with: `cargo test --release bench_wgpu_scaling_144hz -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a wgpu adapter (headless GPU benchmark)"]
+    fn bench_wgpu_scaling_144hz_render_pass() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_descriptor.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(instance_descriptor);
+        let adapter = runtime
+            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .expect("wgpu adapter");
+        let info = adapter.get_info();
+        println!(
+            "wgpu bench adapter: {} backend={:?} device_type={:?}",
+            info.name, info.backend, info.device_type
+        );
+        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        let (device, queue) = runtime
+            .block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("riv scaling bench device"),
+                required_limits: limits,
+                ..Default::default()
+            }))
+            .expect("wgpu device");
+
+        let (src_w, src_h) = (7968u32, 5320u32);
+        let mip_levels = 32 - src_w.max(src_h).leading_zeros();
+        let make_src = |levels: u32, label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: src_w,
+                    height: src_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let mip_tex = make_src(mip_levels, "riv bench src mip");
+        let flat_tex = make_src(1, "riv bench src flat");
+        // Level-0 payload only: mip tails are uninitialized, which is fine for timing
+        // (the sampler still fetches the same bytes per fragment).
+        let payload = vec![0x7fu8; (src_w * src_h * 4) as usize];
+        for tex in [&mip_tex, &flat_tex] {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &payload,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(src_w * 4),
+                    rows_per_image: Some(src_h),
+                },
+                wgpu::Extent3d {
+                    width: src_w,
+                    height: src_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("poll after upload");
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut resources = ScalingPipelineResources::new(&device, format);
+
+        let run_case = |resources: &mut ScalingPipelineResources,
+                        label: &str,
+                        tex: &wgpu::Texture,
+                        mode: ScalingFilterMode,
+                        dst_w: u32,
+                        dst_h: u32,
+                        id_seed: u64|
+         -> f64 {
+            let dst = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("riv bench dst"),
+                size: wgpu::Extent3d {
+                    width: dst_w,
+                    height: dst_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+            let tex_id = egui::TextureId::Managed(id_seed);
+            let uniforms = ScalingUniforms {
+                uv_min: [0.0, 0.0],
+                uv_max: [1.0, 1.0],
+                tex_size: [src_w as f32, src_h as f32],
+                dst_size: [dst_w as f32, dst_h as f32],
+                rotation_steps: 0,
+                flip_h: 0,
+                flip_v: 0,
+                filter_mode: mode as u32,
+                tint_alpha: 1.0,
+                has_mipmaps: u32::from(tex.mip_level_count() > 1),
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let offset = resources.push_uniforms(&uniforms);
+            resources.ensure_texture_bind_group(&device, tex_id, tex);
+            resources.flush_uploads_and_prune(&device, &queue);
+            let bind_group = resources
+                .bind_groups
+                .peek(&tex_id)
+                .expect("bind group")
+                .bind_group
+                .clone();
+
+            let frames = 100usize;
+            let mut last = None;
+            let started = std::time::Instant::now();
+            for _ in 0..(frames + 10) {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("riv bench encoder"),
+                });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("riv bench pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&resources.pipeline);
+                    pass.set_bind_group(0, &resources.uniform_bind_group, &[offset]);
+                    pass.set_bind_group(1, &bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                last = Some(queue.submit(Some(encoder.finish())));
+            }
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: last,
+                    timeout: None,
+                })
+                .expect("poll bench");
+            let ms = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!(
+                "wgpu bench {label} {dst_w}x{dst_h}: {ms:.3} ms/frame ({:.0} FPS)",
+                1000.0 / ms
+            );
+            ms
+        };
+
+        let mut worst_new = 0.0f64;
+        for (dst_w, dst_h) in [(2560u32, 1440u32), (3840, 2160)] {
+            let new_ms = run_case(
+                &mut resources,
+                "mip-trilinear (new)",
+                &mip_tex,
+                ScalingFilterMode::ExtremeMinify,
+                dst_w,
+                dst_h,
+                7001,
+            );
+            let old_ms = run_case(
+                &mut resources,
+                "lanczos3 (old)",
+                &flat_tex,
+                ScalingFilterMode::Lanczos3,
+                dst_w,
+                dst_h,
+                7002,
+            );
+            println!("wgpu bench {dst_w}x{dst_h} summary: old Lanczos3 {old_ms:.3} ms/frame -> new mip {new_ms:.3} ms/frame");
+            worst_new = worst_new.max(new_ms);
+        }
+        assert!(
+            worst_new < 6.94,
+            "mipmapped scaling {worst_new:.3} ms/frame exceeds the 144 FPS budget (6.94 ms)"
+        );
     }
 }

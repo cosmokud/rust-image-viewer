@@ -7379,7 +7379,9 @@ fn metadata_toggles_are_live_in_every_viewing_mode() {
     let path = dir.join("multi.jpg");
     std::fs::write(&path, crate::image_metadata::multi_tests::multi_jpeg()).unwrap();
     // The dimension cache is process-global; a record probed under other options must not
-    // answer this test's lookups.
+    // answer this test's lookups. The guard serializes against parallel tests flipping
+    // the same switch and restores it afterwards.
+    let _cache_guard = crate::metadata_cache::MetadataCacheEnabledGuard::disabled();
     set_metadata_cache_enabled(false);
 
     for mode in Mode::ALL {

@@ -632,6 +632,13 @@ pub(crate) struct ImageViewer {
     /// Active floating scroll-zoom session driving `zoom_stage_window`.
     #[cfg(target_os = "windows")]
     pub(crate) floating_zoom_session: Option<FloatingZoomSession>,
+    /// L3-resident proxy of the zoom source for the current gesture (built once,
+    /// dropped when the gesture ends or the source frame changes).
+    #[cfg(target_os = "windows")]
+    pub(crate) floating_zoom_source_proxy: Option<FloatingZoomSourceProxy>,
+    /// DIB contents identity of the last committed stage frame, for pure-pan reuse.
+    #[cfg(target_os = "windows")]
+    pub(crate) floating_zoom_last_pan_key: Option<FloatingZoomPanKey>,
     /// Unified primary double-click tracker across `zoom_stage_window` and `main_hwnd`.
     pub(crate) floating_primary_double_click: FloatingPrimaryDoubleClickState,
     /// Secondary press captured on `zoom_stage_window` while RMB was still held on reveal (for split right-click).
@@ -1424,6 +1431,10 @@ impl ImageViewer {
             zoom_stage_window: None,
             #[cfg(target_os = "windows")]
             floating_zoom_session: None,
+            #[cfg(target_os = "windows")]
+            floating_zoom_source_proxy: None,
+            #[cfg(target_os = "windows")]
+            floating_zoom_last_pan_key: None,
             floating_primary_double_click: FloatingPrimaryDoubleClickState::default(),
             pending_zoom_stage_secondary_press: None,
 

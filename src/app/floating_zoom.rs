@@ -1157,6 +1157,127 @@ pub(crate) fn key_interrupt_ready_to_reveal(painted_frames: u8) -> bool {
     painted_frames >= 2
 }
 
+/// Long-side ceiling for the floating-zoom travel proxy: a 2560px proxy of a 40 MP
+/// RAW is ~17 MB and stays cache-resident while the CPU resampler walks it per frame.
+pub(crate) const FLOATING_ZOOM_PROXY_MAX_LONG_SIDE: u32 = 2560;
+
+/// Proxy target long side for a travel destination: twice the window size (so the
+/// proxy still covers a 2x zoom-in), capped at [`FLOATING_ZOOM_PROXY_MAX_LONG_SIDE`].
+/// `None` when the source already fits the target, so the full source is used.
+pub(crate) fn floating_zoom_proxy_dimensions(
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let target_long = target_w.max(target_h);
+    let desired_long = if target_long == 0 {
+        FLOATING_ZOOM_PROXY_MAX_LONG_SIDE
+    } else {
+        (target_long.saturating_mul(2)).min(FLOATING_ZOOM_PROXY_MAX_LONG_SIDE)
+    };
+    let src_long = src_w.max(src_h);
+    if src_long <= desired_long {
+        return None;
+    }
+    let scale = desired_long as f64 / src_long as f64;
+    let w = ((src_w as f64 * scale).round() as u32).max(1).min(src_w);
+    let h = ((src_h as f64 * scale).round() as u32).max(1).min(src_h);
+    (w < src_w || h < src_h).then_some((w, h))
+}
+
+/// L3-resident downscaled copy of the floating-zoom source, built once per gesture.
+#[derive(Clone, Debug)]
+pub(crate) struct FloatingZoomSourceProxy {
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) src_width: u32,
+    pub(crate) src_height: u32,
+    /// Address of the source pixel buffer the proxy was built from: a swapped frame
+    /// (navigation, animation step) invalidates the proxy even at equal dimensions.
+    pub(crate) src_ptr: usize,
+}
+
+impl FloatingZoomSourceProxy {
+    /// Builds the proxy with the SIMD resizer (bilinear) so the one-off cost stays off
+    /// the per-frame path; `None` when no proxy is needed or the resize fails.
+    pub(crate) fn build(
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<Self> {
+        let (w, h) = floating_zoom_proxy_dimensions(src_w, src_h, target_w, target_h)?;
+        let pixels = crate::image_resize::resize_rgba_with_fir(
+            src_w,
+            src_h,
+            src_rgba,
+            w,
+            h,
+            image::imageops::FilterType::Triangle,
+        )?;
+        if pixels.len() != w as usize * h as usize * 4 {
+            return None;
+        }
+        Some(Self {
+            pixels,
+            width: w,
+            height: h,
+            src_width: src_w,
+            src_height: src_h,
+            src_ptr: src_rgba.as_ptr() as usize,
+        })
+    }
+
+    /// True when this proxy was built from exactly this source frame.
+    pub(crate) fn matches_source(&self, src_w: u32, src_h: u32) -> bool {
+        self.src_width == src_w && self.src_height == src_h
+    }
+
+    /// True when this proxy was built from exactly this pixel buffer.
+    pub(crate) fn matches_buffer(&self, src_rgba: &[u8], src_w: u32, src_h: u32) -> bool {
+        self.src_ptr == src_rgba.as_ptr() as usize && self.matches_source(src_w, src_h)
+    }
+}
+
+/// Identity of the last DIB contents committed to the layered stage window. When the
+/// next frame's key matches, only the window moved (pure pan): the DIB can be
+/// repositioned without re-running the CPU resampler.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatingZoomPanKey {
+    pub(crate) win_w: u32,
+    pub(crate) win_h: u32,
+    pub(crate) picture_rect: (f32, f32, f32, f32),
+    pub(crate) src_ptr: usize,
+    pub(crate) src_w: u32,
+    pub(crate) src_h: u32,
+    pub(crate) flip_h: bool,
+    pub(crate) flip_v: bool,
+    pub(crate) bg_rgb: [u8; 3],
+}
+
+/// True when the drawn picture fits the proxy resolution pixel-for-pixel, so the
+/// proxy can serve the frame; past that the zoom target exceeds the proxy and the
+/// full source must be resampled instead.
+pub(crate) fn floating_zoom_should_use_proxy(
+    picture_w: f32,
+    picture_h: f32,
+    proxy_w: u32,
+    proxy_h: u32,
+) -> bool {
+    picture_w.is_finite()
+        && picture_h.is_finite()
+        && picture_w >= 1.0
+        && picture_h >= 1.0
+        && picture_w <= proxy_w as f32
+        && picture_h <= proxy_h as f32
+}
+
 /// Multithreaded 32.32 fixed-point bilinear resampler: straight RGBA8 -> opaque premultiplied BGRA8.
 ///
 /// Output alpha is always 255 (composited over `bg_rgb`) so layered hit-testing covers every pixel
@@ -1290,6 +1411,29 @@ fn resample_rgba_to_bgra_band(
     band_buf: &mut [u8],
 ) {
     let dst_visible_bytes = params.dst_w * 4;
+    // Column map (source left tap + horizontal weight per dst x) is row-invariant:
+    // computing it once per band removes the per-pixel clamp/flip/shift work from
+    // the row loop. Same incremental fixed-point walk the row loop used before.
+    let col_count = params.x_max.saturating_sub(params.x_min);
+    let mut col_map: Vec<(u32, u32)> = Vec::with_capacity(col_count);
+    {
+        let step_x = params.step_x as i64;
+        let mut raw_sx = (params.x_min as i64)
+            .saturating_mul(step_x)
+            .saturating_add(params.base_x);
+        for _ in 0..col_count {
+            let clamped_sx = (raw_sx.max(0) as u64).min(params.max_sx);
+            raw_sx = raw_sx.saturating_add(step_x);
+            let sx = if params.flip_h {
+                params.max_sx - clamped_sx
+            } else {
+                clamped_sx
+            };
+            let left_col = ((sx >> 32) as u32).min(params.max_col as u32);
+            let wx = ((sx >> 24) & 0xFF) as u32;
+            col_map.push((left_col, wx));
+        }
+    }
     for (local_y, dst_row) in band_buf.chunks_mut(params.dst_stride_bytes).enumerate() {
         let y = start_y + local_y;
         let row_pixels = dst_row[..dst_visible_bytes].as_chunks_mut::<4>().0;
@@ -1318,28 +1462,58 @@ fn resample_rgba_to_bgra_band(
             &params.src_rgba[top_row * params.src_row_bytes..(top_row + 1) * params.src_row_bytes];
         let bottom = &params.src_rgba
             [bottom_row * params.src_row_bytes..(bottom_row + 1) * params.src_row_bytes];
+        // Pixel-slice views: one bounds-checked array load per tap instead of four
+        // per-channel byte loads (identical fixed-point math below).
+        let top_px = top.as_chunks::<4>().0;
+        let bottom_px = bottom.as_chunks::<4>().0;
+        let top_w = 256 - wy;
+        let bottom_w = wy;
 
-        for (offset_x, pixel) in row_pixels[params.x_min..params.x_max]
+        for (pixel, &(left_col_u32, wx)) in row_pixels[params.x_min..params.x_max]
             .iter_mut()
-            .enumerate()
+            .zip(col_map.iter())
         {
-            let x = params.x_min + offset_x;
-            let raw_sx = (x as i64)
-                .saturating_mul(params.step_x as i64)
-                .saturating_add(params.base_x)
-                .max(0) as u64;
-            let clamped_sx = raw_sx.min(params.max_sx);
-            let sx = if params.flip_h {
-                params.max_sx - clamped_sx
-            } else {
-                clamped_sx
-            };
-            let left_col = ((sx >> 32) as usize).min(params.max_col);
+            let left_col = left_col_u32 as usize;
             let right_col = (left_col + 1).min(params.max_col);
-            let wx = ((sx >> 24) & 0xFF) as u32;
-
-            let [r, g, b, a] =
-                sample_bilinear_rgba(top, bottom, left_col * 4, right_col * 4, wx, wy);
+            let left_w = 256 - wx;
+            let tl_w = left_w * top_w;
+            let tr_w = wx * top_w;
+            let bl_w = left_w * bottom_w;
+            let br_w = wx * bottom_w;
+            let tl = top_px[left_col];
+            let tr = top_px[right_col];
+            let bl = bottom_px[left_col];
+            let br = bottom_px[right_col];
+            let r = (((tl[0] as u32) * tl_w
+                + (tr[0] as u32) * tr_w
+                + (bl[0] as u32) * bl_w
+                + (br[0] as u32) * br_w
+                + 32_768)
+                >> 16) as u8;
+            let g = (((tl[1] as u32) * tl_w
+                + (tr[1] as u32) * tr_w
+                + (bl[1] as u32) * bl_w
+                + (br[1] as u32) * br_w
+                + 32_768)
+                >> 16) as u8;
+            let b = (((tl[2] as u32) * tl_w
+                + (tr[2] as u32) * tr_w
+                + (bl[2] as u32) * bl_w
+                + (br[2] as u32) * br_w
+                + 32_768)
+                >> 16) as u8;
+            // Opaque tap sets (the photo norm) yield a==255 exactly: weights sum to
+            // 65536, so the alpha blend is skipped instead of computed per pixel.
+            let a = if tl[3] == 255 && tr[3] == 255 && bl[3] == 255 && br[3] == 255 {
+                255
+            } else {
+                (((tl[3] as u32) * tl_w
+                    + (tr[3] as u32) * tr_w
+                    + (bl[3] as u32) * bl_w
+                    + (br[3] as u32) * br_w
+                    + 32_768)
+                    >> 16) as u8
+            };
 
             if a == 255 {
                 pixel[0] = b;
@@ -1370,39 +1544,74 @@ fn resample_thread_count(rows: usize) -> usize {
         .max(1)
 }
 
-#[inline]
-fn sample_bilinear_rgba(
-    top: &[u8],
-    bottom: &[u8],
-    left: usize,
-    right: usize,
-    wx: u32,
-    wy: u32,
-) -> [u8; 4] {
-    let left_w = 256 - wx;
-    let right_w = wx;
-    let top_w = 256 - wy;
-    let bottom_w = wy;
-
-    let tl = left_w * top_w;
-    let tr = right_w * top_w;
-    let bl = left_w * bottom_w;
-    let br = right_w * bottom_w;
-
-    let mut out = [0u8; 4];
-    for c in 0..4 {
-        let v = (top[left + c] as u32) * tl
-            + (top[right + c] as u32) * tr
-            + (bottom[left + c] as u32) * bl
-            + (bottom[right + c] as u32) * br;
-        out[c] = ((v + 32_768) >> 16) as u8;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_zoom_proxy_dimensions_cap_to_twice_target_and_skip_small_sources() {
+        // 7968x5320 RAW travelling to a 2560x1440 window: proxy is 2x target capped at 2560.
+        assert_eq!(
+            floating_zoom_proxy_dimensions(7968, 5320, 2560, 1440),
+            Some((2560, 1709))
+        );
+        // Small window: 2x target wins over the cap.
+        assert_eq!(
+            floating_zoom_proxy_dimensions(7968, 5320, 800, 600),
+            Some((1600, 1068))
+        );
+        // Unknown target: the cap alone decides.
+        assert_eq!(
+            floating_zoom_proxy_dimensions(7968, 5320, 0, 0),
+            Some((2560, 1709))
+        );
+        // Source already at/below the desired long side: no proxy, use it directly.
+        assert_eq!(floating_zoom_proxy_dimensions(1920, 1080, 2560, 1440), None);
+        assert_eq!(floating_zoom_proxy_dimensions(0, 1080, 800, 600), None);
+    }
+
+    #[test]
+    fn floating_zoom_proxy_builds_downscaled_copy_and_gates_on_drawn_size() {
+        // 64x64 gradient source, tiny travel target: proxy is built at 2x the target.
+        let (src_w, src_h) = (64u32, 64u32);
+        let mut src = vec![0u8; (src_w * src_h * 4) as usize];
+        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = (i % 239) as u8;
+            px[2] = (i % 227) as u8;
+            px[3] = 255;
+        }
+        let proxy = FloatingZoomSourceProxy::build(&src, src_w, src_h, 8, 8).expect("proxy");
+        assert_eq!((proxy.width, proxy.height), (16, 16));
+        assert_eq!(proxy.pixels.len(), 16 * 16 * 4);
+        assert!(proxy.matches_source(64, 64));
+        assert!(!proxy.matches_source(32, 64));
+        // Drawn at or below proxy resolution: proxy serves; beyond it: full source.
+        assert!(floating_zoom_should_use_proxy(
+            16.0,
+            16.0,
+            proxy.width,
+            proxy.height
+        ));
+        assert!(floating_zoom_should_use_proxy(
+            12.0,
+            9.0,
+            proxy.width,
+            proxy.height
+        ));
+        assert!(!floating_zoom_should_use_proxy(
+            17.0,
+            16.0,
+            proxy.width,
+            proxy.height
+        ));
+        assert!(!floating_zoom_should_use_proxy(
+            f32::NAN,
+            16.0,
+            proxy.width,
+            proxy.height
+        ));
+    }
 
     fn monitor_1080p() -> PhysicalRect {
         PhysicalRect::new(0, 0, 1920, 1080)
@@ -3548,5 +3757,96 @@ mod tests {
         assert!(!key_interrupt_ready_to_reveal(1));
         assert!(key_interrupt_ready_to_reveal(2));
         assert!(key_interrupt_ready_to_reveal(3));
+    }
+
+    /// Floating-zoom CPU resample cost at 1080p/1440p/4K over a synthetic
+    /// 7968x5320 (162 MiB) source: full source vs the L3-resident proxy the travel
+    /// loop now reads (pure-pan frames skip the resample entirely via DIB reuse).
+    ///
+    /// Run with: `cargo test --release bench_floating_zoom_resample -- --ignored --nocapture`
+    #[test]
+    #[ignore = "release benchmark over a synthetic 7968x5320 source"]
+    fn bench_floating_zoom_resample_full_vs_proxy() {
+        let (src_w, src_h) = (7968u32, 5320u32);
+        let mut src = vec![0u8; (src_w * src_h * 4) as usize];
+        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i / 7) % 239) as u8;
+            px[2] = ((i / 13) % 227) as u8;
+            px[3] = 255;
+        }
+        let bg = [18, 18, 20];
+        let mut worst_proxy_ms = 0.0f64;
+        for (label, dst_w, dst_h) in [
+            ("1080p", 1920u32, 1080u32),
+            ("1440p", 2560, 1440),
+            ("4K", 3840, 2160),
+        ] {
+            // Cover-fit picture rect (what the travel state produces at fit size).
+            let scale = (dst_w as f32 / src_w as f32).max(dst_h as f32 / src_h as f32);
+            let pic_w = src_w as f32 * scale;
+            let pic_h = src_h as f32 * scale;
+            let exact = (
+                (dst_w as f32 - pic_w) / 2.0,
+                (dst_h as f32 - pic_h) / 2.0,
+                pic_w,
+                pic_h,
+            );
+            let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+            let time_min = |f: &mut dyn FnMut()| {
+                f();
+                f(); // warmup (clocks/cache)
+                let mut best = f64::MAX;
+                for _ in 0..15 {
+                    let started = std::time::Instant::now();
+                    f();
+                    best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                best
+            };
+            let full_ms = time_min(&mut || {
+                resample_rgba_to_bgra(
+                    &src,
+                    src_w,
+                    src_h,
+                    &mut dst,
+                    dst_w,
+                    dst_h,
+                    dst_w as usize,
+                    exact,
+                    bg,
+                    false,
+                    false,
+                );
+            });
+            let proxy_started = std::time::Instant::now();
+            let proxy = FloatingZoomSourceProxy::build(&src, src_w, src_h, dst_w, dst_h)
+                .expect("proxy for bench");
+            let proxy_build_ms = proxy_started.elapsed().as_secs_f64() * 1000.0;
+            let proxy_ms = time_min(&mut || {
+                resample_rgba_to_bgra(
+                    &proxy.pixels,
+                    proxy.width,
+                    proxy.height,
+                    &mut dst,
+                    dst_w,
+                    dst_h,
+                    dst_w as usize,
+                    exact,
+                    bg,
+                    false,
+                    false,
+                );
+            });
+            worst_proxy_ms = worst_proxy_ms.max(proxy_ms);
+            println!(
+                "floating zoom resample {label} {dst_w}x{dst_h}: full {full_ms:.2} ms/frame, proxy {}x{} {proxy_ms:.2} ms/frame (build {proxy_build_ms:.1} ms once), pure-pan reposition skips resample entirely",
+                proxy.width, proxy.height
+            );
+        }
+        assert!(
+            worst_proxy_ms < 6.94,
+            "proxy resample {worst_proxy_ms:.2} ms/frame exceeds the 144 FPS budget (6.94 ms)"
+        );
     }
 }

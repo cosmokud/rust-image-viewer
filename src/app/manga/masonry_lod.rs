@@ -409,6 +409,42 @@ impl ImageViewer {
         last_side
     }
 
+    /// Fast path for [`Self::draw_manga_item`]: when the cached texture for `index` is
+    /// already at full source resolution, the three 15-bucket LOD scans (nearest-pixels,
+    /// covering, and the per-bucket dimension math) can only conclude "keep it", so
+    /// return the source side/dims directly instead of walking every bucket.
+    pub(crate) fn manga_full_source_retry_targets(
+        &self,
+        index: usize,
+    ) -> Option<(u32, u32, (u32, u32))> {
+        let path = self.image_list.get(index)?;
+        let tex_dims = self
+            .manga_texture_cache
+            .peek_texture_dimensions_for_path(index, path);
+        let full_flag = self
+            .manga_texture_cache
+            .is_full_resolution_for_path(index, path.as_path());
+        let (tex_w, tex_h) = tex_dims?;
+        if tex_w == 0 || tex_h == 0 {
+            return None;
+        }
+        if full_flag {
+            let side = tex_w.max(tex_h).max(1);
+            return Some((side, side, (tex_w, tex_h)));
+        }
+        // The flag is only set on the upload path; a texture that already covers the
+        // loader's source dimensions is full-resolution whatever the flag says.
+        let (src_w, src_h) = self
+            .manga_loader
+            .as_ref()
+            .and_then(|loader| loader.get_dimensions(index))?;
+        if tex_w >= src_w && tex_h >= src_h && src_w > 0 && src_h > 0 {
+            let side = tex_w.max(tex_h).max(1);
+            return Some((side, side, (tex_w, tex_h)));
+        }
+        None
+    }
+
     pub(crate) fn manga_retry_target_sides_for_rect(
         &mut self,
         index: usize,

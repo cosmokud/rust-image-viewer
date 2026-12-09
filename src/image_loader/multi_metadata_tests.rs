@@ -56,6 +56,12 @@ fn load_request(path: &Path, opts: &MetadataOptions, max_texture_side: u32) -> L
 /// probe + decode and the cached View Metadata probe.
 #[test]
 fn multi_metadata_option_matrix_across_decode_entry_points() {
+    // Serialized against parallel tests flipping process-global state: the metadata
+    // cache switch (via manga mode entry) and the decode-limit atomics both change
+    // what a probe/decode here observes. Holding both guards and disabling the cache
+    // makes every combination below answer from the file alone, deterministically.
+    let _cache_guard = crate::metadata_cache::MetadataCacheEnabledGuard::disabled();
+    let _limit_guard = crate::image_loader::tests::decode_limit_guard();
     let dir = temp_dir("riv_multi_metadata_matrix");
     let path = jpeg_path(&dir, "multi.jpg", &multi_jpeg());
     let raw = probe_raw_dimensions(&path).expect("raw dimensions");
