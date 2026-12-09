@@ -16,7 +16,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-const CANONICAL_SECTIONS: [&str; 4] = ["Settings", "Video", "Performance", "Shortcuts"];
+const CANONICAL_SECTIONS: [&str; 5] = ["Settings", "Image", "Video", "Performance", "Shortcuts"];
 
 /// Maps a deprecated `gallery_*` preset key to its canonical `masonry_*` setting key.
 pub(crate) fn deprecated_gallery_alias(key: &str) -> Option<&'static str> {

@@ -5,9 +5,11 @@
 use crate::app::*;
 use crate::prelude::*;
 
-pub(crate) const DECODED_IMAGE_CACHE_MAX_BYTES: u64 = 384 * 1024 * 1024;
+pub(crate) const DECODED_IMAGE_CACHE_MAX_BYTES: u64 = 768 * 1024 * 1024;
 
-pub(crate) const DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES: usize = 96 * 1024 * 1024;
+// Large RAW frames (a 7968x5320 demosaic is ~162 MiB) must fit: a skipped entry is a full WIC
+// demosaic thrown away, and the zoom path then decodes the same file again.
+pub(crate) const DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {

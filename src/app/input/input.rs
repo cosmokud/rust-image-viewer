@@ -646,71 +646,13 @@ impl ImageViewer {
                                     // label keeps the pop-up snug like the pointer menu.
                                     ui.set_width(self.title_bar_menu_content_width(ui.ctx()));
 
+                                    let target_index = self.current_fab_single_action_index();
+                                    let rows = self.title_bar_menu_rows();
                                     let mut close_popup = false;
                                     Self::menu_scroll_area(ui, menu_max_height, |ui| {
-                                        if let Some(target_index) =
-                                            self.current_fab_single_action_index()
-                                        {
-                                            if self.render_single_file_action_buttons(
-                                                ui,
-                                                target_index,
-                                                true,
-                                            ) {
-                                                close_popup = true;
-                                            }
-                                            ui.separator();
-                                        }
-
-                                        if !self.image_list.is_empty() {
-                                            if self.render_marked_file_action_buttons(ui) {
-                                                close_popup = true;
-                                            }
-                                            ui.separator();
-                                        }
-
-                                        if self.mode().is_manga() {
-                                            if self
-                                                .menu_action_row(
-                                                    ui,
-                                                    PASTE_MARKED_INTO_FOLDER_LABEL,
-                                                    MenuActionIcon::Paste,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.request_paste_marked_files_into_current_folder();
-                                                close_popup = true;
-                                            }
-                                            ui.separator();
-                                        }
-
-                                        if self
-                                            .menu_action_row(ui, "Stash", MenuActionIcon::Stash)
-                                            .clicked()
-                                        {
-                                            self.open_stash(ui.ctx());
+                                        if self.render_file_menu_rows(ui, &rows, target_index) {
                                             close_popup = true;
                                         }
-
-                                        if self
-                                            .menu_action_row(
-                                                ui,
-                                                "Settings",
-                                                MenuActionIcon::Settings,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.open_settings_modal(
-                                                ui.ctx(),
-                                                SettingsTabSlot::Tab(
-                                                    crate::settings_registry::SettingsTab::General,
-                                                ),
-                                            );
-                                            self.file_action_menu = None;
-                                            self.show_controls = true;
-                                            self.controls_show_time = Instant::now();
-                                            close_popup = true;
-                                        }
-
                                         if close_popup {
                                             ui.close();
                                         }

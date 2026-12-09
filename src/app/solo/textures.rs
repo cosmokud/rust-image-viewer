@@ -207,9 +207,12 @@ impl ImageViewer {
         self.error_message = None;
 
         if cached.is_animated_webp {
-            if let Some(rx) =
-                LoadedImage::start_streaming_webp(path, Some(max_texture_side), gif_filter)
-            {
+            if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
+                path,
+                Some(max_texture_side),
+                gif_filter,
+                &self.metadata_options(),
+            ) {
                 self.anim_stream_rx = Some(rx);
                 self.anim_stream_path = Some(path.clone());
                 self.anim_stream_done = false;
@@ -300,27 +303,122 @@ impl ImageViewer {
         );
     }
 
+    pub(crate) fn solo_dim_memo_get(&self, path: &Path, options_mask: u16) -> Option<(u32, u32)> {
+        self.solo_dim_memo
+            .borrow()
+            .get(&(path.to_path_buf(), options_mask))
+            .copied()
+    }
+
+    pub(crate) fn solo_dim_memo_store(&self, path: &Path, options_mask: u16, dims: (u32, u32)) {
+        if dims.0 == 0 || dims.1 == 0 {
+            return;
+        }
+        self.solo_dim_memo
+            .borrow_mut()
+            .insert((path.to_path_buf(), options_mask), dims);
+    }
+
+    pub(crate) fn clear_solo_dim_memo(&mut self) {
+        self.solo_dim_memo.borrow_mut().clear();
+        self.solo_dim_pending.borrow_mut().clear();
+    }
+
+    /// Asks the background probe worker for header dimensions, at most once per second per
+    /// (path, mask): a batch replaced before it ran must not pin the path forever.
+    pub(crate) fn request_async_solo_dim_probe(&self, path: &Path, options_mask: u16) {
+        const RETRY_AFTER: Duration = Duration::from_secs(1);
+        let key = (path.to_path_buf(), options_mask);
+        {
+            let pending = self.solo_dim_pending.borrow();
+            if pending
+                .get(&key)
+                .is_some_and(|submitted| submitted.elapsed() < RETRY_AFTER)
+            {
+                return;
+            }
+        }
+        self.solo_dim_pending
+            .borrow_mut()
+            .insert(key, Instant::now());
+        self.solo_probe_coordinator
+            .append_batch(vec![SoloProbeRequest::Dims {
+                path: path.to_path_buf(),
+                metadata_options: self.metadata_options(),
+            }]);
+    }
+
+    /// Dimensions already in RAM: the loaded frame, the memo, then the metadata cache.
+    /// Never touches the file system. `None` means "not known yet".
+    pub(crate) fn solo_known_media_dimensions_cached(
+        &self,
+        path: &PathBuf,
+        media_type: MediaType,
+    ) -> Option<(u32, u32)> {
+        let opts = self.metadata_options();
+        let options_mask = opts.options_mask();
+
+        if media_type == MediaType::Image {
+            if let Some(image) = self.image.as_ref() {
+                if image.path == *path {
+                    let dims = image.display_dimensions();
+                    self.solo_dim_memo_store(path, options_mask, dims);
+                    return (dims.0 > 0 && dims.1 > 0).then_some(dims);
+                }
+            }
+        }
+        if let Some(dims) = self.solo_dim_memo_get(path, options_mask) {
+            return Some(dims);
+        }
+
+        let kind = match media_type {
+            MediaType::Image => CachedMediaKind::Image,
+            MediaType::Video => CachedMediaKind::Video,
+        };
+        let cached = lookup_cached_dimensions_with_options(path, kind, &opts)?;
+        if media_type == MediaType::Image {
+            self.solo_dim_memo_store(path, options_mask, cached);
+        }
+        Some(cached)
+    }
+
     pub(crate) fn solo_known_media_dimensions(
         &self,
         path: &PathBuf,
         media_type: MediaType,
         allow_sync_image_probe: bool,
     ) -> Option<(u32, u32)> {
-        match media_type {
-            MediaType::Image => {
-                lookup_cached_dimensions(path, CachedMediaKind::Image).or_else(|| {
-                    if !allow_sync_image_probe {
-                        return None;
-                    }
-
-                    let dims = probe_image_dimensions(path);
-                    if let Some((width, height)) = dims {
-                        store_cached_dimensions(path, CachedMediaKind::Image, width, height);
-                    }
-                    dims
-                })
-            }
-            MediaType::Video => lookup_cached_dimensions(path, CachedMediaKind::Video),
+        let cached = self.solo_known_media_dimensions_cached(path, media_type);
+        if cached.is_some() || media_type != MediaType::Image {
+            return cached;
         }
+
+        if !allow_sync_image_probe {
+            // Frame/LOD/preload path: the UI thread must not open the file. Ask the probe
+            // worker and let the caller fall back to what is already on screen.
+            self.request_async_solo_dim_probe(path, self.metadata_options().options_mask());
+            return None;
+        }
+
+        let opts = self.metadata_options();
+        let probed = crate::image_loader::probe_image_dim_info(path, &opts)?;
+        let (file_size, modified_nanos) = crate::cache_key::file_identity(path).unwrap_or((0, 0));
+        store_probed_dimensions(
+            path,
+            CachedProbedDims {
+                raw_width: probed.raw_width,
+                raw_height: probed.raw_height,
+                exif_orientation: probed.exif_orientation,
+                xmp_orientation: probed.xmp_orientation,
+                crop_width: probed.crop_width,
+                crop_height: probed.crop_height,
+                probed_flags: probed.probed_flags,
+                file_size,
+                modified_nanos,
+            },
+        );
+        let dims = (probed.display_width, probed.display_height);
+        self.solo_dim_memo_store(path, opts.options_mask(), dims);
+        Some(dims)
     }
 }

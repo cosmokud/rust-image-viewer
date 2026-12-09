@@ -3,6 +3,8 @@
 #![allow(unused_imports)]
 
 use crate::app::*;
+use crate::image_loader::ProbedImageDims;
+use crate::image_metadata::{ImageMetadataSummary, MetadataOptions};
 use crate::prelude::*;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +27,51 @@ pub(crate) enum FileMarkVisual {
 pub(crate) struct FileContextMenuState {
     pub(crate) screen_pos: egui::Pos2,
     pub(crate) target_index: usize,
+}
+
+/// The detached View Metadata window: the file it was opened on and what was probed for it.
+#[derive(Clone, Debug)]
+pub(crate) struct MetadataViewerState {
+    pub(crate) target_path: PathBuf,
+    /// Summary and dimensions probed under one option mask. A mask change (a Settings toggle)
+    /// re-probes instead of showing standards the viewer no longer reads.
+    pub(crate) cached: Option<MetadataViewerCache>,
+    /// Frames left to re-center the window while its native window appears.
+    pub(crate) place_frames: u8,
+}
+
+impl MetadataViewerState {
+    pub(crate) fn new(target_path: PathBuf) -> Self {
+        Self {
+            target_path,
+            cached: None,
+            place_frames: DIALOG_WINDOW_PLACE_FRAMES,
+        }
+    }
+
+    /// The probe result for `opts`, read from the cache until the option mask changes.
+    pub(crate) fn cache_for(&mut self, opts: &MetadataOptions) -> &MetadataViewerCache {
+        let options_mask = opts.options_mask();
+        let stale = self
+            .cached
+            .as_ref()
+            .is_none_or(|cached| cached.options_mask != options_mask);
+        if stale {
+            self.cached = Some(MetadataViewerCache {
+                options_mask,
+                summary: probe_metadata_cached(&self.target_path, opts),
+                dims: crate::image_loader::probe_image_dim_info(&self.target_path, opts),
+            });
+        }
+        self.cached.as_ref().expect("just filled")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MetadataViewerCache {
+    pub(crate) options_mask: u16,
+    pub(crate) summary: ImageMetadataSummary,
+    pub(crate) dims: Option<ProbedImageDims>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +104,7 @@ pub(crate) enum SettingsTabSlot {
 
 impl SettingsTabSlot {
     /// Strip order. Must list every `SettingsTab` exactly once (unit-tested).
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Tab(crate::settings_registry::SettingsTab::General),
         Self::Tab(crate::settings_registry::SettingsTab::Appearance),
         Self::Tab(crate::settings_registry::SettingsTab::ZoomScroll),
@@ -65,6 +112,7 @@ impl SettingsTabSlot {
         Self::Tab(crate::settings_registry::SettingsTab::Autoscroll),
         Self::Tab(crate::settings_registry::SettingsTab::Window),
         Self::Tab(crate::settings_registry::SettingsTab::Files),
+        Self::Tab(crate::settings_registry::SettingsTab::Image),
         Self::Tab(crate::settings_registry::SettingsTab::Video),
         Self::Tab(crate::settings_registry::SettingsTab::Performance),
         Self::Tab(crate::settings_registry::SettingsTab::Shortcuts),
@@ -80,6 +128,7 @@ impl SettingsTabSlot {
             Self::Tab(crate::settings_registry::SettingsTab::Autoscroll) => "AUTOSCROLL",
             Self::Tab(crate::settings_registry::SettingsTab::Window) => "WINDOW",
             Self::Tab(crate::settings_registry::SettingsTab::Files) => "FILES",
+            Self::Tab(crate::settings_registry::SettingsTab::Image) => "IMAGE",
             Self::Tab(crate::settings_registry::SettingsTab::Video) => "VIDEO",
             Self::Tab(crate::settings_registry::SettingsTab::Performance) => "PERFORMANCE",
             Self::Tab(crate::settings_registry::SettingsTab::Shortcuts) => "SHORTCUTS",
@@ -373,6 +422,17 @@ pub(crate) fn rename_dialog_window_size(item_count: usize) -> egui::Vec2 {
 /// Native viewport that hosts the detached undo/redo confirmation dialog.
 pub(crate) fn history_dialog_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("history_confirmation_window")
+}
+
+/// Native viewport that hosts the detached View Metadata window.
+pub(crate) fn metadata_viewer_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("metadata_viewer_window")
+}
+
+/// Inner size of the View Metadata window: wide enough for a metadata line, tall enough for
+/// the header, a few cards and the footer without scrolling.
+pub(crate) fn metadata_viewer_window_size() -> egui::Vec2 {
+    egui::vec2(760.0, 720.0)
 }
 
 /// Undo/redo dialog size: the same shape as the delete confirmation, over the same files.
@@ -741,6 +801,7 @@ pub(crate) enum MenuActionIcon {
     OpenLocation,
     OpenDefaultApp,
     OpenWith,
+    ViewMetadata,
     Stash,
     StashRemove,
     Deselect,
@@ -1329,6 +1390,7 @@ pub(crate) struct FolderPlaceholderThumbnailLoadRequest {
     pub(crate) max_texture_side: u32,
     pub(crate) downscale_filter: FilterType,
     pub(crate) gif_filter: FilterType,
+    pub(crate) metadata_options: crate::image_metadata::MetadataOptions,
 }
 
 pub(crate) enum SoloProbeRequest {
@@ -1338,14 +1400,20 @@ pub(crate) enum SoloProbeRequest {
         downscale_filter: FilterType,
         gif_filter: FilterType,
         texture_preload: bool,
+        metadata_options: crate::image_metadata::MetadataOptions,
     },
     Video {
         path: PathBuf,
         max_texture_side: u32,
     },
+    /// Header-only dimension probe for a path the frame loop must not touch itself.
+    Dims {
+        path: PathBuf,
+        metadata_options: crate::image_metadata::MetadataOptions,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SoloPreloadMomentum {
     Neutral,
     Forward,
@@ -1365,6 +1433,11 @@ pub(crate) enum SoloProbeResult {
         path: PathBuf,
         thumbnail: Option<FirstFrame>,
     },
+    Dims {
+        path: PathBuf,
+        options_mask: u16,
+        dims: Option<(u32, u32)>,
+    },
 }
 
 pub(crate) enum MediaLoadRequest {
@@ -1374,6 +1447,7 @@ pub(crate) enum MediaLoadRequest {
         max_texture_side: u32,
         downscale_filter: FilterType,
         gif_filter: FilterType,
+        metadata_options: crate::image_metadata::MetadataOptions,
     },
     Video {
         request_id: u64,
@@ -1494,6 +1568,19 @@ impl SoloProbeCoordinator {
 
     pub(crate) fn submit_batch(&self, batch: Vec<SoloProbeRequest>) {
         *self.latest_batch.lock() = Some(batch);
+        let _ = self.wake_tx.try_send(());
+    }
+
+    /// Adds to the batch already waiting instead of replacing it: a cheap dimension probe
+    /// must not be dropped by the next window pass, nor the window by it.
+    pub(crate) fn append_batch(&self, batch: Vec<SoloProbeRequest>) {
+        let mut latest = self.latest_batch.lock();
+        if let Some(existing) = latest.as_mut() {
+            existing.extend(batch);
+        } else {
+            *latest = Some(batch);
+        }
+        drop(latest);
         let _ = self.wake_tx.try_send(());
     }
 

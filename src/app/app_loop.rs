@@ -682,6 +682,7 @@ impl ImageViewer {
             self.draw_delete_confirmation_modal(ctx);
             self.draw_history_confirmation_modal(ctx);
             self.draw_rename_modal(ctx);
+            self.draw_metadata_viewer_dialog(ctx);
         }
         let detached_modals_before = (
             self.settings_modal_open(),
@@ -690,6 +691,7 @@ impl ImageViewer {
                 || !self.pending_marked_delete_targets.is_empty(),
             self.history_confirm.is_some(),
             self.rename_overlay.is_some(),
+            self.metadata_viewer.is_some(),
         );
 
         // Draw controls overlay (top bar for title/buttons) BEFORE the main view.
@@ -740,6 +742,7 @@ impl ImageViewer {
                 || !self.pending_marked_delete_targets.is_empty(),
             self.history_confirm.is_some(),
             self.rename_overlay.is_some(),
+            self.metadata_viewer.is_some(),
         );
         if detached_modals_after != detached_modals_before {
             ctx.request_repaint();

@@ -20,10 +20,15 @@ pub(crate) fn detect_file_type(path: &Path) -> Option<CachedFileType> {
     let mut file = File::open(path).ok()?;
     let mut header = [0_u8; 512];
     let len = file.read(&mut header).ok()?;
-    detect_file_type_from_header(&header[..len])
+    detect_file_type_from_header_for_path(&header[..len], path)
 }
 
-pub(crate) fn detect_file_type_from_header(header: &[u8]) -> Option<CachedFileType> {
+/// Header detection that can tell a TIFF-container RAW (`.dng`, `.nef`, `.arw`, ...) from a
+/// plain TIFF: both share `II*\0` / `MM\0*`, so the extension is the only discriminator.
+pub(crate) fn detect_file_type_from_header_for_path(
+    header: &[u8],
+    path: &Path,
+) -> Option<CachedFileType> {
     if header.starts_with(&[0xff, 0xd8, 0xff]) {
         return Some(CachedFileType::Jpeg);
     }
@@ -45,8 +50,8 @@ pub(crate) fn detect_file_type_from_header(header: &[u8]) -> Option<CachedFileTy
     if header.starts_with(&[0, 0, 1, 0]) {
         return Some(CachedFileType::Ico);
     }
-    if header.starts_with(b"II*\0") || header.starts_with(b"MM\0*") {
-        return Some(CachedFileType::Tiff);
+    if let Some(raw) = detect_raw_header(header, path) {
+        return Some(raw);
     }
     if header.len() >= 12 && header.starts_with(b"RIFF") && header.get(8..12) == Some(b"AVI ") {
         return Some(CachedFileType::Avi);
@@ -82,10 +87,49 @@ pub(crate) fn detect_file_type_from_header(header: &[u8]) -> Option<CachedFileTy
     None
 }
 
+/// RAW container signatures. Checked before the generic ISOBMFF/TIFF branches because a CR3
+/// is both an ISO-BMFF file and a RAW, and a CR2 is a TIFF header with a Canon magic at offset 8.
+fn detect_raw_header(header: &[u8], path: &Path) -> Option<CachedFileType> {
+    if header.starts_with(b"FUJIFILMCCD-RAW")
+        || header.starts_with(b"FOVb")
+        || header.starts_with(b"ARRI")
+        || header.starts_with(b"\x00MRM")
+        || header.starts_with(b"IIRO")
+        || header.starts_with(b"IIRS")
+        || header.starts_with(b"IIU\0")
+        || header.starts_with(b"IIII")
+        || header.starts_with(b"II\x1a\0\0\0HEAPCCDR")
+    {
+        return Some(CachedFileType::Raw);
+    }
+    if header.len() >= 12 && header.starts_with(b"II*\0") && header.get(8..10) == Some(b"CR") {
+        return Some(CachedFileType::Raw);
+    }
+    if header.len() >= 12 && header.get(4..8) == Some(b"ftyp") && header.get(8..12) == Some(b"crx ")
+    {
+        return Some(CachedFileType::Raw);
+    }
+    if header.starts_with(b"II*\0") || header.starts_with(b"MM\0*") {
+        return Some(if crate::image_loader::is_raw_extension(path) {
+            CachedFileType::Raw
+        } else {
+            CachedFileType::Tiff
+        });
+    }
+    // Some RAW containers have no public signature (old Minolta MRW/MDC variants, Kodak
+    // fixed-format .RAW): the extension is the only evidence, and an undecodable file is
+    // reported as a RAW decode error rather than silently dropped from the media list.
+    if crate::image_loader::is_raw_extension(path) {
+        return Some(CachedFileType::Raw);
+    }
+    None
+}
+
 pub(crate) fn detect_animated(path: &Path, file_type: CachedFileType) -> bool {
     match file_type {
         CachedFileType::Gif => gif_is_animated(path).unwrap_or(true),
         CachedFileType::Webp => webp_is_animated(path).unwrap_or(true),
+        CachedFileType::Raw => false,
         _ => true,
     }
 }

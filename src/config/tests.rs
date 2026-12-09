@@ -18,6 +18,7 @@ pub(crate) fn legacy_alias_spellings_parse_like_their_registry_key() {
     fn section_name(section: IniSection) -> &'static str {
         match section {
             IniSection::Settings => "Settings",
+            IniSection::Image => "Image",
             IniSection::Video => "Video",
             IniSection::Performance => "Performance",
             IniSection::Shortcuts => "Shortcuts",
@@ -757,4 +758,67 @@ pub(crate) fn unreadable_legacy_config_is_not_deleted() {
     assert!(!config_dir.join("state.ini").exists());
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Metadata probing ships with only EXIF on; every other standard costs parsing time.
+#[test]
+pub(crate) fn metadata_defaults_enable_only_exif() {
+    let config = Config::default();
+    assert!(config.metadata_exif);
+    assert!(!config.metadata_iptc);
+    assert!(!config.metadata_xmp);
+    assert!(!config.metadata_xmp_orientation);
+    assert!(!config.metadata_xmp_adjustments);
+    assert!(!config.metadata_c2pa);
+    assert!(!config.metadata_icc);
+    assert!(!config.metadata_makernotes);
+    assert_eq!(
+        crate::image_metadata::MetadataOptions::from_config(&config),
+        crate::image_metadata::MetadataOptions::default()
+    );
+}
+
+/// The XMP sub-toggles are inert unless XMP itself is on.
+#[test]
+pub(crate) fn metadata_options_from_config_gate_xmp_subtoggles() {
+    use crate::image_metadata::MetadataOptions;
+
+    let mut config = Config {
+        metadata_xmp_orientation: true,
+        metadata_xmp_adjustments: true,
+        ..Config::default()
+    };
+    let opts = MetadataOptions::from_config(&config);
+    assert!(!opts.xmp);
+    assert!(!opts.xmp_orientation);
+    assert!(!opts.xmp_adjustments);
+
+    config.metadata_xmp = true;
+    let opts = MetadataOptions::from_config(&config);
+    assert!(opts.xmp);
+    assert!(opts.xmp_orientation);
+    assert!(opts.xmp_adjustments);
+    assert_eq!(
+        opts,
+        MetadataOptions {
+            exif: true,
+            xmp: true,
+            xmp_orientation: true,
+            xmp_adjustments: true,
+            ..MetadataOptions::none()
+        }
+    );
+}
+
+/// A legacy `config.ini` with an [Image] section takes every metadata key.
+#[test]
+pub(crate) fn image_section_legacy_keys_parse_into_config() {
+    let parsed = Config::parse_ini(
+        "[Image]\nmetadata_exif = false\nmetadata_xmp = true\nmetadata_xmp_orientation = true\nmetadata_icc = true\n",
+    );
+    assert!(!parsed.metadata_exif);
+    assert!(parsed.metadata_xmp);
+    assert!(parsed.metadata_xmp_orientation);
+    assert!(parsed.metadata_icc);
+    assert!(!parsed.metadata_iptc);
 }

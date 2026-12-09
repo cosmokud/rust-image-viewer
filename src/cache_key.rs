@@ -9,6 +9,15 @@
 
 use std::path::Path;
 
+/// Size and modification time of a file, as the identity a cache entry is validated against.
+/// Returns `None` when the file cannot be stat'ed: callers must then treat the entry as stale.
+pub fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((metadata.len(), duration.as_nanos() as u64))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyScope {
     Bare,

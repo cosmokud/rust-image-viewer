@@ -22,10 +22,13 @@ impl ImageViewer {
             }
         }
 
-        let value = self
-            .image_list
-            .get(self.current_index)
-            .and_then(|path| lookup_cached_dimensions(path, CachedMediaKind::Image));
+        let value = self.image_list.get(self.current_index).and_then(|path| {
+            lookup_cached_dimensions_with_options(
+                path,
+                CachedMediaKind::Image,
+                &self.metadata_options(),
+            )
+        });
         // Only a hit is memoized: a miss must stay refreshable, because the writer can
         // land the record after this frame and the placeholder then sizes from it.
         if value.is_some() {

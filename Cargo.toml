@@ -75,6 +75,11 @@ tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "net"
 mimalloc = { version = "0.1", optional = true }
 trash = "5.2"
 directories = "6.0"
+moxcms = "0.8"
+quick-xml = "0.37"
+jumbf = "0.7"
+ciborium = "0.2"
+flate2 = "1"
 
 # Windows-specific
 [target.'cfg(windows)'.dependencies]
@@ -82,7 +87,7 @@ winapi = { version = "0.3", features = ["winuser", "wingdi", "dwmapi", "libloade
 clipboard-win = "5.4"
 # Same version eframe/winit use, so `HasWindowHandle` is the trait `CreationContext` implements.
 raw-window-handle = "0.6"
-windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_Networking_WinHttp", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Variant", "Win32_Networking_WinHttp", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
 [build-dependencies]
 # For build script to embed the Windows icon (.ico).

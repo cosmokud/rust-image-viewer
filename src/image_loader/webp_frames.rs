@@ -4,6 +4,7 @@
 
 use super::*;
 
+use crate::image_metadata::{probe_effective_visual_from_path, MetadataOptions};
 use crate::image_resize::resize_rgba;
 use image::imageops::FilterType;
 use jwalk::WalkDir;
@@ -104,10 +105,25 @@ pub(crate) fn sanitize_truncated_animated_webp(bytes: &[u8]) -> Option<Vec<u8>> 
 }
 
 impl LoadedImage {
+    #[allow(dead_code)]
     pub(crate) fn load_animated_webp(
         path: &Path,
         max_texture_side: Option<u32>,
         filter: FilterType,
+    ) -> Result<Self, String> {
+        Self::load_animated_webp_with_options(
+            path,
+            max_texture_side,
+            filter,
+            &MetadataOptions::default(),
+        )
+    }
+
+    pub(crate) fn load_animated_webp_with_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        filter: FilterType,
+        opts: &MetadataOptions,
     ) -> Result<Self, String> {
         use webp_animation::Decoder;
 
@@ -115,6 +131,7 @@ impl LoadedImage {
             return Err("WEBP is not animated".to_string());
         }
 
+        let visual = probe_effective_visual_from_path(path, opts);
         let buffer = read_webp_animation_buffer(path)?;
         // A truncated animation keeps the frames that are complete instead of refusing them all.
         let sanitized = sanitize_truncated_animated_webp(&buffer);
@@ -130,9 +147,10 @@ impl LoadedImage {
         const MAX_FRAMES_SAFETY: usize = 1000; // generous hard cap
         let mut total_decoded_bytes: usize = 0;
 
-        // Determine downscale targets once (using the first frame's dimensions later).
+        // Determine downscale targets once from the first frame's display size.
         let mut target_width: Option<u32> = None;
         let mut target_height: Option<u32> = None;
+        let mut display_source = (0_u32, 0_u32);
         let mut prev_timestamp: i32 = 0;
 
         for (frame_index, frame) in decoder.into_iter().enumerate() {
@@ -150,34 +168,27 @@ impl LoadedImage {
                 return Err(err);
             }
 
-            // Compute downscale targets on the first frame.
+            // Compute downscale targets on the first frame, from the display size: the
+            // orientation and crop decide the on-screen aspect ratio, not the stored one.
             if target_width.is_none() {
-                if let Some(max_side) = max_texture_side {
-                    if max_side > 0 && (width > max_side || height > max_side) {
-                        let scale =
-                            (max_side as f64 / width as f64).min(max_side as f64 / height as f64);
-                        target_width = Some(((width as f64) * scale).round().max(1.0) as u32);
-                        target_height = Some(((height as f64) * scale).round().max(1.0) as u32);
-                    } else {
-                        target_width = Some(width);
-                        target_height = Some(height);
-                    }
-                } else {
-                    target_width = Some(width);
-                    target_height = Some(height);
-                }
+                display_source =
+                    crate::image_metadata::effective_display_dims(width, height, &visual);
+                let (tw, th) =
+                    Self::target_dimensions(display_source.0, display_source.1, max_texture_side);
+                target_width = Some(tw);
+                target_height = Some(th);
             }
 
             let tw = target_width.unwrap_or(width);
             let th = target_height.unwrap_or(height);
-
-            let (final_w, final_h, pixels) = if tw != width || th != height {
-                let resized = resize_rgba(width, height, data, tw, th, filter)
-                    .map_err(|e| format!("Failed to resize animated WEBP frame: {}", e))?;
-                (tw, th, resized)
-            } else {
-                (width, height, data.to_vec())
-            };
+            let (final_w, final_h, pixels) = apply_visual_metadata(
+                data.to_vec(),
+                width,
+                height,
+                Some(tw.max(th).max(1)),
+                filter,
+                &visual,
+            )?;
 
             let frame = ImageFrame::from_rgba(pixels, final_w, final_h, delay_ms);
             total_decoded_bytes = total_decoded_bytes.saturating_add(frame.memory_bytes());
@@ -196,16 +207,13 @@ impl LoadedImage {
 
         frames.shrink_to_fit();
 
-        let out_w = frames[0].width;
-        let out_h = frames[0].height;
-
         Ok(LoadedImage {
             path: path.to_path_buf(),
             frames,
             current_frame: 0,
             last_frame_time: Instant::now(),
-            original_width: out_w,
-            original_height: out_h,
+            original_width: display_source.0,
+            original_height: display_source.1,
             animation_storage: AnimationStorage::FullyDecoded,
         })
     }

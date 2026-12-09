@@ -5,6 +5,7 @@
 use super::*;
 
 use crate::app_dirs;
+use crate::image_metadata::MetadataOptions;
 use parking_lot::RwLock;
 use redb::backends::FileBackend;
 use redb::{Database, DatabaseError, ReadableTable, StorageBackend, TableDefinition, TableHandle};
@@ -42,32 +43,60 @@ impl MetadataCache {
         })
     }
 
+    #[allow(dead_code)]
     pub fn lookup_dimensions(
         &self,
         path: &Path,
         expected_kind: CachedMediaKind,
     ) -> Option<(u32, u32)> {
+        self.lookup_dimensions_with_options(path, expected_kind, &MetadataOptions::default())
+    }
+
+    /// Display dimensions for `path`, honouring the enabled `opts` without opening the image:
+    /// the record stores the raw frame size plus its orientation/crop. A record probed with
+    /// fewer standards than `opts` needs is a miss (the caller re-probes and updates it).
+    pub fn lookup_dimensions_with_options(
+        &self,
+        path: &Path,
+        expected_kind: CachedMediaKind,
+        opts: &MetadataOptions,
+    ) -> Option<(u32, u32)> {
         let key = crate::cache_key::key(path, crate::cache_key::KeyScope::Bare).unwrap_or_default();
         let record = self.mirror_record(key.as_str())?;
+        Self::resolve_lookup(&record, path, expected_kind, opts)
+    }
 
+    fn resolve_lookup(
+        record: &CachedRecord,
+        path: &Path,
+        expected_kind: CachedMediaKind,
+        opts: &MetadataOptions,
+    ) -> Option<(u32, u32)> {
         if !expected_kind.matches_file_type(record.file_type) {
             return None;
         }
-
         if !record.dimensions_are_current(expected_kind) {
             return None;
         }
-
-        if record.width == 0 || record.height == 0 {
+        // An edited file must be re-probed, not answered from a record of its old self.
+        if !record.stamp_matches(path) {
             return None;
         }
-
-        Some((record.width, record.height))
+        record.display_dimensions(expected_kind, opts)
     }
 
+    #[allow(dead_code)]
     pub fn lookup_dimensions_batch(
         &self,
         items: &[(PathBuf, CachedMediaKind)],
+    ) -> Vec<Option<(u32, u32)>> {
+        self.lookup_dimensions_batch_with_options(items, &MetadataOptions::default())
+    }
+
+    pub fn lookup_dimensions_batch_with_options(
+        &self,
+        items: &[(PathBuf, CachedMediaKind)],
+        opts: &MetadataOptions,
     ) -> Vec<Option<(u32, u32)>> {
         let mut records: Vec<Option<CachedRecord>> = Vec::with_capacity(items.len());
         let mut misses: Vec<(usize, String)> = Vec::new();
@@ -107,16 +136,9 @@ impl MetadataCache {
         items
             .iter()
             .zip(records)
-            .map(|((_, expected_kind), record)| {
+            .map(|((path, expected_kind), record)| {
                 let record = record?;
-                if !expected_kind.matches_file_type(record.file_type)
-                    || !record.dimensions_are_current(*expected_kind)
-                    || record.width == 0
-                    || record.height == 0
-                {
-                    return None;
-                }
-                Some((record.width, record.height))
+                Self::resolve_lookup(&record, path, *expected_kind, opts)
             })
             .collect()
     }

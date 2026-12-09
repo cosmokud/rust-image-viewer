@@ -30,7 +30,7 @@ impl StashEntry {
     /// Dimensions come from the metadata cache first; an image falls back to a header probe
     /// (a few kilobytes read, no decode). Video dimensions stay 0 when the cache misses: a
     /// GStreamer probe costs seconds and must not run on the UI thread.
-    pub(crate) fn capture(path: PathBuf) -> Self {
+    pub(crate) fn capture(path: PathBuf, opts: &crate::image_metadata::MetadataOptions) -> Self {
         let media_type = get_media_type(path.as_path());
         let metadata = std::fs::metadata(&path).ok();
         let size_bytes = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
@@ -43,11 +43,11 @@ impl StashEntry {
 
         let dimensions = match media_type {
             Some(MediaType::Image) => {
-                lookup_cached_dimensions(path.as_path(), CachedMediaKind::Image)
-                    .or_else(|| probe_image_dimensions(path.as_path()))
+                lookup_cached_dimensions_with_options(path.as_path(), CachedMediaKind::Image, opts)
+                    .or_else(|| probe_image_dimensions_with_options(path.as_path(), opts))
             }
             Some(MediaType::Video) => {
-                lookup_cached_dimensions(path.as_path(), CachedMediaKind::Video)
+                lookup_cached_dimensions_with_options(path.as_path(), CachedMediaKind::Video, opts)
             }
             None => None,
         };
@@ -182,9 +182,10 @@ impl ImageViewer {
             if !path.exists() || self.stash.entries.contains_key(path) {
                 continue;
             }
+            let opts = self.metadata_options();
             self.stash
                 .entries
-                .insert(path.clone(), StashEntry::capture(path.clone()));
+                .insert(path.clone(), StashEntry::capture(path.clone(), &opts));
             self.marked_files.insert(path.clone());
             added = true;
         }
@@ -310,7 +311,8 @@ impl ImageViewer {
         let Some(previous) = self.stash.entries.remove(original) else {
             return false;
         };
-        let mut entry = StashEntry::capture(new.to_path_buf());
+        let opts = self.metadata_options();
+        let mut entry = StashEntry::capture(new.to_path_buf(), &opts);
         if entry.width == 0 || entry.height == 0 {
             entry.width = previous.width;
             entry.height = previous.height;

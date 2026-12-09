@@ -484,7 +484,11 @@ fn wants_mipmap(policy: &UploadPolicy, size: (u32, u32)) -> bool {
         return false;
     }
     let min_side = size.0.min(size.1);
-    if min_side < policy.mipmap_min_side.max(MIN_MIPMAP_SIDE_FLOOR) {
+    // Large static textures (long side > 512) always earn a mip chain when hardware
+    // filtering is on: a fitted multi-megapixel RAW is minified on most screens, and a
+    // thin panorama must not lose mipmaps just because its short side is under the floor.
+    let large = size.0.max(size.1) > 512;
+    if min_side < policy.mipmap_min_side.max(MIN_MIPMAP_SIDE_FLOOR) && !large {
         return false;
     }
     if policy.navigation_active || policy.frame_budget_tight {
@@ -592,9 +596,14 @@ mod tests {
     #[test]
     fn mipmap_refused_below_min_side() {
         let p = policy(UploadKind::StaticImage);
-        assert!(!wants_mipmap(&p, (127, 4096)));
+        // Small on both axes and under the side floor: no mipmaps.
+        assert!(!wants_mipmap(&p, (127, 127)));
         assert!(wants_mipmap(&p, (128, 4096)));
         assert!(wants_mipmap(&p, (4096, 4096)));
+        // A long side over 512 earns mipmaps even when the short side is under the floor:
+        // fitted panoramas minify on one axis and need the chain for hardware trilinear.
+        assert!(wants_mipmap(&p, (127, 4096)));
+        assert!(wants_mipmap(&p, (4096, 127)));
     }
 
     #[test]

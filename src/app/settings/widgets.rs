@@ -229,6 +229,22 @@ impl ImageViewer {
         let id = setting.id;
         let tooltip = Self::settings_row_tooltip(setting, read_only);
         let tooltip_width = ui.spacing().tooltip_width.min(420.0);
+        // A sub-toggle is drawn indented under its parent and stays disabled while the parent
+        // is off, so the XMP children cannot be turned on while XMP itself is off.
+        let parent = crate::settings_registry::setting_parent(setting.key);
+        let parent_enabled = parent.is_none_or(|parent| {
+            crate::settings_registry::setting_index_for_key(parent).is_some_and(|parent_id| {
+                matches!(
+                    crate::settings_registry::get(&self.config, parent_id),
+                    crate::settings_registry::SettingValue::Bool(true)
+                )
+            })
+        });
+        let row_enabled = !read_only && parent_enabled;
+        let mut tooltip = tooltip;
+        if !parent_enabled && !read_only {
+            tooltip.push_str("\n\nDisabled while the XMP toggle above is off.");
+        }
         let row_width = ui.available_width();
         // Fits the widest label of this tab, so labels are not cut while there is room. On a
         // narrow dialog the label elides first: the control keeps `SETTINGS_CONTROLS_MIN_WIDTH`.
@@ -239,14 +255,17 @@ impl ImageViewer {
         let palette = ui_palette_for_ui(ui);
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
+            if parent.is_some() {
+                ui.add_space(18.0);
+            }
             // The label takes the row height so the row itself is tall enough to right-click.
             let label_response = ui.add_sized(
                 [(label_slot - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
                 egui::Label::new(egui::RichText::new(setting.label).size(13.0).color(
-                    if read_only {
-                        palette.text_faint
-                    } else {
+                    if row_enabled {
                         palette.text
+                    } else {
+                        palette.text_faint
                     },
                 ))
                 .truncate()
@@ -256,7 +275,7 @@ impl ImageViewer {
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(!read_only, |ui| {
+                ui.add_enabled_ui(row_enabled, |ui| {
                     let controls = ui.available_width().max(80.0);
                     match setting.control() {
                         crate::settings_registry::RowControl::Slider { min, max, decimals } => {

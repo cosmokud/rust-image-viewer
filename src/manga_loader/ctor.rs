@@ -260,6 +260,7 @@ impl MangaLoader {
             last_layout: MangaLayoutMode::LongStrip,
             last_visible_indices_count: 1,
             last_masonry_rows: 2,
+            metadata_options: crate::image_metadata::MetadataOptions::default(),
             #[cfg(test)]
             probe: None,
         }

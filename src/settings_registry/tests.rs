@@ -71,7 +71,13 @@ mod tests {
         assert!(apply_values(&mut config, &parsed).is_empty());
         assert_eq!(capture(&config), original);
         assert!(rendered.contains("; kind: user"));
-        for section in ["[Settings]", "[Video]", "[Performance]", "[Shortcuts]"] {
+        for section in [
+            "[Settings]",
+            "[Image]",
+            "[Video]",
+            "[Performance]",
+            "[Shortcuts]",
+        ] {
             assert!(rendered.contains(section), "missing {section}");
         }
         assert!(!rendered.contains("\n[State]\n"));
@@ -79,7 +85,7 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 148);
+        assert_eq!(SETTINGS.len(), 156);
         for (tab, expected) in [
             (SettingsTab::General, 6),
             (SettingsTab::Appearance, 6),
@@ -88,6 +94,7 @@ mod tests {
             (SettingsTab::Autoscroll, 12),
             (SettingsTab::Window, 11),
             (SettingsTab::Files, 3),
+            (SettingsTab::Image, 8),
             (SettingsTab::Video, 23),
             (SettingsTab::Performance, 21),
             (SettingsTab::Shortcuts, 51),
@@ -333,6 +340,14 @@ mod tests {
                 "texture_cache_vram_limit_mb" => Some(AppConsequence::TextureCacheBudget),
                 "theme" => Some(AppConsequence::Theme),
                 "subtitle_font_family" => Some(AppConsequence::SubtitleFont),
+                "metadata_exif"
+                | "metadata_iptc"
+                | "metadata_xmp"
+                | "metadata_xmp_orientation"
+                | "metadata_xmp_adjustments"
+                | "metadata_c2pa"
+                | "metadata_icc"
+                | "metadata_makernotes" => Some(AppConsequence::InvalidateMetadata),
                 _ => None,
             };
             assert_eq!(app_consequence(setting.id), expected, "{}", setting.key);
@@ -795,7 +810,13 @@ mod tests {
     #[test]
     pub(crate) fn preset_sections_are_unique_and_bom_is_stripped() {
         let rendered = render_preset("clean", false, &capture(&Config::default()));
-        for header in ["[Settings]", "[Video]", "[Performance]", "[Shortcuts]"] {
+        for header in [
+            "[Settings]",
+            "[Image]",
+            "[Video]",
+            "[Performance]",
+            "[Shortcuts]",
+        ] {
             assert_eq!(
                 rendered.matches(header).count(),
                 1,
@@ -813,7 +834,13 @@ mod tests {
         let (rewritten, rw_warnings) = rewrite_preset(&with_bom, &capture(&config));
         assert!(rw_warnings.is_empty(), "{rw_warnings:?}");
         assert!(rewritten.starts_with("; comment\n[Settings]\n"));
-        for header in ["[Settings]", "[Video]", "[Performance]", "[Shortcuts]"] {
+        for header in [
+            "[Settings]",
+            "[Image]",
+            "[Video]",
+            "[Performance]",
+            "[Shortcuts]",
+        ] {
             assert_eq!(
                 rewritten.matches(header).count(),
                 1,
@@ -931,7 +958,13 @@ mod tests {
 
         let expected = capture(&custom);
         let rendered = render_preset("custom", false, &expected);
-        for header in ["[Settings]", "[Video]", "[Performance]", "[Shortcuts]"] {
+        for header in [
+            "[Settings]",
+            "[Image]",
+            "[Video]",
+            "[Performance]",
+            "[Shortcuts]",
+        ] {
             assert_eq!(rendered.matches(header).count(), 1, "duplicate {header}");
         }
 
@@ -1003,6 +1036,95 @@ mod tests {
             let reset = default_value(setting.id).unwrap().clone();
             set(&mut config, setting.id, &reset).unwrap();
             assert_eq!(get(&config, setting.id), get(&defaults, setting.id));
+        }
+    }
+
+    /// The Image tab sits directly left of Video, and every row in it is a live Metadata toggle.
+    #[test]
+    pub(crate) fn image_tab_sits_left_of_video_with_metadata_group() {
+        assert_eq!(SettingsTab::Image as usize + 1, SettingsTab::Video as usize);
+
+        let image_rows: Vec<_> = SETTINGS
+            .iter()
+            .filter(|setting| setting.tab == SettingsTab::Image)
+            .collect();
+        assert_eq!(image_rows.len(), 8);
+        for setting in image_rows {
+            assert_eq!(setting.group, "Apply Metadata", "{}", setting.key);
+            assert_eq!(setting.applies, super::Applies::Live, "{}", setting.key);
+            assert!(matches!(setting.kind, SettingKind::Bool), "{}", setting.key);
+            assert!(
+                matches!(setting.control(), RowControl::Toggle),
+                "{}",
+                setting.key
+            );
+        }
+    }
+
+    /// Only XMP's two sub-toggles have a parent, and both are declared after it in its group.
+    #[test]
+    pub(crate) fn xmp_sub_toggles_declare_their_parent() {
+        use super::setting_parent;
+
+        let xmp = setting_index_for_key("metadata_xmp").unwrap();
+        for key in ["metadata_xmp_orientation", "metadata_xmp_adjustments"] {
+            assert_eq!(setting_parent(key), Some("metadata_xmp"), "{key}");
+            let id = setting_index_for_key(key).unwrap();
+            assert!(id > xmp, "{key} must render below its parent");
+            assert_eq!(SETTINGS[id].group, SETTINGS[xmp].group);
+        }
+        assert_eq!(setting_parent("metadata_exif"), None);
+        assert_eq!(setting_parent("metadata_xmp"), None);
+    }
+
+    /// Search reaches the sub-toggles by label and by the standard's name, even though their
+    /// labels alone are just "Orientation" / "Adjustments".
+    #[test]
+    pub(crate) fn xmp_sub_toggles_are_searchable() {
+        for (query, key) in [
+            ("XMP Orientation", "metadata_xmp_orientation"),
+            ("Orientation", "metadata_xmp_orientation"),
+            ("Adjustments", "metadata_xmp_adjustments"),
+        ] {
+            let ids = super::settings_search_results(query);
+            assert!(
+                ids.contains(&setting_index_for_key(key).unwrap()),
+                "`{query}` does not find {key}: {ids:?}"
+            );
+        }
+    }
+
+    /// The [Image] section carries every metadata toggle and roundtrips both the shipped
+    /// defaults and a fully flipped set of values.
+    #[test]
+    pub(crate) fn image_section_roundtrips_default_and_custom_values() {
+        let mut custom = Config::default();
+        for key in [
+            "metadata_exif",
+            "metadata_iptc",
+            "metadata_xmp",
+            "metadata_xmp_orientation",
+            "metadata_xmp_adjustments",
+            "metadata_c2pa",
+            "metadata_icc",
+            "metadata_makernotes",
+        ] {
+            let id = setting_index_for_key(key).unwrap();
+            let flipped = match get(&custom, id) {
+                SettingValue::Bool(on) => !on,
+                other => panic!("{key} is not a bool: {other:?}"),
+            };
+            set(&mut custom, id, &SettingValue::Bool(flipped)).unwrap();
+        }
+
+        for config in [Config::default(), custom] {
+            let rendered = render_preset("image", false, &capture(&config));
+            assert_eq!(rendered.matches("[Image]").count(), 1, "{rendered}");
+            let (parsed, warnings) = parse_preset(&rendered);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut reloaded = Config::default();
+            assert!(apply_values(&mut reloaded, &parsed).is_empty());
+            assert_eq!(capture(&reloaded), capture(&config));
         }
     }
 }

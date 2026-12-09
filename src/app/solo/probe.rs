@@ -181,6 +181,38 @@ impl ImageViewer {
         let (texture_ready_behind_count, texture_ready_ahead_count) =
             Self::solo_image_texture_ready_depths(momentum, max_neighbor_count);
 
+        // The same window, twice in a row, has nothing new to submit: only a texture or a
+        // decode can change that, and both request a repaint. The short TTL keeps a dropped
+        // batch retryable without re-running the window on every frame.
+        let signature = {
+            let mut hasher = DefaultHasher::new();
+            self.current_index.hash(&mut hasher);
+            self.image_list_signature.hash(&mut hasher);
+            momentum.hash(&mut hasher);
+            probe_ahead_count.hash(&mut hasher);
+            probe_behind_count.hash(&mut hasher);
+            self.metadata_options().options_mask().hash(&mut hasher);
+            hasher.finish()
+        };
+        const WINDOW_RETRY_AFTER: Duration = Duration::from_millis(250);
+        if self.solo_probe_window_signature == signature
+            && self
+                .solo_probe_window_at
+                .is_some_and(|at| at.elapsed() < WINDOW_RETRY_AFTER)
+        {
+            return;
+        }
+        self.solo_probe_window_signature = signature;
+        self.solo_probe_window_at = Some(Instant::now());
+
+        // Keep the CPU idle while the user is zooming or panning: RAW neighbour preloads are
+        // pure speculation and must never compete with the frame being looked at.
+        let raw_preload_paused = self.is_panning
+            || (self.zoom - self.zoom_target).abs() > f32::EPSILON
+            || self.zoom_velocity != 0.0;
+        const MAX_RAW_NEIGHBOR_PROBES: usize = 2;
+        let mut raw_probes = 0usize;
+
         let offsets = if self.mode().is_fullscreen() {
             Self::build_solo_probe_offsets(momentum, probe_ahead_count, probe_behind_count)
         } else {
@@ -225,6 +257,9 @@ impl ImageViewer {
             // A neighbour already diagnosed as undrawable must not be re-probed: that decode
             // ran off the UI thread but the request still poured a full decode of the same
             // corrupt file into the queue on every window pass.
+            if self.solo_decode_is_known_failed(&path) {
+                continue;
+            }
             if let Some(stamp) = self.unloadable_files.get(&path).copied() {
                 let current = FileStamp::of_path(path.as_path());
                 if current.is_none() || current == stamp {
@@ -243,10 +278,25 @@ impl ImageViewer {
                         continue;
                     }
 
+                    let is_raw = crate::image_loader::is_raw_image(path.as_path());
+                    if is_raw && (raw_preload_paused || raw_probes >= MAX_RAW_NEIGHBOR_PROBES) {
+                        continue;
+                    }
+
+                    // Dimensions are RAM-only here: a miss asks the probe worker and the
+                    // neighbour waits for the next window instead of blocking this frame.
+                    let Some(source_dims) =
+                        self.solo_known_media_dimensions(&path, media_type, false)
+                    else {
+                        continue;
+                    };
                     let target_side =
-                        self.solo_target_texture_side_for_path(&path, media_type, true);
+                        self.solo_target_texture_side_for_dims(Some(source_dims), &path);
                     if self.has_valid_decoded_image_cache_entry(&path, target_side) {
                         continue;
+                    }
+                    if is_raw {
+                        raw_probes += 1;
                     }
 
                     requests.push(SoloProbeRequest::Image {
@@ -254,6 +304,7 @@ impl ImageViewer {
                         max_texture_side: target_side,
                         downscale_filter,
                         gif_filter,
+                        metadata_options: self.metadata_options(),
                         texture_preload: Self::solo_offset_within_depths(
                             offset,
                             texture_ready_behind_count,
@@ -300,10 +351,18 @@ impl ImageViewer {
                         // (thumbnails of deleted neighbours) are not pinned this way.
                         if get_media_type(&path).is_some() {
                             let stamp = FileStamp::of_path(path.as_path());
-                            self.unloadable_files.insert(path, stamp);
+                            self.unloadable_files.insert(path.clone(), stamp);
+                            self.memoize_solo_decode_failure(&path);
                         }
                         continue;
                     };
+
+                    self.clear_solo_decode_failure(&path);
+                    self.solo_dim_memo_store(
+                        &path,
+                        self.metadata_options().options_mask(),
+                        (cached.original_width, cached.original_height),
+                    );
 
                     let cache_key = crate::cache_key::key(
                         &path,
@@ -346,6 +405,21 @@ impl ImageViewer {
                             }
                             request_repaint = true;
                         }
+                    }
+                }
+                SoloProbeResult::Dims {
+                    path,
+                    options_mask,
+                    dims,
+                } => {
+                    self.solo_dim_pending
+                        .borrow_mut()
+                        .remove(&(path.clone(), options_mask));
+                    if let Some(dims) = dims {
+                        self.solo_dim_memo_store(&path, options_mask, dims);
+                        request_repaint = true;
+                    } else {
+                        self.memoize_solo_decode_failure(&path);
                     }
                 }
                 SoloProbeResult::Video { path, thumbnail } => {
@@ -394,17 +468,38 @@ impl ImageViewer {
         }
 
         let max_neighbor_count = self.image_list.len().saturating_sub(1);
-        let (behind_count, ahead_count) = Self::solo_image_texture_ready_depths(
-            self.current_solo_preload_momentum(),
-            max_neighbor_count,
-        );
+        let momentum = self.current_solo_preload_momentum();
+        let (behind_count, ahead_count) =
+            Self::solo_image_texture_ready_depths(momentum, max_neighbor_count);
+
+        // Nothing changed since the last pass: no new texture can be ready, so this pass
+        // would only stat the same neighbours again. A cache insert bumps the generation.
+        let signature = {
+            let mut hasher = DefaultHasher::new();
+            self.current_index.hash(&mut hasher);
+            self.image_list_signature.hash(&mut hasher);
+            momentum.hash(&mut hasher);
+            self.solo_texture_cache_generation.hash(&mut hasher);
+            self.zoom.to_bits().hash(&mut hasher);
+            self.zoom_target.to_bits().hash(&mut hasher);
+            ahead_count.hash(&mut hasher);
+            behind_count.hash(&mut hasher);
+            hasher.finish()
+        };
+        const PRELOAD_RETRY_AFTER: Duration = Duration::from_millis(250);
+        if self.solo_preload_window_signature == signature
+            && self
+                .solo_preload_window_at
+                .is_some_and(|at| at.elapsed() < PRELOAD_RETRY_AFTER)
+        {
+            return;
+        }
+        self.solo_preload_window_signature = signature;
+        self.solo_preload_window_at = Some(Instant::now());
+
         let mut uploads = 0usize;
 
-        for offset in Self::build_solo_probe_offsets(
-            self.current_solo_preload_momentum(),
-            ahead_count,
-            behind_count,
-        ) {
+        for offset in Self::build_solo_probe_offsets(momentum, ahead_count, behind_count) {
             if uploads >= MAX_TEXTURE_UPLOADS_PER_FRAME {
                 break;
             }
@@ -427,7 +522,8 @@ impl ImageViewer {
                 continue;
             }
 
-            let target_side = self.solo_target_texture_side_for_path(&path, MediaType::Image, true);
+            let target_side =
+                self.solo_target_texture_side_for_path(&path, MediaType::Image, false);
             if !self.has_valid_decoded_image_cache_entry(&path, target_side) {
                 continue;
             }

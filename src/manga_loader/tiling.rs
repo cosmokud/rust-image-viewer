@@ -420,6 +420,7 @@ mod tests {
         img.save(&path).expect("save tall png");
 
         let strip_req = crate::manga_loader::LoadRequest {
+            metadata_options: crate::image_metadata::MetadataOptions::default(),
             generation: 0,
             index: 0,
             path: path.clone(),
@@ -445,6 +446,7 @@ mod tests {
         assert_eq!(strip_decoded.memory_bytes(), 64 * 5000 * 4);
 
         let grid_req = crate::manga_loader::LoadRequest {
+            metadata_options: crate::image_metadata::MetadataOptions::default(),
             allow_vertical_tiling: false,
             ..strip_req
         };

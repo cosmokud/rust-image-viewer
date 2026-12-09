@@ -4,6 +4,7 @@
 
 use super::*;
 
+use crate::image_metadata::EffectiveVisualMetadata;
 use crate::image_resize::resize_rgba;
 use image::imageops::FilterType;
 use jwalk::WalkDir;
@@ -33,12 +34,32 @@ use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
     /// RGBA of one composited screen, resized to the target dimensions.
+    #[allow(dead_code)]
     pub(crate) fn screen_frame(
         screen: &mut gif_dispose::Screen,
         target_width: u32,
         target_height: u32,
         gif_filter: FilterType,
         delay_ms: u32,
+    ) -> Result<ImageFrame, String> {
+        Self::screen_frame_with_visual(
+            screen,
+            target_width,
+            target_height,
+            gif_filter,
+            delay_ms,
+            &EffectiveVisualMetadata::default(),
+        )
+    }
+
+    /// [`Self::screen_frame`] with orientation/crop/ICC/XMP applied before the target resize.
+    pub(crate) fn screen_frame_with_visual(
+        screen: &mut gif_dispose::Screen,
+        target_width: u32,
+        target_height: u32,
+        gif_filter: FilterType,
+        delay_ms: u32,
+        visual: &EffectiveVisualMetadata,
     ) -> Result<ImageFrame, String> {
         let rgba = screen.pixels_rgba();
         let (contiguous, src_w, src_h) = rgba.to_contiguous_buf();
@@ -53,21 +74,17 @@ impl LoadedImage {
 
         let src_w_u32 = src_w as u32;
         let src_h_u32 = src_h as u32;
-        let (final_w, final_h, final_pixels) =
-            if src_w_u32 != target_width || src_h_u32 != target_height {
-                let resized = resize_rgba(
-                    src_w_u32,
-                    src_h_u32,
-                    &pixels,
-                    target_width,
-                    target_height,
-                    gif_filter,
-                )
-                .map_err(|e| format!("Failed to resize GIF frame: {}", e))?;
-                (target_width, target_height, resized)
-            } else {
-                (src_w_u32, src_h_u32, pixels)
-            };
+        // The target was derived from the display size, so orienting and cropping first lands
+        // exactly on it.
+        let max_side = target_width.max(target_height).max(1);
+        let (final_w, final_h, final_pixels) = apply_visual_metadata(
+            pixels,
+            src_w_u32,
+            src_h_u32,
+            Some(max_side),
+            gif_filter,
+            visual,
+        )?;
 
         Ok(ImageFrame::from_rgba(
             final_pixels,
@@ -82,23 +99,57 @@ impl LoadedImage {
     /// appears static.  Call `load_full_animated_webp` later to get all frames.
     ///
     /// For GIF or non-animated WebP files this falls through to the normal loader.
+    #[allow(dead_code)]
     pub fn load_first_frame_only(
         path: &Path,
         max_texture_side: Option<u32>,
         downscale_filter: FilterType,
         gif_filter: FilterType,
     ) -> Result<Self, String> {
+        Self::load_first_frame_only_with_options(
+            path,
+            max_texture_side,
+            downscale_filter,
+            gif_filter,
+            &crate::image_metadata::MetadataOptions::default(),
+            false,
+        )
+    }
+
+    /// [`Self::load_first_frame_only`] with metadata options and the RAW thumbnail preference.
+    pub fn load_first_frame_only_with_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        downscale_filter: FilterType,
+        gif_filter: FilterType,
+        opts: &crate::image_metadata::MetadataOptions,
+        prefer_raw_thumbnail_or_scaled: bool,
+    ) -> Result<Self, String> {
         if extension_is(path, "webp") {
             // Try to decode just the first frame of an animated WebP.
-            match Self::load_webp_first_frame(path, max_texture_side, gif_filter) {
+            match Self::load_webp_first_frame_with_options(path, max_texture_side, gif_filter, opts)
+            {
                 Ok(img) => Ok(img),
                 // Fall back to the normal static path if the fast path fails.
-                Err(_) => Self::load_static(path, max_texture_side, downscale_filter),
+                Err(_) => Self::load_static_with_options(
+                    path,
+                    max_texture_side,
+                    downscale_filter,
+                    opts,
+                    prefer_raw_thumbnail_or_scaled,
+                ),
             }
         } else {
             // Non-WebP: use the normal full loader (GIFs are fast enough with
             // the existing code; this fast-path is specifically for WebP).
-            Self::load_with_max_texture_side(path, max_texture_side, downscale_filter, gif_filter)
+            Self::load_with_max_texture_side_and_options(
+                path,
+                max_texture_side,
+                downscale_filter,
+                gif_filter,
+                opts,
+                prefer_raw_thumbnail_or_scaled,
+            )
         }
     }
 }

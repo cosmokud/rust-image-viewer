@@ -28,6 +28,8 @@ mod folder_travel_cache;
 
 mod image_loader;
 
+mod image_metadata;
+
 mod image_resize;
 
 mod manga_loader;

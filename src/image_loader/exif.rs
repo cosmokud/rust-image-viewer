@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::image_metadata::MetadataOptions;
 use crate::image_resize::resize_rgba;
 use image::imageops::FilterType;
 use std::fs::File;
@@ -23,12 +24,21 @@ pub(crate) const MAX_EXIF_THUMBNAIL_TARGET_SIDE: u32 = 512;
 /// Attempts to decode an embedded IFD1 JPEG thumbnail for small previews (`max_texture_side <= 512`).
 ///
 /// Returns `(source_width, source_height, out_width, out_height, rgba_pixels)` where
-/// `source_*` are the primary image's dimensions so layout/display metadata remain exact.
+/// `source_*` are the primary image's *display* dimensions so layout/display metadata remain
+/// exact.
+///
+/// Skipped entirely when EXIF is disabled, and when the primary image carries metadata the
+/// thumbnail cannot: an ICC profile, an XMP orientation override or XMP adjustments would make
+/// the preview differ in colour, orientation or crop from the image it stands in for.
 pub(crate) fn try_load_exif_thumbnail(
     path: &Path,
     max_texture_side: u32,
     downscale_filter: FilterType,
+    opts: &MetadataOptions,
 ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
+    if !opts.exif {
+        return None;
+    }
     if max_texture_side == 0 || max_texture_side > MAX_EXIF_THUMBNAIL_TARGET_SIDE {
         return None;
     }
@@ -36,11 +46,24 @@ pub(crate) fn try_load_exif_thumbnail(
         return None;
     }
 
-    let (source_w, source_h) = probe_image_dimensions(path)?;
-    if decode_budget_error(source_w, source_h).is_some() {
+    let probed = probe_image(path, opts)?;
+    let dims = probed.dims;
+    if opts.makernotes
+        || (opts.icc && dims.has_icc_profile)
+        || (opts.xmp && opts.xmp_orientation && dims.xmp_orientation != 0)
+        || (opts.xmp && opts.xmp_adjustments && dims.has_xmp_adjustments)
+    {
         return None;
     }
 
+    if decode_budget_error(dims.raw_width, dims.raw_height).is_some() {
+        return None;
+    }
+
+    // The aspect check compares oriented sizes: an Orientation 6 primary is tall on screen
+    // even though its stored frame is wide.
+    let source_w = dims.display_width;
+    let source_h = dims.display_height;
     let (target_w, target_h) =
         LoadedImage::target_dimensions(source_w, source_h, Some(max_texture_side));
     let target_long = target_w.max(target_h);
@@ -193,44 +216,19 @@ pub(crate) fn thumbnail_satisfies_target(
 }
 
 /// Applies EXIF orientation (1..=8) to an RGBA pixel buffer.
+///
+/// Thin wrapper over the metadata module's transform so the viewer has exactly one
+/// implementation of the 2..=8 rotations.
 pub(crate) fn apply_exif_orientation(
     width: u32,
     height: u32,
     pixels: Vec<u8>,
     orientation: u32,
 ) -> (u32, u32, Vec<u8>) {
-    let w = width as usize;
-    let h = height as usize;
-    if orientation <= 1 || orientation > 8 || w == 0 || h == 0 || pixels.len() != w * h * 4 {
-        return (width, height, pixels);
-    }
-
-    let (new_w, new_h) = if matches!(orientation, 5..=8) {
-        (h, w)
-    } else {
-        (w, h)
-    };
-    let mut out = vec![0u8; new_w * new_h * 4];
-
-    for y in 0..h {
-        for x in 0..w {
-            let (nx, ny) = match orientation {
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (h - 1 - y, x),
-                7 => (h - 1 - y, w - 1 - x),
-                8 => (y, w - 1 - x),
-                _ => (x, y),
-            };
-            let src = (y * w + x) * 4;
-            let dst = (ny * new_w + nx) * 4;
-            out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
-        }
-    }
-
-    (new_w as u32, new_h as u32, out)
+    let orientation = u8::try_from(orientation).unwrap_or(1);
+    let (pixels, width, height) =
+        crate::image_metadata::apply_orientation_rgba8(pixels, width, height, orientation);
+    (width, height, pixels)
 }
 
 #[cfg(test)]

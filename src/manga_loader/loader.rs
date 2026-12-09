@@ -100,6 +100,8 @@ pub struct MangaLoader {
     pub(crate) last_layout: MangaLayoutMode,
     pub(crate) last_visible_indices_count: usize,
     pub(crate) last_masonry_rows: usize,
+    /// Metadata standards the loader probes and applies to every dimension/decode request.
+    pub(crate) metadata_options: crate::image_metadata::MetadataOptions,
     /// Test seam: the worker-facing halves of the channels, so tests can observe/inject.
     #[cfg(test)]
     pub(crate) probe: Option<LoaderProbe>,

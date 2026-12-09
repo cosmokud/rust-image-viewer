@@ -41,12 +41,16 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             max_texture_side,
             downscale_filter,
             gif_filter,
+            metadata_options,
         } => {
-            let result = LoadedImage::load_first_frame_only(
+            // Primary Solo/Floating load: never trade the frame for an embedded RAW preview.
+            let result = LoadedImage::load_first_frame_only_with_options(
                 &path,
                 Some(max_texture_side),
                 downscale_filter,
                 gif_filter,
+                &metadata_options,
+                false,
             )
             .map(|image| AsyncImageLoad {
                 image,
@@ -344,17 +348,33 @@ pub(crate) fn process_solo_probe_request(request: SoloProbeRequest) -> SoloProbe
             downscale_filter,
             gif_filter,
             texture_preload,
+            metadata_options,
         } => SoloProbeResult::Image {
-            cached: load_solo_probe_image(
+            cached: load_solo_probe_image_with_options(
                 path.as_path(),
                 max_texture_side,
                 downscale_filter,
                 gif_filter,
+                &metadata_options,
+                // Neighbour probe: a thumbnail-grade decode, so RAW may serve a preview.
+                true,
             ),
             path,
             max_texture_side,
             texture_preload,
         },
+        SoloProbeRequest::Dims {
+            path,
+            metadata_options,
+        } => {
+            let dims = crate::image_loader::probe_image_dim_info(&path, &metadata_options)
+                .map(|info| (info.display_width, info.display_height));
+            SoloProbeResult::Dims {
+                path,
+                options_mask: metadata_options.options_mask(),
+                dims,
+            }
+        }
         SoloProbeRequest::Video {
             path,
             max_texture_side,
@@ -452,6 +472,7 @@ pub(crate) fn run_folder_placeholder_thumbnail_load_worker(
             request.max_texture_side,
             request.downscale_filter,
             request.gif_filter,
+            &request.metadata_options,
         )
         .map(FolderPlaceholderThumbnailLoadResult::Ready)
         .unwrap_or(FolderPlaceholderThumbnailLoadResult::Failed { path });
@@ -462,21 +483,25 @@ pub(crate) fn run_folder_placeholder_thumbnail_load_worker(
     }
 }
 
-pub(crate) fn load_solo_probe_image(
+pub(crate) fn load_solo_probe_image_with_options(
     path: &Path,
     max_texture_side: u32,
     downscale_filter: FilterType,
     gif_filter: FilterType,
+    opts: &MetadataOptions,
+    prefer_raw_thumbnail_or_scaled: bool,
 ) -> Option<CachedDecodedImage> {
     let stamp = file_stamp_for_path(path)?;
 
     // Thumbnail-grade load: one frame for every animated format. The full animation is loaded
     // separately when the media is actually shown.
-    let mut image = LoadedImage::load_first_frame_thumbnail(
+    let mut image = LoadedImage::load_first_frame_thumbnail_with_options(
         path,
         Some(max_texture_side),
         downscale_filter,
         gif_filter,
+        opts,
+        prefer_raw_thumbnail_or_scaled,
     )
     .ok()?;
     image.reset_animation_to_first_frame();
@@ -502,6 +527,7 @@ pub(crate) fn load_folder_placeholder_thumbnail(
     max_texture_side: u32,
     downscale_filter: FilterType,
     gif_filter: FilterType,
+    metadata_options: &MetadataOptions,
 ) -> Option<FolderPlaceholderThumbnailDecoded> {
     let stamp = file_stamp_for_path(path)?;
     let media_type = get_media_type(path)?;
@@ -514,8 +540,14 @@ pub(crate) fn load_folder_placeholder_thumbnail(
                 .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "gif" | "webp"))
                 .unwrap_or(false);
 
-            let cached =
-                load_solo_probe_image(path, max_texture_side, downscale_filter, gif_filter)?;
+            let cached = load_solo_probe_image_with_options(
+                path,
+                max_texture_side,
+                downscale_filter,
+                gif_filter,
+                metadata_options,
+                true,
+            )?;
             let frame = cached.first_frame;
             let media_kind = if animated_by_ext || cached.is_animated_webp || frame.delay_ms > 0 {
                 FolderPlaceholderThumbnailMediaKind::AnimatedImage

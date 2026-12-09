@@ -104,6 +104,7 @@ impl ImageViewer {
             max_texture_side: target_side,
             downscale_filter,
             gif_filter,
+            metadata_options: self.metadata_options(),
         };
 
         let is_new = self.folder_placeholder_thumbnail_scheduler.submit(
@@ -114,6 +115,7 @@ impl ImageViewer {
                 existing.max_texture_side = new.max_texture_side;
                 existing.downscale_filter = new.downscale_filter;
                 existing.gif_filter = new.gif_filter;
+                existing.metadata_options = new.metadata_options;
             },
         );
 
@@ -391,11 +393,14 @@ impl ImageViewer {
 
         let (color_image, pixels, width, height, policy) = match media_type {
             MediaType::Image => {
-                let cached = match load_solo_probe_image(
+                let cached = match load_solo_probe_image_with_options(
                     path,
                     target_side,
                     self.config.downscale_filter.to_image_filter(),
                     self.config.gif_resize_filter.to_image_filter(),
+                    &self.metadata_options(),
+                    // Dialog thumbnail: a preview-grade decode.
+                    true,
                 ) {
                     Some(cached) => cached,
                     None => {

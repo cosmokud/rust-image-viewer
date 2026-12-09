@@ -687,6 +687,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciborium"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
+dependencies = [
+ "ciborium-io",
+ "ciborium-ll",
+ "serde",
+]
+
+[[package]]
+name = "ciborium-io"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
+
+[[package]]
+name = "ciborium-ll"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
+dependencies = [
+ "ciborium-io",
+ "half",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2324,6 +2351,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jumbf"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75ff33af10c9a7ac0ef93e3694e8b22ad36990b93586f78591dd621aae7f7ee2"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3968,6 +4004,7 @@ name = "rust-image-viewer"
 version = "0.5.5"
 dependencies = [
  "bytes",
+ "ciborium",
  "clipboard-win",
  "crossbeam-channel",
  "crossbeam-queue",
@@ -3977,6 +4014,7 @@ dependencies = [
  "egui-wgpu",
  "egui_extras",
  "fast_image_resize",
+ "flate2",
  "gif",
  "gif-dispose",
  "gstreamer",
@@ -3987,6 +4025,7 @@ dependencies = [
  "image",
  "imagesize",
  "interprocess",
+ "jumbf",
  "jwalk",
  "kamadak-exif",
  "libwebp-sys2 0.2.0",
@@ -3994,8 +4033,10 @@ dependencies = [
  "memmap2",
  "mimalloc",
  "moka",
+ "moxcms",
  "parking_lot",
  "puffin",
+ "quick-xml",
  "raw-window-handle",
  "rayon",
  "redb",

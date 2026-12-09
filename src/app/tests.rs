@@ -854,6 +854,7 @@ pub(crate) fn settings_tab_strip_covers_every_registry_tab_once() {
         SettingsTab::Autoscroll,
         SettingsTab::Window,
         SettingsTab::Files,
+        SettingsTab::Image,
         SettingsTab::Video,
         SettingsTab::Performance,
         SettingsTab::Shortcuts,
@@ -880,6 +881,43 @@ pub(crate) fn settings_tab_strip_covers_every_registry_tab_once() {
             .count(),
         1
     );
+}
+
+/// Image is the tab directly left of Video, with its own label.
+#[test]
+pub(crate) fn settings_tab_strip_puts_image_left_of_video() {
+    use crate::settings_registry::SettingsTab;
+    use crate::SettingsTabSlot;
+
+    let position = |tab| {
+        SettingsTabSlot::ALL
+            .iter()
+            .position(|slot| *slot == SettingsTabSlot::Tab(tab))
+            .unwrap_or_else(|| panic!("{tab:?} missing from the tab strip"))
+    };
+    assert_eq!(
+        position(SettingsTab::Image) + 1,
+        position(SettingsTab::Video)
+    );
+    assert_eq!(SettingsTabSlot::Tab(SettingsTab::Image).label(), "IMAGE");
+}
+
+/// A metadata toggle reaches the app: the loader and the metadata options follow the
+/// registry write through its `AppConsequence`.
+#[test]
+pub(crate) fn metadata_toggle_applies_live_through_app_consequences() {
+    use crate::settings_registry::{set, setting_index_for_key, SettingValue};
+
+    let mut viewer = ImageViewer::default();
+    let ctx = egui::Context::default();
+    let xmp = setting_index_for_key("metadata_xmp").unwrap();
+    set(&mut viewer.config, xmp, &SettingValue::Bool(true)).unwrap();
+    viewer.apply_app_consequences(&ctx, std::iter::once(xmp));
+    assert!(viewer.metadata_options().xmp);
+
+    viewer.ensure_manga_loader();
+    let loader = viewer.manga_loader.as_ref().expect("loader is created");
+    assert!(loader.metadata_options.xmp);
 }
 
 #[test]
@@ -3858,6 +3896,347 @@ pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
             >= ImageViewer::menu_labels_content_width(&ctx, &[PASTE_MARKED_INTO_FOLDER_LABEL]),
         "the paste row must fit"
     );
+}
+
+/// A JPEG carrying one EXIF Orientation tag, enough for the metadata probe to report EXIF.
+fn write_exif_jpeg(dir: &Path) -> PathBuf {
+    // Little-endian TIFF: IFD0 with a single Orientation (0x0112) SHORT entry = 6.
+    let mut tiff = Vec::new();
+    tiff.extend(b"II");
+    tiff.extend(42u16.to_le_bytes());
+    tiff.extend(8u32.to_le_bytes());
+    tiff.extend(1u16.to_le_bytes());
+    tiff.extend(0x0112u16.to_le_bytes());
+    tiff.extend(3u16.to_le_bytes());
+    tiff.extend(1u32.to_le_bytes());
+    tiff.extend(6u16.to_le_bytes());
+    tiff.extend([0u8, 0]);
+    tiff.extend(0u32.to_le_bytes());
+
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend(tiff);
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    jpeg.extend(((app1.len() + 2) as u16).to_be_bytes());
+    jpeg.extend(app1);
+    jpeg.extend([0xFF, 0xD9]);
+
+    let path = dir.join("with_exif.jpg");
+    std::fs::write(&path, jpeg).unwrap();
+    path
+}
+
+#[test]
+pub(crate) fn file_action_menu_rows_keep_the_specified_order_and_separators() {
+    use FileMenuRow::*;
+
+    let dir = unique_subtitle_test_dir("file_menu_rows");
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![plain.clone()];
+    viewer.current_index = 0;
+
+    // No marked files: the marked block keeps only Mark All, between its separators.
+    assert_eq!(
+        viewer.file_action_menu_rows(0),
+        vec![
+            Single(SingleFileMenuAction::Mark),
+            Single(SingleFileMenuAction::Cut),
+            Single(SingleFileMenuAction::Copy),
+            Single(SingleFileMenuAction::Delete),
+            Single(SingleFileMenuAction::Rename),
+            Separator,
+            Marked(MarkedFileMenuAction::MarkAll),
+            Separator,
+            Open(OpenFileMenuAction::Location),
+            Open(OpenFileMenuAction::DefaultApp),
+            Open(OpenFileMenuAction::OpenWith),
+        ]
+    );
+
+    // Marked files add Unmark All after Mark All, then the marked operations.
+    viewer.marked_files.insert(plain.clone());
+    let marked_block: Vec<FileMenuRow> = viewer
+        .file_action_menu_rows(0)
+        .into_iter()
+        .filter(|row| matches!(row, Marked(_)))
+        .collect();
+    assert_eq!(
+        marked_block,
+        vec![
+            Marked(MarkedFileMenuAction::MarkAll),
+            Marked(MarkedFileMenuAction::UnmarkAll),
+            Marked(MarkedFileMenuAction::CutMarked),
+            Marked(MarkedFileMenuAction::CopyMarked),
+            Marked(MarkedFileMenuAction::DeleteMarked),
+            Marked(MarkedFileMenuAction::RenameMarked),
+        ]
+    );
+
+    // A file carrying metadata gets View Metadata behind its own separator.
+    viewer.image_list = vec![write_exif_jpeg(&dir)];
+    viewer.marked_files.clear();
+    let rows = viewer.file_action_menu_rows(0);
+    assert_eq!(
+        &rows[rows.len() - 2..],
+        &[Separator, ViewMetadata],
+        "View Metadata is last, behind a separator"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn file_menu_labels_use_the_concise_names() {
+    let dir = unique_subtitle_test_dir("file_menu_labels");
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![plain.clone()];
+    viewer.current_index = 0;
+
+    assert_eq!(
+        viewer.file_action_menu_labels(0),
+        vec![
+            "Mark",
+            "Cut",
+            "Copy",
+            "Delete",
+            "Rename",
+            "Mark All",
+            "Open File Location",
+            "Open in Default App",
+            "Open With...",
+        ]
+    );
+
+    viewer.marked_files.insert(plain);
+    let labels = viewer.file_action_menu_labels(0);
+    assert_eq!(labels[0], "Unmark");
+    assert_eq!(
+        &labels[6..],
+        &[
+            "Unmark All",
+            "Cut Marked",
+            "Copy Marked",
+            "Delete Marked",
+            "Rename Marked",
+            "Open File Location",
+            "Open in Default App",
+            "Open With...",
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn title_bar_menu_rows_keep_the_same_blocks_then_the_stash_rows() {
+    use FileMenuRow::*;
+
+    let dir = unique_subtitle_test_dir("title_bar_menu_rows");
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![plain.clone()];
+    viewer.current_index = 0;
+    assert_eq!(
+        viewer.title_bar_menu_rows(),
+        vec![
+            Single(SingleFileMenuAction::Mark),
+            Single(SingleFileMenuAction::Cut),
+            Single(SingleFileMenuAction::Copy),
+            Single(SingleFileMenuAction::Delete),
+            Single(SingleFileMenuAction::Rename),
+            Separator,
+            Marked(MarkedFileMenuAction::MarkAll),
+            Separator,
+            Open(OpenFileMenuAction::Location),
+            Open(OpenFileMenuAction::DefaultApp),
+            Open(OpenFileMenuAction::OpenWith),
+            Separator,
+            Stash,
+            Settings,
+        ]
+    );
+
+    // Metadata sits between two separators, right before the Stash group.
+    viewer.image_list = vec![write_exif_jpeg(&dir)];
+    let rows = viewer.title_bar_menu_rows();
+    assert_eq!(
+        &rows[rows.len() - 5..],
+        &[Separator, ViewMetadata, Separator, Stash, Settings]
+    );
+
+    // Manga mode has no single target: the marked block, a separator, paste, Stash, Settings.
+    let mut manga = ImageViewer::default();
+    manga.image_list = vec![plain];
+    set_test_mode(&mut manga, Mode::Strip(MangaLayoutMode::LongStrip));
+    let rows = manga.title_bar_menu_rows();
+    assert_eq!(
+        rows,
+        vec![
+            Marked(MarkedFileMenuAction::MarkAll),
+            Separator,
+            PasteMarkedIntoFolder,
+            Stash,
+            Settings,
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn view_metadata_row_needs_an_image_with_metadata_under_the_toggles() {
+    let dir = unique_subtitle_test_dir("view_metadata_gate");
+    let with_metadata = write_exif_jpeg(&dir);
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+    let video = dir.join("clip.mp4");
+    std::fs::write(&video, b"not a video").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![with_metadata, plain, video];
+
+    assert!(viewer.view_metadata_menu_available(0), "EXIF is on");
+    assert!(!viewer.view_metadata_menu_available(1), "no metadata");
+    assert!(!viewer.view_metadata_menu_available(2), "not an image");
+    assert!(!viewer.view_metadata_menu_available(3), "out of range");
+
+    // Every standard off: nothing is probed and the row disappears.
+    viewer.config.metadata_exif = false;
+    assert!(!viewer.view_metadata_menu_available(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_opens_for_the_target_and_closes() {
+    let dir = unique_subtitle_test_dir("metadata_viewer_state");
+    let path = write_exif_jpeg(&dir);
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+
+    assert!(viewer.metadata_viewer.is_none());
+    viewer.open_metadata_viewer(&egui::Context::default(), 0);
+    assert_eq!(viewer.metadata_viewer.as_ref().unwrap().target_path, path);
+
+    // Reopening the same file keeps the window and its cached probe.
+    viewer.metadata_viewer.as_mut().unwrap().place_frames = 0;
+    viewer.open_metadata_viewer(&egui::Context::default(), 0);
+    assert_eq!(viewer.metadata_viewer.as_ref().unwrap().place_frames, 0);
+
+    let ctx = egui::Context::default();
+    viewer.close_metadata_viewer(&ctx);
+    assert!(viewer.metadata_viewer.is_none());
+
+    // An out-of-range target opens nothing.
+    viewer.open_metadata_viewer(&egui::Context::default(), 5);
+    assert!(viewer.metadata_viewer.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_reprobes_when_the_options_mask_changes() {
+    let dir = unique_subtitle_test_dir("metadata_viewer_refresh");
+    let path = write_exif_jpeg(&dir);
+
+    let mut state = MetadataViewerState::new(path);
+    let exif_only = MetadataOptions::default();
+    {
+        let cache = state.cache_for(&exif_only);
+        assert_eq!(cache.options_mask, exif_only.options_mask());
+        assert_eq!(
+            cache
+                .summary
+                .exif
+                .as_ref()
+                .and_then(|exif| exif.orientation),
+            Some(6)
+        );
+    }
+
+    // Same mask: the cached probe is kept as it is.
+    assert_eq!(
+        state.cache_for(&exif_only).options_mask,
+        exif_only.options_mask()
+    );
+
+    // A Settings toggle changes the mask: the next frame probes with the new standards.
+    let with_xmp = MetadataOptions {
+        xmp: true,
+        ..exif_only
+    };
+    assert_eq!(
+        state.cache_for(&with_xmp).options_mask,
+        with_xmp.options_mask()
+    );
+
+    let none = MetadataOptions::none();
+    let cache = state.cache_for(&none);
+    assert_eq!(cache.options_mask, 0);
+    assert!(!cache.summary.has_any());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_text_carries_header_sections_and_disabled_hint() {
+    let dir = unique_subtitle_test_dir("metadata_viewer_text");
+    let path = write_exif_jpeg(&dir);
+
+    let mut state = MetadataViewerState::new(path.clone());
+    let opts = MetadataOptions::default();
+    let cache = state.cache_for(&opts).clone();
+    let text = ImageViewer::metadata_viewer_text(&path, &cache, &opts);
+
+    assert!(text.contains("Format: JPEG"), "{text}");
+    assert!(text.contains("[EXIF]"), "{text}");
+    assert!(text.contains("Orientation: 6"), "{text}");
+    assert!(
+        text.contains(
+            "Disabled in Settings -> Image -> Apply Metadata: IPTC, XMP, C2PA, ICC, MakerNotes"
+        ),
+        "{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_viewport_is_stable_and_distinct() {
+    assert_eq!(metadata_viewer_viewport_id(), metadata_viewer_viewport_id());
+    assert_ne!(metadata_viewer_viewport_id(), settings_viewport_id());
+    assert_ne!(metadata_viewer_viewport_id(), history_dialog_viewport_id());
+    assert_eq!(
+        ImageViewer::close_viewport_commands(),
+        [egui::ViewportCommand::Close]
+    );
+}
+
+#[test]
+pub(crate) fn file_action_menu_width_fits_its_new_labels() {
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![std::path::PathBuf::from("sample.png")];
+    viewer.current_index = 0;
+
+    let width = viewer.file_action_menu_content_width(&ctx, 0);
+    for label in ["Open in Default App", "Mark All", "Rename Marked"] {
+        assert!(
+            width >= ImageViewer::menu_labels_content_width(&ctx, &[label]),
+            "{label} does not fit in {width}"
+        );
+    }
 }
 
 #[test]
@@ -7066,5 +7445,400 @@ pub(crate) fn subtitle_preview_pill_follows_background_opacity_and_size() {
     assert!(
         larger_pills[1].0.height() > default_pills[1].0.height(),
         "a larger font must grow the pill"
+    );
+}
+
+#[test]
+fn metadata_change_invalidation_drops_layout_and_loader_state() {
+    let mut viewer = ImageViewer::default();
+    viewer.config.metadata_xmp = true;
+    viewer.config.metadata_xmp_adjustments = true;
+    let mut loader = MangaLoader::without_workers();
+    loader
+        .dimension_cache
+        .insert(0, (10, 20, MangaMediaType::StaticImage));
+    let generation = loader.current_generation;
+    let dim_generation = loader.current_dim_generation;
+    viewer.manga_loader = Some(loader);
+
+    viewer.masonry_layout_valid = true;
+    viewer
+        .masonry_layout_items
+        .push(MasonryItemLayout::default());
+    viewer.manga_total_height_cache_valid = true;
+    viewer.manga_layout_offsets = vec![0.0, 10.0];
+    viewer.image_cached_dims_memo.set(Some(ImageCachedDimsMemo {
+        list_signature: 1,
+        index: 0,
+        texture_dims: None,
+        value: Some((5, 6)),
+    }));
+
+    viewer.invalidate_for_metadata_change();
+
+    assert_eq!(
+        viewer.metadata_options(),
+        MetadataOptions {
+            xmp: true,
+            xmp_adjustments: true,
+            ..MetadataOptions::default()
+        }
+    );
+    let loader = viewer.manga_loader.as_ref().expect("loader stays");
+    assert!(loader.metadata_options.xmp);
+    assert!(loader.metadata_options.xmp_adjustments);
+    assert!(loader.dimension_cache.is_empty());
+    assert!(loader.current_generation > generation);
+    assert!(loader.current_dim_generation > dim_generation);
+    assert!(!viewer.masonry_layout_valid);
+    assert!(viewer.masonry_layout_items.is_empty());
+    assert!(!viewer.manga_total_height_cache_valid);
+    assert!(viewer.manga_layout_offsets.is_empty());
+    assert!(viewer.image_cached_dims_memo.get().is_none());
+}
+
+#[test]
+fn metadata_toggles_are_live_in_every_viewing_mode() {
+    let dir = unique_subtitle_test_dir("metadata_live_modes");
+    let path = dir.join("multi.jpg");
+    std::fs::write(&path, crate::image_metadata::multi_tests::multi_jpeg()).unwrap();
+    // The dimension cache is process-global; a record probed under other options must not
+    // answer this test's lookups. The guard serializes against parallel tests flipping
+    // the same switch and restores it afterwards.
+    let _cache_guard = crate::metadata_cache::MetadataCacheEnabledGuard::disabled();
+    set_metadata_cache_enabled(false);
+
+    for mode in Mode::ALL {
+        let mut viewer = ImageViewer::default();
+        set_test_mode(&mut viewer, mode);
+        viewer.image_list = vec![path.clone()];
+        viewer.current_index = 0;
+
+        // EXIF off: the stored frame size.
+        viewer.config.metadata_exif = false;
+        let opts = viewer.metadata_options();
+        assert!(!opts.any_enabled(), "{mode:?}");
+        assert_eq!(
+            viewer.solo_known_media_dimensions(&path, MediaType::Image, true),
+            Some((96, 64)),
+            "{mode:?}: stored frame size with every toggle off"
+        );
+
+        // EXIF on: Orientation 6 swaps the sides.
+        viewer.config.metadata_exif = true;
+        let opts = viewer.metadata_options();
+        assert_eq!(opts, MetadataOptions::default(), "{mode:?}");
+        assert_eq!(
+            viewer.solo_known_media_dimensions(&path, MediaType::Image, true),
+            Some((64, 96)),
+            "{mode:?}: EXIF orientation is applied live"
+        );
+
+        // The strip/grid loader probes with the same live options.
+        viewer.ensure_manga_loader();
+        assert_eq!(
+            viewer.manga_loader.as_ref().unwrap().metadata_options,
+            opts,
+            "{mode:?}"
+        );
+        assert_eq!(
+            MangaLoader::probe_image_dimensions_cached(&path, &opts),
+            Some((64, 96)),
+            "{mode:?}"
+        );
+
+        viewer.config.metadata_icc = true;
+        viewer.ensure_manga_loader();
+        assert!(
+            viewer.manga_loader.as_ref().unwrap().metadata_options.icc,
+            "{mode:?}: a later toggle reaches the loader without a restart"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metadata_change_invalidates_every_viewing_mode() {
+    for mode in Mode::ALL {
+        let mut viewer = ImageViewer::default();
+        set_test_mode(&mut viewer, mode);
+        viewer.config.metadata_xmp = true;
+        viewer.config.metadata_xmp_adjustments = true;
+
+        let mut loader = MangaLoader::without_workers();
+        loader
+            .dimension_cache
+            .insert(0, (10, 20, MangaMediaType::StaticImage));
+        let generation = loader.current_generation;
+        let dim_generation = loader.current_dim_generation;
+        viewer.manga_loader = Some(loader);
+
+        viewer.masonry_layout_valid = true;
+        viewer
+            .masonry_layout_items
+            .push(MasonryItemLayout::default());
+        viewer.manga_total_height_cache_valid = true;
+        viewer.manga_layout_offsets = vec![0.0, 10.0];
+        viewer.image_cached_dims_memo.set(Some(ImageCachedDimsMemo {
+            list_signature: 1,
+            index: 0,
+            texture_dims: None,
+            value: Some((5, 6)),
+        }));
+
+        viewer.invalidate_for_metadata_change();
+
+        let loader = viewer.manga_loader.as_ref().expect("loader stays");
+        assert_eq!(
+            loader.metadata_options,
+            viewer.metadata_options(),
+            "{mode:?}"
+        );
+        assert!(loader.metadata_options.xmp_adjustments, "{mode:?}");
+        assert!(loader.dimension_cache.is_empty(), "{mode:?}");
+        assert!(loader.current_generation > generation, "{mode:?}");
+        assert!(loader.current_dim_generation > dim_generation, "{mode:?}");
+        assert!(!viewer.masonry_layout_valid, "{mode:?}");
+        assert!(viewer.masonry_layout_items.is_empty(), "{mode:?}");
+        assert!(!viewer.manga_total_height_cache_valid, "{mode:?}");
+        assert!(viewer.manga_layout_offsets.is_empty(), "{mode:?}");
+        assert!(viewer.image_cached_dims_memo.get().is_none(), "{mode:?}");
+        assert!(viewer.pending_media_layout, "{mode:?}");
+        assert!(viewer.image_changed, "{mode:?}");
+        assert!(viewer.needs_repaint, "{mode:?}");
+    }
+}
+
+// ---- Milestone B: RAM-only solo dimensions, failure memo, cache caps, no zoom re-decode ----
+
+#[test]
+fn solo_dim_memo_never_probes_disk_on_frame_paths() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("no-such-sample-12345.arw");
+    let mask = viewer.metadata_options().options_mask();
+
+    // Miss in frame mode: no synchronous probe, an async one is queued instead.
+    let started = std::time::Instant::now();
+    assert!(
+        viewer
+            .solo_known_media_dimensions(&path, MediaType::Image, false)
+            .is_none(),
+        "unmemoized dims must not block the frame loop"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "frame-mode lookup blocked for {:?}",
+        started.elapsed()
+    );
+    assert!(
+        viewer
+            .solo_dim_pending
+            .borrow()
+            .contains_key(&(path.clone(), mask)),
+        "miss must enqueue a background probe"
+    );
+    assert!(
+        viewer.solo_dim_memo_get(&path, mask).is_none(),
+        "nothing was probed, so nothing may be memoized"
+    );
+
+    // Once memoized (async probe / loaded image / metadata cache), lookups are pure RAM.
+    viewer.solo_dim_memo_store(&path, mask, (7968, 5320));
+    assert_eq!(
+        viewer.solo_known_media_dimensions_cached(&path, MediaType::Image),
+        Some((7968, 5320))
+    );
+    assert_eq!(
+        viewer.solo_known_media_dimensions(&path, MediaType::Image, false),
+        Some((7968, 5320))
+    );
+    // The dims-aware LOD path agrees with the path-based one (single fetch).
+    assert_eq!(
+        viewer.solo_target_texture_side_for_dims(Some((7968, 5320)), &path),
+        viewer.solo_target_texture_side_for_path(&path, MediaType::Image, false)
+    );
+
+    // A metadata change drops the memo.
+    viewer.invalidate_for_metadata_change();
+    assert!(viewer.solo_dim_memo_get(&path, mask).is_none());
+}
+
+#[test]
+fn failed_decode_memo_stops_zoom_resubmission_until_cleared() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("unreadable-sample.ari");
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 0, 255], 1, 1, 0),
+        8000,
+        6000,
+    ));
+    viewer.image_texture_dims = Some((1, 1));
+
+    viewer.memoize_solo_decode_failure(&path);
+    assert!(viewer.solo_decode_is_known_failed(&path));
+    viewer.maybe_refresh_current_solo_image_lod();
+    assert!(
+        viewer.pending_media_load.is_none(),
+        "known-failed RAW must never be resubmitted on zoom ticks"
+    );
+
+    // An explicit reload clears the memo and submits one full-size decode.
+    viewer.clear_solo_decode_failure(&path);
+    viewer.maybe_refresh_current_solo_image_lod();
+    let pending = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("cleared failure must allow a fresh load");
+    assert_eq!(
+        pending.max_texture_side,
+        Some(viewer.max_texture_side),
+        "RAW refresh must jump straight to the GPU ceiling, not step through buckets"
+    );
+    viewer.pending_media_load = None;
+}
+
+#[test]
+fn decoded_cache_caps_admit_large_raw_frames() {
+    let raw_bytes = 7968usize * 5320 * 4; // 162 MiB demosaic
+    assert!(
+        DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES >= raw_bytes,
+        "entry cap {} must admit a {} byte RAW frame",
+        DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES,
+        raw_bytes
+    );
+    assert_eq!(DECODED_IMAGE_CACHE_MAX_BYTES, 768 * 1024 * 1024);
+    assert_eq!(DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES, 256 * 1024 * 1024);
+}
+
+#[test]
+fn solo_texture_cache_byte_budget_evicts_before_entry_cap() {
+    let mib = 1024 * 1024usize;
+    assert!(!ImageViewer::solo_texture_cache_needs_eviction(
+        1,
+        100 * mib,
+        100 * mib
+    ));
+    assert!(
+        ImageViewer::solo_texture_cache_needs_eviction(1, 700 * mib, 100 * mib),
+        "GPU byte budget must evict even below the entry cap"
+    );
+    assert!(ImageViewer::solo_texture_cache_needs_eviction(
+        ImageViewer::SOLO_IMAGE_TEXTURE_CACHE_MAX_ENTRIES,
+        0,
+        1
+    ));
+}
+
+#[test]
+fn zooming_a_full_size_raw_never_requests_another_decode() {
+    let mut viewer = ImageViewer::default();
+    viewer.max_texture_side = 8192;
+    let path = std::path::PathBuf::from("full-size-sample.arq");
+    let key = crate::cache_key::key(&path, crate::cache_key::KeyScope::TextureSide(8192))
+        .unwrap_or_default();
+    viewer.decoded_image_cache.insert(
+        key,
+        Arc::new(CachedDecodedImage {
+            stamp: FileStamp {
+                size_bytes: 0,
+                modified_secs: 0,
+                modified_nanos: 0,
+            },
+            first_frame: ImageFrame {
+                pixels: vec![0, 0, 0, 255],
+                width: 8192,
+                height: 5000,
+                delay_ms: 0,
+                color_image: None,
+            },
+            original_width: 7968,
+            original_height: 5320,
+            is_animated_webp: false,
+        }),
+    );
+
+    // Every zoom level reuses the cached full-size frame.
+    for desired in [512u32, 1024, 2048, 4096, 8192] {
+        assert_eq!(
+            viewer.solo_lod_reusable_cached_side(&path, desired),
+            Some(8192),
+            "desired {desired} must reuse the full-size frame"
+        );
+        assert!(
+            ImageViewer::solo_image_lod_refresh_target_side(
+                Some((8192, 5000)),
+                desired,
+                Some(8192),
+            )
+            .is_none(),
+            "desired {desired} must not trigger a re-decode"
+        );
+    }
+}
+
+/// Frame-loop cost of the solo dimension/LOD lookups over a RAW corpus, with dimensions
+/// already memoized the way a loaded folder leaves them. Must stay under 0.1 ms/frame.
+///
+/// Run with: `RIV_RAW_CORPUS_DIR=<dir> cargo test --release solo_frame_loop_corpus -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a RAW corpus directory in RIV_RAW_CORPUS_DIR"]
+fn solo_frame_loop_corpus_cost_is_under_a_tenth_of_a_millisecond() {
+    let Ok(dir) = std::env::var("RIV_RAW_CORPUS_DIR") else {
+        eprintln!("set RIV_RAW_CORPUS_DIR to a directory of RAW files");
+        return;
+    };
+    let viewer = ImageViewer::default();
+    let mask = viewer.metadata_options().options_mask();
+    let mut paths: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_file())
+            .collect(),
+        Err(err) => {
+            eprintln!("cannot read {}: {err}", dir);
+            return;
+        }
+    };
+    paths.sort();
+    assert!(!paths.is_empty(), "corpus directory is empty");
+
+    // Setup (not timed): memoize each file's dimensions as a completed async probe would.
+    for path in &paths {
+        if let Some(info) =
+            crate::image_loader::probe_image_dim_info(path, &viewer.metadata_options())
+        {
+            viewer.solo_dim_memo_store(path, mask, (info.display_width, info.display_height));
+        }
+    }
+
+    const ITERATIONS: usize = 1000;
+    let started = std::time::Instant::now();
+    let mut hits = 0usize;
+    for path in &paths {
+        for _ in 0..ITERATIONS {
+            if viewer
+                .solo_known_media_dimensions(path, MediaType::Image, false)
+                .is_some()
+            {
+                hits += 1;
+            }
+            let _ = viewer.solo_target_texture_side_for_path(path, MediaType::Image, false);
+        }
+    }
+    let frames = paths.len() * ITERATIONS;
+    let per_frame_ms = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+    println!(
+        "solo frame-loop: {frames} frames over {} RAW files, {hits} dim hits, {per_frame_ms:.4} ms/frame",
+        paths.len()
+    );
+    assert!(hits > 0, "corpus files must yield memoized dimensions");
+    assert!(
+        per_frame_ms < 0.1,
+        "frame tick too slow: {per_frame_ms:.4} ms/frame"
     );
 }

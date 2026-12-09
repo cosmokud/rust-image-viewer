@@ -194,6 +194,14 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         145 => SettingValue::Num(config.subtitle_bg_opacity as f64),
         146 => SettingValue::Num(config.subtitle_bottom_margin_percent as f64),
         147 => SettingValue::Bool(config.subtitle_exact_ass),
+        148 => SettingValue::Bool(config.metadata_exif),
+        149 => SettingValue::Bool(config.metadata_iptc),
+        150 => SettingValue::Bool(config.metadata_xmp),
+        151 => SettingValue::Bool(config.metadata_xmp_orientation),
+        152 => SettingValue::Bool(config.metadata_xmp_adjustments),
+        153 => SettingValue::Bool(config.metadata_c2pa),
+        154 => SettingValue::Bool(config.metadata_icc),
+        155 => SettingValue::Bool(config.metadata_makernotes),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -227,6 +235,14 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         141 => config.subtitle_italic = value,
         142 => config.subtitle_underline = value,
         131 => config.check_for_updates = value,
+        148 => config.metadata_exif = value,
+        149 => config.metadata_iptc = value,
+        150 => config.metadata_xmp = value,
+        151 => config.metadata_xmp_orientation = value,
+        152 => config.metadata_xmp_adjustments = value,
+        153 => config.metadata_c2pa = value,
+        154 => config.metadata_icc = value,
+        155 => config.metadata_makernotes = value,
         _ => {}
     }
 }

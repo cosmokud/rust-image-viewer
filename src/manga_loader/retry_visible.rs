@@ -139,6 +139,7 @@ impl MangaLoader {
 
         let req = LoadRequest {
             generation: self.current_generation,
+            metadata_options: self.metadata_options,
             index,
             path,
             max_texture_side,

@@ -405,6 +405,7 @@ impl MangaLoader {
                     priority,
                     LoadRequest {
                         generation,
+                        metadata_options: self.metadata_options,
                         index: idx,
                         path: image_list[idx].clone(),
                         max_texture_side,

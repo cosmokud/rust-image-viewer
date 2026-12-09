@@ -41,6 +41,7 @@ pub(crate) fn section_of(setting: &Setting) -> &'static str {
         _ => {}
     }
     match setting.tab {
+        SettingsTab::Image => "Image",
         SettingsTab::Video => "Video",
         SettingsTab::Performance => "Performance",
         SettingsTab::Shortcuts => "Shortcuts",

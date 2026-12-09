@@ -178,6 +178,8 @@ pub struct LoadRequest {
     /// Generation for cancellation/coalescing.
     /// Requests from older generations are ignored by the coordinator.
     pub generation: usize,
+    /// Metadata standards to probe and apply for this decode.
+    pub metadata_options: crate::image_metadata::MetadataOptions,
     pub index: usize,
     pub path: PathBuf,
     pub max_texture_side: u32,
@@ -193,6 +195,7 @@ pub struct LoadRequest {
 #[derive(Clone)]
 pub(crate) struct DimRequest {
     pub(crate) generation: usize,
+    pub(crate) metadata_options: crate::image_metadata::MetadataOptions,
     /// True when this batch contains currently visible on-screen indices (never yields to
     /// off-screen work; off-screen batches yield while visible thumbnail decodes are pending).
     pub(crate) is_visible: bool,

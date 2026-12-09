@@ -26,10 +26,19 @@ impl ImageViewer {
         media_type: MediaType,
         allow_sync_image_probe: bool,
     ) -> egui::Vec2 {
+        let dims = self.solo_known_media_dimensions(path, media_type, allow_sync_image_probe);
+        self.solo_expected_display_size_for_dims(dims, path)
+    }
+
+    /// Same as [`Self::solo_expected_display_size_for_path`] for dimensions the caller already
+    /// fetched: the LOD path must not pay a second lookup for the same file.
+    pub(crate) fn solo_expected_display_size_for_dims(
+        &self,
+        source_dims: Option<(u32, u32)>,
+        path: &PathBuf,
+    ) -> egui::Vec2 {
         let viewport = self.solo_viewport_size_for_lod();
-        let Some((img_w_u, img_h_u)) =
-            self.solo_known_media_dimensions(path, media_type, allow_sync_image_probe)
-        else {
+        let Some((img_w_u, img_h_u)) = source_dims else {
             return viewport;
         };
 
@@ -96,8 +105,15 @@ impl ImageViewer {
     ) -> u32 {
         let source_dims =
             self.solo_known_media_dimensions(path, media_type, allow_sync_image_probe);
-        let display_size =
-            self.solo_expected_display_size_for_path(path, media_type, allow_sync_image_probe);
+        self.solo_target_texture_side_for_dims(source_dims, path)
+    }
+
+    pub(crate) fn solo_target_texture_side_for_dims(
+        &self,
+        source_dims: Option<(u32, u32)>,
+        path: &PathBuf,
+    ) -> u32 {
+        let display_size = self.solo_expected_display_size_for_dims(source_dims, path);
         let target = self
             .manga_strip_target_texture_side_from_display_side(display_size.x.max(display_size.y));
         self.solo_quantize_target_texture_side(target, source_dims)
@@ -117,7 +133,7 @@ impl ImageViewer {
 
     pub(crate) fn solo_target_texture_side_for_current_zoom(&self, path: &PathBuf) -> Option<u32> {
         let source_dims = self
-            .solo_known_media_dimensions(path, MediaType::Image, true)
+            .solo_known_media_dimensions(path, MediaType::Image, false)
             .or_else(|| self.image.as_ref().map(|img| img.display_dimensions()))?;
         Some(self.solo_target_texture_side_for_current_zoom_with_dimensions(source_dims))
     }
@@ -165,6 +181,72 @@ impl ImageViewer {
         (current_side < desired_target_side).then_some(desired_target_side)
     }
 
+    pub(crate) fn solo_decode_failure_key(&self, path: &Path) -> (PathBuf, u16) {
+        (path.to_path_buf(), self.metadata_options().options_mask())
+    }
+
+    pub(crate) fn solo_decode_is_known_failed(&self, path: &Path) -> bool {
+        self.failed_decode_memo
+            .contains(&self.solo_decode_failure_key(path))
+    }
+
+    pub(crate) fn memoize_solo_decode_failure(&mut self, path: &Path) {
+        let key = self.solo_decode_failure_key(path);
+        self.failed_decode_memo.insert(key);
+    }
+
+    pub(crate) fn clear_solo_decode_failure(&mut self, path: &Path) {
+        let key = self.solo_decode_failure_key(path);
+        self.failed_decode_memo.remove(&key);
+    }
+
+    pub(crate) fn clear_solo_decode_failures(&mut self) {
+        self.failed_decode_memo.clear();
+    }
+
+    /// Drops everything memoized about one path: a reload must be tried again.
+    pub(crate) fn forget_solo_path_memos(&mut self, path: &Path) {
+        self.clear_solo_decode_failure(path);
+        let key = (path.to_path_buf(), self.metadata_options().options_mask());
+        self.solo_dim_memo.borrow_mut().remove(&key);
+        self.solo_dim_pending.borrow_mut().remove(&key);
+    }
+
+    /// Texture sides worth looking up for `desired_side`, smallest first: every LOD bucket
+    /// that already covers it, then the GPU ceiling.
+    pub(crate) fn solo_lod_candidate_sides(desired_side: u32, max_texture_side: u32) -> Vec<u32> {
+        let desired = desired_side.max(1);
+        let max_side = max_texture_side.max(1);
+        let mut sides: Vec<u32> = LOD_SIDE_BUCKETS
+            .iter()
+            .copied()
+            .filter(|&side| side >= desired && side <= max_side)
+            .collect();
+        sides.push(max_side);
+        sides.sort_unstable();
+        sides.dedup();
+        sides
+    }
+
+    /// A decoded frame already at least as sharp as `desired_side`, if one is cached.
+    pub(crate) fn solo_lod_reusable_cached_side(
+        &self,
+        path: &Path,
+        desired_side: u32,
+    ) -> Option<u32> {
+        let desired = desired_side.max(1);
+        Self::solo_lod_candidate_sides(desired, self.max_texture_side)
+            .into_iter()
+            .find(|&side| {
+                let key =
+                    crate::cache_key::key(path, crate::cache_key::KeyScope::TextureSide(side))
+                        .unwrap_or_default();
+                self.decoded_image_cache.get(&key).is_some_and(|cached| {
+                    cached.first_frame.width.max(cached.first_frame.height) >= desired
+                })
+            })
+    }
+
     pub(crate) fn maybe_refresh_current_solo_image_lod(&mut self) {
         if self.mode().is_manga() || self.current_media_type != Some(MediaType::Image) {
             return;
@@ -173,6 +255,11 @@ impl ImageViewer {
         let Some(path) = self.image_list.get(self.current_index).cloned() else {
             return;
         };
+
+        // A file that already failed to decode must not be resubmitted on every zoom tick.
+        if self.solo_decode_is_known_failed(&path) {
+            return;
+        }
 
         let Some((current_texture_dims, is_animated)) = self.image.as_ref().and_then(|img| {
             if img.path != path {
@@ -208,6 +295,18 @@ impl ImageViewer {
         ) else {
             return;
         };
+
+        // One demosaic per RAW, at the GPU ceiling: stepping 1024 -> 2048 -> 4096 -> 8192
+        // through LibRaw during a zoom is minutes of CPU for pixels already on screen.
+        let refresh_side = if crate::image_loader::is_raw_image(path.as_path()) {
+            self.max_texture_side.max(refresh_side).max(1)
+        } else {
+            refresh_side
+        };
+        // Any cached frame at least as sharp as the target is reused as-is.
+        let refresh_side = self
+            .solo_lod_reusable_cached_side(&path, refresh_side)
+            .unwrap_or(refresh_side);
 
         let downscale_filter = self.config.downscale_filter.to_image_filter();
         let gif_filter = self.config.gif_resize_filter.to_image_filter();

@@ -609,6 +609,27 @@ impl ZoomStageWindow {
         let stride_pixels = surface.cap_w as usize;
         paint(surface.as_slice_mut(), stride_pixels);
 
+        self.present(left, top, width, height)
+    }
+
+    /// Re-presents the pixels already in the DIB at a new position/size without
+    /// repainting: a pure window move (same DIB size, same picture) skips the whole
+    /// CPU resample and only pays the `UpdateLayeredWindow` call.
+    pub(crate) fn reposition(&mut self, left: i32, top: i32, width: u32, height: u32) -> bool {
+        if self.hwnd.is_null() || width == 0 || height == 0 {
+            return false;
+        }
+        if self.surface.is_none() || self.last_w != width || self.last_h != height {
+            return false;
+        }
+        self.present(left, top, width, height)
+    }
+
+    fn present(&mut self, left: i32, top: i32, width: u32, height: u32) -> bool {
+        let Some(surface) = self.surface.as_ref() else {
+            return false;
+        };
+
         let mut dst_pt = POINT { x: left, y: top };
         let mut size = SIZE {
             cx: width as i32,

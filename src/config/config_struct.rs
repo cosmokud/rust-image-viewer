@@ -267,6 +267,26 @@ pub struct Config {
     pub manga_mipmap_min_side: u32,
     /// Animate a spinner on tiles that have been waiting for their texture.
     pub show_loading_spinners: bool,
+
+    // ============ IMAGE METADATA ============
+    /// Probe and apply EXIF camera tags, including orientation/rotation/flip.
+    pub metadata_exif: bool,
+    /// Probe IPTC editorial tags (copyright, headline, caption, keywords).
+    pub metadata_iptc: bool,
+    /// Probe XMP packets; master switch for the two sub-toggles below.
+    pub metadata_xmp: bool,
+    /// Apply XMP `tiff:Orientation` / `crs:Orientation` (needs `metadata_xmp`).
+    pub metadata_xmp_orientation: bool,
+    /// Apply best-effort Camera Raw/Lightroom `crs:*` crop and tonal adjustments (needs
+    /// `metadata_xmp`).
+    pub metadata_xmp_adjustments: bool,
+    /// Probe C2PA Content Credentials (provenance, AI flags, edit history).
+    pub metadata_c2pa: bool,
+    /// Probe embedded ICC color profiles and transform to sRGB.
+    pub metadata_icc: bool,
+    /// Probe proprietary camera MakerNotes and use their orientation fallback.
+    pub metadata_makernotes: bool,
+
     /// Preset file currently backing this config (`presets/<name>.ini`). Runtime only: it is
     /// remembered in `state.ini`, never written into a preset.
     pub active_preset: Option<String>,

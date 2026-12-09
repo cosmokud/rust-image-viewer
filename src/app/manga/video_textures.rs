@@ -132,21 +132,24 @@ impl ImageViewer {
                                 std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0)
                             )
                         });
-                        if let Some(rx) = LoadedImage::start_streaming_webp(
+                        if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
                             &path,
                             Some(target_side),
                             active_gif_filter,
+                            &self.metadata_options(),
                         ) {
                             self.manga_anim_streams.insert(idx, rx);
                             self.manga_anim_stream_done.insert(idx, false);
 
                             // Ensure there's a LoadedImage entry with at least the first frame.
                             if !self.manga_animated_images.contains_key(&idx) {
-                                match LoadedImage::load_first_frame_only(
+                                match LoadedImage::load_first_frame_only_with_options(
                                     &path,
                                     Some(target_side),
                                     active_downscale_filter,
                                     active_gif_filter,
+                                    &self.metadata_options(),
+                                    true,
                                 ) {
                                     Ok(img) => {
                                         self.manga_animated_images.insert(idx, img);
@@ -169,11 +172,13 @@ impl ImageViewer {
                         }
                     } else {
                         // GIF (and any other non-WebP animated image): load the full animation directly.
-                        match LoadedImage::load_with_max_texture_side(
+                        match LoadedImage::load_with_max_texture_side_and_options(
                             &path,
                             Some(target_side),
                             active_downscale_filter,
                             active_gif_filter,
+                            &self.metadata_options(),
+                            true,
                         ) {
                             Ok(img) if img.is_animated() => {
                                 let total_frames = img.frame_count();

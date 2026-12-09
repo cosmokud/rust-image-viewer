@@ -66,6 +66,7 @@ impl ImageViewer {
             max_texture_side,
             downscale_filter,
             gif_filter,
+            metadata_options: self.metadata_options(),
         });
     }
 
@@ -302,21 +303,21 @@ impl ImageViewer {
                             self.consume_deferred_media_view_reset();
                         }
                         self.retained_media_placeholder_visible = false;
-                        let (display_w, display_h) = loaded.image.display_dimensions();
-                        if display_w > 0 && display_h > 0 {
-                            store_cached_dimensions(
-                                &path,
-                                CachedMediaKind::Image,
-                                display_w,
-                                display_h,
-                            );
-                        }
+                        // No dimension store here: these are already-oriented display dims, and
+                        // the metadata cache stores the raw frame size plus its orientation.
+                        // The header probe on the next visit fills it correctly.
 
                         self.cache_loaded_image_first_frame(
                             &path,
                             loaded.max_texture_side,
                             &loaded.image,
                             loaded.is_animated_webp,
+                        );
+                        self.clear_solo_decode_failure(&path);
+                        self.solo_dim_memo_store(
+                            &path,
+                            self.metadata_options().options_mask(),
+                            loaded.image.display_dimensions(),
                         );
                         self.clear_current_image_texture_upload();
                         self.image = Some(loaded.image);
@@ -333,10 +334,11 @@ impl ImageViewer {
                         }
 
                         if loaded.is_animated_webp {
-                            if let Some(rx) = LoadedImage::start_streaming_webp(
+                            if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
                                 &path,
                                 Some(loaded.max_texture_side),
                                 loaded.gif_filter,
+                                &self.metadata_options(),
                             ) {
                                 self.anim_stream_rx = Some(rx);
                                 self.anim_stream_path = Some(path);
@@ -351,6 +353,8 @@ impl ImageViewer {
                         }
                     }
                     Err(err) => {
+                        // Remember the failure: zoom/pan ticks must not resubmit this file.
+                        self.memoize_solo_decode_failure(&path);
                         self.drop_retained_media_placeholder();
                         self.error_message = Some(err);
                     }

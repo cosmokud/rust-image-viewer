@@ -60,7 +60,7 @@ pub enum MediaType {
 
 /// Check if a file is a supported image
 pub fn is_supported_image(path: &Path) -> bool {
-    extension_matches(path, SUPPORTED_IMAGE_EXTENSIONS)
+    extension_matches(path, SUPPORTED_IMAGE_EXTENSIONS) || is_raw_extension(path)
 }
 
 /// Check if a file is a supported video
@@ -70,7 +70,7 @@ pub fn is_supported_video(path: &Path) -> bool {
 
 /// Check if a file is any supported media (image or video)
 pub fn is_supported_media(path: &Path) -> bool {
-    extension_matches(path, SUPPORTED_EXTENSIONS)
+    extension_matches(path, SUPPORTED_EXTENSIONS) || is_raw_extension(path)
 }
 
 /// Get the media type for a file
@@ -139,6 +139,8 @@ pub(crate) struct GifWindowState {
     pub(crate) gif_filter: FilterType,
     pub(crate) target_width: u32,
     pub(crate) target_height: u32,
+    /// Display metadata the frames were decoded with, reapplied when the window re-seeks.
+    pub(crate) visual: crate::image_metadata::EffectiveVisualMetadata,
     pub(crate) total_frames: usize,
     pub(crate) frame_delays_ms: Vec<u32>,
     pub(crate) window_start: usize,
@@ -150,6 +152,9 @@ pub(crate) struct GifWindowState {
 }
 
 pub(crate) struct GifScanInfo {
+    /// Logical screen size after orientation/crop: the size the frames are displayed at.
+    pub(crate) source_width: u32,
+    pub(crate) source_height: u32,
     pub(crate) target_width: u32,
     pub(crate) target_height: u32,
     pub(crate) total_frames: usize,

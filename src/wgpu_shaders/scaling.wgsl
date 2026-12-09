@@ -1,6 +1,9 @@
 // High-quality GPU image scaling shader (Catmull-Rom bicubic magnification,
-// adaptive Lanczos3 downscaling up to 4x, mipmapped/Lanczos2 > 4x minify,
-// 1:1 fast path, and crisp nearest-neighbor).
+// adaptive Lanczos3 for mild/small-surface downscaling, mipmapped trilinear for
+// minification past scale 0.90 on mipmapped textures and Lanczos2 > 4x without,
+// Catmull-Rom on >1.5MP surfaces without mipmaps, 1:1 fast path, and crisp
+// nearest-neighbor). The host picks the mode (`select_scaling_filter_mode`) so a
+// fitted 4K frame never pays the 121-169 tap Lanczos3 kernel.
 //
 // Color space & blending match egui-wgpu's Rgba8Unorm premultiplied-alpha
 // convention so there is zero gamma or brightness shift across surfaces.

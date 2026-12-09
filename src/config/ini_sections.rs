@@ -15,6 +15,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IniSection {
     Settings,
+    Image,
     Video,
     Performance,
     Shortcuts,
@@ -29,6 +30,8 @@ impl IniSection {
             Self::Shortcuts
         } else if name.eq_ignore_ascii_case("settings") {
             Self::Settings
+        } else if name.eq_ignore_ascii_case("image") {
+            Self::Image
         } else if name.eq_ignore_ascii_case("video") {
             Self::Video
         } else if name.eq_ignore_ascii_case("quality")

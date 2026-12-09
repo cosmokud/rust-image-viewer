@@ -11,8 +11,8 @@ use crate::image_loader::{
 };
 use crate::image_resize::downscale_rgba_if_needed;
 use crate::metadata_cache::{
-    lookup_cached_dimensions, lookup_cached_dimensions_batch, store_cached_dimensions,
-    CachedMediaKind,
+    lookup_cached_dimensions, lookup_cached_dimensions_batch,
+    lookup_cached_dimensions_batch_with_options, store_cached_dimensions, CachedMediaKind,
 };
 use crate::video_player::gstreamer_runtime_available;
 use crate::video_thumbnail::{
@@ -165,7 +165,8 @@ impl MangaLoader {
                 .iter()
                 .map(|(_, kind, path)| (path.clone(), *kind))
                 .collect();
-            let cached_results = lookup_cached_dimensions_batch(&batch_items);
+            let cached_results =
+                lookup_cached_dimensions_batch_with_options(&batch_items, &self.metadata_options);
 
             for ((idx, kind, _), cached) in
                 cached_lookup_items.iter().zip(cached_results.into_iter())
@@ -206,7 +207,7 @@ impl MangaLoader {
                     (*idx, dims.map(|(w, h)| (w, h, MangaMediaType::Video)))
                 } else if is_image {
                     // For images, get from file header
-                    let dims = Self::probe_image_dimensions_cached(path);
+                    let dims = Self::probe_image_dimensions_cached(path, &self.metadata_options);
                     // We can't easily determine if an image is animated without loading it
                     // Default to static, will be updated when actually loaded
                     (*idx, dims.map(|(w, h)| (w, h, MangaMediaType::StaticImage)))

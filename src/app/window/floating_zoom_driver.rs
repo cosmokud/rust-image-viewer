@@ -204,6 +204,8 @@ impl ImageViewer {
     pub(crate) fn cancel_floating_zoom_stage_immediately(&mut self) {
         #[cfg(target_os = "windows")]
         {
+            self.floating_zoom_source_proxy = None;
+            self.floating_zoom_last_pan_key = None;
             crate::windows_zoom_stage::set_zoom_capture_armed(false, false);
             self.floating_zoom_settled_zoom = None;
             self.clear_zoom_stage_click_handoff_state();
@@ -1307,33 +1309,113 @@ impl ImageViewer {
         let flip_h = self.mode().is_solo() && self.flip_horizontal;
         let flip_v = self.mode().is_solo() && self.flip_vertical;
 
-        let Some(stage) = self.zoom_stage_window.as_mut() else {
-            return false;
-        };
-
         if let Some(img) = self.image.as_ref() {
             let src = img.current_frame_data();
-            return stage.commit(
-                frame.window_rect.left,
-                frame.window_rect.top,
+            let pan_key = FloatingZoomPanKey {
                 win_w,
                 win_h,
-                |dst, dst_stride_pixels| {
-                    resample_rgba_to_bgra(
-                        &src.pixels,
-                        src.width,
-                        src.height,
-                        dst,
-                        win_w,
-                        win_h,
-                        dst_stride_pixels,
-                        frame.picture_rect,
-                        bg_rgb,
-                        flip_h,
-                        flip_v,
-                    );
-                },
-            );
+                picture_rect: frame.picture_rect,
+                src_ptr: src.pixels.as_ptr() as usize,
+                src_w: src.width,
+                src_h: src.height,
+                flip_h,
+                flip_v,
+                bg_rgb,
+            };
+            // Pure pan: same DIB size, same picture, only the window moved. Reposition
+            // the layered window without re-running the CPU resampler at all.
+            if self.floating_zoom_last_pan_key == Some(pan_key) {
+                if let Some(stage) = self.zoom_stage_window.as_mut() {
+                    if stage.reposition(frame.window_rect.left, frame.window_rect.top, win_w, win_h)
+                    {
+                        return true;
+                    }
+                }
+            }
+            // Build the L3-resident proxy once per source buffer (rebuilt only when the
+            // buffer identity changes), then serve every travel frame from it while the
+            // drawn picture fits the proxy resolution. Past that the zoom target exceeds
+            // the proxy and the full source is resampled.
+            let proxy_matches = self
+                .floating_zoom_source_proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.matches_buffer(&src.pixels, src.width, src.height));
+            if !proxy_matches {
+                self.floating_zoom_source_proxy = FloatingZoomSourceProxy::build(
+                    &src.pixels,
+                    src.width,
+                    src.height,
+                    win_w,
+                    win_h,
+                );
+            }
+            let use_proxy = self
+                .floating_zoom_source_proxy
+                .as_ref()
+                .is_some_and(|proxy| {
+                    floating_zoom_should_use_proxy(
+                        frame.picture_rect.2,
+                        frame.picture_rect.3,
+                        proxy.width,
+                        proxy.height,
+                    )
+                });
+            let Some(stage) = self.zoom_stage_window.as_mut() else {
+                return false;
+            };
+            let committed = if use_proxy {
+                let proxy = self
+                    .floating_zoom_source_proxy
+                    .as_ref()
+                    .expect("proxy checked above");
+                stage.commit(
+                    frame.window_rect.left,
+                    frame.window_rect.top,
+                    win_w,
+                    win_h,
+                    |dst, dst_stride_pixels| {
+                        resample_rgba_to_bgra(
+                            &proxy.pixels,
+                            proxy.width,
+                            proxy.height,
+                            dst,
+                            win_w,
+                            win_h,
+                            dst_stride_pixels,
+                            frame.picture_rect,
+                            bg_rgb,
+                            flip_h,
+                            flip_v,
+                        );
+                    },
+                )
+            } else {
+                stage.commit(
+                    frame.window_rect.left,
+                    frame.window_rect.top,
+                    win_w,
+                    win_h,
+                    |dst, dst_stride_pixels| {
+                        resample_rgba_to_bgra(
+                            &src.pixels,
+                            src.width,
+                            src.height,
+                            dst,
+                            win_w,
+                            win_h,
+                            dst_stride_pixels,
+                            frame.picture_rect,
+                            bg_rgb,
+                            flip_h,
+                            flip_v,
+                        );
+                    },
+                )
+            };
+            if committed {
+                self.floating_zoom_last_pan_key = Some(pan_key);
+            }
+            return committed;
         }
 
         if self.video_player.is_some() {
@@ -1343,6 +1425,9 @@ impl ImageViewer {
                     VideoPixelFormat::Nv12 { .. } | VideoPixelFormat::SharedGpu(_) => {
                         std::borrow::Cow::Owned(video_frame_to_rgba(vf))
                     }
+                };
+                let Some(stage) = self.zoom_stage_window.as_mut() else {
+                    return false;
                 };
                 return stage.commit(
                     frame.window_rect.left,

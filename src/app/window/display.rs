@@ -283,12 +283,14 @@ impl ImageViewer {
                 let height = (outer.y * ppp).round() as i32;
                 let left = (outer_pos.x * ppp).round() as i32;
                 let top = (outer_pos.y * ppp).round() as i32;
-                self.pending_viewer_rect = Some(crate::window_geometry::Rect::new(
-                    left,
-                    top,
-                    left + width,
-                    top + height,
-                ));
+                let rect = crate::window_geometry::Rect::new(left, top, left + width, top + height);
+                // Identical placement already pending: re-posting it would only re-arm
+                // the cover wait and repaint for a surface reconfigure that changes
+                // nothing (the end-of-frame apply still runs and requests its repaint).
+                if self.pending_viewer_rect == Some(rect) {
+                    return;
+                }
+                self.pending_viewer_rect = Some(rect);
                 ctx.request_repaint();
                 return;
             }
@@ -318,6 +320,17 @@ impl ImageViewer {
             // before it went fullscreen — and standing it over the resize looks worse than the
             // hole it stands in for.
             let hwnd = self.resolved_main_hwnd();
+            // Already at the wanted rectangle: posting it again would resize the wgpu
+            // surface to the size it already has. Nothing to cover, nothing to move.
+            if self
+                .main_window_rect_physical(ctx)
+                .is_some_and(|current| current == rect)
+            {
+                self.transition_cover = None;
+                self.transition_cover_waits = 0;
+                self.cover_next_placement = false;
+                return;
+            }
             let window_visible = self.startup_window_shown
                 && !self.startup_window_cloaked
                 && crate::windows_env::is_window_visible(hwnd)

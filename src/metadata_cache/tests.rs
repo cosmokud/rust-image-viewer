@@ -42,6 +42,14 @@ pub(crate) fn test_record(width: u32, height: u32) -> CachedRecord {
         file_type: CachedFileType::Png,
         animated: false,
         epoch: DIMENSION_RECORD_EPOCH,
+        exif_orientation: 0,
+        xmp_orientation: 0,
+        crop_width: 0,
+        crop_height: 0,
+        // A generic record answers any option set; option-specific tests override this.
+        probed_flags: crate::image_metadata::probe_flags::ALL,
+        file_size: 0,
+        modified_nanos: 0,
     }
 }
 
@@ -122,6 +130,7 @@ pub(crate) fn full_write_queue_drops_op_instead_of_writing_inline() {
             media_kind: CachedMediaKind::Image,
             width: 1,
             height: 1,
+            probed: None,
         }
     ));
     assert!(!enqueue_dimension_write(
@@ -132,6 +141,7 @@ pub(crate) fn full_write_queue_drops_op_instead_of_writing_inline() {
             media_kind: CachedMediaKind::Image,
             width: 2,
             height: 2,
+            probed: None,
         }
     ));
 
@@ -163,13 +173,14 @@ pub(crate) fn dimension_store_defers_file_reads_to_the_writer() {
             media_kind: CachedMediaKind::Image,
             width: 10,
             height: 20,
+            probed: None,
         }
     ));
     assert_eq!(rx.len(), 1);
 
     // Writer side is where the file is read, and an absent file resolves to nothing.
-    assert!(resolve_record(&absent, CachedMediaKind::Image, 10, 20).is_none());
-    assert!(resolve_record(&absent, CachedMediaKind::Image, 0, 20).is_none());
+    assert!(resolve_record(&absent, CachedMediaKind::Image, 10, 20, None).is_none());
+    assert!(resolve_record(&absent, CachedMediaKind::Image, 0, 20, None).is_none());
 }
 
 #[test]
@@ -180,12 +191,21 @@ pub(crate) fn metadata_record_encodes_dimensions_type_animation_and_epoch() {
         file_type: CachedFileType::Png,
         animated: false,
         epoch: DIMENSION_RECORD_EPOCH,
+        exif_orientation: 6,
+        xmp_orientation: 0,
+        crop_width: 0,
+        crop_height: 0,
+        probed_flags: crate::image_metadata::probe_flags::EXIF_ORIENTATION,
+        file_size: 1234,
+        modified_nanos: 5678,
     };
 
     let encoded = encode_record(record);
 
-    assert_eq!(encoded, "320,240,2,0,2");
+    assert_eq!(encoded, "2,320,240,2,0,2,6,0,0,0,1,1234,5678");
     assert_eq!(decode_record(&encoded).unwrap(), record);
+    // A record from before the schema bump is not decoded: the database is rebuilt.
+    assert_eq!(decode_record("320,240,2,0,2"), None);
 }
 
 #[test]
@@ -201,16 +221,7 @@ pub(crate) fn legacy_video_dimensions_are_reprobed_while_images_keep_theirs() {
 
     // Pre-epoch builds stored a video's coded size: an anamorphic 1080x1080 clip (PAR 9:16)
     // was cached square and laid out square from then on.
-    assert_eq!(
-        decode_record("1080,1080,100,1"),
-        Some(CachedRecord {
-            width: 1080,
-            height: 1080,
-            file_type: CachedFileType::Mp4,
-            animated: true,
-            epoch: 0,
-        })
-    );
+    assert_eq!(decode_record("1080,1080,100,1"), None);
     cache.insert_mirror(
         video_key.clone(),
         CachedRecord {
@@ -219,6 +230,7 @@ pub(crate) fn legacy_video_dimensions_are_reprobed_while_images_keep_theirs() {
             file_type: CachedFileType::Mp4,
             animated: false,
             epoch: 0,
+            ..test_record(0, 0)
         },
     );
     cache.insert_mirror(
@@ -229,6 +241,9 @@ pub(crate) fn legacy_video_dimensions_are_reprobed_while_images_keep_theirs() {
             file_type: CachedFileType::Png,
             animated: false,
             epoch: 0,
+            // Probed with every standard, so any option set may read it back.
+            probed_flags: crate::image_metadata::probe_flags::ALL,
+            ..test_record(0, 0)
         },
     );
 
@@ -255,6 +270,7 @@ pub(crate) fn legacy_video_dimensions_are_reprobed_while_images_keep_theirs() {
                 file_type: CachedFileType::Mp4,
                 animated: false,
                 epoch: DIMENSION_RECORD_EPOCH,
+                ..test_record(0, 0)
             },
         )]),
         1
@@ -430,4 +446,284 @@ pub(crate) fn temp_cache_path(test_name: &str) -> PathBuf {
         std::process::id(),
         test_name
     ))
+}
+
+#[test]
+pub(crate) fn raw_containers_are_detected_and_plain_tiff_stays_tiff() {
+    let tiff_le = b"II*\0\x08\0\0\0";
+    let tiff_be = b"MM\0*\0\0\0\x08";
+    for name in [
+        "shot.dng", "shot.nef", "shot.arw", "shot.cr2", "shot.pef", "shot.sr2",
+    ] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(tiff_le, Path::new(name)),
+            Some(CachedFileType::Raw),
+            "{name} is a TIFF-container RAW"
+        );
+    }
+    assert_eq!(
+        detect_file_type_from_header_for_path(tiff_be, Path::new("scan.nef")),
+        Some(CachedFileType::Raw)
+    );
+    for name in ["photo.tif", "photo.tiff", "photo.jpg"] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(tiff_le, Path::new(name)),
+            Some(CachedFileType::Tiff),
+            "{name} keeps the plain TIFF classification"
+        );
+    }
+
+    // Vendor magics that are not plain TIFF containers.
+    let cr2 = b"II*\0\x10\0\0\0CR\x02\0";
+    assert_eq!(
+        detect_file_type_from_header_for_path(cr2, Path::new("canon.cr2")),
+        Some(CachedFileType::Raw)
+    );
+    let mut cr3 = Vec::new();
+    cr3.extend_from_slice(b"\0\0\0\x18ftypcrx ");
+    cr3.extend_from_slice(&[0u8; 8]);
+    assert_eq!(
+        detect_file_type_from_header_for_path(&cr3, Path::new("canon.cr3")),
+        Some(CachedFileType::Raw)
+    );
+    for (magic, name) in [
+        (b"FUJIFILMCCD-RAW 0201".as_slice(), "fuji.raf"),
+        (b"FOVb\0\0\0\0".as_slice(), "sigma.x3f"),
+        (b"\x00MRM\0\0\0\0".as_slice(), "minolta.mrw"),
+        (b"IIRO\x08\0\0\0".as_slice(), "olympus.orf"),
+        (b"IIRS\x08\0\0\0".as_slice(), "olympus2.orf"),
+        (b"IIU\0\x08\0\0\0".as_slice(), "panasonic.rw2"),
+        (b"IIII\0\0\0\x08".as_slice(), "phase.iiq"),
+        (b"ARRI\x12\x34\x56\x78".as_slice(), "arri.ari"),
+    ] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(magic, Path::new(name)),
+            Some(CachedFileType::Raw),
+            "{name} magic"
+        );
+    }
+
+    // Containers with no public signature (old Minolta variants, Kodak fixed-format RAW)
+    // are still RAW media by extension instead of being dropped from the file list.
+    for name in ["shot.mrw", "shot.mdc", "shot.raw", "shot.arq"] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(b"\x00\x01\x02\x03", Path::new(name)),
+            Some(CachedFileType::Raw),
+            "{name} extension"
+        );
+    }
+}
+
+fn stamped_record(path: &Path, width: u32, height: u32) -> CachedRecord {
+    let (file_size, modified_nanos) = crate::cache_key::file_identity(path).unwrap_or((0, 0));
+    CachedRecord {
+        width,
+        height,
+        file_type: CachedFileType::Jpeg,
+        animated: false,
+        epoch: DIMENSION_RECORD_EPOCH,
+        exif_orientation: 6,
+        xmp_orientation: 8,
+        crop_width: 0,
+        crop_height: 0,
+        probed_flags: crate::image_metadata::probe_flags::ALL,
+        file_size,
+        modified_nanos,
+    }
+}
+
+#[test]
+pub(crate) fn probed_record_answers_oriented_for_exif_on_and_raw_for_off() {
+    let _guard = BATCH_TEST_LOCK.lock().unwrap();
+    let cache = test_cache("oriented-lookup");
+    let media =
+        std::env::temp_dir().join(format!("riv-metadata-oriented-{}.jpg", std::process::id()));
+    std::fs::write(&media, b"jpeg-header").unwrap();
+    let key = crate::cache_key::key(media.as_path(), crate::cache_key::KeyScope::Bare).unwrap();
+    assert_eq!(
+        cache.apply_batch(&[(key, stamped_record(&media, 400, 300))]),
+        1
+    );
+
+    // EXIF on: Orientation 6 swaps the stored 400x300 into 300x400.
+    assert_eq!(
+        cache.lookup_dimensions_with_options(
+            &media,
+            CachedMediaKind::Image,
+            &crate::image_metadata::MetadataOptions::default()
+        ),
+        Some((300, 400))
+    );
+    // EXIF off: the stored frame size comes back untouched, XMP orientation stays off too.
+    assert_eq!(
+        cache.lookup_dimensions_with_options(
+            &media,
+            CachedMediaKind::Image,
+            &crate::image_metadata::MetadataOptions::none()
+        ),
+        Some((400, 300))
+    );
+
+    let path = cache.cache_path.clone();
+    drop(cache);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(media);
+}
+
+#[test]
+pub(crate) fn record_probed_without_xmp_does_not_answer_xmp_lookups() {
+    let _guard = BATCH_TEST_LOCK.lock().unwrap();
+    let cache = test_cache("missing-flags");
+    let media = std::env::temp_dir().join(format!("riv-metadata-flags-{}.jpg", std::process::id()));
+    std::fs::write(&media, b"jpeg-header").unwrap();
+    let key = crate::cache_key::key(media.as_path(), crate::cache_key::KeyScope::Bare).unwrap();
+    let record = CachedRecord {
+        probed_flags: crate::image_metadata::probe_flags::EXIF_ORIENTATION,
+        ..stamped_record(&media, 400, 300)
+    };
+    assert_eq!(cache.apply_batch(&[(key, record)]), 1);
+
+    let exif_only = crate::image_metadata::MetadataOptions {
+        exif: true,
+        ..crate::image_metadata::MetadataOptions::none()
+    };
+    assert!(cache
+        .lookup_dimensions_with_options(&media, CachedMediaKind::Image, &exif_only)
+        .is_some());
+
+    // XMP orientation was never probed: the caller must re-probe, not read a wrong answer.
+    let wants_xmp = crate::image_metadata::MetadataOptions {
+        xmp: true,
+        xmp_orientation: true,
+        ..crate::image_metadata::MetadataOptions::none()
+    };
+    assert_eq!(
+        cache.lookup_dimensions_with_options(&media, CachedMediaKind::Image, &wants_xmp),
+        None
+    );
+
+    let path = cache.cache_path.clone();
+    drop(cache);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(media);
+}
+
+#[test]
+pub(crate) fn record_is_invalidated_when_file_size_or_mtime_changes() {
+    let _guard = BATCH_TEST_LOCK.lock().unwrap();
+    let cache = test_cache("stamp-invalidation");
+    let media = std::env::temp_dir().join(format!("riv-metadata-stamp-{}.jpg", std::process::id()));
+    std::fs::write(&media, b"jpeg-header").unwrap();
+    let key = crate::cache_key::key(media.as_path(), crate::cache_key::KeyScope::Bare).unwrap();
+    assert_eq!(
+        cache.apply_batch(&[(key, stamped_record(&media, 400, 300))]),
+        1
+    );
+    let opts = crate::image_metadata::MetadataOptions::default();
+    assert!(cache
+        .lookup_dimensions_with_options(&media, CachedMediaKind::Image, &opts)
+        .is_some());
+
+    // Same size, newer modification time: the bytes may be a different picture.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&media)
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    drop(file);
+    assert_eq!(
+        cache.lookup_dimensions_with_options(&media, CachedMediaKind::Image, &opts),
+        None
+    );
+
+    let path = cache.cache_path.clone();
+    drop(cache);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(media);
+}
+
+#[test]
+pub(crate) fn crop_dims_are_only_returned_when_xmp_adjustments_are_enabled() {
+    let _guard = BATCH_TEST_LOCK.lock().unwrap();
+    let cache = test_cache("crop-lookup");
+    let media = std::env::temp_dir().join(format!("riv-metadata-crop-{}.jpg", std::process::id()));
+    std::fs::write(&media, b"jpeg-header").unwrap();
+    let key = crate::cache_key::key(media.as_path(), crate::cache_key::KeyScope::Bare).unwrap();
+    let record = CachedRecord {
+        exif_orientation: 6,
+        crop_width: 100,
+        crop_height: 200,
+        ..stamped_record(&media, 400, 300)
+    };
+    assert_eq!(cache.apply_batch(&[(key, record)]), 1);
+
+    let orientation_only = crate::image_metadata::MetadataOptions {
+        exif: true,
+        xmp: true,
+        xmp_orientation: true,
+        ..crate::image_metadata::MetadataOptions::none()
+    };
+    assert_eq!(
+        cache.lookup_dimensions_with_options(&media, CachedMediaKind::Image, &orientation_only),
+        Some((300, 400))
+    );
+
+    let with_crop = crate::image_metadata::MetadataOptions {
+        xmp: true,
+        xmp_adjustments: true,
+        ..orientation_only
+    };
+    assert_eq!(
+        cache.lookup_dimensions_with_options(&media, CachedMediaKind::Image, &with_crop),
+        Some((100, 200))
+    );
+
+    let path = cache.cache_path.clone();
+    drop(cache);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(media);
+}
+
+#[test]
+pub(crate) fn resolve_record_keeps_probe_facts_and_file_stamp() {
+    let media =
+        std::env::temp_dir().join(format!("riv-metadata-resolve-{}.jpg", std::process::id()));
+    std::fs::write(&media, [0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0]).unwrap();
+    let (file_size, modified_nanos) = crate::cache_key::file_identity(&media).unwrap();
+    let probed = CachedProbedDims {
+        raw_width: 400,
+        raw_height: 300,
+        exif_orientation: 6,
+        xmp_orientation: 0,
+        crop_width: 0,
+        crop_height: 0,
+        probed_flags: crate::image_metadata::probe_flags::EXIF_ORIENTATION,
+        file_size,
+        modified_nanos,
+    };
+
+    let record = resolve_record(&media, CachedMediaKind::Image, 400, 300, Some(probed)).unwrap();
+    assert_eq!(record.file_type, CachedFileType::Jpeg);
+    assert_eq!(record.exif_orientation, 6);
+    assert_eq!(
+        record.probed_flags,
+        crate::image_metadata::probe_flags::EXIF_ORIENTATION
+    );
+    assert_eq!(
+        (record.file_size, record.modified_nanos),
+        (file_size, modified_nanos)
+    );
+    assert_eq!(decode_record(&encode_record(record)), Some(record));
+
+    let _ = std::fs::remove_file(media);
+}
+
+#[test]
+pub(crate) fn raw_file_type_is_image_media_and_round_trips() {
+    assert_eq!(CachedFileType::Raw.code(), 9);
+    assert_eq!(CachedFileType::from_code(9), Some(CachedFileType::Raw));
+    assert_eq!(CachedFileType::Raw.media_kind(), CachedMediaKind::Image);
+    assert_eq!(CachedFileType::Raw.extension(), "raw");
+    assert!(CachedMediaKind::Image.matches_file_type(CachedFileType::Raw));
 }
