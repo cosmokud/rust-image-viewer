@@ -1406,9 +1406,14 @@ pub(crate) enum SoloProbeRequest {
         path: PathBuf,
         max_texture_side: u32,
     },
+    /// Header-only dimension probe for a path the frame loop must not touch itself.
+    Dims {
+        path: PathBuf,
+        metadata_options: crate::image_metadata::MetadataOptions,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SoloPreloadMomentum {
     Neutral,
     Forward,
@@ -1427,6 +1432,11 @@ pub(crate) enum SoloProbeResult {
     Video {
         path: PathBuf,
         thumbnail: Option<FirstFrame>,
+    },
+    Dims {
+        path: PathBuf,
+        options_mask: u16,
+        dims: Option<(u32, u32)>,
     },
 }
 
@@ -1558,6 +1568,19 @@ impl SoloProbeCoordinator {
 
     pub(crate) fn submit_batch(&self, batch: Vec<SoloProbeRequest>) {
         *self.latest_batch.lock() = Some(batch);
+        let _ = self.wake_tx.try_send(());
+    }
+
+    /// Adds to the batch already waiting instead of replacing it: a cheap dimension probe
+    /// must not be dropped by the next window pass, nor the window by it.
+    pub(crate) fn append_batch(&self, batch: Vec<SoloProbeRequest>) {
+        let mut latest = self.latest_batch.lock();
+        if let Some(existing) = latest.as_mut() {
+            existing.extend(batch);
+        } else {
+            *latest = Some(batch);
+        }
+        drop(latest);
         let _ = self.wake_tx.try_send(());
     }
 

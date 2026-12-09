@@ -363,6 +363,18 @@ pub(crate) fn process_solo_probe_request(request: SoloProbeRequest) -> SoloProbe
             max_texture_side,
             texture_preload,
         },
+        SoloProbeRequest::Dims {
+            path,
+            metadata_options,
+        } => {
+            let dims = crate::image_loader::probe_image_dim_info(&path, &metadata_options)
+                .map(|info| (info.display_width, info.display_height));
+            SoloProbeResult::Dims {
+                path,
+                options_mask: metadata_options.options_mask(),
+                dims,
+            }
+        }
         SoloProbeRequest::Video {
             path,
             max_texture_side,

@@ -644,6 +644,42 @@ mod platform {
         }
 
         if prefer_thumbnail_or_scaled && max_texture_side > 0 {
+            // WIC's own thumbnail, except Kodak DCR where fetching it costs seconds. A
+            // preview whose long side follows the orientation-swapped frame was pre-rotated
+            // by the maker; report it so no display path rotates it twice.
+            let wic_thumbnail = || {
+                if extension_is(path, "dcr") {
+                    return None;
+                }
+                let (width, height, rgba) = decode_thumbnail(
+                    &factory,
+                    &frame,
+                    &decoder,
+                    source_width,
+                    source_height,
+                    max_texture_side,
+                )?;
+                let already_oriented = orientation.is_some_and(|value| value >= 5)
+                    && aspect_close(source_height, source_width, width, height)
+                    && !aspect_close(source_width, source_height, width, height);
+                Some((width, height, rgba, already_oriented))
+            };
+
+            // 0. Small grid/gallery tiles: GetThumbnail is a 0.1-2 ms read, while the
+            // maker's JPEG preview can be a 24MP decode for the same few hundred pixels.
+            if max_texture_side <= 768 {
+                if let Some((width, height, rgba, already_oriented)) = wic_thumbnail() {
+                    if width.max(height) >= max_texture_side.min(512) {
+                        decoded.rgba = rgba;
+                        decoded.width = width;
+                        decoded.height = height;
+                        decoded.used_thumbnail = true;
+                        decoded.thumbnail_already_oriented = already_oriented;
+                        return Ok(decoded);
+                    }
+                }
+            }
+
             // 1. The maker's embedded JPEG preview: one ordinary JPEG decode instead of a
             // demosaic, and it is the only path that works for every container.
             let min_long_side = max_texture_side.min(1024);
@@ -656,28 +692,14 @@ mod platform {
                 decoded.used_thumbnail = true;
                 return Ok(decoded);
             }
-            // 2. WIC's own thumbnail, except Kodak DCR where fetching it costs seconds.
-            if !extension_is(path, "dcr") {
-                if let Some((width, height, rgba)) = decode_thumbnail(
-                    &factory,
-                    &frame,
-                    &decoder,
-                    source_width,
-                    source_height,
-                    max_texture_side,
-                ) {
-                    // A preview whose long side follows the orientation-swapped frame was
-                    // pre-rotated by the maker; report it so no display path rotates it twice.
-                    decoded.thumbnail_already_oriented = orientation
-                        .is_some_and(|value| value >= 5)
-                        && aspect_close(source_height, source_width, width, height)
-                        && !aspect_close(source_width, source_height, width, height);
-                    decoded.rgba = rgba;
-                    decoded.width = width;
-                    decoded.height = height;
-                    decoded.used_thumbnail = true;
-                    return Ok(decoded);
-                }
+            // 2. WIC's thumbnail for containers without a usable embedded preview.
+            if let Some((width, height, rgba, already_oriented)) = wic_thumbnail() {
+                decoded.thumbnail_already_oriented = already_oriented;
+                decoded.rgba = rgba;
+                decoded.width = width;
+                decoded.height = height;
+                decoded.used_thumbnail = true;
+                return Ok(decoded);
             }
         }
 

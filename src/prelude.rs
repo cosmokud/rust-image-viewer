@@ -78,7 +78,7 @@ pub(crate) use parking_lot::Mutex;
 
 pub(crate) use smallvec::SmallVec;
 
-pub(crate) use std::cell::Cell;
+pub(crate) use std::cell::{Cell, RefCell};
 
 pub(crate) use std::collections::{hash_map::DefaultHasher, VecDeque};
 

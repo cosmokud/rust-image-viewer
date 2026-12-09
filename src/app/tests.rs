@@ -7483,3 +7483,236 @@ fn metadata_change_invalidates_every_viewing_mode() {
         assert!(viewer.needs_repaint, "{mode:?}");
     }
 }
+
+// ---- Milestone B: RAM-only solo dimensions, failure memo, cache caps, no zoom re-decode ----
+
+#[test]
+fn solo_dim_memo_never_probes_disk_on_frame_paths() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("no-such-sample-12345.arw");
+    let mask = viewer.metadata_options().options_mask();
+
+    // Miss in frame mode: no synchronous probe, an async one is queued instead.
+    let started = std::time::Instant::now();
+    assert!(
+        viewer
+            .solo_known_media_dimensions(&path, MediaType::Image, false)
+            .is_none(),
+        "unmemoized dims must not block the frame loop"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "frame-mode lookup blocked for {:?}",
+        started.elapsed()
+    );
+    assert!(
+        viewer
+            .solo_dim_pending
+            .borrow()
+            .contains_key(&(path.clone(), mask)),
+        "miss must enqueue a background probe"
+    );
+    assert!(
+        viewer.solo_dim_memo_get(&path, mask).is_none(),
+        "nothing was probed, so nothing may be memoized"
+    );
+
+    // Once memoized (async probe / loaded image / metadata cache), lookups are pure RAM.
+    viewer.solo_dim_memo_store(&path, mask, (7968, 5320));
+    assert_eq!(
+        viewer.solo_known_media_dimensions_cached(&path, MediaType::Image),
+        Some((7968, 5320))
+    );
+    assert_eq!(
+        viewer.solo_known_media_dimensions(&path, MediaType::Image, false),
+        Some((7968, 5320))
+    );
+    // The dims-aware LOD path agrees with the path-based one (single fetch).
+    assert_eq!(
+        viewer.solo_target_texture_side_for_dims(Some((7968, 5320)), &path),
+        viewer.solo_target_texture_side_for_path(&path, MediaType::Image, false)
+    );
+
+    // A metadata change drops the memo.
+    viewer.invalidate_for_metadata_change();
+    assert!(viewer.solo_dim_memo_get(&path, mask).is_none());
+}
+
+#[test]
+fn failed_decode_memo_stops_zoom_resubmission_until_cleared() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("unreadable-sample.ari");
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 0, 255], 1, 1, 0),
+        8000,
+        6000,
+    ));
+    viewer.image_texture_dims = Some((1, 1));
+
+    viewer.memoize_solo_decode_failure(&path);
+    assert!(viewer.solo_decode_is_known_failed(&path));
+    viewer.maybe_refresh_current_solo_image_lod();
+    assert!(
+        viewer.pending_media_load.is_none(),
+        "known-failed RAW must never be resubmitted on zoom ticks"
+    );
+
+    // An explicit reload clears the memo and submits one full-size decode.
+    viewer.clear_solo_decode_failure(&path);
+    viewer.maybe_refresh_current_solo_image_lod();
+    let pending = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("cleared failure must allow a fresh load");
+    assert_eq!(
+        pending.max_texture_side,
+        Some(viewer.max_texture_side),
+        "RAW refresh must jump straight to the GPU ceiling, not step through buckets"
+    );
+    viewer.pending_media_load = None;
+}
+
+#[test]
+fn decoded_cache_caps_admit_large_raw_frames() {
+    let raw_bytes = 7968usize * 5320 * 4; // 162 MiB demosaic
+    assert!(
+        DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES >= raw_bytes,
+        "entry cap {} must admit a {} byte RAW frame",
+        DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES,
+        raw_bytes
+    );
+    assert_eq!(DECODED_IMAGE_CACHE_MAX_BYTES, 768 * 1024 * 1024);
+    assert_eq!(DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES, 256 * 1024 * 1024);
+}
+
+#[test]
+fn solo_texture_cache_byte_budget_evicts_before_entry_cap() {
+    let mib = 1024 * 1024usize;
+    assert!(!ImageViewer::solo_texture_cache_needs_eviction(
+        1,
+        100 * mib,
+        100 * mib
+    ));
+    assert!(
+        ImageViewer::solo_texture_cache_needs_eviction(1, 700 * mib, 100 * mib),
+        "GPU byte budget must evict even below the entry cap"
+    );
+    assert!(ImageViewer::solo_texture_cache_needs_eviction(
+        ImageViewer::SOLO_IMAGE_TEXTURE_CACHE_MAX_ENTRIES,
+        0,
+        1
+    ));
+}
+
+#[test]
+fn zooming_a_full_size_raw_never_requests_another_decode() {
+    let mut viewer = ImageViewer::default();
+    viewer.max_texture_side = 8192;
+    let path = std::path::PathBuf::from("full-size-sample.arq");
+    let key = crate::cache_key::key(&path, crate::cache_key::KeyScope::TextureSide(8192))
+        .unwrap_or_default();
+    viewer.decoded_image_cache.insert(
+        key,
+        Arc::new(CachedDecodedImage {
+            stamp: FileStamp {
+                size_bytes: 0,
+                modified_secs: 0,
+                modified_nanos: 0,
+            },
+            first_frame: ImageFrame {
+                pixels: vec![0, 0, 0, 255],
+                width: 8192,
+                height: 5000,
+                delay_ms: 0,
+                color_image: None,
+            },
+            original_width: 7968,
+            original_height: 5320,
+            is_animated_webp: false,
+        }),
+    );
+
+    // Every zoom level reuses the cached full-size frame.
+    for desired in [512u32, 1024, 2048, 4096, 8192] {
+        assert_eq!(
+            viewer.solo_lod_reusable_cached_side(&path, desired),
+            Some(8192),
+            "desired {desired} must reuse the full-size frame"
+        );
+        assert!(
+            ImageViewer::solo_image_lod_refresh_target_side(
+                Some((8192, 5000)),
+                desired,
+                Some(8192),
+            )
+            .is_none(),
+            "desired {desired} must not trigger a re-decode"
+        );
+    }
+}
+
+/// Frame-loop cost of the solo dimension/LOD lookups over a RAW corpus, with dimensions
+/// already memoized the way a loaded folder leaves them. Must stay under 0.1 ms/frame.
+///
+/// Run with: `RIV_RAW_CORPUS_DIR=<dir> cargo test --release solo_frame_loop_corpus -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a RAW corpus directory in RIV_RAW_CORPUS_DIR"]
+fn solo_frame_loop_corpus_cost_is_under_a_tenth_of_a_millisecond() {
+    let Ok(dir) = std::env::var("RIV_RAW_CORPUS_DIR") else {
+        eprintln!("set RIV_RAW_CORPUS_DIR to a directory of RAW files");
+        return;
+    };
+    let viewer = ImageViewer::default();
+    let mask = viewer.metadata_options().options_mask();
+    let mut paths: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_file())
+            .collect(),
+        Err(err) => {
+            eprintln!("cannot read {}: {err}", dir);
+            return;
+        }
+    };
+    paths.sort();
+    assert!(!paths.is_empty(), "corpus directory is empty");
+
+    // Setup (not timed): memoize each file's dimensions as a completed async probe would.
+    for path in &paths {
+        if let Some(info) =
+            crate::image_loader::probe_image_dim_info(path, &viewer.metadata_options())
+        {
+            viewer.solo_dim_memo_store(path, mask, (info.display_width, info.display_height));
+        }
+    }
+
+    const ITERATIONS: usize = 1000;
+    let started = std::time::Instant::now();
+    let mut hits = 0usize;
+    for path in &paths {
+        for _ in 0..ITERATIONS {
+            if viewer
+                .solo_known_media_dimensions(path, MediaType::Image, false)
+                .is_some()
+            {
+                hits += 1;
+            }
+            let _ = viewer.solo_target_texture_side_for_path(path, MediaType::Image, false);
+        }
+    }
+    let frames = paths.len() * ITERATIONS;
+    let per_frame_ms = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+    println!(
+        "solo frame-loop: {frames} frames over {} RAW files, {hits} dim hits, {per_frame_ms:.4} ms/frame",
+        paths.len()
+    );
+    assert!(hits > 0, "corpus files must yield memoized dimensions");
+    assert!(
+        per_frame_ms < 0.1,
+        "frame tick too slow: {per_frame_ms:.4} ms/frame"
+    );
+}

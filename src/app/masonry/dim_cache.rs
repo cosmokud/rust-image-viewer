@@ -556,6 +556,8 @@ impl ImageViewer {
             self.clear_masonry_authoritative_dimension_lock();
             self.solo_image_texture_cache.clear();
             self.solo_image_texture_cache_order.clear();
+            self.clear_solo_dim_memo();
+            self.clear_solo_decode_failures();
             // Index-keyed X marks describe a different list now.
             self.manga_unloadable_media.clear();
 

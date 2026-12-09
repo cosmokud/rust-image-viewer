@@ -313,6 +313,12 @@ impl ImageViewer {
                             &loaded.image,
                             loaded.is_animated_webp,
                         );
+                        self.clear_solo_decode_failure(&path);
+                        self.solo_dim_memo_store(
+                            &path,
+                            self.metadata_options().options_mask(),
+                            loaded.image.display_dimensions(),
+                        );
                         self.clear_current_image_texture_upload();
                         self.image = Some(loaded.image);
                         self.image_changed = Self::solo_image_load_completion_should_apply_layout(
@@ -347,6 +353,8 @@ impl ImageViewer {
                         }
                     }
                     Err(err) => {
+                        // Remember the failure: zoom/pan ticks must not resubmit this file.
+                        self.memoize_solo_decode_failure(&path);
                         self.drop_retained_media_placeholder();
                         self.error_message = Some(err);
                     }

@@ -158,6 +158,13 @@ pub(crate) struct ImageViewer {
     pub(crate) image_list_signature: u64,
     /// Decoded-image cache for fast back/forward navigation in image mode.
     pub(crate) decoded_image_cache: moka::sync::Cache<String, Arc<CachedDecodedImage>>,
+    /// In-RAM dimensions per (path, metadata options mask). The solo frame/LOD/probe loops
+    /// read this instead of stat-ing or WIC-probing the same file on the UI thread.
+    pub(crate) solo_dim_memo: RefCell<HashMap<(PathBuf, u16), (u32, u32)>>,
+    /// Async dimension probes already submitted, stamped so a dropped batch can retry.
+    pub(crate) solo_dim_pending: RefCell<HashMap<(PathBuf, u16), Instant>>,
+    /// (path, options mask) pairs whose decode failed: never resubmitted on zoom/pan ticks.
+    pub(crate) failed_decode_memo: HashSet<(PathBuf, u16)>,
     /// Texture-ready image neighbors for fullscreen solo navigation.
     pub(crate) solo_image_texture_cache: HashMap<String, CachedSoloImageTexture>,
     /// LRU order for the texture-ready image neighbor cache.
@@ -958,6 +965,17 @@ pub(crate) struct ImageViewer {
     pub(crate) solo_preload_momentum: SoloPreloadMomentum,
     /// Expiry timestamp for solo fullscreen preload momentum.
     pub(crate) solo_preload_momentum_until: Option<Instant>,
+    /// Inputs the last submitted solo probe window was built from; an unchanged window is
+    /// not rebuilt on every frame.
+    pub(crate) solo_probe_window_signature: u64,
+    /// When that window was last submitted, so a dropped batch can retry.
+    pub(crate) solo_probe_window_at: Option<Instant>,
+    /// Bumped whenever a solo texture cache entry is added or removed: the neighbour
+    /// preload pass only has new work to do when this changes.
+    pub(crate) solo_texture_cache_generation: u64,
+    /// Inputs of the last neighbour texture preload pass, and when it ran.
+    pub(crate) solo_preload_window_signature: u64,
+    pub(crate) solo_preload_window_at: Option<Instant>,
     /// Next repeat deadline while holding a mouse-bound previous-image action in long-strip mode.
     pub(crate) manga_prev_image_mouse_repeat_at: Option<Instant>,
     /// Next repeat deadline while holding a mouse-bound next-image action in long-strip mode.
@@ -1202,6 +1220,9 @@ impl ImageViewer {
                     frame_bytes.saturating_add(256)
                 })
                 .build(),
+            solo_dim_memo: RefCell::new(HashMap::new()),
+            solo_dim_pending: RefCell::new(HashMap::new()),
+            failed_decode_memo: HashSet::new(),
             solo_image_texture_cache: HashMap::new(),
             solo_image_texture_cache_order: VecDeque::new(),
             media_directory_index: MediaDirectoryIndex::default(),
@@ -1573,6 +1594,11 @@ impl ImageViewer {
             next_image_mouse_repeat_at: None,
             solo_preload_momentum: SoloPreloadMomentum::Neutral,
             solo_preload_momentum_until: None,
+            solo_probe_window_signature: 0,
+            solo_probe_window_at: None,
+            solo_texture_cache_generation: 0,
+            solo_preload_window_signature: 0,
+            solo_preload_window_at: None,
             manga_prev_image_mouse_repeat_at: None,
             manga_next_image_mouse_repeat_at: None,
 
@@ -1711,6 +1737,10 @@ impl ImageViewer {
     pub(crate) const SOLO_FULLSCREEN_TEXTURE_READY_MOMENTUM_DEPTH: usize = 4;
 
     pub(crate) const SOLO_IMAGE_TEXTURE_CACHE_MAX_ENTRIES: usize = 8;
+
+    /// GPU bytes the texture-ready neighbour cache may hold. Entry count alone let eight
+    /// full-size RAW textures (~162 MiB each) pin over a gigabyte of VRAM while browsing.
+    pub(crate) const SOLO_IMAGE_TEXTURE_CACHE_BUDGET_BYTES: usize = 768 * 1024 * 1024;
 
     pub(crate) const SOLO_PRELOAD_MOMENTUM_LINGER: Duration = Duration::from_millis(1200);
 

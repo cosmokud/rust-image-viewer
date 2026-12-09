@@ -22,6 +22,8 @@ impl ImageViewer {
         retain_visible_media_until_ready: bool,
     ) {
         let load_media_start = Instant::now();
+        // An explicit open is the retry the failure memo exists to allow.
+        self.forget_solo_path_memos(path);
         if !retain_visible_media_until_ready {
             self.set_solo_preload_momentum(SoloPreloadMomentum::Neutral);
         }

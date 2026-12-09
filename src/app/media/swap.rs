@@ -151,6 +151,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn remove_solo_image_texture_cache_entry(&mut self, key: &str) {
+        self.solo_texture_cache_generation = self.solo_texture_cache_generation.wrapping_add(1);
         self.solo_image_texture_cache.remove(key);
         self.solo_image_texture_cache_order
             .retain(|cached_key| cached_key != key);
@@ -163,14 +164,41 @@ impl ImageViewer {
             .push_back(key.to_owned());
     }
 
+    /// RGBA8 bytes a solo texture of these dimensions occupies on the GPU.
+    pub(crate) fn solo_texture_bytes(width: u32, height: u32) -> usize {
+        (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4)
+    }
+
+    /// Whether the cache must evict before an entry of `incoming_bytes` is inserted.
+    pub(crate) fn solo_texture_cache_needs_eviction(
+        len: usize,
+        total_bytes: usize,
+        incoming_bytes: usize,
+    ) -> bool {
+        len >= Self::SOLO_IMAGE_TEXTURE_CACHE_MAX_ENTRIES
+            || total_bytes.saturating_add(incoming_bytes)
+                > Self::SOLO_IMAGE_TEXTURE_CACHE_BUDGET_BYTES
+    }
+
     pub(crate) fn insert_solo_image_texture_cache_entry(
         &mut self,
         key: String,
         entry: CachedSoloImageTexture,
     ) {
         if !self.solo_image_texture_cache.contains_key(&key) {
-            while self.solo_image_texture_cache.len() >= Self::SOLO_IMAGE_TEXTURE_CACHE_MAX_ENTRIES
-            {
+            let incoming_bytes = Self::solo_texture_bytes(entry.width, entry.height);
+            let mut total_bytes: usize = self
+                .solo_image_texture_cache
+                .values()
+                .map(|cached| Self::solo_texture_bytes(cached.width, cached.height))
+                .sum();
+            while Self::solo_texture_cache_needs_eviction(
+                self.solo_image_texture_cache.len(),
+                total_bytes,
+                incoming_bytes,
+            ) {
                 let old_key = self
                     .solo_image_texture_cache_order
                     .pop_front()
@@ -178,10 +206,14 @@ impl ImageViewer {
                 let Some(old_key) = old_key else {
                     break;
                 };
-                self.solo_image_texture_cache.remove(&old_key);
+                if let Some(evicted) = self.solo_image_texture_cache.remove(&old_key) {
+                    total_bytes = total_bytes
+                        .saturating_sub(Self::solo_texture_bytes(evicted.width, evicted.height));
+                }
             }
         }
 
+        self.solo_texture_cache_generation = self.solo_texture_cache_generation.wrapping_add(1);
         self.solo_image_texture_cache.insert(key.clone(), entry);
         self.touch_solo_image_texture_cache_entry(&key);
     }

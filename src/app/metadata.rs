@@ -32,6 +32,8 @@ impl ImageViewer {
         self.solo_image_texture_cache.clear();
         self.solo_image_texture_cache_order.clear();
         self.image_cached_dims_memo.set(None);
+        self.clear_solo_dim_memo();
+        self.clear_solo_decode_failures();
 
         // Strip/grid: dimension cache, textures, mailbox and layout geometry all derive from
         // the options the loader probed with.
