@@ -6,8 +6,8 @@ use super::*;
 
 use crate::first_frame::FirstFrame;
 use crate::image_loader::{
-    get_media_type, is_supported_image, is_supported_video, probe_image, probe_image_dimensions,
-    LoadedImage, MediaType,
+    get_media_type, is_supported_image, is_supported_video, probe_image_dim_info, LoadedImage,
+    MediaType,
 };
 use crate::image_resize::downscale_rgba_if_needed;
 use crate::metadata_cache::{
@@ -44,24 +44,24 @@ impl MangaLoader {
             return Some((w, h));
         }
 
-        let probed = probe_image(path, opts)?;
+        let probed = probe_image_dim_info(path, opts)?;
         let (file_size, modified_nanos) = crate::cache_key::file_identity(path).unwrap_or((0, 0));
         store_probed_dimensions(
             path,
             CachedProbedDims {
-                raw_width: probed.dims.raw_width,
-                raw_height: probed.dims.raw_height,
-                exif_orientation: probed.dims.exif_orientation,
-                xmp_orientation: probed.dims.xmp_orientation,
-                crop_width: probed.dims.crop_width,
-                crop_height: probed.dims.crop_height,
-                probed_flags: probed.dims.probed_flags,
+                raw_width: probed.raw_width,
+                raw_height: probed.raw_height,
+                exif_orientation: probed.exif_orientation,
+                xmp_orientation: probed.xmp_orientation,
+                crop_width: probed.crop_width,
+                crop_height: probed.crop_height,
+                probed_flags: probed.probed_flags,
                 file_size,
                 modified_nanos,
             },
         );
 
-        Some((probed.dims.display_width, probed.dims.display_height))
+        Some((probed.display_width, probed.display_height))
     }
 
     pub(crate) fn path_is_webp(path: &std::path::Path) -> bool {

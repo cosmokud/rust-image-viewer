@@ -85,12 +85,25 @@ pub fn probe_image_dimensions_with_options(
 }
 
 /// The full probe result: raw frame size plus the orientation/crop it carries.
+///
+/// Pure dimension probe: ICC, IPTC and C2PA are never read, because none of them changes
+/// layout size. Callers that also need the display transform use [`probe_image`].
 pub fn probe_image_dim_info(path: &Path, opts: &MetadataOptions) -> Option<ProbedImageDims> {
-    probe_image(path, opts).map(|probed| probed.dims)
+    probe_image_inner(path, opts, false).map(|probed| probed.dims)
 }
 
 /// Raw frame size plus display transform, from headers and enabled metadata only.
 pub(crate) fn probe_image(path: &Path, opts: &MetadataOptions) -> Option<ProbedImage> {
+    probe_image_inner(path, opts, true)
+}
+
+/// `read_icc_for_visual` is set only by decoders that apply the profile to pixels: a pure
+/// dimension probe must not parse an ICC profile just to learn a size.
+fn probe_image_inner(
+    path: &Path,
+    opts: &MetadataOptions,
+    read_icc_for_visual: bool,
+) -> Option<ProbedImage> {
     let (raw_width, raw_height) = probe_raw_dimensions(path)?;
 
     let mut dims = ProbedImageDims {
@@ -103,11 +116,15 @@ pub(crate) fn probe_image(path: &Path, opts: &MetadataOptions) -> Option<ProbedI
     let mut visual = EffectiveVisualMetadata::default();
 
     let probe_opts = opts.for_dimension_probe();
-    // ICC does not change dimensions, but the caller may still need to know a profile is
-    // there (the IFD1 thumbnail fast path must not bypass it), so it is only *read* for that.
-    let read_opts = MetadataOptions {
-        icc: opts.icc,
-        ..probe_opts
+    // ICC does not change dimensions, but a decoder may still need the profile, so it is
+    // only *read* when the caller applies the visual transform.
+    let read_opts = if read_icc_for_visual {
+        MetadataOptions {
+            icc: opts.icc,
+            ..probe_opts
+        }
+    } else {
+        probe_opts
     };
     if read_opts.any_enabled() {
         let summary = probe_metadata_from_path(path, &read_opts);

@@ -460,6 +460,7 @@ pub(crate) fn run_folder_placeholder_thumbnail_load_worker(
             request.max_texture_side,
             request.downscale_filter,
             request.gif_filter,
+            &request.metadata_options,
         )
         .map(FolderPlaceholderThumbnailLoadResult::Ready)
         .unwrap_or(FolderPlaceholderThumbnailLoadResult::Failed { path });
@@ -468,22 +469,6 @@ pub(crate) fn run_folder_placeholder_thumbnail_load_worker(
             return;
         }
     }
-}
-
-pub(crate) fn load_solo_probe_image(
-    path: &Path,
-    max_texture_side: u32,
-    downscale_filter: FilterType,
-    gif_filter: FilterType,
-) -> Option<CachedDecodedImage> {
-    load_solo_probe_image_with_options(
-        path,
-        max_texture_side,
-        downscale_filter,
-        gif_filter,
-        &MetadataOptions::default(),
-        true,
-    )
 }
 
 pub(crate) fn load_solo_probe_image_with_options(
@@ -530,6 +515,7 @@ pub(crate) fn load_folder_placeholder_thumbnail(
     max_texture_side: u32,
     downscale_filter: FilterType,
     gif_filter: FilterType,
+    metadata_options: &MetadataOptions,
 ) -> Option<FolderPlaceholderThumbnailDecoded> {
     let stamp = file_stamp_for_path(path)?;
     let media_type = get_media_type(path)?;
@@ -542,8 +528,14 @@ pub(crate) fn load_folder_placeholder_thumbnail(
                 .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "gif" | "webp"))
                 .unwrap_or(false);
 
-            let cached =
-                load_solo_probe_image(path, max_texture_side, downscale_filter, gif_filter)?;
+            let cached = load_solo_probe_image_with_options(
+                path,
+                max_texture_side,
+                downscale_filter,
+                gif_filter,
+                metadata_options,
+                true,
+            )?;
             let frame = cached.first_frame;
             let media_kind = if animated_by_ext || cached.is_animated_webp || frame.delay_ms > 0 {
                 FolderPlaceholderThumbnailMediaKind::AnimatedImage

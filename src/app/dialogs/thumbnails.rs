@@ -104,6 +104,7 @@ impl ImageViewer {
             max_texture_side: target_side,
             downscale_filter,
             gif_filter,
+            metadata_options: self.metadata_options(),
         };
 
         let is_new = self.folder_placeholder_thumbnail_scheduler.submit(
@@ -114,6 +115,7 @@ impl ImageViewer {
                 existing.max_texture_side = new.max_texture_side;
                 existing.downscale_filter = new.downscale_filter;
                 existing.gif_filter = new.gif_filter;
+                existing.metadata_options = new.metadata_options;
             },
         );
 
