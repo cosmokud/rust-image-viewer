@@ -19,8 +19,12 @@ impl ImageViewer {
     }
 
     pub(crate) fn ensure_manga_loader(&mut self) {
+        let opts = self.metadata_options();
         if self.manga_loader.is_none() {
             self.manga_loader = Some(MangaLoader::new());
+        }
+        if let Some(loader) = self.manga_loader.as_mut() {
+            loader.set_metadata_options(opts);
         }
     }
 

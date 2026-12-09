@@ -119,9 +119,11 @@ pub(crate) fn main() -> eframe::Result<()> {
             Some(MediaType::Image) => {
                 // Startup sizing intentionally bypasses metadata_cache.redb to keep single-file
                 // launches independent from cache size.
-                let (img_w, img_h) =
-                    probe_image_dimensions_with_options(file_path, &MetadataOptions::default())
-                        .unwrap_or((800, 600));
+                let (img_w, img_h) = probe_image_dimensions_with_options(
+                    file_path,
+                    &MetadataOptions::from_config(&config),
+                )
+                .unwrap_or((800, 600));
                 let img_w = img_w as f32;
                 let img_h = img_h as f32;
 

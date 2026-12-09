@@ -57,7 +57,7 @@ pub(crate) enum SettingsTabSlot {
 
 impl SettingsTabSlot {
     /// Strip order. Must list every `SettingsTab` exactly once (unit-tested).
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Tab(crate::settings_registry::SettingsTab::General),
         Self::Tab(crate::settings_registry::SettingsTab::Appearance),
         Self::Tab(crate::settings_registry::SettingsTab::ZoomScroll),
@@ -65,6 +65,7 @@ impl SettingsTabSlot {
         Self::Tab(crate::settings_registry::SettingsTab::Autoscroll),
         Self::Tab(crate::settings_registry::SettingsTab::Window),
         Self::Tab(crate::settings_registry::SettingsTab::Files),
+        Self::Tab(crate::settings_registry::SettingsTab::Image),
         Self::Tab(crate::settings_registry::SettingsTab::Video),
         Self::Tab(crate::settings_registry::SettingsTab::Performance),
         Self::Tab(crate::settings_registry::SettingsTab::Shortcuts),
@@ -80,6 +81,7 @@ impl SettingsTabSlot {
             Self::Tab(crate::settings_registry::SettingsTab::Autoscroll) => "AUTOSCROLL",
             Self::Tab(crate::settings_registry::SettingsTab::Window) => "WINDOW",
             Self::Tab(crate::settings_registry::SettingsTab::Files) => "FILES",
+            Self::Tab(crate::settings_registry::SettingsTab::Image) => "IMAGE",
             Self::Tab(crate::settings_registry::SettingsTab::Video) => "VIDEO",
             Self::Tab(crate::settings_registry::SettingsTab::Performance) => "PERFORMANCE",
             Self::Tab(crate::settings_registry::SettingsTab::Shortcuts) => "SHORTCUTS",

@@ -125,6 +125,9 @@ impl ImageViewer {
                     // family is picked, so the preview and the video follow immediately.
                     self.sync_egui_subtitle_and_cjk_fonts(ctx);
                 }
+                crate::settings_registry::AppConsequence::InvalidateMetadata => {
+                    self.invalidate_for_metadata_change();
+                }
             }
         }
     }

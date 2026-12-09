@@ -25,6 +25,7 @@ pub enum SettingsTab {
     Autoscroll,
     Window,
     Files,
+    Image,
     Video,
     Performance,
     Shortcuts,
@@ -92,6 +93,8 @@ pub enum AppConsequence {
     TextureCacheBudget,
     Theme,
     SubtitleFont,
+    /// A `metadata_*` toggle changed: re-probe and reload under the new standards.
+    InvalidateMetadata,
 }
 
 /// `Text` carries the raw INI string for `Rgb`/`Key`/`Modifier`/`Binding`/`BindingList`

@@ -23,6 +23,15 @@ pub fn setting_index_for_key(key: &str) -> Option<usize> {
         .map(|setting| setting.id)
 }
 
+/// The row this setting is a sub-toggle of, if any. The Settings dialog indents it under its
+/// parent and disables it while the parent is off.
+pub fn setting_parent(key: &str) -> Option<&'static str> {
+    match key {
+        "metadata_xmp_orientation" | "metadata_xmp_adjustments" => Some("metadata_xmp"),
+        _ => None,
+    }
+}
+
 pub fn get(config: &Config, id: usize) -> SettingValue {
     match SETTINGS.get(id) {
         Some(_) => value_of(config, id),
@@ -155,6 +164,7 @@ pub fn app_consequence(id: usize) -> Option<AppConsequence> {
         130 => Some(AppConsequence::TextureCacheBudget),
         132 => Some(AppConsequence::Theme),
         136 => Some(AppConsequence::SubtitleFont),
+        148..=155 => Some(AppConsequence::InvalidateMetadata),
         _ => None,
     }
 }

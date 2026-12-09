@@ -1,5 +1,7 @@
 //! Metadata option flags, structured summaries and the effective visual result.
 
+use crate::config::Config;
+
 /// Which metadata standards to probe. Disabled standards are never extracted or parsed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MetadataOptions {
@@ -54,6 +56,21 @@ impl MetadataOptions {
             c2pa: false,
             icc: false,
             makernotes: false,
+        }
+    }
+
+    /// The standards the `Settings -> Image -> Metadata` toggles enable. The two XMP
+    /// sub-toggles only count while XMP itself is on.
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            exif: cfg.metadata_exif,
+            iptc: cfg.metadata_iptc,
+            xmp: cfg.metadata_xmp,
+            xmp_orientation: cfg.metadata_xmp && cfg.metadata_xmp_orientation,
+            xmp_adjustments: cfg.metadata_xmp && cfg.metadata_xmp_adjustments,
+            c2pa: cfg.metadata_c2pa,
+            icc: cfg.metadata_icc,
+            makernotes: cfg.metadata_makernotes,
         }
     }
 

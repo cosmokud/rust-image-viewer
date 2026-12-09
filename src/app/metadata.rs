@@ -9,16 +9,13 @@ use crate::prelude::*;
 impl ImageViewer {
     /// The metadata standards the viewer currently probes and applies.
     ///
-    /// Issue 03 wires the plumbing; the `Settings -> Image` toggles that fill this in arrive
-    /// with Issue 04, which derives it from `self.config`.
+    /// Derived from the `Settings -> Image -> Metadata` toggles, so every load path that asks
+    /// for options sees a live change without restarting.
     pub(crate) fn metadata_options(&self) -> MetadataOptions {
-        MetadataOptions::default()
+        MetadataOptions::from_config(&self.config)
     }
 
     /// Applies a change to [`Self::metadata_options`].
-    ///
-    /// The `Settings -> Image` rows that call it arrive with Issue 04.
-    #[allow(dead_code)]
     ///
     /// Every cache that stored dimensions or pixels under the old standards is dropped: the
     /// summary cache, the solo decode/probe caches, the draw-path dimension memo, the manga

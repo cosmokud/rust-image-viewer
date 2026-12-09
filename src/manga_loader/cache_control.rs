@@ -86,7 +86,6 @@ impl MangaLoader {
     /// In-RAM dimensions and pending probes were computed under the old standards, so they are
     /// dropped and both generations are bumped. The app clears the texture cache and layout
     /// caches alongside this: they are keyed by the dimensions this invalidates.
-    #[allow(dead_code)]
     pub fn set_metadata_options(&mut self, opts: crate::image_metadata::MetadataOptions) {
         if self.metadata_options == opts {
             return;

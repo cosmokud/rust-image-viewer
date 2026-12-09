@@ -251,6 +251,8 @@ impl Config {
                         _ => {}
                     }
                 }
+                // Every [Image] key is a registry key, handled above through the alias table.
+                IniSection::Image => {}
                 IniSection::State => match key.as_str() {
                     "muted_state" | "muted" => {
                         if let Some(v) = parse_bool(value) {

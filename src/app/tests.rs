@@ -854,6 +854,7 @@ pub(crate) fn settings_tab_strip_covers_every_registry_tab_once() {
         SettingsTab::Autoscroll,
         SettingsTab::Window,
         SettingsTab::Files,
+        SettingsTab::Image,
         SettingsTab::Video,
         SettingsTab::Performance,
         SettingsTab::Shortcuts,
@@ -880,6 +881,43 @@ pub(crate) fn settings_tab_strip_covers_every_registry_tab_once() {
             .count(),
         1
     );
+}
+
+/// Image is the tab directly left of Video, with its own label.
+#[test]
+pub(crate) fn settings_tab_strip_puts_image_left_of_video() {
+    use crate::settings_registry::SettingsTab;
+    use crate::SettingsTabSlot;
+
+    let position = |tab| {
+        SettingsTabSlot::ALL
+            .iter()
+            .position(|slot| *slot == SettingsTabSlot::Tab(tab))
+            .unwrap_or_else(|| panic!("{tab:?} missing from the tab strip"))
+    };
+    assert_eq!(
+        position(SettingsTab::Image) + 1,
+        position(SettingsTab::Video)
+    );
+    assert_eq!(SettingsTabSlot::Tab(SettingsTab::Image).label(), "IMAGE");
+}
+
+/// A metadata toggle reaches the app: the loader and the metadata options follow the
+/// registry write through its `AppConsequence`.
+#[test]
+pub(crate) fn metadata_toggle_applies_live_through_app_consequences() {
+    use crate::settings_registry::{set, setting_index_for_key, SettingValue};
+
+    let mut viewer = ImageViewer::default();
+    let ctx = egui::Context::default();
+    let xmp = setting_index_for_key("metadata_xmp").unwrap();
+    set(&mut viewer.config, xmp, &SettingValue::Bool(true)).unwrap();
+    viewer.apply_app_consequences(&ctx, std::iter::once(xmp));
+    assert!(viewer.metadata_options().xmp);
+
+    viewer.ensure_manga_loader();
+    let loader = viewer.manga_loader.as_ref().expect("loader is created");
+    assert!(loader.metadata_options.xmp);
 }
 
 #[test]
@@ -6948,6 +6986,8 @@ pub(crate) fn subtitle_preview_pill_follows_background_opacity_and_size() {
 #[test]
 fn metadata_change_invalidation_drops_layout_and_loader_state() {
     let mut viewer = ImageViewer::default();
+    viewer.config.metadata_xmp = true;
+    viewer.config.metadata_xmp_adjustments = true;
     let mut loader = MangaLoader::without_workers();
     loader
         .dimension_cache
@@ -6971,8 +7011,17 @@ fn metadata_change_invalidation_drops_layout_and_loader_state() {
 
     viewer.invalidate_for_metadata_change();
 
-    assert_eq!(viewer.metadata_options(), MetadataOptions::default());
+    assert_eq!(
+        viewer.metadata_options(),
+        MetadataOptions {
+            xmp: true,
+            xmp_adjustments: true,
+            ..MetadataOptions::default()
+        }
+    );
     let loader = viewer.manga_loader.as_ref().expect("loader stays");
+    assert!(loader.metadata_options.xmp);
+    assert!(loader.metadata_options.xmp_adjustments);
     assert!(loader.dimension_cache.is_empty());
     assert!(loader.current_generation > generation);
     assert!(loader.current_dim_generation > dim_generation);
