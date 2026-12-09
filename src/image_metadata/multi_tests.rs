@@ -745,6 +745,70 @@ fn every_toggle_combination_populates_exactly_its_standard() {
 }
 
 #[test]
+fn utf16_xmp_packets_parse_like_utf8() {
+    let text = String::from_utf8(xmp_packet(&[
+        ("xmp:Rating", "5"),
+        ("tiff:Orientation", "3"),
+    ]))
+    .expect("XMP is ASCII here");
+    let be: Vec<u8> = [0xFEu8, 0xFF]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(|unit| unit.to_be_bytes()))
+        .collect();
+    let le: Vec<u8> = [0xFFu8, 0xFE]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(|unit| unit.to_le_bytes()))
+        .collect();
+    // No BOM: the NUL pattern alone must be recognized.
+    let be_no_bom = be[2..].to_vec();
+    let le_no_bom = le[2..].to_vec();
+    for (name, packet) in [
+        ("utf8", text.as_bytes().to_vec()),
+        ("utf16be", be),
+        ("utf16le", le),
+        ("utf16be-no-bom", be_no_bom),
+        ("utf16le-no-bom", le_no_bom),
+    ] {
+        let jpeg = jpeg_with(16, 16, &[xmp_segment(&packet)]);
+        let summary = probe_metadata_from_bytes(
+            &jpeg,
+            &MetadataOptions {
+                xmp: true,
+                ..MetadataOptions::none()
+            },
+        );
+        let xmp = summary
+            .xmp
+            .unwrap_or_else(|| panic!("{name} XMP must parse"));
+        assert_eq!(xmp.rating, Some(5), "{name}");
+        assert_eq!(xmp.tiff_orientation, Some(3), "{name}");
+    }
+}
+
+#[test]
+fn extractor_skips_disabled_standards() {
+    let jpeg = multi_jpeg();
+    for opts in all_option_combinations() {
+        let chunks = extract_metadata_chunks_from_bytes(&jpeg, &opts);
+        // The EXIF APP1 segment is also where maker notes live, so it is read for either.
+        assert_eq!(
+            chunks.exif.is_some(),
+            opts.exif || opts.makernotes,
+            "EXIF chunk for {opts:?}"
+        );
+        assert_eq!(chunks.xmp.is_some(), opts.xmp, "XMP chunk for {opts:?}");
+        assert_eq!(chunks.iptc.is_some(), opts.iptc, "IPTC chunk for {opts:?}");
+        assert_eq!(chunks.icc.is_some(), opts.icc, "ICC chunk for {opts:?}");
+        assert_eq!(chunks.c2pa.is_some(), opts.c2pa, "C2PA chunk for {opts:?}");
+        assert_eq!(
+            chunks.makernote.is_some(),
+            opts.makernotes,
+            "MakerNote chunk for {opts:?}"
+        );
+    }
+}
+
+#[test]
 fn png_webp_and_tiff_carry_every_standard_their_container_supports() {
     let all = MetadataOptions::all_enabled();
     // PNG and WebP have no IPTC chunk, but their XMP IPTC-Core block still fills the

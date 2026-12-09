@@ -609,6 +609,24 @@ fn real_samples_audit() {
                 flags[5],
                 summary.sections().len()
             );
+            if let Some(icc) = &summary.icc {
+                println!(
+                    "    icc: {:?} space={:?} bytes={}",
+                    icc.description, icc.color_space, icc.size_bytes
+                );
+            }
+            if let Some(c2pa) = &summary.c2pa {
+                println!(
+                    "    c2pa: generator={:?} actions={:?} ai={:?}",
+                    c2pa.claim_generator, c2pa.actions, c2pa.ai_flags
+                );
+            }
+            if let Some(makernotes) = &summary.makernotes {
+                println!(
+                    "    makernotes: vendor={} tags={}",
+                    makernotes.vendor, makernotes.tag_count
+                );
+            }
             let _ = summary.to_formatted_text();
         }
     }

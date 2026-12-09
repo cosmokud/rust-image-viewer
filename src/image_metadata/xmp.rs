@@ -14,7 +14,7 @@ type Props = HashMap<String, Vec<String>>;
 /// Parses an XMP packet. When `include_iptc` is set the IPTC Core fields carried in
 /// XMP are also returned (only used when both the IPTC and XMP toggles are on).
 pub fn parse_xmp(xml: &[u8], include_iptc: bool) -> Option<(XmpSummary, Option<IptcSummary>)> {
-    let text = String::from_utf8_lossy(xml);
+    let text = decode_xmp_text(xml);
     let text = text.trim_end_matches('\0');
     let mut reader = Reader::from_reader(text.as_bytes());
     reader.config_mut().trim_text(false);
@@ -53,6 +53,53 @@ pub fn parse_xmp(xml: &[u8], include_iptc: bool) -> Option<(XmpSummary, Option<I
         None
     };
     Some((summary, iptc))
+}
+
+/// XMP packets are UTF-8 in practice, but the spec allows UTF-16 (with or without a BOM),
+/// and ExifTool's own samples are big-endian UTF-16.
+fn decode_xmp_text(xml: &[u8]) -> String {
+    if let Some(rest) = xml.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16_to_string(rest, u16::from_be_bytes);
+    }
+    if let Some(rest) = xml.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16_to_string(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = xml.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    // No BOM: a NUL in every other byte is UTF-16, not binary noise in UTF-8 text. The last
+    // unit may be incomplete because a caller trimmed a trailing NUL.
+    if xml.len() >= 4 {
+        let pairs = xml.len() / 2;
+        let even_nuls = xml
+            .iter()
+            .step_by(2)
+            .take(pairs)
+            .filter(|byte| **byte == 0)
+            .count();
+        let odd_nuls = xml
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .take(pairs)
+            .filter(|byte| **byte == 0)
+            .count();
+        if odd_nuls * 2 >= pairs && even_nuls == 0 {
+            return utf16_to_string(xml, u16::from_le_bytes);
+        }
+        if even_nuls * 2 >= pairs && odd_nuls == 0 {
+            return utf16_to_string(xml, u16::from_be_bytes);
+        }
+    }
+    String::from_utf8_lossy(xml).into_owned()
+}
+
+fn utf16_to_string(bytes: &[u8], to_unit: fn([u8; 2]) -> u16) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| to_unit([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 fn collect_properties(reader: &mut Reader<&[u8]>) -> Props {
