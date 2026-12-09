@@ -7,6 +7,21 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Startup dimension probe on a scoped worker thread, never the main thread: the RAW/WIC
+/// probe initializes COM multithreaded on its calling thread and caches that in a
+/// thread-local, and winit's window creation then fails `OleInitialize` with
+/// `RPC_E_CHANGED_MODE` on a main thread already in an MTA. A scoped worker's COM drops
+/// when the thread exits; a panicked probe reads as unknown dimensions.
+fn probe_dimensions_off_thread(path: &PathBuf, opts: MetadataOptions) -> Option<(u32, u32)> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || probe_image_dimensions_with_options(path, &opts))
+            .join()
+            .ok()
+            .flatten()
+    })
+}
+
 pub(crate) fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -118,12 +133,10 @@ pub(crate) fn main() -> eframe::Result<()> {
         match get_media_type(file_path) {
             Some(MediaType::Image) => {
                 // Startup sizing intentionally bypasses metadata_cache.redb to keep single-file
-                // launches independent from cache size.
-                let (img_w, img_h) = probe_image_dimensions_with_options(
-                    file_path,
-                    &MetadataOptions::from_config(&config),
-                )
-                .unwrap_or((800, 600));
+                // launches independent from cache size. Off-thread: see the helper.
+                let (img_w, img_h) =
+                    probe_dimensions_off_thread(file_path, MetadataOptions::from_config(&config))
+                        .unwrap_or((800, 600));
                 let img_w = img_w as f32;
                 let img_h = img_h as f32;
 
@@ -312,4 +325,34 @@ pub(crate) fn main() -> eframe::Result<()> {
             }
         }),
     )
+}
+
+#[cfg(test)]
+mod startup_probe_tests {
+    use super::*;
+    use crate::image_metadata::MetadataOptions;
+
+    #[test]
+    fn startup_probe_reads_dimensions_off_thread() {
+        let dir = std::env::temp_dir().join(format!("riv-startup-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("probe.png");
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"),
+            &png,
+        )
+        .unwrap();
+        // A .dng name drives the probe down the WIC RAW path (which fails on PNG bytes and
+        // falls back to header parsing), exercising the off-thread probe end to end.
+        let raw_named = dir.join("probe.dng");
+        std::fs::copy(&png, &raw_named).unwrap();
+        for path in [&png, &raw_named] {
+            let dims = probe_dimensions_off_thread(path, MetadataOptions::none());
+            assert!(
+                dims.is_some_and(|(w, h)| w > 0 && h > 0),
+                "{path:?}: {dims:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
