@@ -494,11 +494,22 @@ pub(crate) fn raw_containers_are_detected_and_plain_tiff_stays_tiff() {
         (b"IIRS\x08\0\0\0".as_slice(), "olympus2.orf"),
         (b"IIU\0\x08\0\0\0".as_slice(), "panasonic.rw2"),
         (b"IIII\0\0\0\x08".as_slice(), "phase.iiq"),
+        (b"ARRI\x12\x34\x56\x78".as_slice(), "arri.ari"),
     ] {
         assert_eq!(
             detect_file_type_from_header_for_path(magic, Path::new(name)),
             Some(CachedFileType::Raw),
             "{name} magic"
+        );
+    }
+
+    // Containers with no public signature (old Minolta variants, Kodak fixed-format RAW)
+    // are still RAW media by extension instead of being dropped from the file list.
+    for name in ["shot.mrw", "shot.mdc", "shot.raw", "shot.arq"] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(b"\x00\x01\x02\x03", Path::new(name)),
+            Some(CachedFileType::Raw),
+            "{name} extension"
         );
     }
 }

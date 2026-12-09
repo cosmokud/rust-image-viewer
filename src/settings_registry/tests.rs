@@ -1050,7 +1050,7 @@ mod tests {
             .collect();
         assert_eq!(image_rows.len(), 8);
         for setting in image_rows {
-            assert_eq!(setting.group, "Metadata", "{}", setting.key);
+            assert_eq!(setting.group, "Apply Metadata", "{}", setting.key);
             assert_eq!(setting.applies, super::Applies::Live, "{}", setting.key);
             assert!(matches!(setting.kind, SettingKind::Bool), "{}", setting.key);
             assert!(

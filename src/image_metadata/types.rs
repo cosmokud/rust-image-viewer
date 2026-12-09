@@ -59,7 +59,7 @@ impl MetadataOptions {
         }
     }
 
-    /// The standards the `Settings -> Image -> Metadata` toggles enable. The two XMP
+    /// The standards the `Settings -> Image -> Apply Metadata` toggles enable. The two XMP
     /// sub-toggles only count while XMP itself is on.
     pub fn from_config(cfg: &Config) -> Self {
         Self {

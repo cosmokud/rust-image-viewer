@@ -92,6 +92,7 @@ pub(crate) fn detect_file_type_from_header_for_path(
 fn detect_raw_header(header: &[u8], path: &Path) -> Option<CachedFileType> {
     if header.starts_with(b"FUJIFILMCCD-RAW")
         || header.starts_with(b"FOVb")
+        || header.starts_with(b"ARRI")
         || header.starts_with(b"\x00MRM")
         || header.starts_with(b"IIRO")
         || header.starts_with(b"IIRS")
@@ -114,6 +115,12 @@ fn detect_raw_header(header: &[u8], path: &Path) -> Option<CachedFileType> {
         } else {
             CachedFileType::Tiff
         });
+    }
+    // Some RAW containers have no public signature (old Minolta MRW/MDC variants, Kodak
+    // fixed-format .RAW): the extension is the only evidence, and an undecodable file is
+    // reported as a RAW decode error rather than silently dropped from the media list.
+    if crate::image_loader::is_raw_extension(path) {
+        return Some(CachedFileType::Raw);
     }
     None
 }

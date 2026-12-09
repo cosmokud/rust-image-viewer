@@ -4078,7 +4078,7 @@ pub(crate) fn metadata_viewer_text_carries_header_sections_and_disabled_hint() {
     assert!(text.contains("Orientation: 6"), "{text}");
     assert!(
         text.contains(
-            "Disabled in Settings -> Image -> Metadata: IPTC, XMP, C2PA, ICC, MakerNotes"
+            "Disabled in Settings -> Image -> Apply Metadata: IPTC, XMP, C2PA, ICC, MakerNotes"
         ),
         "{text}"
     );

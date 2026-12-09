@@ -112,6 +112,19 @@ fn merge_wic_raw_fallback(summary: &mut ImageMetadataSummary, path: &Path, opts:
     }
 }
 
+/// Container parsers only, without the WIC codec fallback. RAW probing that opens WIC itself
+/// uses this so the file is opened once.
+pub(crate) fn probe_metadata_from_path_without_wic(
+    path: &Path,
+    opts: &MetadataOptions,
+) -> ImageMetadataSummary {
+    if !opts.any_enabled() {
+        return ImageMetadataSummary::default();
+    }
+    let chunks = extract_metadata_chunks_from_path(path, opts);
+    summarize_chunks(&chunks, opts)
+}
+
 /// Probes all enabled metadata standards from an in-memory container.
 pub fn probe_metadata_from_bytes(bytes: &[u8], opts: &MetadataOptions) -> ImageMetadataSummary {
     if !opts.any_enabled() {

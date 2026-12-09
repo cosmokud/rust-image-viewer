@@ -44,6 +44,7 @@ mod metadata_tests;
 #[cfg(test)]
 mod multi_metadata_tests;
 pub(crate) mod probe;
+pub(crate) mod raw_preview;
 pub(crate) mod reader;
 pub(crate) mod rotate;
 pub(crate) mod rotation;
@@ -76,6 +77,7 @@ pub(crate) use load::*;
 pub(crate) use loaded::*;
 pub(crate) use memory_budget::*;
 pub(crate) use probe::*;
+pub(crate) use raw_preview::*;
 pub(crate) use reader::*;
 pub(crate) use rotate::*;
 pub(crate) use rotation::*;

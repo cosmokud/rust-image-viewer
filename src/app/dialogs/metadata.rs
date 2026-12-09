@@ -231,7 +231,7 @@ fn disabled_metadata_hint(opts: &MetadataOptions) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Disabled in Settings -> Image -> Metadata: {}",
+        "Disabled in Settings -> Image -> Apply Metadata: {}",
         disabled.join(", ")
     ))
 }

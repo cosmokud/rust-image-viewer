@@ -9,7 +9,7 @@ use crate::prelude::*;
 impl ImageViewer {
     /// The metadata standards the viewer currently probes and applies.
     ///
-    /// Derived from the `Settings -> Image -> Metadata` toggles, so every load path that asks
+    /// Derived from the `Settings -> Image -> Apply Metadata` toggles, so every load path that asks
     /// for options sees a live change without restarting.
     pub(crate) fn metadata_options(&self) -> MetadataOptions {
         MetadataOptions::from_config(&self.config)

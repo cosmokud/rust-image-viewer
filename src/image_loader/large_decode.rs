@@ -137,25 +137,30 @@ impl LargeDecodeGate {
         if !needs_large_decode_permit(width, height) {
             return None;
         }
+        Some(self.acquire())
+    }
 
+    /// Waits for a permit regardless of the declared size, for decoders that are expensive
+    /// at any resolution (a RAW demosaic).
+    pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> LargeDecodePermit {
         let started = Instant::now();
         loop {
             if self.try_take() {
                 log_wait(started, true);
-                return Some(LargeDecodePermit {
+                return LargeDecodePermit {
                     gate: std::sync::Arc::clone(self),
                     release: true,
-                });
+                };
             }
 
             if started.elapsed() >= LARGE_DECODE_WAIT {
                 // Decode without a permit rather than fail the load: the image is legitimate and
                 // the worst case is a transient memory spike.
                 log_wait(started, false);
-                return Some(LargeDecodePermit {
+                return LargeDecodePermit {
                     gate: std::sync::Arc::clone(self),
                     release: false,
-                });
+                };
             }
 
             yield_or_sleep();
@@ -197,6 +202,11 @@ impl LargeDecodePermit {
     /// Takes a permit from the process-wide gate for a header-declared size.
     pub(crate) fn for_dimensions(width: u32, height: u32) -> Option<Self> {
         large_decode_gate().permit_for(width, height)
+    }
+
+    /// Takes a permit for a RAW demosaic, which is expensive at any pixel count.
+    pub(crate) fn for_raw_demosaic() -> Self {
+        large_decode_gate().acquire()
     }
 }
 

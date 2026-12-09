@@ -10,7 +10,8 @@ use super::*;
 
 use crate::image_metadata::{
     effective_visual_metadata, probe_metadata_from_path, summary_crop_display_dims,
-    summary_orientations, EffectiveVisualMetadata, MetadataOptions,
+    summary_orientations, EffectiveVisualMetadata, ExifSummary, ImageMetadataSummary,
+    MetadataOptions,
 };
 use crate::image_resize::resize_rgba;
 use image::imageops::FilterType;
@@ -106,17 +107,6 @@ fn probe_image_inner(
     opts: &MetadataOptions,
     read_icc_for_visual: bool,
 ) -> Option<ProbedImage> {
-    let (raw_width, raw_height) = probe_raw_dimensions(path)?;
-
-    let mut dims = ProbedImageDims {
-        raw_width,
-        raw_height,
-        display_width: raw_width,
-        display_height: raw_height,
-        ..ProbedImageDims::default()
-    };
-    let mut visual = EffectiveVisualMetadata::default();
-
     let probe_opts = opts.for_dimension_probe();
     // ICC does not change dimensions, but a decoder may still need the profile, so it is
     // only *read* when the caller applies the visual transform.
@@ -128,8 +118,38 @@ fn probe_image_inner(
     } else {
         probe_opts
     };
+
+    // RAW containers need WIC for the frame size, and possibly for the orientation too. The
+    // container summary is parsed first so one WIC open can answer both: for TIFF-based RAWs
+    // the EXIF/XMP in the header usually already carries the orientation and WIC only has to
+    // report `GetSize()`.
+    let raw = is_raw_image(path);
+    let mut summary = if raw && read_opts.any_enabled() {
+        crate::image_metadata::probe_metadata_from_path_without_wic(path, &read_opts)
+    } else {
+        ImageMetadataSummary::default()
+    };
+
+    let (raw_width, raw_height) = if raw {
+        probe_raw_dimensions_with_orientation(path, &mut summary, &probe_opts)?
+    } else {
+        probe_raw_dimensions(path)?
+    };
+
+    let mut dims = ProbedImageDims {
+        raw_width,
+        raw_height,
+        display_width: raw_width,
+        display_height: raw_height,
+        ..ProbedImageDims::default()
+    };
+    let mut visual = EffectiveVisualMetadata::default();
+
     if read_opts.any_enabled() {
-        let summary = probe_metadata_from_path(path, &read_opts);
+        // Non-RAW containers get their summary here; RAW already parsed it above.
+        if !raw {
+            summary = probe_metadata_from_path(path, &read_opts);
+        }
 
         let (exif_orientation, xmp_orientation) = summary_orientations(&summary, &probe_opts);
         dims.exif_orientation = exif_orientation;
@@ -162,6 +182,44 @@ fn probe_image_inner(
     Some(ProbedImage { dims, visual })
 }
 
+/// Stored frame dimensions for a RAW container, plus the WIC orientation when the container
+/// parsers left it unknown: one WIC decoder open answers both. The orientation is merged into
+/// `summary` exactly where the WIC metadata fallback would have put it.
+fn probe_raw_dimensions_with_orientation(
+    path: &Path,
+    summary: &mut ImageMetadataSummary,
+    opts: &MetadataOptions,
+) -> Option<(u32, u32)> {
+    let (exif_orientation, xmp_orientation) = summary_orientations(summary, opts);
+    let want_orientation = (opts.exif || (opts.xmp && opts.xmp_orientation))
+        && exif_orientation == 0
+        && xmp_orientation == 0;
+
+    if let Ok(info) = probe_wic_raw_dim_and_orientation(path, want_orientation) {
+        if want_orientation {
+            if let Some(orientation) = info.orientation {
+                match &mut summary.exif {
+                    Some(exif) if exif.orientation.is_none() => {
+                        exif.orientation = Some(orientation)
+                    }
+                    Some(_) => {}
+                    None => {
+                        summary.exif = Some(ExifSummary {
+                            orientation: Some(orientation),
+                            ..ExifSummary::default()
+                        })
+                    }
+                }
+            }
+        }
+        if info.width > 0 && info.height > 0 {
+            return Some((info.width, info.height));
+        }
+    }
+
+    probe_imagesize_dimensions(path)
+}
+
 /// Stored frame dimensions: WIC for RAW containers (the same codec the decode path uses),
 /// `imagesize` for everything else.
 pub(crate) fn probe_raw_dimensions(path: &Path) -> Option<(u32, u32)> {
@@ -176,6 +234,10 @@ pub(crate) fn probe_raw_dimensions(path: &Path) -> Option<(u32, u32)> {
         }
     }
 
+    probe_imagesize_dimensions(path)
+}
+
+fn probe_imagesize_dimensions(path: &Path) -> Option<(u32, u32)> {
     let size = imagesize::size(path).ok()?;
     let width = u32::try_from(size.width).ok()?;
     let height = u32::try_from(size.height).ok()?;

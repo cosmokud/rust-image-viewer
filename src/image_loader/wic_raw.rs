@@ -65,6 +65,32 @@ pub(crate) fn probe_wic_raw_dimensions(path: &Path) -> Result<(u32, u32), String
     }
 }
 
+/// Frame dimensions plus the container orientation, from one WIC decoder open.
+///
+/// `want_orientation == false` skips the metadata query entirely: when the container's own
+/// EXIF/XMP already carries an orientation, asking the codec again is pure overhead.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WicRawFrameInfo {
+    pub width: u32,
+    pub height: u32,
+    pub orientation: Option<u8>,
+}
+
+pub(crate) fn probe_wic_raw_dim_and_orientation(
+    path: &Path,
+    want_orientation: bool,
+) -> Result<WicRawFrameInfo, String> {
+    #[cfg(target_os = "windows")]
+    {
+        platform::probe_dim_and_orientation(path, want_orientation)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, want_orientation);
+        Err("RAW decoding requires Windows WIC".to_string())
+    }
+}
+
 /// Decode a RAW file to RGBA8.
 ///
 /// `max_texture_side == 0` means no limit. When `prefer_thumbnail_or_scaled` is set (grid tiles,
@@ -98,6 +124,31 @@ pub(crate) fn probe_wic_raw_metadata(path: &Path, opts: &MetadataOptions) -> Wic
     {
         let _ = (path, opts);
         WicRawMetadata::default()
+    }
+}
+
+/// Timings for the WIC sub-operations a RAW decode runs, in milliseconds.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WicRawBench {
+    pub thumbnail_ms: f64,
+    pub thumbnail_dims: Option<(u32, u32)>,
+    pub transform_ms: Vec<f64>,
+    pub transform_dims: Vec<Option<(u32, u32)>>,
+}
+
+/// Time the thumbnail fetch and the codec-scaled decodes at `targets`, without the
+/// full-frame demosaic: exactly the pieces a thumbnail/grid fast path would pay for.
+#[cfg(test)]
+pub(crate) fn bench_wic_raw_ops(path: &Path, targets: &[u32]) -> Result<WicRawBench, String> {
+    #[cfg(target_os = "windows")]
+    {
+        platform::bench(path, targets)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, targets);
+        Err("RAW decoding requires Windows WIC".to_string())
     }
 }
 
@@ -211,22 +262,53 @@ mod platform {
         }
     }
 
-    thread_local! {
-        static COM_GUARD: OnceCell<Result<ComGuard, String>> = const { OnceCell::new() };
+    /// One thread's COM apartment plus the WIC factory created inside it. The factory is
+    /// created once per thread instead of once per WIC call: `CoCreateInstance` activation
+    /// overhead adds up across probes and decodes. Both live in one value so the factory is
+    /// always released before `CoUninitialize` runs.
+    struct ThreadCom {
+        _guard: ComGuard,
+        factory: OnceCell<Result<IWICImagingFactory, String>>,
     }
 
-    fn ensure_com() -> Result<(), String> {
-        COM_GUARD.with(|cell| match cell.get_or_init(ComGuard::init) {
-            Ok(_) => Ok(()),
-            Err(err) => Err(err.clone()),
-        })
+    impl ThreadCom {
+        fn init() -> Result<Self, String> {
+            Ok(Self {
+                _guard: ComGuard::init()?,
+                factory: OnceCell::new(),
+            })
+        }
+
+        fn factory(&self) -> Result<IWICImagingFactory, String> {
+            self.factory
+                .get_or_init(|| {
+                    // SAFETY: this thread's COM apartment is initialized by `_guard`.
+                    unsafe {
+                        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                    }
+                    .map_err(|err| format!("Failed to create the WIC imaging factory: {err}"))
+                })
+                .clone()
+        }
+    }
+
+    impl Drop for ThreadCom {
+        fn drop(&mut self) {
+            // Release the factory while the apartment is still initialized: field drop
+            // order is not something to rely on.
+            let _ = self.factory.take();
+        }
+    }
+
+    thread_local! {
+        static THREAD_COM: OnceCell<Result<ThreadCom, String>> = const { OnceCell::new() };
     }
 
     fn create_factory() -> Result<IWICImagingFactory, String> {
-        ensure_com()?;
-        // SAFETY: COM is initialized on this thread for the whole call chain.
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|err| format!("Failed to create the WIC imaging factory: {err}"))
+        THREAD_COM.with(|cell| match cell.get_or_init(ThreadCom::init) {
+            Ok(thread_com) => thread_com.factory(),
+            Err(err) => Err(err.clone()),
+        })
     }
 
     fn wide_path(path: &Path) -> Vec<u16> {
@@ -438,7 +520,9 @@ mod platform {
         if let Some(err) = decode_budget_error(source_width, source_height) {
             return Err(err);
         }
-        let _permit = LargeDecodePermit::for_dimensions(source_width, source_height);
+        // A full RAW demosaic is seconds of CPU even at a few megapixels: every one of
+        // them holds a permit, so a masonry sweep cannot run six demosaics at once.
+        let _permit = LargeDecodePermit::for_raw_demosaic();
 
         if allow_transform {
             if let Some((width, height, rgba)) =
@@ -454,10 +538,76 @@ mod platform {
         clamp_to_max_side(source_width, source_height, rgba, max_side)
     }
 
+    #[cfg(test)]
+    pub(super) fn bench(path: &Path, targets: &[u32]) -> Result<WicRawBench, String> {
+        let decoder = open_decoder(path)?;
+        let frame = first_frame(&decoder)?;
+        let (source_width, source_height) = source_size(&frame)?;
+        let mut out = WicRawBench::default();
+        let started = std::time::Instant::now();
+        out.thumbnail_dims = thumbnail_source(&frame, &decoder)
+            .as_ref()
+            .and_then(source_dims);
+        out.thumbnail_ms = started.elapsed().as_secs_f64() * 1000.0;
+        for &target in targets {
+            let started = std::time::Instant::now();
+            let decoded = decode_transform(&frame, source_width, source_height, target);
+            out.transform_ms
+                .push(started.elapsed().as_secs_f64() * 1000.0);
+            out.transform_dims
+                .push(decoded.map(|(width, height, _)| (width, height)));
+        }
+        Ok(out)
+    }
+
     pub(super) fn probe_dimensions(path: &Path) -> Result<(u32, u32), String> {
         let decoder = open_decoder(path)?;
         let frame = first_frame(&decoder)?;
         source_size(&frame)
+    }
+
+    pub(super) fn probe_dim_and_orientation(
+        path: &Path,
+        want_orientation: bool,
+    ) -> Result<WicRawFrameInfo, String> {
+        let decoder = open_decoder(path)?;
+        let frame = first_frame(&decoder)?;
+        let (width, height) = source_size(&frame)?;
+        // Only query metadata when the caller has no orientation from the container itself.
+        let orientation = if want_orientation {
+            query_orientation(&frame)
+        } else {
+            None
+        };
+        Ok(WicRawFrameInfo {
+            width,
+            height,
+            orientation,
+        })
+    }
+
+    /// The WIC objects one decode needs, opened together so a caller knows exactly which
+    /// open failed before deciding what to fall back to.
+    struct WicFrame {
+        factory: IWICImagingFactory,
+        decoder: IWICBitmapDecoder,
+        frame: IWICBitmapFrameDecode,
+        source_width: u32,
+        source_height: u32,
+    }
+
+    fn open_frame(path: &Path) -> Result<WicFrame, String> {
+        let factory = create_factory()?;
+        let decoder = open_decoder(path)?;
+        let frame = first_frame(&decoder)?;
+        let (source_width, source_height) = source_size(&frame)?;
+        Ok(WicFrame {
+            factory,
+            decoder,
+            frame,
+            source_width,
+            source_height,
+        })
     }
 
     pub(super) fn load_rgba(
@@ -465,10 +615,18 @@ mod platform {
         max_texture_side: u32,
         prefer_thumbnail_or_scaled: bool,
     ) -> Result<WicDecodedRaw, String> {
-        let factory = create_factory()?;
-        let decoder = open_decoder(path)?;
-        let frame = first_frame(&decoder)?;
-        let (source_width, source_height) = source_size(&frame)?;
+        let WicFrame {
+            factory,
+            decoder,
+            frame,
+            source_width,
+            source_height,
+        } = match open_frame(path) {
+            Ok(opened) => opened,
+            // A pure-Rust embedded preview still renders containers this machine's codec
+            // rejects; the preview's own size is then the source geometry.
+            Err(wic_err) => return embedded_preview_only(path, max_texture_side, wic_err),
+        };
         let orientation = query_orientation(&frame);
 
         let mut decoded = WicDecodedRaw {
@@ -486,24 +644,40 @@ mod platform {
         }
 
         if prefer_thumbnail_or_scaled && max_texture_side > 0 {
-            if let Some((width, height, rgba)) = decode_thumbnail(
-                &factory,
-                &frame,
-                &decoder,
-                source_width,
-                source_height,
-                max_texture_side,
-            ) {
-                // A preview whose long side follows the orientation-swapped frame was
-                // pre-rotated by the maker; report it so no display path rotates it twice.
-                decoded.thumbnail_already_oriented = orientation.is_some_and(|value| value >= 5)
-                    && aspect_close(source_height, source_width, width, height)
-                    && !aspect_close(source_width, source_height, width, height);
-                decoded.rgba = rgba;
-                decoded.width = width;
-                decoded.height = height;
+            // 1. The maker's embedded JPEG preview: one ordinary JPEG decode instead of a
+            // demosaic, and it is the only path that works for every container.
+            let min_long_side = max_texture_side.min(1024);
+            if let Ok(Some(preview)) =
+                decode_raw_embedded_preview(path, max_texture_side, min_long_side)
+            {
+                decoded.rgba = preview.rgba;
+                decoded.width = preview.width;
+                decoded.height = preview.height;
                 decoded.used_thumbnail = true;
                 return Ok(decoded);
+            }
+            // 2. WIC's own thumbnail, except Kodak DCR where fetching it costs seconds.
+            if !extension_is(path, "dcr") {
+                if let Some((width, height, rgba)) = decode_thumbnail(
+                    &factory,
+                    &frame,
+                    &decoder,
+                    source_width,
+                    source_height,
+                    max_texture_side,
+                ) {
+                    // A preview whose long side follows the orientation-swapped frame was
+                    // pre-rotated by the maker; report it so no display path rotates it twice.
+                    decoded.thumbnail_already_oriented = orientation
+                        .is_some_and(|value| value >= 5)
+                        && aspect_close(source_height, source_width, width, height)
+                        && !aspect_close(source_width, source_height, width, height);
+                    decoded.rgba = rgba;
+                    decoded.width = width;
+                    decoded.height = height;
+                    decoded.used_thumbnail = true;
+                    return Ok(decoded);
+                }
             }
         }
 
@@ -519,6 +693,27 @@ mod platform {
         decoded.width = width;
         decoded.height = height;
         Ok(decoded)
+    }
+
+    /// Decode a RAW whose WIC codec cannot open it from its embedded JPEG preview; keeps
+    /// the original WIC error when there is no preview either.
+    fn embedded_preview_only(
+        path: &Path,
+        max_texture_side: u32,
+        wic_err: String,
+    ) -> Result<WicDecodedRaw, String> {
+        match decode_raw_embedded_preview(path, max_texture_side, 0) {
+            Ok(Some(preview)) => Ok(WicDecodedRaw {
+                width: preview.width,
+                height: preview.height,
+                source_width: preview.preview_width,
+                source_height: preview.preview_height,
+                rgba: preview.rgba,
+                used_thumbnail: true,
+                ..WicDecodedRaw::default()
+            }),
+            _ => Err(wic_err),
+        }
     }
 
     fn wide_query_name(name: &str) -> HSTRING {
@@ -862,6 +1057,8 @@ mod tests {
             "photo.x3f",
             "photo.3fr",
             "photo.srw",
+            "photo.ari",
+            "photo.arq",
         ] {
             let path = Path::new(name);
             assert!(is_raw_image(path), "{name} must be RAW");

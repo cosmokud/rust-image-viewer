@@ -332,6 +332,196 @@ fn aspect_close(a: (u32, u32), b: (u32, u32)) -> bool {
     (lhs - rhs).abs() <= 0.1 * lhs.max(rhs)
 }
 
+/// Largest JPEG stream (SOI..EOI) embedded in a file: the cheapest possible preview
+/// extractor, timed here as the baseline a pure-Rust fast path would start from.
+fn scan_embedded_jpegs(path: &Path) -> std::io::Result<(usize, usize)> {
+    let bytes = fs::read(path)?;
+    let mut count = 0;
+    let mut largest = 0;
+    let mut index = 0;
+    while index + 3 < bytes.len() {
+        if bytes[index] == 0xFF && bytes[index + 1] == 0xD8 && bytes[index + 2] == 0xFF {
+            let mut end = index + 2;
+            while end + 1 < bytes.len() && !(bytes[end] == 0xFF && bytes[end + 1] == 0xD9) {
+                end += 1;
+            }
+            if end + 1 < bytes.len() {
+                count += 1;
+                largest = largest.max(end + 2 - index);
+                index = end + 2;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    Ok((count, largest))
+}
+
+/// Per-operation RAW decode cost over a corpus directory: dimension probe, WIC
+/// thumbnail, codec-scaled decodes at 1024/2048, a full demosaic, and the embedded
+/// JPEG scan. Files come from `RIV_RAW_CORPUS_DIR`; nothing runs in a normal sweep.
+///
+/// Run with: `RIV_RAW_CORPUS_DIR=<dir> cargo test --release bench_raw_corpus -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a RAW corpus directory in RIV_RAW_CORPUS_DIR"]
+fn bench_raw_corpus() {
+    let Ok(dir) = std::env::var("RIV_RAW_CORPUS_DIR") else {
+        eprintln!("set RIV_RAW_CORPUS_DIR to a directory of RAW files");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        eprintln!("cannot read {}", dir.display());
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "corpus directory is empty");
+
+    let mut slowest: Vec<(f64, String)> = Vec::new();
+    for path in &paths {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let ext = path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_uppercase())
+            .unwrap_or_default();
+        let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        println!(
+            "\n== {name}  [.{ext}]  {:.2} MB",
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+
+        let started = Instant::now();
+        let dimensions = probe_wic_raw_dimensions(path);
+        let probe_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!("  probe_dims     {probe_ms:8.1} ms  {dimensions:?}");
+
+        // BEFORE: a dimension probe opened WIC, then a metadata probe for orientation
+        // opened it again. AFTER: one open answers both.
+        let started = Instant::now();
+        let metadata = probe_wic_raw_metadata(path, &MetadataOptions::default());
+        let metadata_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  probe_meta     {metadata_ms:8.1} ms  orientation={:?}",
+            metadata.orientation
+        );
+        let started = Instant::now();
+        let combined = probe_wic_raw_dim_and_orientation(path, true);
+        let combined_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  probe_combined {combined_ms:8.1} ms  {:?} (two opens: {:8.1} ms)",
+            combined,
+            probe_ms + metadata_ms
+        );
+        // The whole public probe: container parse plus one WIC open when needed.
+        let started = Instant::now();
+        let probed = probe_image_dim_info(path, &MetadataOptions::all_enabled());
+        println!(
+            "  probe_full     {:8.1} ms  {:?}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            probed.map(|dims| (
+                dims.raw_width,
+                dims.raw_height,
+                dims.display_width,
+                dims.display_height,
+                dims.exif_orientation
+            ))
+        );
+
+        match wic_raw::bench_wic_raw_ops(path, &[1024, 2048]) {
+            Ok(bench) => {
+                println!(
+                    "  thumbnail      {:8.1} ms  {:?}",
+                    bench.thumbnail_ms, bench.thumbnail_dims
+                );
+                for (index, target) in [1024_u32, 2048].iter().enumerate() {
+                    let ms = bench.transform_ms.get(index).copied().unwrap_or_default();
+                    let dims = bench.transform_dims.get(index).copied().flatten();
+                    println!("  transform {target:4}  {ms:8.1} ms  {dims:?}");
+                }
+            }
+            Err(err) => println!("  wic_ops        ERR {err}"),
+        }
+
+        let started = Instant::now();
+        let full = load_wic_raw_rgba(path, 0, false);
+        let full_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &full {
+            Ok(raw) => {
+                let mib = raw.width as f64 * raw.height as f64 * 4.0 / (1024.0 * 1024.0);
+                println!(
+                    "  full_decode    {full_ms:8.1} ms  {}x{} rgba={mib:.1} MiB source={}x{} orientation={:?}",
+                    raw.width, raw.height, raw.source_width, raw.source_height, raw.wic_orientation
+                );
+            }
+            Err(err) => println!("  full_decode    {full_ms:8.1} ms  ERR {err}"),
+        }
+
+        let started = Instant::now();
+        match scan_embedded_jpegs(path) {
+            Ok((count, largest)) => println!(
+                "  jpeg_scan      {:8.1} ms  {count} embedded, largest {:.2} MiB",
+                started.elapsed().as_secs_f64() * 1000.0,
+                largest as f64 / (1024.0 * 1024.0)
+            ),
+            Err(err) => println!(
+                "  jpeg_scan      {:8.1} ms  ERR {err}",
+                started.elapsed().as_secs_f64() * 1000.0
+            ),
+        }
+
+        let started = Instant::now();
+        let preview = extract_raw_embedded_preview_jpeg(path);
+        let extract_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  preview_extract {extract_ms:8.1} ms  {}",
+            preview
+                .as_ref()
+                .map(|jpeg| format!("{:.2} MiB", jpeg.len() as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "none".to_string())
+        );
+
+        let started = Instant::now();
+        let preview_decoded = decode_raw_embedded_preview(path, 1024, 0);
+        let preview_decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &preview_decoded {
+            Ok(Some(image)) => println!(
+                "  preview_decode {preview_decode_ms:8.1} ms  {}x{} from {}x{}",
+                image.width, image.height, image.preview_width, image.preview_height
+            ),
+            Ok(None) => println!("  preview_decode {preview_decode_ms:8.1} ms  none"),
+            Err(err) => println!("  preview_decode {preview_decode_ms:8.1} ms  ERR {err}"),
+        }
+
+        // The integrated grid path: preview, then WIC thumbnail, then a full decode.
+        let started = Instant::now();
+        let prefer = load_wic_raw_rgba(path, 1024, true);
+        let prefer_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match &prefer {
+            Ok(raw) => println!(
+                "  prefer_1024    {prefer_ms:8.1} ms  {}x{} used_thumbnail={} source={}x{}",
+                raw.width, raw.height, raw.used_thumbnail, raw.source_width, raw.source_height
+            ),
+            Err(err) => println!("  prefer_1024    {prefer_ms:8.1} ms  ERR {err}"),
+        }
+
+        slowest.push((probe_ms + full_ms, name));
+    }
+
+    slowest.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("\nslowest probe + full decode:");
+    for (ms, name) in slowest.iter().take(10) {
+        println!("  {ms:8.1} ms  {name}");
+    }
+}
+
 /// End-to-end audit over every real sample in `.scratch/test-samples/`: camera RAW,
 /// C2PA-signed images, wide-gamut ICC images and multi-metadata JPEG/TIFF files, each
 /// pushed through probe, solo/floating loads, thumbnails, MangaLoader grid and vertical
