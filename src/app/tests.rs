@@ -3702,55 +3702,89 @@ pub(crate) fn apply_decoder_preferences_records_pending_preference_without_eager
 }
 
 #[test]
-pub(crate) fn menus_scroll_instead_of_running_off_a_short_window() {
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
-    let raw_input = || {
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(screen);
-        input
-    };
+pub(crate) fn menus_scroll_only_when_the_window_has_no_room() {
+    let short = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+    let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0));
 
-    // The file action menu: anchored low in a short window, its whole list is taller than the
-    // window, so it must scroll inside it instead of running off the bottom edge.
-    let ctx = egui::Context::default();
-    let mut viewer = ImageViewer::default();
-    viewer.image_list = vec![PathBuf::from("sample.png")];
-    viewer.current_index = 0;
-    viewer.file_action_menu = Some(FileContextMenuState {
-        screen_pos: egui::pos2(310.0, 170.0),
-        target_index: 0,
-    });
-    for _ in 0..3 {
-        let mut frame = ctx.run_ui(raw_input(), |ui| {
-            viewer.draw_file_action_context_menu(ui.ctx());
-        });
-        frame.textures_delta.clear();
+    fn run_frames(ctx: &egui::Context, screen: egui::Rect, mut draw: impl FnMut(&egui::Context)) {
+        for _ in 0..3 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            let mut frame = ctx.run_ui(input, |ui| draw(ui.ctx()));
+            frame.textures_delta.clear();
+        }
     }
-    let menu_rect = egui::AreaState::load(&ctx, egui::Id::unique("file_action_menu"))
-        .expect("the file action menu is on screen")
-        .rect();
+
+    fn area_rect(ctx: &egui::Context, id: &str) -> egui::Rect {
+        egui::AreaState::load(ctx, egui::Id::unique(id))
+            .expect("the menu area is on screen")
+            .rect()
+    }
+
+    fn file_menu_viewer(screen_pos: egui::Pos2) -> ImageViewer {
+        let mut viewer = ImageViewer::default();
+        viewer.image_list = vec![PathBuf::from("sample.png")];
+        viewer.current_index = 0;
+        viewer.file_action_menu = Some(FileContextMenuState {
+            screen_pos,
+            target_index: 0,
+        });
+        viewer
+    }
+
+    // Short window: the file action menu scrolls inside the screen instead of running off it.
+    let ctx = egui::Context::default();
+    let mut viewer = file_menu_viewer(egui::pos2(310.0, 170.0));
+    run_frames(&ctx, short, |ctx| viewer.draw_file_action_context_menu(ctx));
+    let rect = area_rect(&ctx, "file_action_menu");
     assert!(
-        menu_rect.max.y <= screen.max.y,
-        "the file action menu must scroll, not run off the screen: {menu_rect:?}"
+        rect.max.y <= short.max.y,
+        "the file action menu must scroll, not run off the screen: {rect:?}"
+    );
+
+    // Tall window: the same menu opened near the bottom moves up and keeps every row. A scroll
+    // bar here would mean the menu was capped to the space below the click, not the window.
+    let ctx = egui::Context::default();
+    let mut viewer = file_menu_viewer(egui::pos2(310.0, 890.0));
+    run_frames(&ctx, tall, |ctx| viewer.draw_file_action_context_menu(ctx));
+    let rect = area_rect(&ctx, "file_action_menu");
+    assert!(
+        rect.max.y <= tall.max.y,
+        "the file action menu must stay on screen: {rect:?}"
+    );
+    assert!(
+        rect.height() > 300.0,
+        "the file action menu must not scroll when the window has room: {rect:?}"
     );
 
     // The stash menu: a selection long enough for every entry to be drawn.
-    let ctx = egui::Context::default();
-    let mut viewer = ImageViewer::default();
-    viewer.stash.menu_pos = Some(egui::pos2(10.0, 170.0));
-    viewer.stash.selection.insert(PathBuf::from("sample.png"));
-    for _ in 0..3 {
-        let mut frame = ctx.run_ui(raw_input(), |ui| {
-            viewer.draw_stash_context_menu(ui.ctx());
-        });
-        frame.textures_delta.clear();
+    fn stash_menu_viewer(screen_pos: egui::Pos2) -> ImageViewer {
+        let mut viewer = ImageViewer::default();
+        viewer.stash.menu_pos = Some(screen_pos);
+        viewer.stash.selection.insert(PathBuf::from("sample.png"));
+        viewer
     }
-    let menu_rect = egui::AreaState::load(&ctx, egui::Id::unique("stash_context_menu"))
-        .expect("the stash menu is on screen")
-        .rect();
+
+    let ctx = egui::Context::default();
+    let mut viewer = stash_menu_viewer(egui::pos2(10.0, 170.0));
+    run_frames(&ctx, short, |ctx| viewer.draw_stash_context_menu(ctx));
+    let rect = area_rect(&ctx, "stash_context_menu");
     assert!(
-        menu_rect.max.y <= screen.max.y,
-        "the stash menu must scroll, not run off the screen: {menu_rect:?}"
+        rect.max.y <= short.max.y,
+        "the stash menu must scroll, not run off the screen: {rect:?}"
+    );
+
+    let ctx = egui::Context::default();
+    let mut viewer = stash_menu_viewer(egui::pos2(10.0, 890.0));
+    run_frames(&ctx, tall, |ctx| viewer.draw_stash_context_menu(ctx));
+    let rect = area_rect(&ctx, "stash_context_menu");
+    assert!(
+        rect.max.y <= tall.max.y,
+        "the stash menu must stay on screen: {rect:?}"
+    );
+    assert!(
+        rect.height() > 300.0,
+        "the stash menu must not scroll when the window has room: {rect:?}"
     );
 }
 

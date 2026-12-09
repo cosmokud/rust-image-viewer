@@ -43,24 +43,14 @@ impl ImageViewer {
         content: impl FnOnce(&mut egui::Ui) -> bool,
     ) -> bool {
         let screen_rect = ctx.content_rect();
-        let menu_outer_width = content_width + 20.0;
-        let menu_pos = egui::pos2(
-            screen_pos.x.clamp(
-                screen_rect.min.x + 8.0,
-                (screen_rect.max.x - menu_outer_width - 8.0).max(screen_rect.min.x + 8.0),
-            ),
-            screen_pos.y.clamp(
-                screen_rect.min.y + 8.0,
-                (screen_rect.max.y - 240.0).max(screen_rect.min.y + 8.0),
-            ),
-        );
-
-        // The frame's inner margin, then the rows: the menu may use everything from there down
-        // to the screen's bottom edge, scrolling instead of running off it.
-        let max_height = Self::menu_max_height(screen_rect, menu_pos.y + 10.0);
+        // The menu may use the whole window: the area is constrained to the screen, so a click
+        // near an edge moves the menu instead of shrinking it. The scroll bar then appears only
+        // when the rows cannot fit anywhere.
+        let max_height = Self::menu_max_height(screen_rect, screen_rect.min.y + 18.0);
 
         let menu_response = egui::Area::new(egui::Id::unique(id))
-            .fixed_pos(menu_pos)
+            .fixed_pos(screen_pos)
+            .constrain_to(screen_rect.shrink(8.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let palette = ui_palette_for_ui(ui);

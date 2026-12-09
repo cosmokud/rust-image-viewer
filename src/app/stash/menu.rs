@@ -18,19 +18,15 @@ impl ImageViewer {
         let close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
 
         let screen_rect = ctx.content_rect();
-        // Keep the menu on screen: in a short window it sits high enough that its scroll area
-        // still shows rows.
-        let menu_pos = egui::pos2(
-            menu_pos.x,
-            menu_pos
-                .y
-                .min((screen_rect.max.y - 96.0).max(screen_rect.min.y + 8.0)),
-        );
-        let max_height = Self::menu_max_height(screen_rect, menu_pos.y + 8.0);
+        // The menu may use the whole window: the area is constrained to the screen, so a
+        // right-click near an edge moves the menu instead of shrinking it. The scroll bar then
+        // appears only when the entries cannot fit anywhere.
+        let max_height = Self::menu_max_height(screen_rect, screen_rect.min.y + 16.0);
 
         let area = egui::Area::new(egui::Id::unique("stash_context_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(menu_pos)
+            .constrain_to(screen_rect.shrink(8.0))
             .show(ctx, |ui| {
                 let palette = ui_palette_for_ui(ui);
                 let menu_fill = if ui.visuals().dark_mode {
