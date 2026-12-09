@@ -247,17 +247,23 @@ impl ImageViewer {
         }
         let row_width = ui.available_width();
         // Fits the widest label of this tab, so labels are not cut while there is room. On a
-        // narrow dialog the label elides first: the control keeps `SETTINGS_CONTROLS_MIN_WIDTH`.
-        let label_slot = label_column.min((row_width - SETTINGS_CONTROLS_MIN_WIDTH).max(90.0));
+        // narrow dialog the label elides first, but only against what this row's control
+        // actually needs: holding the full controls minimum back for a 40 pt toggle elided
+        // labels while the space sat empty beside the toggle.
+        let controls_min = match setting.control() {
+            crate::settings_registry::RowControl::Toggle => 64.0,
+            _ => SETTINGS_CONTROLS_MIN_WIDTH,
+        };
+        let label_slot = label_column.min((row_width - controls_min).max(90.0));
         let mut changed = false;
         let mut write_now = false;
 
         let palette = ui_palette_for_ui(ui);
-        // A sub-toggle is indented a full tab stop under its parent. The label is centered in
-        // its slot, so the glyphs only move by half the space added: 56 pt of space is what
-        // puts the text itself one tab stop (~28 pt) right of where it sits level with the
-        // parent, which the old 18 pt (a ~9 pt shift, XMP vs Orientation) never read as.
-        let indent = if parent.is_some() { 56.0 } else { 0.0 };
+        // A sub-toggle is indented one tab stop (28 pt) under its parent. The label keeps its
+        // full slot width: shrinking it by the indent to keep a common right edge truncated
+        // "Orientation"/"Adjustments" with an ellipsis. The rect is invisible, so the glyphs
+        // simply shift right by the indent, into the slack before the control.
+        let indent = if parent.is_some() { 28.0 } else { 0.0 };
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             if parent.is_some() {
@@ -265,7 +271,7 @@ impl ImageViewer {
             }
             // The label takes the row height so the row itself is tall enough to right-click.
             let label_response = ui.add_sized(
-                [(label_slot - indent - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
+                [(label_slot - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
                 egui::Label::new(egui::RichText::new(setting.label).size(13.0).color(
                     if row_enabled {
                         palette.text
