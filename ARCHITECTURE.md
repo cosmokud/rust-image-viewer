@@ -851,6 +851,7 @@ Absolute paths are kept, relative ones canonicalized, Windows case folded, empty
 `zune-image` handles jpg/jpeg/png/webp/bmp/psd (`zune.rs`); `image` handles ico/tiff and acts as
 fallback (`image_decode.rs`). Techniques:
 
+- camera RAW (`wic_raw.rs`, `raw_preview.rs`; extensions in `constants.rs::RAW_IMAGE_EXTENSIONS`): recognized by extension and container header (TIFF-container RAWs need the extension to tell them from plain TIFF; signature-less containers such as old Minolta MRW/MDC, Kodak fixed-format `.raw`, and ARRI `.ari` fall back to the extension alone) and demosaiced full-size through system WIC codecs — never a bundled decoder — so coverage is per-machine: the Microsoft Raw Image Extension (or a vendor codec) must be installed for a format, and an undecodable file becomes a decode error, not dropped media. Grid/thumbnail requests prefer the maker's embedded JPEG preview (pure-Rust `zune-jpeg`) or a WIC thumbnail/codec-scaled decode, and if WIC cannot open the container at all (e.g. Sigma X3F) that embedded preview alone still renders.
 - `imagesize` header probing before any allocation (`probe.rs`),
 - `memmap2`-backed reader with a buffered fallback (`reader.rs`),
 - decode budget from the header (`budget.rs`): the ceiling is the `max_decode_megapixels`

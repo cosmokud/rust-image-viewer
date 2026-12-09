@@ -6,6 +6,8 @@
 
 - **Exact .ASS subtitle rendering** (Settings → Video → Subtitles, on by default): ASS/SSA subtitles, both external `.ass`/`.ssa` files and embedded MKV tracks with their font attachments, can be drawn by libass through a standalone `assrender` micro-pipeline, so their own styles, positioning and karaoke effects are exact. The main playback pipeline is untouched (`PLAY_FLAG_TEXT` stays off: zero-copy D3D12 output, clock sync and instant track switching keep working), the canvas is capped at 1920 px on the longer edge, embedded fonts are injected as tag attachments (Attachments at the end of an MKV are reached through `SeekHead` before the first cluster), and any failure falls back to the normal subtitle overlay instead of stalling the video. SRT/VTT subtitles are unaffected.
 
+- **Camera RAW viewing**: 40 camera RAW extensions (`.cr2`, `.cr3`, `.nef`, `.arw`, `.dng`, `.raf`, `.rw2`, `.orf` and 32 more — full list in the README formats table) now index, browse, and decode full-frame through Windows WIC in every mode; grid tiles use the embedded preview, and a format with no codec installed still falls back to that preview. Full RAW decoding requires the Microsoft Raw Image Extension from the Microsoft Store (or the camera maker's codec).
+
 ## [0.5.4] - 2026-12-07
 
 ### Changed

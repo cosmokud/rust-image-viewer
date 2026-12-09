@@ -101,8 +101,11 @@ File types are detected directly by extension, and every supported image and vid
 | **TIFF** | `.tiff`, `.tif` | High-bit-depth raster images |
 | **BMP** | `.bmp` | Uncompressed Windows bitmaps |
 | **ICO** | `.ico` | Windows icon files |
+| **Camera RAW** | `.3fr`, `.ari`, `.arq`, `.arw`, `.bay`, `.cap`, `.cr2`, `.cr3`, `.crw`, `.dcr`, `.dcs`, `.dng`, `.drf`, `.eip`, `.erf`, `.fff`, `.iiq`, `.k25`, `.kdc`, `.mdc`, `.mef`, `.mos`, `.mrw`, `.nef`, `.nrw`, `.obm`, `.orf`, `.pef`, `.ptx`, `.pxn`, `.r3d`, `.raf`, `.raw`, `.rw2`, `.rwl`, `.rwz`, `.sr2`, `.srf`, `.srw`, `.x3f` | Full-frame decode through Windows WIC — requires a system RAW codec (see note below) |
 
 Animated GIF and animated WebP play natively in floating, solo fullscreen, Long Strip, and Masonry modes without launching an external player.
+
+**RAW prerequisite:** RAW pixels come from Windows system codecs, not a bundled decoder, so install the free **Microsoft Raw Image Extension** from the Microsoft Store (or your camera maker's WIC codec) for the formats you shoot. Without a codec for a format, its embedded JPEG preview may still show in grids, but the full-resolution image cannot be decoded.
 
 ### Supported Video & Subtitle Formats
 
@@ -235,7 +238,7 @@ Yes. If you want a faster, lighter, offline-first alternative to Windows 10/11 P
 Rust Image Viewer uses a background directory indexer, persistent metadata caching, an off-thread decode pool, and a unified demand planner for Long Strip and Masonry views. Only visible tiles and a bounded directional prefetch margin are decoded and uploaded, keeping memory usage and frame rates stable across large folders.
 
 ### Does it support viewing Photoshop `.psd`, animated `.gif`, and animated `.webp` files?
-Yes. Static images (`.jpg`, `.png`, `.bmp`, `.ico`, `.tiff`, `.psd`) as well as animated `.gif` and animated `.webp` files render natively without plugins or external codecs.
+Yes. Static images (`.jpg`, `.png`, `.bmp`, `.ico`, `.tiff`, `.psd`) as well as animated `.gif` and animated `.webp` files render natively without plugins or external codecs. Camera RAW also opens, but full decoding needs the Microsoft Raw Image Extension installed (see Formats above).
 
 ### Is there a portable version that doesn't require installation?
 Yes. Every GitHub release includes standalone portable executables (`rust-image-viewer.exe` for AVX2 CPUs and `rust-image-viewer-legacy.exe` for older SSE4.2 CPUs).
