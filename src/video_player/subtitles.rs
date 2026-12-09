@@ -53,6 +53,33 @@ pub struct SubtitleCue {
     pub plain_text: String,
 }
 
+/// One raw ASS event, in the exact field order Matroska stores it in, so `assrender`'s
+/// `ass_process_chunk` can parse it with the track's own `[Events] Format` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssRawEvent {
+    pub start: Duration,
+    pub end: Duration,
+    /// `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
+    pub payload: String,
+}
+
+/// One font file attached to a container, handed to libass before its events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssFontAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+/// Everything `assrender` needs for one ASS/SSA track: its header, raw events and fonts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssTrackPayload {
+    pub is_ssa: bool,
+    pub header: Vec<u8>,
+    pub events: Vec<AssRawEvent>,
+    pub fonts: Arc<Vec<AssFontAttachment>>,
+}
+
 /// A parsed subtitle file, sorted by start time and indexed for active-cue lookup.
 ///
 /// Lookup is `O(log N + k)` in the number of active cues: a binary search over the sorted
@@ -65,11 +92,21 @@ pub struct ParsedSubtitleTrack {
     /// `max_end_prefix[i]` is the largest `end` among `cues[0..=i]`.
     max_end_prefix: Vec<Duration>,
     contains_cjk: bool,
+    /// Exact-render input for ASS/SSA tracks; `None` for every other format.
+    pub ass_payload: Option<Arc<AssTrackPayload>>,
 }
 
 #[allow(dead_code)]
 impl ParsedSubtitleTrack {
-    pub(crate) fn from_cues(mut cues: Vec<SubtitleCue>) -> Self {
+    pub(crate) fn from_cues(cues: Vec<SubtitleCue>) -> Self {
+        Self::from_cues_with_ass(cues, None)
+    }
+
+    /// Same, keeping the ASS/SSA payload an exact `assrender` overlay can draw.
+    pub(crate) fn from_cues_with_ass(
+        mut cues: Vec<SubtitleCue>,
+        ass_payload: Option<AssTrackPayload>,
+    ) -> Self {
         cues.retain(|cue| cue.end > cue.start);
         // Stable sort: cues that start together keep their file order.
         cues.sort_by_key(|cue| cue.start);
@@ -88,6 +125,7 @@ impl ParsedSubtitleTrack {
             cues,
             max_end_prefix,
             contains_cjk,
+            ass_payload: ass_payload.map(Arc::new),
         }
     }
 
@@ -621,58 +659,152 @@ pub(crate) fn ass_text_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_ass(content: &str) -> Vec<SubtitleCue> {
-    // (start, end, text, field count) of the `[Events]` dialogue format.
-    let mut format: Option<(usize, usize, usize, usize)> = None;
+/// The `[Events] Format` columns of an ASS/SSA script, by name.
+#[derive(Clone)]
+struct AssEventFormat {
+    fields: Vec<String>,
+    start: usize,
+    end: usize,
+    text: usize,
+}
+
+impl AssEventFormat {
+    /// The ASS default: `Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`.
+    fn default_ass() -> Self {
+        Self::from_fields("Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text")
+    }
+
+    fn from_fields(format: &str) -> Self {
+        let fields: Vec<String> = format
+            .split(',')
+            .map(|field| field.trim().to_ascii_lowercase())
+            .collect();
+        let position = |name: &str| fields.iter().position(|field| field == name);
+        Self {
+            start: position("start").unwrap_or(1),
+            end: position("end").unwrap_or(2),
+            text: position("text").unwrap_or(9),
+            fields,
+        }
+    }
+
+    fn column(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|field| field == name)
+    }
+}
+
+/// One ASS/SSA script: its header (up to and including `[Events] Format:`), its raw
+/// events and the styled cues the egui overlay can fall back to.
+struct AssScript {
+    header: Vec<u8>,
+    events: Vec<AssRawEvent>,
+    cues: Vec<SubtitleCue>,
+    is_ssa: bool,
+}
+
+/// Parse an ASS/SSA script once for both renderers.
+///
+/// The header is the text libass needs before any event: every line up to and including the
+/// `[Events]` `Format:` line. Each `Dialogue:` line becomes one [`AssRawEvent`] with a
+/// sequential `ReadOrder`, in the `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,
+/// Text` layout `ass_process_chunk` expects; `Comment:` lines are dropped.
+fn parse_ass_script(content: &str) -> AssScript {
+    let mut header = String::new();
+    let mut header_done = false;
     let mut in_events = false;
+    let mut format: Option<AssEventFormat> = None;
+    let mut events = Vec::new();
     let mut cues = Vec::new();
+    let mut is_ssa = false;
 
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(';') {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim();
+        let format_rest = in_events
+            .then(|| strip_prefix_ignore_case(trimmed, "Format:"))
+            .flatten();
+        let dialogue_rest = in_events
+            .then(|| strip_prefix_ignore_case(trimmed, "Dialogue:"))
+            .flatten();
+        if !header_done {
+            if dialogue_rest.is_some() && format.is_none() {
+                // No Format line before the first event: libass needs one to parse chunks.
+                header.push_str(
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+                );
+                header_done = true;
+            } else {
+                header.push_str(line);
+                header.push('\n');
+                if let Some(rest) = format_rest {
+                    // The Format line is the last header line: everything after it is events.
+                    format = Some(AssEventFormat::from_fields(rest));
+                    header_done = true;
+                    continue;
+                }
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') {
-            in_events = line.eq_ignore_ascii_case("[Events]");
+        if trimmed.starts_with('[') {
+            in_events = trimmed.eq_ignore_ascii_case("[Events]");
+            is_ssa |= trimmed.eq_ignore_ascii_case("[V4 Styles]");
             continue;
         }
-        if !in_events {
-            continue;
-        }
-        if let Some(rest) = strip_prefix_ignore_case(line, "Format:") {
-            let fields: Vec<String> = rest
-                .split(',')
-                .map(|field| field.trim().to_ascii_lowercase())
-                .collect();
-            let position = |name: &str| fields.iter().position(|field| field == name);
-            format = match (position("start"), position("end"), position("text")) {
-                (Some(start), Some(end), Some(text)) => Some((start, end, text, fields.len())),
-                _ => None,
-            };
-            continue;
-        }
-        let Some(rest) = strip_prefix_ignore_case(line, "Dialogue:") else {
+        let Some(rest) = dialogue_rest else {
             continue;
         };
-        // ASS: Layer, Start, End, …, Text (text last, index 9). SSA has the same shape.
-        let (start_index, end_index, text_index, field_count) = format.unwrap_or((1, 2, 9, 10));
-        let fields: Vec<&str> = rest.splitn(field_count.max(text_index + 1), ',').collect();
-        if fields.len() <= text_index {
+        let format = format.clone().unwrap_or_else(AssEventFormat::default_ass);
+        let field_count = format.fields.len().max(format.text + 1);
+        let fields: Vec<&str> = rest.splitn(field_count, ',').collect();
+        if fields.len() <= format.start.max(format.end).max(format.text) {
             continue;
         }
         let (Some(start), Some(end)) = (
-            parse_subtitle_time(fields[start_index]),
-            parse_subtitle_time(fields[end_index]),
+            parse_subtitle_time(fields[format.start]),
+            parse_subtitle_time(fields[format.end]),
         ) else {
             continue;
         };
-        let text = fields[text_index];
-        let lines = ass_text_lines(text);
+        let field = |name: &str, fallback: &str| -> String {
+            format
+                .column(name)
+                .and_then(|index| fields.get(index))
+                .map(|value| value.trim().to_string())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        let payload = format!(
+            "{},{},{},{},{},{},{},{},{}",
+            events.len(),
+            field("layer", "0"),
+            field("style", "Default"),
+            field("name", ""),
+            field("marginl", "0"),
+            field("marginr", "0"),
+            field("marginv", "0"),
+            field("effect", ""),
+            fields[format.text],
+        );
+        events.push(AssRawEvent {
+            start,
+            end,
+            payload,
+        });
+        let lines = ass_text_lines(fields[format.text]);
         if let Some(cue) = cue_from_text_lines(start, end, &lines) {
             cues.push(cue);
         }
     }
-    cues
+
+    // The exact renderer consumes events in time order; ReadOrder keeps its own value.
+    events.sort_by_key(|event| event.start);
+    AssScript {
+        header: header.into_bytes(),
+        events,
+        cues,
+        is_ssa,
+    }
 }
 
 fn looks_like_text(content: &str) -> bool {
@@ -687,31 +819,51 @@ fn looks_like_text(content: &str) -> bool {
     total > 0 && bad * 20 < total
 }
 
+/// What one format parser produced: plain cues, or an ASS script that also carries the
+/// exact-render payload.
+enum ParsedBody {
+    Cues(Vec<SubtitleCue>),
+    Ass(AssScript),
+}
+
 /// Parse subtitle text, using `ext` when it names a format and sniffing otherwise.
 pub fn parse_subtitle_str(content: &str, ext: Option<&str>) -> Result<ParsedSubtitleTrack, String> {
     let content = content.replace("\r\n", "\n").replace('\r', "\n");
     let ext = ext.map(|ext| ext.trim_start_matches('.').to_ascii_lowercase());
-    let cues = match ext.as_deref() {
-        Some("srt") => parse_srt(&content),
-        Some("vtt") | Some("webvtt") => parse_webvtt(&content),
-        Some("ass") | Some("ssa") => parse_ass(&content),
+    let body = match ext.as_deref() {
+        Some("srt") => ParsedBody::Cues(parse_srt(&content)),
+        Some("vtt") | Some("webvtt") => ParsedBody::Cues(parse_webvtt(&content)),
+        Some("ass") | Some("ssa") => ParsedBody::Ass(parse_ass_script(&content)),
         Some(_) | None => {
             let head = content.trim_start_matches('\u{FEFF}').trim_start();
             if head.starts_with("WEBVTT") {
-                parse_webvtt(&content)
+                ParsedBody::Cues(parse_webvtt(&content))
             } else if head.starts_with("[Script Info]") || content.contains("[Events]") {
-                parse_ass(&content)
+                ParsedBody::Ass(parse_ass_script(&content))
             } else if looks_like_text(&content) {
-                parse_srt(&content)
+                ParsedBody::Cues(parse_srt(&content))
             } else {
                 return Err("Unrecognized subtitle format".to_string());
             }
         }
     };
+    let (cues, ass_payload) = match body {
+        ParsedBody::Cues(cues) => (cues, None),
+        ParsedBody::Ass(mut script) => {
+            let is_ssa = script.is_ssa || matches!(ext.as_deref(), Some("ssa"));
+            let payload = AssTrackPayload {
+                is_ssa,
+                header: std::mem::take(&mut script.header),
+                events: std::mem::take(&mut script.events),
+                fonts: Arc::new(Vec::new()),
+            };
+            (std::mem::take(&mut script.cues), Some(payload))
+        }
+    };
     if cues.is_empty() {
         return Err("Subtitle file contains no valid cues".to_string());
     }
-    Ok(ParsedSubtitleTrack::from_cues(cues))
+    Ok(ParsedSubtitleTrack::from_cues_with_ass(cues, ass_payload))
 }
 
 /// Parse a subtitle file, detecting its encoding and format from the path's extension.
@@ -925,6 +1077,54 @@ mod tests {
             track.active_cues_at(Duration::from_millis(5_500))[0].plain_text,
             "reordered"
         );
+    }
+
+    #[test]
+    fn splits_an_external_ass_into_header_and_raw_events() {
+        let ass = "[Script Info]\nTitle: x\nPlayResX: 640\nPlayResY: 360\n\n\
+            [V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,40\n\n\
+            [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+            Effect, Text\n\
+            Dialogue: 0,0:00:01.00,0:00:02.50,Default,,10,20,30,,{\\i1}first\\Nsecond, with comma\n\
+            Comment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,ignored\n\
+            Dialogue: 1,0:00:02.00,0:00:04.00,Alt,Bob,0,0,0,fx,third\n";
+        let track = parse_subtitle_str(ass, Some("ass")).expect("parsed");
+        let payload = track.ass_payload.as_ref().expect("an ASS payload");
+        assert!(!payload.is_ssa);
+        assert!(payload.fonts.is_empty());
+
+        let header = String::from_utf8(payload.header.clone()).expect("utf-8 header");
+        assert!(header.starts_with("[Script Info]"));
+        assert!(header.contains("[V4+ Styles]"));
+        assert!(
+            header.trim_end().ends_with(
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+            ),
+            "header: {header:?}"
+        );
+        assert!(
+            !header.contains("Dialogue:"),
+            "events leaked into the header"
+        );
+
+        // Comment: lines are skipped, ReadOrder is sequential, the text keeps its commas.
+        assert_eq!(payload.events.len(), 2);
+        assert_eq!(
+            payload.events[0].payload,
+            "0,0,Default,,10,20,30,,{\\i1}first\\Nsecond, with comma"
+        );
+        assert_eq!(payload.events[0].start, Duration::from_secs(1));
+        assert_eq!(payload.events[0].end, Duration::from_millis(2500));
+        assert_eq!(payload.events[1].payload, "1,1,Alt,Bob,0,0,0,fx,third");
+        assert_eq!(payload.events[1].start, Duration::from_secs(2));
+
+        // SSA is flagged from its extension, and still yields a payload.
+        let ssa = "[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:05.00,0:00:06.00,Default,,0,0,0,,ssa line\n";
+        let track = parse_subtitle_str(ssa, Some("ssa")).expect("parsed");
+        let payload = track.ass_payload.as_ref().expect("an SSA payload");
+        assert!(payload.is_ssa);
+        // SSA's Marked column is not a Layer: it defaults to 0 for libass.
+        assert_eq!(payload.events[0].payload, "0,0,Default,,0,0,0,,ssa line");
     }
 
     #[test]

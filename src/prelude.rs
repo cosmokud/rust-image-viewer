@@ -48,10 +48,11 @@ pub(crate) use crate::single_instance::{FileReceiver, SingleInstanceResult};
 
 pub(crate) use crate::video_player::{
     create_video_player_with_fallback, detect_video_acceleration_capabilities, format_duration,
-    gstreamer_runtime_available, run_gst_with_timeout, short_language_tag, video_frame_to_rgba,
-    ParsedSubtitleTrack, SharedGpuBackend, SharedGpuVideoFrame, SubtitleCue, SubtitleSpan,
-    VideoAudioSelection, VideoColorMatrix, VideoColorRange, VideoFrame, VideoPixelFormat,
-    VideoPlayer, VideoSeekMode, VideoSubtitleSelection, VideoTrackInfo,
+    frame_has_pixels, gstreamer_runtime_available, run_gst_with_timeout, short_language_tag,
+    video_frame_to_rgba, AssFontAttachment, AssOverlayRenderer, AssRawEvent, AssRenderedFrame,
+    AssTrackPayload, ParsedSubtitleTrack, SharedGpuBackend, SharedGpuVideoFrame, SubtitleCue,
+    SubtitleSpan, VideoAudioSelection, VideoColorMatrix, VideoColorRange, VideoFrame,
+    VideoPixelFormat, VideoPlayer, VideoSeekMode, VideoSubtitleSelection, VideoTrackInfo,
     VideoTrackSelectionSnapshot,
 };
 

@@ -9,6 +9,7 @@
 //! | Windows GStreamer environment discovery | [`env`] |
 //! | Decoder preference/rank policy, demotions, candidates | [`decoders`], [`demotions`], [`candidates`] |
 //! | VP8/VP9 alpha handling and the opaque fallback memo | [`alpha`] |
+//! | Exact ASS/SSA rendering through a standalone `assrender` micro-pipeline | [`ass_renderer`] |
 //! | ISO-BMFF nesting guard before `qtdemux` | [`container_guard`] |
 //! | Building the pipeline with fallback | [`create`] |
 //! | Hardware-acceleration probes | [`caps`] |
@@ -30,6 +31,7 @@
 #![allow(unused_imports)]
 
 pub(crate) mod alpha;
+pub(crate) mod ass_renderer;
 pub(crate) mod bus_errors;
 pub(crate) mod candidates;
 pub(crate) mod caps;
@@ -60,6 +62,7 @@ pub(crate) mod tests;
 pub(crate) mod types;
 
 pub(crate) use alpha::*;
+pub(crate) use ass_renderer::*;
 pub(crate) use bus_errors::*;
 pub(crate) use candidates::*;
 pub(crate) use caps::*;

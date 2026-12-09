@@ -1151,6 +1151,33 @@ thumbnail, mipmapped texture — and reports the step after which the device was
 runs the real zero-copy playback path and reports frames delivered, frames imported, and VRAM;
 `RIV_GPU_PROBE_OUTPUT_SIDE=native` removes the bound above to reproduce the no-frames case.
 
+### 10.10 Subtitle overlays and exact ASS rendering (`subtitles.rs`, `container_subtitles.rs`, `ass_renderer.rs`)
+
+Text subtitles never go through `playbin`: an external sidecar is parsed in-process, and the
+embedded text tracks of a local MKV/WebM/MP4 are extracted sparsely on a background thread
+(`container_subtitles.rs`, walking the container structure and seeking over every payload that is
+not a subtitle block), so both are in-memory cue lists on the same `stream_time` clock as the
+uploaded video frame. Switching tracks or sidecars is a swap of parsed cues, no pipeline write and
+no flush seek. The egui overlay in `src/app/video/subtitle_overlay.rs` draws them.
+
+ASS/SSA can additionally be rendered *exactly* (styles, positioning, karaoke) by libass through
+GStreamer's `assrender`, behind the **Exact .ASS rendering** toggle (`subtitle_exact_ass`, off by
+default). This is a standalone micro-pipeline in `ass_renderer.rs`, driven from the UI thread, and
+the main playback pipeline is untouched: `PLAY_FLAG_TEXT` stays off, so zero-copy D3D12 output,
+clock sync and 0 ms switching keep working. A transparent RGBA `appsrc` feeds `assrender`, whose
+`text_sink` receives the script header as `codec_data` on the caps and one buffer per event, and an
+`appsink` returns the composited frame. The canvas is the video size capped at 1920 px on the
+longer edge; embedded MKV font attachments are injected as `GST_TAG_ATTACHMENT` samples; a marker
+buffer queued behind the events (seen and dropped by a pad probe on `text_sink`) makes the
+two-`appsrc` handoff race-free. Nothing is rendered when no event covers the requested time, a
+repeated time is served from the frame cache, and a backward seek rebuilds the micro-pipeline.
+Every failure (plugin missing, bad header, timeout) is recorded and falls back to the egui
+overlay, never to a stalled video.
+
+Matroska attachments are often at the end of the file: the EBML scanner reads `SeekHead` first,
+and if it references `Attachments` it seeks there before walking the clusters, so the fonts of
+the first ASS cue at `t = 0` are already registered.
+
 ---
 
 ## 11. Rendering and the GPU shaders (`src/wgpu_shaders/`)

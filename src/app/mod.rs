@@ -494,6 +494,13 @@ pub(crate) struct ImageViewer {
     /// Dimensions corresponding to the current `video_texture`.
     /// Used to keep showing the last frame while a new video is loading.
     pub(crate) video_texture_dims: Option<(u32, u32)>,
+    /// Exact ASS/SSA overlay renderer (a standalone `assrender` micro-pipeline; the main
+    /// playback pipeline is never involved).
+    pub(crate) ass_overlay_renderer: AssOverlayRenderer,
+    /// The uploaded exact-ASS overlay texture and the frame generation it came from.
+    pub(crate) ass_overlay_texture: Option<(u64, egui::TextureHandle)>,
+    /// Same, for the focused manga video tile.
+    pub(crate) manga_ass_overlay_texture: Option<(u64, egui::TextureHandle)>,
     /// Current media type being displayed
     pub(crate) current_media_type: Option<MediaType>,
     /// Prefetched first-frame thumbnail used while a solo video is still warming up.
@@ -1337,6 +1344,9 @@ impl ImageViewer {
             solo_video_gpu_surface: None,
             video_texture_source_path: None,
             video_texture_dims: None,
+            ass_overlay_renderer: AssOverlayRenderer::new(),
+            ass_overlay_texture: None,
+            manga_ass_overlay_texture: None,
             current_media_type: None,
             pending_video_thumbnail_placeholder: None,
             pending_mode_switch_placeholder: None,

@@ -62,6 +62,15 @@ impl ImageViewer {
                                     ui,
                                     &SubtitleOverlayStyle::from_config(&self.config),
                                 );
+                                if self.config.subtitle_exact_ass {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Custom style applies to SRT/VTT (exact .ASS active for ASS/SSA)",
+                                        )
+                                        .size(11.0)
+                                        .color(palette.text_faint),
+                                    );
+                                }
                                 ui.add_space(6.0);
                             }
                             for (offset, id) in card_ids.iter().enumerate() {

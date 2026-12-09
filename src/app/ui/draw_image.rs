@@ -1151,13 +1151,44 @@ impl ImageViewer {
                     // app, locked to the uploaded frame's stream_time, and clipped to the
                     // visible part of a zoomed/panned video.
                     if matches!(self.current_media_type, Some(MediaType::Video)) {
-                        if let Some(player) = self.video_player.as_ref() {
+                        // The exact ASS overlay is opt-in: turning it off frees its pipeline
+                        // and texture, and every failure falls back to the text overlay.
+                        if !self.config.subtitle_exact_ass {
+                            self.ass_overlay_renderer.reset();
+                            self.ass_overlay_texture = None;
+                        }
+                        let (ass, cues) = if let Some(player) = self.video_player.as_ref() {
                             let clock = self
                                 .solo_video_frame_pts
                                 .or_else(|| player.displayed_position());
+                            let ass = if self.config.subtitle_exact_ass {
+                                clock.and_then(|clock| {
+                                    player
+                                        .active_ass_subtitle_payload()
+                                        .map(|payload| (payload, clock))
+                                })
+                            } else {
+                                None
+                            };
                             let cues = clock
                                 .map(|clock| player.active_subtitle_cues(clock))
                                 .unwrap_or_default();
+                            (ass, cues)
+                        } else {
+                            (None, Vec::new())
+                        };
+                        let exact_painted = match ass {
+                            Some((payload, clock)) => self.paint_ass_overlay(
+                                ui,
+                                final_rect,
+                                &payload,
+                                (img_w, img_h),
+                                clock,
+                                false,
+                            ),
+                            None => false,
+                        };
+                        if !exact_painted {
                             Self::paint_subtitle_overlay(
                                 ui,
                                 final_rect,
@@ -1286,6 +1317,73 @@ impl ImageViewer {
             });
 
         animation_active
+    }
+
+    /// Paint the exact ASS overlay for `payload` over `rect`, uploading a new texture only
+    /// when a new frame was rendered. Returns whether it painted; `false` means the caller
+    /// keeps its text overlay.
+    pub(crate) fn paint_ass_overlay(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        payload: &AssTrackPayload,
+        video_size: (u32, u32),
+        clock: Duration,
+        manga: bool,
+    ) -> bool {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return false;
+        }
+        let Some(frame) = self
+            .ass_overlay_renderer
+            .render_frame(payload, video_size, clock)
+        else {
+            return false;
+        };
+        if !frame_has_pixels(frame) {
+            return false;
+        }
+        let generation = frame.generation;
+        let texture = if manga {
+            &mut self.manga_ass_overlay_texture
+        } else {
+            &mut self.ass_overlay_texture
+        };
+        let cached = texture
+            .as_ref()
+            .filter(|(cached, _)| *cached == generation)
+            .map(|(_, handle)| handle.clone());
+        let handle = match cached {
+            Some(handle) => handle,
+            None => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                let handle = ui.ctx().load_texture(
+                    if manga {
+                        "exact-ass-overlay-manga"
+                    } else {
+                        "exact-ass-overlay"
+                    },
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                *texture = Some((generation, handle.clone()));
+                handle
+            }
+        };
+        let clip = ui.clip_rect().intersect(rect);
+        if clip.width() <= 0.0 || clip.height() <= 0.0 {
+            return false;
+        }
+        ui.painter().with_clip_rect(clip).image(
+            handle.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        true
     }
 
     /// Decides whether Solo Fullscreen / FloatingSolo should paint the loading spinner over a

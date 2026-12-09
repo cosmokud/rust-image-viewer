@@ -37,6 +37,18 @@ const MAX_SUBTITLE_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 /// Largest header element (Info/Tracks) read; anything bigger is skipped, not trusted.
 const MAX_HEADER_ELEMENT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest CodecPrivate kept: an ASS header with its style table is a few KB.
+const MAX_ASS_HEADER_BYTES: u64 = 1024 * 1024;
+
+/// Largest one attached file (a font) read into memory.
+const MAX_ATTACHED_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Largest Attachments element walked.
+const MAX_ATTACHMENTS_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Most font attachments kept from one file.
+const MAX_FONT_ATTACHMENTS: usize = 64;
+
 /// Largest `moov` atom read into memory.
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -114,10 +126,12 @@ pub(crate) enum EmbeddedTrackCacheState {
 enum ScanUpdate {
     /// The container header's subtitle tracks, in stream order.
     Tracks(Vec<EmbeddedSubtitleTrackInfo>),
-    /// The cues of one track found so far (replaced wholesale, sorted).
+    /// The cues of one track found so far (replaced wholesale, sorted), plus the exact
+    /// `assrender` input when it is an ASS/SSA track.
     Cues {
         track: usize,
         cues: Vec<SubtitleCue>,
+        ass_payload: Option<AssTrackPayload>,
     },
 }
 
@@ -377,13 +391,17 @@ impl SharedScanSink {
                 shared.published = vec![None; tracks.len()];
                 shared.tracks = tracks;
             }
-            ScanUpdate::Cues { track, cues } => {
+            ScanUpdate::Cues {
+                track,
+                cues,
+                ass_payload,
+            } => {
                 if cues.is_empty() {
                     return;
                 }
                 // Build the snapshot before locking: the UI reads this cache every frame and
                 // must not wait for a sort of the whole track.
-                let parsed = Arc::new(ParsedSubtitleTrack::from_cues(cues));
+                let parsed = Arc::new(ParsedSubtitleTrack::from_cues_with_ass(cues, ass_payload));
                 let mut shared = self.shared.lock();
                 if shared.published.len() <= track {
                     shared.published.resize(track + 1, None);
@@ -419,6 +437,15 @@ const EBML_ID_SIMPLE_BLOCK: u32 = 0xA3;
 const EBML_ID_BLOCK_GROUP: u32 = 0xA0;
 const EBML_ID_BLOCK: u32 = 0xA1;
 const EBML_ID_BLOCK_DURATION: u32 = 0x9B;
+const EBML_ID_SEEK_HEAD: u32 = 0x114D9B74;
+const EBML_ID_SEEK: u32 = 0x4DBB;
+const EBML_ID_SEEK_ID: u32 = 0x53AB;
+const EBML_ID_SEEK_POSITION: u32 = 0x53AC;
+const EBML_ID_ATTACHMENTS: u32 = 0x1941A469;
+const EBML_ID_ATTACHED_FILE: u32 = 0x61A7;
+const EBML_ID_FILE_NAME: u32 = 0x466E;
+const EBML_ID_FILE_MIME_TYPE: u32 = 0x4660;
+const EBML_ID_FILE_DATA: u32 = 0x465C;
 
 /// Matroska track type `subtitle`.
 const MKV_TRACK_TYPE_SUBTITLE: u64 = 0x11;
@@ -493,6 +520,72 @@ fn skip_element<R: Seek>(reader: &mut R, element: &EbmlElement) -> io::Result<()
     Ok(())
 }
 
+/// One `AttachedFile`: its name, MIME type and bytes, kept only when it is a font.
+fn read_attached_file<R: Read + Seek>(
+    reader: &mut R,
+    element: &EbmlElement,
+) -> io::Result<Option<AssFontAttachment>> {
+    let Some(size) = element.size else {
+        skip_element(reader, element)?;
+        return Ok(None);
+    };
+    if size > MAX_ATTACHED_FILE_BYTES {
+        skip_element(reader, element)?;
+        return Ok(None);
+    }
+    let end = reader.stream_position()? + size;
+    let mut filename = String::new();
+    let mut mime_type = String::new();
+    let mut data = None;
+    while reader.stream_position()? < end {
+        let Some(child) = read_ebml_element(reader)? else {
+            break;
+        };
+        match child.id {
+            EBML_ID_FILE_NAME => {
+                filename = read_string_data(reader, child.size, 256)?.unwrap_or_default();
+            }
+            EBML_ID_FILE_MIME_TYPE => {
+                mime_type = read_string_data(reader, child.size, 128)?.unwrap_or_default();
+            }
+            EBML_ID_FILE_DATA => {
+                data = read_bytes(reader, child.size, MAX_ATTACHED_FILE_BYTES)?;
+            }
+            _ => skip_element(reader, &child)?,
+        }
+    }
+    if reader.stream_position()? < end {
+        reader.seek(SeekFrom::Start(end))?;
+    }
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    if !is_font_attachment(&filename, &mime_type) {
+        return Ok(None);
+    }
+    Ok(Some(AssFontAttachment {
+        filename,
+        mime_type,
+        data,
+    }))
+}
+
+/// Whether an attached file is a font, by its extension or MIME type.
+fn is_font_attachment(filename: &str, mime_type: &str) -> bool {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(extension.as_str(), "ttf" | "otf" | "ttc" | "woff") {
+        return true;
+    }
+    let mime = mime_type.to_ascii_lowercase();
+    mime.starts_with("font/")
+        || mime.contains("truetype")
+        || mime.contains("opentype")
+        || mime.contains("ms-opentype")
+}
+
 /// Read a big-endian unsigned integer payload (`TimestampScale`, `BlockDuration`, ...).
 fn read_uint_data<R: Read + Seek>(reader: &mut R, size: Option<u64>) -> io::Result<Option<u64>> {
     let Some(size) = size else {
@@ -527,39 +620,60 @@ fn read_string_data<R: Read + Seek>(
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// Read a payload of at most `cap` bytes; a bigger one is skipped whole.
+fn read_bytes<R: Read + Seek>(
+    reader: &mut R,
+    size: Option<u64>,
+    cap: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(size) = size else {
+        return Ok(None);
+    };
+    if size > cap {
+        skip_element_bytes(reader, size)?;
+        return Ok(None);
+    }
+    let mut bytes = vec![0u8; size as usize];
+    reader.read_exact(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn skip_element_bytes<R: Seek>(reader: &mut R, size: u64) -> io::Result<()> {
+    reader.seek(SeekFrom::Current(size.min(i64::MAX as u64) as i64))?;
+    Ok(())
+}
+
 fn ticks_to_duration(ticks: i64, scale_ns: u64) -> Duration {
     let nanos = (ticks.max(0) as u128) * scale_ns as u128;
     Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
 }
 
 /// A cue found in the container, plus whether its end came from the container.
+#[derive(Clone)]
 struct RawCue {
     cue: SubtitleCue,
     end_known: bool,
+    /// The original Matroska ASS line (`ReadOrder,Layer,...,Text`), for exact rendering.
+    ass_payload: Option<String>,
 }
 
 /// Sort and clamp a track's cues: an end the container did not give is cut at the next cue
 /// (never past the 3 s default).
-fn finalized_cues(raw: &[RawCue]) -> Vec<SubtitleCue> {
-    let mut cues: Vec<(SubtitleCue, bool)> = raw
-        .iter()
-        .map(|raw| (raw.cue.clone(), raw.end_known))
-        .collect();
-    cues.sort_by_key(|(cue, _)| cue.start);
+fn finalized_raw_cues(raw: &[RawCue]) -> Vec<RawCue> {
+    let mut cues: Vec<RawCue> = raw.to_vec();
+    cues.sort_by_key(|raw| raw.cue.start);
     for index in 0..cues.len() {
-        if cues[index].1 {
+        if cues[index].end_known {
             continue;
         }
         if let Some(next) = cues.get(index + 1) {
-            if next.0.start > cues[index].0.start {
-                cues[index].0.end = cues[index].0.end.min(next.0.start);
+            if next.cue.start > cues[index].cue.start {
+                cues[index].cue.end = cues[index].cue.end.min(next.cue.start);
             }
         }
     }
-    cues.into_iter()
-        .filter(|(cue, _)| cue.end > cue.start)
-        .map(|(cue, _)| cue)
-        .collect()
+    cues.retain(|raw| raw.cue.end > raw.cue.start);
+    cues
 }
 
 /// Text lines of one Matroska subtitle payload, by codec.
@@ -594,6 +708,27 @@ fn mkv_text_lines(codec: &str, payload: &[u8]) -> Vec<String> {
     text.lines().map(str::to_string).collect()
 }
 
+/// Whether a Matroska codec id is an ASS/SSA subtitle the exact renderer can draw.
+fn is_ass_codec(codec: &str) -> bool {
+    let upper = codec.to_ascii_uppercase();
+    upper.starts_with("S_TEXT/ASS")
+        || upper.starts_with("S_ASS")
+        || upper.starts_with("S_TEXT/SSA")
+        || upper.starts_with("S_SSA")
+}
+
+/// Whether a Matroska codec id is the legacy SubStation Alpha flavour.
+fn is_ssa_codec(codec: &str) -> bool {
+    let upper = codec.to_ascii_uppercase();
+    upper.starts_with("S_TEXT/SSA") || upper.starts_with("S_SSA")
+}
+
+/// The ASS/SSA specifics of one embedded subtitle track: its CodecPrivate header.
+struct MkvAssTrack {
+    header: Vec<u8>,
+    is_ssa: bool,
+}
+
 /// The fields of one Matroska `TrackEntry` this module cares about.
 #[derive(Default)]
 struct MkvTrackEntry {
@@ -605,6 +740,8 @@ struct MkvTrackEntry {
     title: Option<String>,
     is_default: bool,
     is_forced: bool,
+    /// `CodecPrivate` of an ASS/SSA track: the script header libass needs first.
+    codec_private: Option<Vec<u8>>,
 }
 
 /// Everything one MKV scan carries between clusters.
@@ -615,6 +752,10 @@ struct MkvScanState {
     track_infos: Vec<EmbeddedSubtitleTrackInfo>,
     codecs: Vec<String>,
     raw_cues: Vec<Vec<RawCue>>,
+    /// Per subtitle track: the ASS header when it is an ASS/SSA track.
+    ass_tracks: Vec<Option<MkvAssTrack>>,
+    /// Font attachments, shared by every ASS track of the file.
+    fonts: Arc<Vec<AssFontAttachment>>,
     published_counts: Vec<usize>,
     clusters_since_publish: usize,
     last_publish: Instant,
@@ -628,6 +769,8 @@ impl Default for MkvScanState {
             track_infos: Vec::new(),
             codecs: Vec::new(),
             raw_cues: Vec::new(),
+            ass_tracks: Vec::new(),
+            fonts: Arc::new(Vec::new()),
             published_counts: Vec::new(),
             clusters_since_publish: 0,
             last_publish: Instant::now(),
@@ -643,18 +786,57 @@ impl MkvScanState {
 
     /// Publish every track that grew since the last publish.
     fn publish(&mut self, updates: &mut dyn FnMut(ScanUpdate)) {
-        for (index, raw) in self.raw_cues.iter().enumerate() {
-            if raw.is_empty() || raw.len() == self.published_counts[index] {
+        for index in 0..self.raw_cues.len() {
+            if self.raw_cues[index].is_empty()
+                || self.raw_cues[index].len() == self.published_counts[index]
+            {
                 continue;
             }
-            self.published_counts[index] = raw.len();
+            self.published_counts[index] = self.raw_cues[index].len();
+            let finalized = finalized_raw_cues(&self.raw_cues[index]);
+            let cues: Vec<SubtitleCue> = finalized.iter().map(|raw| raw.cue.clone()).collect();
+            let ass_payload = self.ass_payload_for(index, &finalized);
             updates(ScanUpdate::Cues {
                 track: index,
-                cues: finalized_cues(raw),
+                cues,
+                ass_payload,
             });
         }
         self.clusters_since_publish = 0;
         self.last_publish = Instant::now();
+    }
+
+    /// Republish every track from scratch: used when font attachments arrive late, since a
+    /// payload already published without fonts has to be rebuilt with them.
+    fn republish_all(&mut self, updates: &mut dyn FnMut(ScanUpdate)) {
+        self.published_counts
+            .iter_mut()
+            .for_each(|count| *count = 0);
+        self.publish(updates);
+    }
+
+    /// The exact `assrender` input for one finalized ASS/SSA track, if it has any events.
+    fn ass_payload_for(&self, track: usize, finalized: &[RawCue]) -> Option<AssTrackPayload> {
+        let ass = self.ass_tracks.get(track)?.as_ref()?;
+        let events: Vec<AssRawEvent> = finalized
+            .iter()
+            .filter_map(|raw| {
+                Some(AssRawEvent {
+                    start: raw.cue.start,
+                    end: raw.cue.end,
+                    payload: raw.ass_payload.clone()?,
+                })
+            })
+            .collect();
+        if events.is_empty() {
+            return None;
+        }
+        Some(AssTrackPayload {
+            is_ssa: ass.is_ssa,
+            header: ass.header.clone(),
+            events,
+            fonts: Arc::clone(&self.fonts),
+        })
     }
 
     /// One last publish at the end of the stream, so the tail cues are never lost.
@@ -759,7 +941,11 @@ impl MkvScanState {
                     entry.is_forced = read_uint_data(reader, child.size)?.unwrap_or(0) != 0;
                 }
                 // CodecPrivate carries headers/styles, never the cue text this module draws.
-                EBML_ID_CODEC_PRIVATE => skip_element(reader, &child)?,
+                // It is kept only for an ASS/SSA track (the script header libass parses
+                // first), decided once the whole entry - including a later CodecID - is read.
+                EBML_ID_CODEC_PRIVATE => {
+                    entry.codec_private = read_bytes(reader, child.size, MAX_ASS_HEADER_BYTES)?;
+                }
                 _ => skip_element(reader, &child)?,
             }
         }
@@ -784,6 +970,11 @@ impl MkvScanState {
             is_default: entry.is_default,
             is_forced: entry.is_forced,
         });
+        self.ass_tracks
+            .push(is_ass_codec(&entry.codec).then(|| MkvAssTrack {
+                header: entry.codec_private.clone().unwrap_or_default(),
+                is_ssa: is_ssa_codec(&entry.codec),
+            }));
         self.codecs.push(entry.codec);
         self.raw_cues.push(Vec::new());
         self.published_counts.push(0);
@@ -795,6 +986,96 @@ impl MkvScanState {
             }
         }
         Ok(())
+    }
+
+    /// Collect the font files of one `Attachments` element into the shared list.
+    fn read_attachments<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        element: &EbmlElement,
+    ) -> io::Result<()> {
+        let Some(size) = element.size else {
+            return skip_element(reader, element);
+        };
+        if size > MAX_ATTACHMENTS_BYTES {
+            return skip_element(reader, element);
+        }
+        let end = reader.stream_position()? + size;
+        while reader.stream_position()? < end && self.fonts.len() < MAX_FONT_ATTACHMENTS {
+            let Some(child) = read_ebml_element(reader)? else {
+                break;
+            };
+            if child.id == EBML_ID_ATTACHED_FILE {
+                if let Some(font) = read_attached_file(reader, &child)? {
+                    Arc::make_mut(&mut self.fonts).push(font);
+                }
+            } else {
+                skip_element(reader, &child)?;
+            }
+        }
+        if reader.stream_position()? < end {
+            reader.seek(SeekFrom::Start(end))?;
+        }
+        Ok(())
+    }
+
+    /// `(element id, payload position)` pairs of a `SeekHead`: positions are relative to the
+    /// start of the Segment's data, so Attachments stored after the clusters can be found
+    /// before any cluster is walked.
+    fn read_seek_head<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        element: &EbmlElement,
+    ) -> io::Result<Vec<(u32, u64)>> {
+        let Some(size) = element.size else {
+            skip_element(reader, element)?;
+            return Ok(Vec::new());
+        };
+        if size > MAX_HEADER_ELEMENT_BYTES {
+            skip_element(reader, element)?;
+            return Ok(Vec::new());
+        }
+        let end = reader.stream_position()? + size;
+        let mut entries = Vec::new();
+        while reader.stream_position()? < end && entries.len() < 64 {
+            let Some(child) = read_ebml_element(reader)? else {
+                break;
+            };
+            if child.id != EBML_ID_SEEK {
+                skip_element(reader, &child)?;
+                continue;
+            }
+            let Some(seek_size) = child.size else {
+                break;
+            };
+            let seek_end = reader.stream_position()? + seek_size;
+            let mut id = None;
+            let mut position = None;
+            while reader.stream_position()? < seek_end {
+                let Some(field) = read_ebml_element(reader)? else {
+                    break;
+                };
+                match field.id {
+                    EBML_ID_SEEK_ID => {
+                        id = read_uint_data(reader, field.size)?.map(|value| value as u32);
+                    }
+                    EBML_ID_SEEK_POSITION => {
+                        position = read_uint_data(reader, field.size)?;
+                    }
+                    _ => skip_element(reader, &field)?,
+                }
+            }
+            if reader.stream_position()? < seek_end {
+                reader.seek(SeekFrom::Start(seek_end))?;
+            }
+            if let (Some(id), Some(position)) = (id, position) {
+                entries.push((id, position));
+            }
+        }
+        if reader.stream_position()? < end {
+            reader.seek(SeekFrom::Start(end))?;
+        }
+        Ok(entries)
     }
 
     fn read_cluster<R: Read + Seek>(
@@ -986,6 +1267,8 @@ fn read_mkv_block<R: Read + Seek>(
         .get(track_index)
         .map(String::as_str)
         .unwrap_or_default();
+    // ASS keeps its original line for the exact renderer: libass parses the same fields.
+    let ass_payload = is_ass_codec(codec).then(|| decode_subtitle_bytes(&payload));
     let lines = mkv_text_lines(codec, &payload);
     if lines.is_empty() {
         return Ok(None);
@@ -1000,6 +1283,7 @@ fn read_mkv_block<R: Read + Seek>(
     cues.push(RawCue {
         cue,
         end_known: false,
+        ass_payload,
     });
     Ok(Some((track_index, cues.len() - 1)))
 }
@@ -1038,11 +1322,12 @@ fn scan_mkv_segment<R: Read + Seek>(
     cancel: &AtomicBool,
     updates: &mut dyn FnMut(ScanUpdate),
 ) -> io::Result<()> {
-    let end = match size {
-        Some(size) => Some(reader.stream_position()? + size),
-        None => None,
-    };
+    // SeekHead positions are relative to the first byte of the Segment's payload.
+    let segment_start = reader.stream_position()?;
+    let end = size.map(|size| segment_start + size);
     let mut state = MkvScanState::default();
+    let mut attachments_read = false;
+    let mut attachments_position: Option<u64> = None;
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -1062,7 +1347,41 @@ fn scan_mkv_segment<R: Read + Seek>(
                 state.read_tracks(reader, &element)?;
                 updates(ScanUpdate::Tracks(state.track_infos.clone()));
             }
+            EBML_ID_SEEK_HEAD => {
+                for (id, position) in state.read_seek_head(reader, &element)? {
+                    // Attachments are often at the end of the file, after every cluster:
+                    // seek to them before walking the clusters so the fonts of the first
+                    // ASS cue at t = 0 are already registered.
+                    if id == EBML_ID_ATTACHMENTS && !attachments_read {
+                        attachments_position = Some(segment_start + position);
+                    }
+                }
+            }
+            EBML_ID_ATTACHMENTS => {
+                // Already read through a SeekHead: reading it twice would duplicate the fonts.
+                if !attachments_read {
+                    state.read_attachments(reader, &element)?;
+                    attachments_read = true;
+                    state.republish_all(updates);
+                } else {
+                    skip_element(reader, &element)?;
+                }
+            }
             EBML_ID_CLUSTER => {
+                if !attachments_read {
+                    if let Some(target) = attachments_position.take() {
+                        let resume = reader.stream_position()?;
+                        reader.seek(SeekFrom::Start(target))?;
+                        if let Some(attachments) = read_ebml_element(reader)? {
+                            if attachments.id == EBML_ID_ATTACHMENTS {
+                                state.read_attachments(reader, &attachments)?;
+                                attachments_read = true;
+                                state.republish_all(updates);
+                            }
+                        }
+                        reader.seek(SeekFrom::Start(resume))?;
+                    }
+                }
                 state.read_cluster(reader, element.size, cancel)?;
                 state.clusters_since_publish += 1;
                 if state.should_publish() {
@@ -1683,7 +2002,11 @@ fn scan_mp4(
                 cues.push(cue);
             }
         }
-        updates(ScanUpdate::Cues { track: index, cues });
+        updates(ScanUpdate::Cues {
+            track: index,
+            cues,
+            ass_payload: None,
+        });
     }
     Ok(())
 }
@@ -1846,20 +2169,36 @@ mod tests {
     }
 
     /// Run a container scan to completion, collecting what it published.
-    fn collect_scan(path: &Path) -> (Vec<EmbeddedSubtitleTrackInfo>, Vec<Vec<SubtitleCue>>) {
+    fn collect_scan(
+        path: &Path,
+    ) -> (
+        Vec<EmbeddedSubtitleTrackInfo>,
+        Vec<Vec<SubtitleCue>>,
+        Vec<Option<AssTrackPayload>>,
+    ) {
         let mut tracks = Vec::new();
         let mut cues: Vec<Vec<SubtitleCue>> = Vec::new();
+        let mut ass: Vec<Option<AssTrackPayload>> = Vec::new();
         let cancel = AtomicBool::new(false);
         let mut updates = |update: ScanUpdate| match update {
             ScanUpdate::Tracks(found) => {
                 cues.resize(found.len(), Vec::new());
+                ass.resize(found.len(), None);
                 tracks = found;
             }
-            ScanUpdate::Cues { track, cues: found } => {
+            ScanUpdate::Cues {
+                track,
+                cues: found,
+                ass_payload,
+            } => {
                 if cues.len() <= track {
                     cues.resize(track + 1, Vec::new());
+                    ass.resize(track + 1, None);
                 }
                 cues[track] = found;
+                if ass_payload.is_some() {
+                    ass[track] = ass_payload;
+                }
             }
         };
         let extension = path
@@ -1875,14 +2214,17 @@ mod tests {
             let mut file = File::open(path).expect("fixture opens");
             scan_mp4(&mut file, &cancel, &mut updates).expect("mp4 scan");
         }
-        (tracks, cues)
+        (tracks, cues, ass)
     }
 
     #[test]
     fn extracts_mkv_text_subtitles_and_skips_payloads() {
         let dir = temp_dir("mkv");
         let path = write_mkv_fixture(&dir, false);
-        let (tracks, cues) = collect_scan(&path);
+        let (tracks, cues, ass) = collect_scan(&path);
+        // The ASS track keeps its exact payload; the SRT one has none.
+        assert!(ass[1].is_some());
+        assert!(ass[0].is_none());
 
         assert_eq!(
             tracks.len(),
@@ -1924,12 +2266,101 @@ mod tests {
     fn handles_unknown_size_segment_and_clusters() {
         let dir = temp_dir("mkv_unknown");
         let path = write_mkv_fixture(&dir, true);
-        let (tracks, cues) = collect_scan(&path);
+        let (tracks, cues, _ass) = collect_scan(&path);
         assert_eq!(tracks.len(), 3);
         assert!(cues[0].len() >= 2);
         assert!(cues[1]
             .iter()
             .any(|cue| cue.plain_text.contains("ass line")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A MKV whose Attachments sit after the clusters, reachable only through SeekHead, with
+    /// an ASS track carrying CodecPrivate.
+    fn write_mkv_fixture_with_attachments(dir: &Path) -> PathBuf {
+        let info = ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000);
+        let header = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n\
+            [V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,40\n\n\
+            [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+            Effect, Text\n";
+        let mut tracks = mkv_track_entry(1, 1, "V_VP9", &[]);
+        tracks.extend(mkv_track_entry(
+            2,
+            0x11,
+            "S_TEXT/ASS",
+            &[ebml(&[0x63, 0xA2], header)],
+        ));
+        let tracks = ebml(&[0x16, 0x54, 0xAE, 0x6B], &tracks);
+
+        let mut cluster = ebml_uint(&[0xE7], 0);
+        cluster.extend(simple_block(2, 0, b"0,0,Default,,0,0,0,,ass line one"));
+        cluster.extend(simple_block(2, 500, b"7,0,Default,,0,0,0,,ass line two"));
+        let cluster = ebml(&[0x1F, 0x43, 0xB6, 0x75], &cluster);
+
+        // The font is what assrender needs; the cover is an attachment it must not collect.
+        let mut font = ebml_string(&[0x46, 0x6E], "font.ttf");
+        font.extend(ebml_string(&[0x46, 0x60], "application/x-truetype-font"));
+        font.extend(ebml(&[0x46, 0x5C], b"fake font bytes"));
+        let font = ebml(&[0x61, 0xA7], &font);
+        let mut cover = ebml_string(&[0x46, 0x6E], "cover.jpg");
+        cover.extend(ebml_string(&[0x46, 0x60], "image/jpeg"));
+        cover.extend(ebml(&[0x46, 0x5C], b"jpeg bytes"));
+        let cover = ebml(&[0x61, 0xA7], &cover);
+        let attachments = ebml(&[0x19, 0x41, 0xA4, 0x69], &[font, cover].concat());
+
+        // A fixed-width SeekPosition keeps the SeekHead's own length stable, so the position
+        // it stores can be computed from that length.
+        let seek_head_with = |position: u64| {
+            let mut seek = ebml(&[0x53, 0xAB], &[0x19, 0x41, 0xA4, 0x69]);
+            seek.extend(ebml(&[0x53, 0xAC], &position.to_be_bytes()));
+            ebml(&[0x11, 0x4D, 0x9B, 0x74], &ebml(&[0x4D, 0xBB], &seek))
+        };
+        let seek_head_len = seek_head_with(0).len() as u64;
+        let before_attachments = [info.clone(), tracks.clone(), cluster.clone()]
+            .concat()
+            .len() as u64;
+        let seek_head = seek_head_with(seek_head_len + before_attachments);
+
+        let segment_payload = [seek_head, info, tracks, cluster, attachments].concat();
+        let segment = ebml(&[0x18, 0x53, 0x80, 0x67], &segment_payload);
+        let header = ebml(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &ebml_string(&[0x42, 0x82], "matroska"),
+        );
+        let path = dir.join("attached.mkv");
+        std::fs::write(&path, [header, segment].concat()).expect("fixture written");
+        path
+    }
+
+    /// Font attachments are often at the end of an anime MKV: SeekHead has to reach them
+    /// before the clusters so the first ASS cue renders with its embedded font at t = 0.
+    #[test]
+    fn reads_mkv_font_attachments_from_a_trailing_seek_head() {
+        let dir = temp_dir("mkv_attach");
+        let path = write_mkv_fixture_with_attachments(&dir);
+        let (tracks, cues, ass) = collect_scan(&path);
+
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].codec, "S_TEXT/ASS");
+        assert!(tracks[0].is_text);
+        assert_eq!(cues[0].len(), 2, "cues: {:?}", cues[0]);
+
+        let payload = ass[0].as_ref().expect("the ASS track keeps its payload");
+        assert!(!payload.is_ssa);
+        let header = String::from_utf8_lossy(&payload.header);
+        assert!(header.contains("[V4+ Styles]"), "header: {header:?}");
+        assert_eq!(payload.events.len(), 2);
+        assert_eq!(
+            payload.events[0].payload,
+            "0,0,Default,,0,0,0,,ass line one"
+        );
+        assert_eq!(payload.events[0].start, Duration::ZERO);
+        // Only the font attachment is kept, and it is shared with the track's payload.
+        assert_eq!(payload.fonts.len(), 1, "fonts: {:?}", payload.fonts);
+        assert_eq!(payload.fonts[0].filename, "font.ttf");
+        assert_eq!(payload.fonts[0].mime_type, "application/x-truetype-font");
+        assert_eq!(payload.fonts[0].data, b"fake font bytes");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2130,7 +2561,7 @@ mod tests {
     fn extracts_mp4_text_subtitles_with_edit_list_timing() {
         let dir = temp_dir("mp4");
         let path = write_mp4_fixture(&dir, &[(10_000, 1000)]);
-        let (tracks, cues) = collect_scan(&path);
+        let (tracks, cues, _ass) = collect_scan(&path);
 
         assert_eq!(
             tracks.len(),
@@ -2164,7 +2595,7 @@ mod tests {
     fn an_empty_edit_delays_mp4_subtitles() {
         let dir = temp_dir("mp4_edit");
         let path = write_mp4_fixture(&dir, &[(500, -1), (10_000, 0)]);
-        let (_, cues) = collect_scan(&path);
+        let (_, cues, _) = collect_scan(&path);
         let first = cues[0]
             .iter()
             .find(|cue| cue.plain_text.contains("mp4 line one"))

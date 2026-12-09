@@ -121,6 +121,7 @@ impl ImageViewer {
         self.manga_video_gpu_surfaces.remove(&index);
         self.manga_video_texture_paths.remove(&index);
         self.manga_video_texture_last_used.remove(&index);
+        self.manga_ass_overlay_texture = None;
         if let Some(ref rs) = self.wgpu_render_state {
             crate::wgpu_shaders::remove_gpu_video_surface(
                 rs,
@@ -134,6 +135,7 @@ impl ImageViewer {
         self.manga_video_gpu_surfaces.clear();
         self.manga_video_texture_paths.clear();
         self.manga_video_texture_last_used.clear();
+        self.manga_ass_overlay_texture = None;
         if let Some(ref rs) = self.wgpu_render_state {
             crate::wgpu_shaders::clear_manga_gpu_video_surfaces(rs);
         }

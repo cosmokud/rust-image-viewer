@@ -193,6 +193,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         144 => SettingValue::Text(rgb_text(config.subtitle_bg_color)),
         145 => SettingValue::Num(config.subtitle_bg_opacity as f64),
         146 => SettingValue::Num(config.subtitle_bottom_margin_percent as f64),
+        147 => SettingValue::Bool(config.subtitle_exact_ass),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -222,6 +223,7 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         69 => config.decode_memory_guard = value,
         129 => config.floating_mode_remember_position = value,
         140 => config.subtitle_bold = value,
+        147 => config.subtitle_exact_ass = value,
         141 => config.subtitle_italic = value,
         142 => config.subtitle_underline = value,
         131 => config.check_for_updates = value,

@@ -877,6 +877,35 @@ impl VideoPlayer {
         }
     }
 
+    /// The exact `assrender` input of the current subtitle selection, when it is an ASS/SSA
+    /// track the app draws itself (an external sidecar or a sparse container's text track).
+    ///
+    /// Returns `None` for SRT/VTT tracks, for bitmap tracks `playbin` renders, and while an
+    /// embedded ASS track has not been extracted yet.
+    pub fn active_ass_subtitle_payload(&self) -> Option<Arc<AssTrackPayload>> {
+        match &self.subtitle_selection {
+            VideoSubtitleSelection::External(_) => self
+                .active_external_subtitle
+                .as_ref()
+                .and_then(|track| track.ass_payload.clone()),
+            VideoSubtitleSelection::Embedded(index) => {
+                if !self.embedded_track_uses_app_overlay(*index) {
+                    return None;
+                }
+                match self
+                    .embedded_subtitle_cache
+                    .state_for_track(*index as usize)
+                {
+                    EmbeddedTrackCacheState::Ready(track)
+                    | EmbeddedTrackCacheState::Loading(Some(track)) => track.ass_payload.clone(),
+                    EmbeddedTrackCacheState::Loading(None)
+                    | EmbeddedTrackCacheState::BitmapOrUnsupported => None,
+                }
+            }
+            VideoSubtitleSelection::Off => None,
+        }
+    }
+
     /// Whether the text of the current subtitle selection needs the CJK font fallback.
     pub fn active_subtitle_needs_cjk_fonts(&self) -> bool {
         match &self.subtitle_selection {

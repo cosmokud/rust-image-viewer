@@ -1867,4 +1867,16 @@ pub const SETTINGS: &[Setting] = &[
         unused: false,
         action: None,
     },
+    Setting {
+        id: 147,
+        key: "subtitle_exact_ass",
+        tab: SettingsTab::Video,
+        label: "Exact .ASS rendering",
+        group: "Subtitles",
+        help: "Render ASS/SSA subtitles with libass, the same renderer mpv and VLC use, so their own styles, positioning and karaoke effects are exact. Needs the GStreamer assrender plugin; SRT/VTT subtitles keep the app's overlay, and a failed render falls back to it too.",
+        kind: SettingKind::Bool,
+        applies: Applies::Live,
+        unused: false,
+        action: None,
+    },
 ];

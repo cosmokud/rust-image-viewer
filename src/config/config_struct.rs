@@ -197,6 +197,9 @@ pub struct Config {
     pub subtitle_bg_opacity: u8,
     /// Bottom margin of the subtitle block as a percent of the video height.
     pub subtitle_bottom_margin_percent: u8,
+    /// Render ASS/SSA subtitles with libass (exact styles, positioning, karaoke) instead of the
+    /// app's own text overlay. SRT/VTT tracks are unaffected.
+    pub subtitle_exact_ass: bool,
 
     /// Startup window mode: `floating` (default) or `fullscreen`
     pub startup_window_mode: StartupWindowMode,

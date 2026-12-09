@@ -169,15 +169,59 @@ impl ImageViewer {
 
                 // The focused tile's subtitles, on the same clock as its frame.
                 if self.manga_focused_video_index == Some(idx) {
-                    if let Some(player) = self.manga_video_players.get(&idx) {
+                    if !self.config.subtitle_exact_ass {
+                        self.ass_overlay_renderer.reset();
+                        self.manga_ass_overlay_texture = None;
+                    }
+                    // The video itself may be letterboxed inside the tile: the exact ASS
+                    // overlay is positioned against the picture, not the tile.
+                    let video_dims = self
+                        .manga_video_gpu_surfaces
+                        .get(&idx)
+                        .map(|(_, width, height)| (*width, *height))
+                        .or_else(|| {
+                            self.manga_video_textures
+                                .get(&idx)
+                                .map(|(_, width, height)| (*width, *height))
+                        });
+                    let video_rect = match video_dims {
+                        Some((width, height)) => gallery_fit_rect(image_rect, width, height),
+                        None => image_rect,
+                    };
+                    let (ass, cues) = if let Some(player) = self.manga_video_players.get(&idx) {
                         let clock = self
                             .manga_focused_video_frame_pts
                             .filter(|(frame_idx, _)| *frame_idx == idx)
                             .map(|(_, pts)| pts)
                             .or_else(|| player.displayed_position());
+                        let ass = if self.config.subtitle_exact_ass {
+                            clock.and_then(|clock| {
+                                player
+                                    .active_ass_subtitle_payload()
+                                    .map(|payload| (payload, clock))
+                            })
+                        } else {
+                            None
+                        };
                         let cues = clock
                             .map(|clock| player.active_subtitle_cues(clock))
                             .unwrap_or_default();
+                        (ass, cues)
+                    } else {
+                        (None, Vec::new())
+                    };
+                    let exact_painted = match ass {
+                        Some((payload, clock)) => self.paint_ass_overlay(
+                            ui,
+                            video_rect,
+                            &payload,
+                            video_dims.unwrap_or((0, 0)),
+                            clock,
+                            true,
+                        ),
+                        None => false,
+                    };
+                    if !exact_painted {
                         Self::paint_subtitle_overlay(
                             ui,
                             image_rect,

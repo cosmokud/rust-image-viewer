@@ -35,6 +35,9 @@ impl ImageViewer {
         self.solo_video_gpu_surface = None;
         self.video_texture_source_path = None;
         self.video_texture_dims = None;
+        // The exact-ASS overlay belongs to the video that just went away.
+        self.ass_overlay_renderer.reset();
+        self.ass_overlay_texture = None;
         // A staged HQ surface only ever exists for a live solo video: it must not outlive it.
         self.clear_staged_solo_video_upgrade();
         if let Some(ref rs) = self.wgpu_render_state {

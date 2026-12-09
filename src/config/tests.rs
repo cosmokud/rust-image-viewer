@@ -177,6 +177,32 @@ pub(crate) fn shipped_legacy_config_matches_code_defaults() {
     assert!(diffs.is_empty(), "{diffs:#?}");
 }
 
+/// The exact ASS toggle ships off, parses from `[Video]`, and round-trips through the
+/// registry (which is also what the per-row reset and the presets write).
+#[test]
+pub(crate) fn subtitle_exact_ass_defaults_off_and_roundtrips() {
+    use crate::settings_registry::{
+        capture, default_value, render_preset, set, setting_index_for_key, SettingValue,
+    };
+
+    assert!(!Config::default().subtitle_exact_ass);
+    assert!(default_config_ini().contains("subtitle_exact_ass = false"));
+
+    let parsed = Config::parse_ini("[Video]\nsubtitle_exact_ass = true\n");
+    assert!(parsed.subtitle_exact_ass, "the INI key was not parsed");
+
+    let rendered = render_preset("exact", false, &capture(&parsed));
+    assert!(rendered.contains("subtitle_exact_ass = true"));
+
+    let id = setting_index_for_key("subtitle_exact_ass").expect("registered");
+    let mut config = Config::default();
+    set(&mut config, id, &SettingValue::Bool(true)).expect("set");
+    assert!(config.subtitle_exact_ass);
+    let reset = default_value(id).expect("has a default").clone();
+    set(&mut config, id, &reset).expect("reset");
+    assert!(!config.subtitle_exact_ass);
+}
+
 #[test]
 pub(crate) fn fullscreen_reset_fit_on_mode_switch_defaults_true() {
     let config = Config::default();
