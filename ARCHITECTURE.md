@@ -10,9 +10,10 @@ code for a given behaviour actually lives, in the order a question is normally a
 where is it, why is it built that way). Read §2 for the map, §3–§5 for the request lifetime, and
 jump to the chapter whose subject matches the change you were asked to make.
 
-Documented against **0.5.4** (the `wgpu`/DX12 renderer, GPU shaders and the release checker are new
-since 0.4.8; the `src/app/` split and the layered floating-zoom stage came before that. The
-previous revision of this file covered 0.4.8, and 0.4.1-rc.5 before it).
+Documented against **0.5.5** (image metadata, camera RAW, the subtitle overhaul with exact ASS
+rendering, and the default-app re-registration are new since 0.5.4; the `wgpu`/DX12 renderer and
+GPU shaders came with 0.5.0. The previous revision of this file covered 0.4.8, and 0.4.1-rc.5
+before it).
 
 ---
 
@@ -53,6 +54,7 @@ src/
   app/                    the application itself — see §2.3
   config/                 configuration: INI alias table, Config struct, defaults, presets
   image_loader/           static image + GIF + animated WebP decode, directory enumeration
+  image_metadata/         image metadata probing and visual application (EXIF/IPTC/XMP/C2PA/ICC/MakerNotes)
   manga_loader/           Long Strip / Masonry background pipeline
   metadata_cache/         persistent redb dimension cache + its writer thread
   settings_registry/      declarative setting table + generic get/set + preset files
@@ -88,6 +90,7 @@ than one file.
 | `src/manga_spatial.rs` | `rstar::RTree` wrapper (`SpatialRect`, `query_indices`, `query_vertical_band`) | Keeps visibility queries from going linear in huge folders |
 | `src/media_index.rs` | `MediaDirectoryIndex`: LRU of scanned directories (64 by default) | Removes a directory rescan per next/previous step |
 | `src/metadata_cache/` | Persistent dimensions/type/animation cache (redb + writer thread) | Warm opens without touching the file |
+| `src/image_metadata/` | Gated metadata pipeline: chunk extraction, per-standard parsers, orientation/XMP/ICC application to pixels | What `MetadataOptions` reads and what the View Metadata window shows |
 | `src/perf_metrics.rs` | `Metric`, `PerfMetrics`: `hdrhistogram` windows, p95 and counters | Feeds the FPS/metrics overlay |
 | `src/probe_gpu.rs` | `--probe-gpu` / `--probe-gpu-play` headless GPU probes | Names the step that takes the device down, and what a video costs in VRAM |
 | `src/probe_video.rs` | `--probe-video` headless decode probe | Diagnoses a decoder stack without a GUI |
@@ -824,6 +827,11 @@ Backend from config `manga_virtualization_backend`: `linear`, `rtree`, or `auto`
   epoch column decodes as epoch 0. A **video** dimension below the current epoch describes the
   coded frame rather than the displayed one (pre-PAR/rotation probes), so the lookup reports a
   miss and the file is re-probed; image dimensions were never affected and stay cached.
+- Dimension records store the raw coded size plus orientation/crop and the `probe_flags` bits of
+  the standards consulted (schema bumped in 0.5.5): a lookup only trusts a record whose flags
+  satisfy its own `MetadataOptions` — a record probed with EXIF off cannot serve an EXIF-on
+  lookup — and the display size is derived per options. Dimension probes use the
+  `for_dimension_probe` subset, so ICC is never parsed just to size a tile.
 - `SizeLimitedFileBackend` enforces `metadata_cache_max_size_mb`; the schema check deletes and
   rebuilds an old store.
 - Lookups hit the RAM mirror first and fall back to disk; dimension-record reads are deferred to
@@ -902,6 +910,30 @@ memoized per file stamp so dense browsing does not re-probe the same file.
 
 `set_frame`, `position_fraction`, `current_delay_ms`, `update_animation` etc. work for both GIF
 and animated WebP, which is what lets one seekbar serve both (§12.6).
+
+### 9.5 Image metadata (`src/image_metadata/`)
+
+One gated pipeline, driven by `MetadataOptions` (`types.rs`): EXIF on by default; IPTC, XMP,
+C2PA, ICC and MakerNotes opt-in, with the XMP orientation/adjustments sub-toggles counting only
+while XMP itself is on. Disabled standards are never extracted, let alone parsed.
+
+- `extract.rs` pulls raw chunks out of JPEG, PNG, WebP, GIF, TIFF-based RAW and ISOBMFF
+  containers; the per-standard parsers (`exif_parse`, `iptc`, `xmp`, `c2pa`, `icc`, `makernotes`)
+  summarize them into `ImageMetadataSummary`. RAW containers that hide their metadata (CR3, RAF,
+  X3F, …) fall back to the installed WIC codec for only the enabled standards still missing
+  (`merge_wic_raw_fallback`), opened once alongside the RAW probe.
+- `apply.rs` turns the summary into display-ready pixels: orientation, XMP crop and tonal
+  adjustments, and ICC-to-sRGB. Static, tiled, GIF and WebP decodes apply it before downscaling
+  and report the oriented display size, while decode limits keep the stored frame size. The
+  EXIF IFD1 thumbnail fast path compares oriented aspect ratios and is bypassed when the
+  primary carries ICC, XMP override/adjustments or MakerNotes (§9.1).
+- The same summary feeds the detached **View Metadata** window (`src/app/dialogs/metadata.rs`,
+  §12.3): one card per present standard, raw vs display dimensions, active transforms, and a
+  copyable plain-text report. Probes are cached per option mask, so a Settings toggle refreshes
+  it live and repeat frames are RAM lookups.
+- Toggling any `metadata_*` setting invalidates the metadata, texture and layout caches and
+  reloads the active views; dimension lookups answer any enabled subset from the stored raw
+  size plus probe flags (§8.1), so flipping EXIF off never needs a re-probe of untouched files.
 
 ---
 
@@ -1159,7 +1191,11 @@ embedded text tracks of a local MKV/WebM/MP4 are extracted sparsely on a backgro
 (`container_subtitles.rs`, walking the container structure and seeking over every payload that is
 not a subtitle block), so both are in-memory cue lists on the same `stream_time` clock as the
 uploaded video frame. Switching tracks or sidecars is a swap of parsed cues, no pipeline write and
-no flush seek. The egui overlay in `src/app/video/subtitle_overlay.rs` draws them.
+no flush seek. The egui overlay in `src/app/video/subtitle_overlay.rs` draws them. Appearance
+is customizable in Settings → Video → Subtitles with a live preview (font, size, colours,
+opacity, bold/italic/underline, shadow/outline edge, background pill, margin), and track/sidecar
+switches are applied on the control thread as cue-list swaps, never as pipeline writes on the
+UI thread.
 
 ASS/SSA can additionally be rendered *exactly* (styles, positioning, karaoke) by libass through
 GStreamer's `assrender`, behind the **Exact .ASS rendering** toggle (`subtitle_exact_ass`, on by
@@ -1197,6 +1233,8 @@ windowed kernel.
   the configured `TextureFilter` plus the actual scale ratio, so 1:1 draws sample exactly, mild
   magnification and up to 4× minification use Catmull-Rom or adaptive Lanczos3, and beyond that
   an 8×8 Lanczos2 (or hardware mipmaps) kicks in.
+- Past scale `0.90` minification is mip-trilinear (large static textures, long side > 512, earn
+  mipmaps), so large surfaces skip the 121–169 tap Lanczos3 kernel instead of paying it per pixel.
 - The uniform carries the **sub-UV crop** (`compute_clipped_sub_uv`, shared with the video
   shaders): the visible part of a zoomed/panned image is a UV rect, so a partially off-screen
   image never uploads or samples anything outside its own rect.
@@ -1259,7 +1297,7 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 ### 12.3 Settings (`src/settings_registry/`)
 
-- `table.rs`: `SETTINGS` — 136 entries (including 51 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
+- `table.rs`: `SETTINGS` — 156 entries (including 51 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
   applies, unused, action }`. This is the single declaration of every editable value; `id` equals the
   table index (a new entry renumbers the tail, so `api.rs` ids must move with it) and `group` is the
   card the row is drawn under (e.g. Performance holds `Hardware`, `Decode limits`, `Image scaling`,
@@ -1269,8 +1307,10 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
   matters for the decode limits — the slider stops at the documented range, while the box beside it
   and a preset file accept anything above `hard_min`, so `10000` MP really is a 10000 MP limit.
 - `types.rs`: `SettingsTab` (`General, Appearance, ZoomScroll, Motion, Autoscroll, Window, Files,
-  Video, Performance, Shortcuts`), `SettingKind`, `RowControl`, `SettingValue`, `Applies`.
+  Image, Video, Performance, Shortcuts`), `SettingKind`, `RowControl`, `SettingValue`, `Applies`.
 - `accessors.rs`: generic `value_of` / `set_bool` / `set_num_field` / `set_text` over `Config`.
+- The eight `metadata_*` rows (Image tab, left of Video) are plain live toggles building
+  `MetadataOptions`; toggling one invalidates the metadata/texture/layout caches (§9.5).
 - `api.rs`: `get`, `get_num`, `set`, `set_num`, `capture`, `apply_values`,
   `setting_index_for_key`, `settings_search_results`, `app_consequence`.
 - `AppConsequence` (`types.rs`) is the live-apply hook: `apply_values` reports which settings need
@@ -1439,7 +1479,9 @@ final state is handed back. Three files, one pipeline:
    a premultiplied-BGRA DIB, then committed **atomically** with `UpdateLayeredWindow`. The DIB is
    bucketed to 256 px capacity steps (`dib_capacity_bucket`), so a resize burst reuses one kernel
    allocation; pixels outside the picture rect are filled with the background colour, so free pan
-   never smears edge columns. Commits are paced to the compositor through
+   never smears edge columns. Since 0.5.5 the resampler works from a cached L3-resident
+   2×-target proxy (capped 2560 px, built once per source buffer), and a pure pan repositions
+   the DIB without resampling. Commits are paced to the compositor through
    `dwm_composition_refresh_count` (`DwmGetCompositionTimingInfo().cRefresh`) with `dwm_flush` as
    fallback, so the stage never outruns VSync and never halves the refresh rate.
 3. **Driver** — `FloatingZoomSession` (`src/app/window/floating_zoom_driver.rs`) runs each frame from

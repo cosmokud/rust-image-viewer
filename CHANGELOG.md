@@ -1,14 +1,27 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.5] - 2026-12-10
 
 ### Added
+
+- **Image metadata, applied to the picture** (Settings → Image → Apply Metadata, all live): EXIF is on by default and applies orientation, rotation and flip in every mode; IPTC, XMP (with its orientation and Camera Raw/Lightroom crop and tonal-adjustment sub-toggles), C2PA claims, ICC-to-sRGB colour conversion and MakerNotes orientation are opt-in. Disabled standards are never parsed, and toggling one reloads the views without restarting.
+- **View Metadata window**: both file menus gain **View Metadata** for images carrying metadata under the current toggles — a detached window grouping the present standards in cards (container, raw vs display size, active transforms) with a copyable full report.
+- **Customizable subtitle appearance** (Settings → Video → Subtitles, with a live preview): font, size, text and background colour and opacity, bold/italic/underline, shadow or outline edge, and bottom margin, applying to sidecar and embedded tracks in Solo and grid tiles.
 
 - **Exact .ASS subtitle rendering** (Settings → Video → Subtitles, on by default): ASS/SSA subtitles, both external `.ass`/`.ssa` files and embedded MKV tracks with their font attachments, can be drawn by libass through a standalone `assrender` micro-pipeline, so their own styles, positioning and karaoke effects are exact. The main playback pipeline is untouched (`PLAY_FLAG_TEXT` stays off: zero-copy D3D12 output, clock sync and instant track switching keep working), the canvas is capped at 1920 px on the longer edge, embedded fonts are injected as tag attachments (Attachments at the end of an MKV are reached through `SeekHead` before the first cluster), and any failure falls back to the normal subtitle overlay instead of stalling the video. SRT/VTT subtitles are unaffected.
 
 - **Camera RAW viewing**: 40 camera RAW extensions (`.cr2`, `.cr3`, `.nef`, `.arw`, `.dng`, `.raf`, `.rw2`, `.orf` and 32 more — full list in the README formats table) now index, browse, and decode full-frame through Windows WIC in every mode; grid tiles use the embedded preview, and a format with no codec installed still falls back to that preview. Full RAW decoding requires the Microsoft Raw Image Extension from the Microsoft Store (or the camera maker's codec).
 
 - **Re-offer the default app from Settings**: the Files tab gains a **Default app** card whose **Set as default app** button re-runs the installer's file-association registration for the running exe — all supported image, video and camera RAW types (60) — handy after moving the portable exe or choosing another app by mistake. The installer now registers camera RAW types too.
+
+### Changed
+
+- **Faster solo, zoom and grid rendering**: dimensions now come from RAM or the metadata cache instead of stat/WIC probes on the UI thread, failed decodes are memoized, decode and solo caches are larger, large stills minify through mipmaps instead of the expensive Lanczos kernel, floating zoom reuses a cached proxy and pure pans skip resampling, and manga dimension probes are deduplicated per file.
+
+### Fixed
+
+- **Subtitle and audio track switching actually works**: the best external sidecar auto-attaches on open, embedded text tracks are extracted sparsely and switched in memory on the frame clock, and Off, volume and your picks survive pipeline swaps — instead of a switch silently stopping subtitle rendering for the rest of the file.
+- **Menus in small windows**: file menus now scroll only when the window itself has no room for them.
 
 ## [0.5.4] - 2026-12-07
 

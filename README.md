@@ -81,6 +81,7 @@ It is not a bloated photo editor, cloud-synced cataloger, or heavy DAM. It focus
 - **Searchable Settings UI & Plain `.ini` Config:** Manage live presets, reset individual options to defaults, or edit every parameter directly in a human-readable `.ini` file.
 - **Optional Update Check:** One small request at launch and then every few hours (1 h to 30 days, default 6 h; a relaunch inside the interval asks nothing); a newer release only adds a chip to the title bar, and nothing is downloaded until you click it. **Check now** in Settings asks immediately. An install restarts the viewer on the file you had open.
 - **Very Large Photos:** Stills up to a configurable 256 MP open in full quality; a Decode limits card in Settings bounds how many oversized images decode at once and refuses one that would not fit in free RAM.
+- **Image Metadata (EXIF, ICC, XMP…):** EXIF orientation is applied automatically; optional IPTC, XMP crop/tonal adjustments, ICC-to-sRGB, C2PA and MakerNotes toggles live in Settings → Image, and **View Metadata** in the file menu shows every tag the current toggles read.
 - **Portable & Installer Builds (AVX2 + Legacy SSE4.2):** Choose between standard AVX2 (`x86-64-v3`) builds for modern PCs and SSE4.2 (`-legacy`) builds for older CPUs, available as standalone portable `.exe` binaries or installers with GStreamer bundled.
 
 ---

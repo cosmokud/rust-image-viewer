@@ -69,6 +69,21 @@ The settings live in the preset file `%APPDATA%\rust-image-viewer\presets\<name>
 | `manga_autoscroll_arrow_rgb`                   | `140, 190, 255` | Color of the autoscroll direction arrow as an RGB triplet.             |
 | `manga_autoscroll_arrow_alpha`                 | `50`            | Opacity of the autoscroll direction arrow (`0`-`255`).                 |
 
+## Image
+
+All keys live under **Apply Metadata** in Settings → Image and apply live; turning one on or off reloads the views. A disabled standard is never extracted or parsed, and the XMP sub-toggles stay disabled while XMP itself is off.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `metadata_exif` | `true` | Read EXIF and apply orientation, rotation and flip in every mode. |
+| `metadata_iptc` | `false` | Read IPTC editorial tags (copyright, headline, caption, credit, keywords); describes the picture, never changes how it is drawn. |
+| `metadata_xmp` | `false` | Master switch for the two XMP rows below. |
+| `metadata_xmp_orientation` | `false` | Apply XMP orientation (`tiff:Orientation` / `crs:Orientation`) when XMP is on. |
+| `metadata_xmp_adjustments` | `false` | Apply best-effort Camera Raw/Lightroom `crs:*` crop and tonal adjustments when XMP is on. |
+| `metadata_c2pa` | `false` | Read C2PA Content Credentials claims (signer, edit history, AI declarations); nothing is verified. |
+| `metadata_icc` | `false` | Transform an embedded ICC profile to sRGB for display, so wide-gamut files (Display P3, Adobe RGB, ProPhoto) are not washed out. |
+| `metadata_makernotes` | `false` | Parse the proprietary MakerNotes block and use its orientation as a fallback when EXIF has none. |
+
 ## Video
 
 | Key                              | Default    | Meaning                                                                                                   |
