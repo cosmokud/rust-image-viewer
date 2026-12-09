@@ -23,7 +23,7 @@
 2. `Not enough free memory to decode` — the file is above `large_decode_threshold_megapixels` and needs more than half of the currently available RAM. Close something, or raise the threshold so the check stops applying to files that size.
 3. Large images load slowly one at a time — that is `parallel_large_decodes = 1`. The setting accepts 1 or 2; 2 is the ceiling, because past that the limit that binds is memory bandwidth rather than the slot count. Raise `large_decode_threshold_megapixels` instead if ordinary photos are being treated as large (the default threshold is 16 MP).
 4. An animated GIF or WebP inside Long Strip / Masonry shows a spinner longer than expected — tiles only decode as far as the screen reaches and sharpen once motion settles for 600 ms; stop scrolling and the visible tiles refine.
-5. A camera RAW file fails to decode at full size (or only its preview shows) — no WIC codec for that format is installed. Install the Microsoft Raw Image Extension from the Microsoft Store (or your camera maker's codec) and restart the viewer.
+5. A camera RAW file fails to decode at full size (or only its preview shows) — no WIC codec for that format is installed. Install the [**Microsoft Raw Image Extension**](https://apps.microsoft.com/detail/9nctdw2w1bh9) from the Microsoft Store (or your camera maker's codec) and restart the viewer.
 
 ## Cache
 
