@@ -21,7 +21,7 @@ impl ImageViewer {
         // The menu may use the whole window: the area is constrained to the screen, so a
         // right-click near an edge moves the menu instead of shrinking it. The scroll bar then
         // appears only when the entries cannot fit anywhere.
-        let max_height = Self::menu_max_height(screen_rect, screen_rect.min.y + 16.0);
+        let max_height = Self::menu_max_height(screen_rect, 16.0);
 
         let area = egui::Area::new(egui::Id::unique("stash_context_menu"))
             .order(egui::Order::Foreground)

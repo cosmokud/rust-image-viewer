@@ -12,11 +12,10 @@ impl ImageViewer {
         self.file_action_menu.is_some() || self.chrome_text_menu.is_some()
     }
 
-    /// The tallest a menu may grow from `top` before it scrolls: down to the screen's bottom
-    /// edge, less a margin. The scroll area takes whatever is left, so even a window only a few
-    /// rows tall stays usable.
-    pub(crate) fn menu_max_height(screen: egui::Rect, top: f32) -> f32 {
-        (screen.max.y - top - 12.0).max(0.0)
+    /// The tallest menu content that fits on `screen`: the window less the menu frame and a
+    /// margin on each edge.
+    pub(crate) fn menu_max_height(screen: egui::Rect, frame_height: f32) -> f32 {
+        (screen.height() - frame_height - 16.0).max(0.0)
     }
 
     /// A vertical scroll area for menu rows. The caller caps the height with
@@ -26,11 +25,14 @@ impl ImageViewer {
         ui: &mut egui::Ui,
         max_height: f32,
         content: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> R {
+    ) -> egui::scroll_area::ScrollAreaOutput<R> {
+        // The enclosing Area is laid out from its previous (or default) size, which can be
+        // smaller than the room the window actually has. Widen the layout to the full cap so
+        // the scroll area is not silently clamped to that stale rect and scrolls for no reason.
+        ui.set_max_height(max_height);
         egui::ScrollArea::vertical()
             .max_height(max_height)
             .show(ui, content)
-            .inner
     }
 
     /// One pointer-anchored menu: the frame, the width clamp and the click-outside rules the
@@ -46,7 +48,7 @@ impl ImageViewer {
         // The menu may use the whole window: the area is constrained to the screen, so a click
         // near an edge moves the menu instead of shrinking it. The scroll bar then appears only
         // when the rows cannot fit anywhere.
-        let max_height = Self::menu_max_height(screen_rect, screen_rect.min.y + 18.0);
+        let max_height = Self::menu_max_height(screen_rect, 20.0);
 
         let menu_response = egui::Area::new(egui::Id::unique(id))
             .fixed_pos(screen_pos)
@@ -61,7 +63,7 @@ impl ImageViewer {
                     .inner_margin(10)
                     .show(ui, |ui| {
                         ui.set_width(content_width);
-                        Self::menu_scroll_area(ui, max_height, content)
+                        Self::menu_scroll_area(ui, max_height, content).inner
                     })
                     .inner
             });

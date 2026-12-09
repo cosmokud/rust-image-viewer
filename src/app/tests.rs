@@ -3789,6 +3789,43 @@ pub(crate) fn menus_scroll_only_when_the_window_has_no_room() {
 }
 
 #[test]
+pub(crate) fn menu_scroll_area_uses_the_room_the_window_has() {
+    // An Area starts from egui's default size; the scroll area must still lay out to the cap
+    // it was given instead of scrolling at that stale height.
+    fn scroll_output(max_height: f32) -> egui::scroll_area::ScrollAreaOutput<()> {
+        let ctx = egui::Context::default();
+        let mut output = None;
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::Area::new(egui::Id::unique("menu_scroll_area_test")).show(ui.ctx(), |ui| {
+                output = Some(ImageViewer::menu_scroll_area(ui, max_height, |ui| {
+                    for row in 0..20 {
+                        let _ = ui.button(format!("row {row}"));
+                    }
+                }));
+            });
+        });
+        frame.textures_delta.clear();
+        output.expect("the scroll area ran")
+    }
+
+    let roomy = scroll_output(800.0);
+    assert!(
+        roomy.content_size.y <= roomy.inner_rect.height(),
+        "rows must not scroll when the window has room: content {:?} in {:?}",
+        roomy.content_size,
+        roomy.inner_rect
+    );
+
+    let cramped = scroll_output(100.0);
+    assert!(
+        cramped.content_size.y > cramped.inner_rect.height(),
+        "rows must scroll when the window has no room: content {:?} in {:?}",
+        cramped.content_size,
+        cramped.inner_rect
+    );
+}
+
+#[test]
 pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
     let ctx = egui::Context::default();
     // Fonts only exist once a frame has run; the width maths measures with them.

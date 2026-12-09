@@ -625,12 +625,16 @@ impl ImageViewer {
                                 egui::Popup::toggle_id(ui.ctx(), app_menu_popup_id);
                             }
 
-                            // The pop-up hangs below the title bar; cap it to the room left on
-                            // screen so a short window scrolls instead of clipping its rows.
-                            let menu_max_height = Self::menu_max_height(
-                                ui.ctx().content_rect(),
-                                menu_button_response.rect.bottom() + 8.0,
-                            );
+                            // The pop-up hangs below the title bar: cap it to the room left
+                            // below the button (frame margin and a bottom margin included) so a
+                            // short window scrolls instead of clipping its rows, and a tall one
+                            // never scrolls for no reason.
+                            let menu_margin = ui.spacing().menu_margin.sum().y;
+                            let menu_max_height = (ui.ctx().content_rect().max.y
+                                - menu_button_response.rect.bottom()
+                                - menu_margin
+                                - 8.0)
+                                .max(0.0);
 
                             let _ = egui::Popup::from_response(&menu_button_response)
                                 .id(app_menu_popup_id)
