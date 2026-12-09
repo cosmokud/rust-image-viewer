@@ -42,6 +42,16 @@ pub(crate) fn extension_matches(path: &Path, candidates: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// `true` for a camera RAW extension, whether or not this machine has the WIC codec for it.
+pub(crate) fn is_raw_extension(path: &Path) -> bool {
+    extension_matches(path, RAW_IMAGE_EXTENSIONS)
+}
+
+/// Alias kept for callers that ask about the file rather than its extension.
+pub(crate) fn is_raw_image(path: &Path) -> bool {
+    is_raw_extension(path)
+}
+
 pub(crate) fn extension_is(path: &Path, candidate: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())

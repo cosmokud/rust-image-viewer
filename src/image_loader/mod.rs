@@ -19,6 +19,7 @@
 //! | On-screen frame, display size, rotation | [`screen_frame`], [`display`], [`rotation`], [`rotate`] |
 //! | GIF decode and disposal | [`gif_decode`] |
 //! | Animated WebP (streamed) | [`webp_stream`], [`webp_frames`] |
+//! | Camera RAW via Windows WIC | [`wic_raw`] |
 //! | The animation interface both share | [`animation`] |
 
 #![allow(unused_imports)]
@@ -52,6 +53,7 @@ pub(crate) mod types;
 pub(crate) mod webp_frames;
 pub(crate) mod webp_native;
 pub(crate) mod webp_stream;
+pub(crate) mod wic_raw;
 pub(crate) mod zune;
 
 pub(crate) use animation::*;
@@ -83,4 +85,5 @@ pub(crate) use types::*;
 pub(crate) use webp_frames::*;
 pub(crate) use webp_native::*;
 pub(crate) use webp_stream::*;
+pub(crate) use wic_raw::*;
 pub(crate) use zune::*;

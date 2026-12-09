@@ -34,6 +34,15 @@ use zune_image::image::Image as ZuneImage;
 /// Fast image dimension probe using header-only parsing.
 /// Returns `None` when dimensions are unavailable or cannot fit in `u32`.
 pub fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    // RAW containers are often not understood by `imagesize` (CR3 is ISO-BMFF, RAF has its
+    // own header), and the WIC codec is the same one the decode path uses, so their answer
+    // cannot disagree with what actually gets decoded.
+    if is_raw_image(path) {
+        if let Ok((width, height)) = probe_wic_raw_dimensions(path) {
+            return Some((width, height));
+        }
+    }
+
     let size = imagesize::size(path).ok()?;
     let width = u32::try_from(size.width).ok()?;
     let height = u32::try_from(size.height).ok()?;

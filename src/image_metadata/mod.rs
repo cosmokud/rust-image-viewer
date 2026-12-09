@@ -41,7 +41,69 @@ pub fn probe_metadata_from_path(path: &Path, opts: &MetadataOptions) -> ImageMet
         return ImageMetadataSummary::default();
     }
     let chunks = extract_metadata_chunks_from_path(path, opts);
-    summarize_chunks(&chunks, opts)
+    let mut summary = summarize_chunks(&chunks, opts);
+    merge_wic_raw_fallback(&mut summary, path, opts);
+    summary
+}
+
+/// Proprietary RAW containers (CR3, RAF, X3F, IIQ, ...) hide their EXIF/XMP/ICC where our
+/// container parsers cannot reach it. WIC exposes it through the installed codec, so it fills
+/// only the enabled standards that are still missing, and only for RAW extensions.
+fn merge_wic_raw_fallback(summary: &mut ImageMetadataSummary, path: &Path, opts: &MetadataOptions) {
+    if !crate::image_loader::is_raw_image(path) {
+        return;
+    }
+    let exif_needs_orientation = opts.exif
+        && summary
+            .exif
+            .as_ref()
+            .is_some_and(|exif| exif.orientation.is_none());
+    let any_missing = (opts.exif && summary.exif.is_none())
+        || (opts.xmp && summary.xmp.is_none())
+        || (opts.iptc && summary.iptc.is_none())
+        || (opts.icc && summary.icc.is_none())
+        || exif_needs_orientation;
+    if !any_missing {
+        return;
+    }
+
+    let wic = crate::image_loader::probe_wic_raw_metadata(path, opts);
+
+    if opts.exif {
+        if let Some(exif) = &mut summary.exif {
+            if exif.orientation.is_none() {
+                exif.orientation = wic.orientation;
+            }
+        } else if wic.orientation.is_some() || !wic.exif_fields.is_empty() {
+            summary.exif = Some(ExifSummary {
+                orientation: wic.orientation,
+                fields: wic.exif_fields.clone(),
+                ..ExifSummary::default()
+            });
+        }
+    }
+    if opts.xmp && summary.xmp.is_none() && !wic.xmp_fields.is_empty() {
+        summary.xmp = Some(XmpSummary {
+            tiff_orientation: if opts.xmp_orientation {
+                wic.orientation
+            } else {
+                None
+            },
+            fields: wic.xmp_fields.clone(),
+            ..XmpSummary::default()
+        });
+    }
+    if opts.iptc && summary.iptc.is_none() && !wic.iptc_fields.is_empty() {
+        summary.iptc = Some(IptcSummary {
+            fields: wic.iptc_fields.clone(),
+            ..IptcSummary::default()
+        });
+    }
+    if opts.icc && summary.icc.is_none() {
+        if let Some(profile) = &wic.icc_profile {
+            summary.icc = icc::parse_icc(profile);
+        }
+    }
 }
 
 /// Probes all enabled metadata standards from an in-memory container.

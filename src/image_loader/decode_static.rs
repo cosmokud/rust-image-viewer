@@ -39,6 +39,18 @@ impl LoadedImage {
         path: &Path,
         max_texture_side: Option<u32>,
     ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+        if is_raw_image(path) {
+            // Vertical tiling slices this buffer, so a small embedded preview would be
+            // stretched over every tile: always ask WIC for the frame (codec-scaled if needed).
+            let decoded = load_wic_raw_rgba(path, max_texture_side.unwrap_or(0), false)?;
+            return Ok((
+                decoded.source_width,
+                decoded.source_height,
+                decoded.width,
+                decoded.height,
+                decoded.rgba,
+            ));
+        }
         decode_static_primary(path, max_texture_side)
     }
 
@@ -108,6 +120,10 @@ fn decode_static_primary(
     path: &Path,
     max_texture_side: Option<u32>,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    if is_raw_image(path) {
+        return decode_raw_primary(path, max_texture_side);
+    }
+
     if extension_is(path, "webp") {
         if let Ok(decoded) = decode_static_webp(path, max_texture_side) {
             return Ok(decoded);
@@ -123,4 +139,22 @@ fn decode_static_primary(
 
     let (w, h, pixels) = open_image_with_reasonable_limits(path)?;
     Ok((w, h, w, h, pixels))
+}
+
+/// RAW through WIC: `source_*` stay the full frame dims, the pixels may be a preview or a
+/// codec-scaled decode for small texture requests.
+fn decode_raw_primary(
+    path: &Path,
+    max_texture_side: Option<u32>,
+) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    let max_side = max_texture_side.unwrap_or(0);
+    let prefer_thumbnail_or_scaled = max_side > 0 && max_side <= RAW_THUMBNAIL_PREFERENCE_MAX_SIDE;
+    let decoded = load_wic_raw_rgba(path, max_side, prefer_thumbnail_or_scaled)?;
+    Ok((
+        decoded.source_width,
+        decoded.source_height,
+        decoded.width,
+        decoded.height,
+        decoded.rgba,
+    ))
 }

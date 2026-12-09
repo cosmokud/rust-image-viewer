@@ -26,6 +26,7 @@ pub enum CachedFileType {
     Psd,
     Ico,
     Tiff,
+    Raw,
     Mp4,
     Mkv,
     Webm,
@@ -49,6 +50,7 @@ impl CachedFileType {
             CachedFileType::Psd => 6,
             CachedFileType::Ico => 7,
             CachedFileType::Tiff => 8,
+            CachedFileType::Raw => 9,
             CachedFileType::Mp4 => 100,
             CachedFileType::Mkv => 101,
             CachedFileType::Webm => 102,
@@ -72,6 +74,7 @@ impl CachedFileType {
             6 => Some(CachedFileType::Psd),
             7 => Some(CachedFileType::Ico),
             8 => Some(CachedFileType::Tiff),
+            9 => Some(CachedFileType::Raw),
             100 => Some(CachedFileType::Mp4),
             101 => Some(CachedFileType::Mkv),
             102 => Some(CachedFileType::Webm),
@@ -97,6 +100,7 @@ impl CachedFileType {
             CachedFileType::Psd => "psd",
             CachedFileType::Ico => "ico",
             CachedFileType::Tiff => "tiff",
+            CachedFileType::Raw => "raw",
             CachedFileType::Mp4 => "mp4",
             CachedFileType::Mkv => "mkv",
             CachedFileType::Webm => "webm",
@@ -119,7 +123,8 @@ impl CachedFileType {
             | CachedFileType::Webp
             | CachedFileType::Psd
             | CachedFileType::Ico
-            | CachedFileType::Tiff => CachedMediaKind::Image,
+            | CachedFileType::Tiff
+            | CachedFileType::Raw => CachedMediaKind::Image,
             CachedFileType::Mp4
             | CachedFileType::Mkv
             | CachedFileType::Webm

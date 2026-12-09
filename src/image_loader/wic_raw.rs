@@ -1,0 +1,1138 @@
+//! Windows WIC decode path for camera RAW files.
+//!
+//! RAW pixels come from the system codecs, never from a bundled decoder: WIC picks the codec
+//! by container signature, so a machine without the Microsoft Raw Image Extension (or without
+//! a codec for one vendor) gets a descriptive `Err` instead of a silent "not media".
+//!
+//! Everything here runs on decode worker threads, so COM is initialized per thread
+//! (`COINIT_MULTITHREADED`) and torn down by a thread-local guard. WIC is also where RAW
+//! orientation metadata lives: the decoder leaves pixels in stored orientation, and the
+//! EXIF orientation is reported separately for the display path to apply exactly once.
+
+#![allow(unused_imports)]
+
+use super::*;
+
+use crate::image_metadata::MetadataOptions;
+use crate::image_resize::resize_rgba;
+use image::imageops::FilterType;
+use std::path::{Path, PathBuf};
+
+/// RGBA pixels plus the frame geometry a caller needs to lay them out.
+///
+/// Some fields are for the metadata/display issues that consume RAW next; they are filled
+/// here so the decode never has to be repeated to learn them.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct WicDecodedRaw {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub used_thumbnail: bool,
+    pub icc_profile: Option<Vec<u8>>,
+    pub wic_orientation: Option<u8>,
+    /// `true` when the thumbnail WIC returned was already rotated/flipped by the codec.
+    pub thumbnail_already_oriented: bool,
+    /// `true` when the decoded frame was already rotated/flipped by the codec.
+    pub frame_already_oriented: bool,
+}
+
+/// Metadata WIC can expose for containers our own parsers cannot read.
+#[derive(Clone, Debug, Default)]
+pub struct WicRawMetadata {
+    pub orientation: Option<u8>,
+    pub exif_fields: Vec<(String, String)>,
+    pub xmp_fields: Vec<(String, String)>,
+    pub iptc_fields: Vec<(String, String)>,
+    pub icc_profile: Option<Vec<u8>>,
+    pub color_space: Option<u32>,
+    /// Query paths the container exposed, capped; diagnostics only.
+    pub available_paths: Vec<String>,
+}
+
+/// Fast dimensions from the WIC frame header: no demosaic, no pixel copy.
+pub(crate) fn probe_wic_raw_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    #[cfg(target_os = "windows")]
+    {
+        platform::probe_dimensions(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("RAW decoding requires Windows WIC".to_string())
+    }
+}
+
+/// Decode a RAW file to RGBA8.
+///
+/// `max_texture_side == 0` means no limit. When `prefer_thumbnail_or_scaled` is set (grid tiles,
+/// placeholders, thumbnails), the embedded thumbnail or a codec-scaled decode is tried before the
+/// full demosaic; otherwise the full frame is decoded, scaled only if it exceeds the limit.
+pub(crate) fn load_wic_raw_rgba(
+    path: &Path,
+    max_texture_side: u32,
+    prefer_thumbnail_or_scaled: bool,
+) -> Result<WicDecodedRaw, String> {
+    #[cfg(target_os = "windows")]
+    {
+        platform::load_rgba(path, max_texture_side, prefer_thumbnail_or_scaled)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, max_texture_side, prefer_thumbnail_or_scaled);
+        Err("RAW decoding requires Windows WIC".to_string())
+    }
+}
+
+/// Query WIC metadata, strictly limited to what `opts` enables.
+///
+/// Never fails: a RAW container WIC cannot open simply yields the default (empty) result.
+pub(crate) fn probe_wic_raw_metadata(path: &Path, opts: &MetadataOptions) -> WicRawMetadata {
+    #[cfg(target_os = "windows")]
+    {
+        platform::probe_metadata(path, opts)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, opts);
+        WicRawMetadata::default()
+    }
+}
+
+/// Aspect-preserving size inside `max_side` (`max_side == 0` keeps the size).
+pub(crate) fn fit_within(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    if max_side == 0 || width == 0 || height == 0 || (width <= max_side && height <= max_side) {
+        return (width, height);
+    }
+    let scale = (max_side as f64 / width as f64).min(max_side as f64 / height as f64);
+    (
+        ((width as f64) * scale).round().max(1.0) as u32,
+        ((height as f64) * scale).round().max(1.0) as u32,
+    )
+}
+
+/// Whether an embedded thumbnail is worth decoding for a `max_side` request.
+///
+/// A postage-stamp preview upscaled to a tile is worse than the real decode, and a preview with
+/// a different aspect ratio is a letterboxed or orientation-mismatched image, not a thumbnail of
+/// this frame. Orientation-swapped source dims are accepted because makers rotate previews.
+pub(crate) fn thumbnail_is_useful(
+    thumb_width: u32,
+    thumb_height: u32,
+    source_width: u32,
+    source_height: u32,
+    max_side: u32,
+) -> bool {
+    if thumb_width == 0 || thumb_height == 0 || max_side == 0 {
+        return false;
+    }
+    let long_side = thumb_width.max(thumb_height);
+    // Grid tiles want a preview at least as large as the tile (no upscaling). Bigger requests
+    // tolerate at most a 2x upscale: a 1024 preview is fine for 2048, a 512 one is not.
+    let required = if max_side <= 512 {
+        max_side
+    } else {
+        max_side / 2
+    };
+    if long_side < required {
+        return false;
+    }
+    aspect_close(source_width, source_height, thumb_width, thumb_height)
+        || aspect_close(source_height, source_width, thumb_width, thumb_height)
+}
+
+fn aspect_close(a_w: u32, a_h: u32, b_w: u32, b_h: u32) -> bool {
+    let lhs = u64::from(a_w).saturating_mul(u64::from(b_h));
+    let rhs = u64::from(a_h).saturating_mul(u64::from(b_w));
+    let (min, max) = if lhs < rhs { (lhs, rhs) } else { (rhs, lhs) };
+    min > 0 && max.saturating_mul(4) <= min.saturating_mul(5)
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+
+    use std::cell::OnceCell;
+    use std::ffi::c_void;
+
+    use windows::{
+        core::{Interface, GUID, HSTRING, PCWSTR, PWSTR},
+        Win32::{
+            Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE},
+            Graphics::Imaging::{
+                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder,
+                IWICBitmapFrameDecode, IWICBitmapSource, IWICBitmapSourceTransform,
+                IWICColorContext, IWICFormatConverter, IWICImagingFactory, IWICMetadataQueryReader,
+                IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+                WICBitmapTransformRotate0, WICDecodeMetadataCacheOnDemand,
+            },
+            System::Com::StructuredStorage::{
+                PropVariantClear, PropVariantToStringAlloc, PROPVARIANT,
+            },
+            System::Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IEnumString,
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+            },
+        },
+    };
+
+    /// One thread's COM initialization. `uninitialize` is only set when this thread actually
+    /// made the init (`S_OK` or `S_FALSE`); `RPC_E_CHANGED_MODE` means someone else did.
+    struct ComGuard {
+        uninitialize: bool,
+    }
+
+    impl ComGuard {
+        fn init() -> Result<Self, String> {
+            // SAFETY: COM init is per thread and paired on the same thread in `Drop`.
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_ok() {
+                Ok(Self { uninitialize: true })
+            } else if hr == RPC_E_CHANGED_MODE {
+                // The thread is already in another apartment (the UI thread is STA): WIC works
+                // there, but that initialization is not ours to undo.
+                Ok(Self {
+                    uninitialize: false,
+                })
+            } else {
+                Err(format!("CoInitializeEx for WIC failed: {hr:?}"))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.uninitialize {
+                // SAFETY: balanced with the successful CoInitializeEx in `init`.
+                unsafe { CoUninitialize() }
+            }
+        }
+    }
+
+    thread_local! {
+        static COM_GUARD: OnceCell<Result<ComGuard, String>> = const { OnceCell::new() };
+    }
+
+    fn ensure_com() -> Result<(), String> {
+        COM_GUARD.with(|cell| match cell.get_or_init(ComGuard::init) {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.clone()),
+        })
+    }
+
+    fn create_factory() -> Result<IWICImagingFactory, String> {
+        ensure_com()?;
+        // SAFETY: COM is initialized on this thread for the whole call chain.
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|err| format!("Failed to create the WIC imaging factory: {err}"))
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn open_decoder(path: &Path) -> Result<IWICBitmapDecoder, String> {
+        let factory = create_factory()?;
+        let wide = wide_path(path);
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        unsafe {
+            factory.CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+        }
+        .map_err(|err| {
+            format!(
+                "Failed to open RAW image with WIC ({}): {err}. \
+                 The Windows Raw Image Extension may not be installed or may not support this camera.",
+                path.display()
+            )
+        })
+    }
+
+    fn first_frame(decoder: &IWICBitmapDecoder) -> Result<IWICBitmapFrameDecode, String> {
+        // SAFETY: the decoder is a live COM object.
+        unsafe { decoder.GetFrame(0) }
+            .map_err(|err| format!("WIC RAW decoder returned no first frame: {err}"))
+    }
+
+    fn source_size(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32), String> {
+        let mut width = 0_u32;
+        let mut height = 0_u32;
+        // SAFETY: out-params are valid stack slots; `frame` derefs to IWICBitmapSource.
+        unsafe { frame.GetSize(&mut width, &mut height) }
+            .map_err(|err| format!("WIC RAW frame size query failed: {err}"))?;
+        if width == 0 || height == 0 {
+            return Err("WIC RAW frame reported an empty size".to_string());
+        }
+        Ok((width, height))
+    }
+
+    fn source_dims(source: &IWICBitmapSource) -> Option<(u32, u32)> {
+        let mut width = 0_u32;
+        let mut height = 0_u32;
+        // SAFETY: out-params are valid stack slots.
+        unsafe { source.GetSize(&mut width, &mut height) }.ok()?;
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    fn rgba_buffer_len(width: u32, height: u32) -> Result<usize, String> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "WIC RAW frame dimensions overflow".to_string())?;
+        check_decoded_buffer_len(len)?;
+        Ok(len)
+    }
+
+    fn convert_to_rgba(
+        factory: &IWICImagingFactory,
+        source: &IWICBitmapSource,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let len = rgba_buffer_len(width, height)?;
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| "WIC RAW frame stride overflow".to_string())?;
+        // SAFETY: factory is live.
+        let converter: IWICFormatConverter = unsafe { factory.CreateFormatConverter() }
+            .map_err(|err| format!("WIC failed to create a format converter: {err}"))?;
+        // SAFETY: converter is live; `source` outlives the call; no palette is needed for RGBA.
+        unsafe {
+            converter.Initialize(
+                source,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .map_err(|err| format!("WIC failed to convert RAW pixels to RGBA: {err}"))?;
+
+        let mut buffer = vec![0_u8; len];
+        // SAFETY: null rect = whole source; `buffer` is exactly stride * height bytes.
+        unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut buffer) }
+            .map_err(|err| format!("WIC failed to copy RAW pixels: {err}"))?;
+        Ok(buffer)
+    }
+
+    fn thumbnail_source(
+        frame: &IWICBitmapFrameDecode,
+        decoder: &IWICBitmapDecoder,
+    ) -> Option<IWICBitmapSource> {
+        // SAFETY: both objects are live; a missing thumbnail is an error, not a crash.
+        unsafe { frame.GetThumbnail().ok() }.or_else(|| unsafe { decoder.GetThumbnail().ok() })
+    }
+
+    fn decode_thumbnail(
+        factory: &IWICImagingFactory,
+        frame: &IWICBitmapFrameDecode,
+        decoder: &IWICBitmapDecoder,
+        source_width: u32,
+        source_height: u32,
+        max_side: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let thumbnail = thumbnail_source(frame, decoder)?;
+        let (thumb_width, thumb_height) = source_dims(&thumbnail)?;
+        if !thumbnail_is_useful(
+            thumb_width,
+            thumb_height,
+            source_width,
+            source_height,
+            max_side,
+        ) {
+            return None;
+        }
+        let rgba = convert_to_rgba(factory, &thumbnail, thumb_width, thumb_height).ok()?;
+        clamp_to_max_side(thumb_width, thumb_height, rgba, max_side).ok()
+    }
+
+    /// Codec-scaled decode (`IWICBitmapSourceTransform`) straight into RGBA8.
+    fn decode_transform(
+        frame: &IWICBitmapFrameDecode,
+        source_width: u32,
+        source_height: u32,
+        max_side: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        if max_side == 0 {
+            return None;
+        }
+        let (want_width, want_height) = fit_within(source_width, source_height, max_side);
+        if want_width >= source_width && want_height >= source_height {
+            return None;
+        }
+        let transform: IWICBitmapSourceTransform = frame.cast().ok()?;
+        let mut closest_width = want_width.max(1);
+        let mut closest_height = want_height.max(1);
+        // SAFETY: in/out params are valid stack slots.
+        unsafe { transform.GetClosestSize(&mut closest_width, &mut closest_height) }.ok()?;
+        if closest_width == 0
+            || closest_height == 0
+            || closest_width > source_width
+            || closest_height > source_height
+            || (closest_width >= source_width && closest_height >= source_height)
+        {
+            return None;
+        }
+
+        let stride = closest_width.checked_mul(4)?;
+        let len = rgba_buffer_len(closest_width, closest_height).ok()?;
+        let mut buffer = vec![0_u8; len];
+        // SAFETY: null rect = whole source; buffer is stride * height bytes and the format is
+        // the one requested below (the codec returns an error instead of an unsupported one).
+        unsafe {
+            transform.CopyPixels(
+                std::ptr::null(),
+                closest_width,
+                closest_height,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapTransformRotate0,
+                stride,
+                &mut buffer,
+            )
+        }
+        .ok()?;
+        Some((closest_width, closest_height, buffer))
+    }
+
+    fn clamp_to_max_side(
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        max_side: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        if max_side == 0 || (width <= max_side && height <= max_side) {
+            return Ok((width, height, rgba));
+        }
+        let (target_width, target_height) = fit_within(width, height, max_side);
+        let resized = resize_rgba(
+            width,
+            height,
+            &rgba,
+            target_width,
+            target_height,
+            FilterType::Triangle,
+        )?;
+        Ok((target_width, target_height, resized))
+    }
+
+    fn decode_full_rgba(
+        factory: &IWICImagingFactory,
+        frame: &IWICBitmapFrameDecode,
+        source_width: u32,
+        source_height: u32,
+        max_side: u32,
+        allow_transform: bool,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        // Header dims are attacker-controlled: refuse a bomb before WIC allocates.
+        if let Some(err) = decode_budget_error(source_width, source_height) {
+            return Err(err);
+        }
+        let _permit = LargeDecodePermit::for_dimensions(source_width, source_height);
+
+        if allow_transform {
+            if let Some((width, height, rgba)) =
+                decode_transform(frame, source_width, source_height, max_side)
+            {
+                // GetClosestSize may snap *up*, so the codec result is not guaranteed to fit
+                // the texture limit the caller asked for.
+                return clamp_to_max_side(width, height, rgba, max_side);
+            }
+        }
+
+        let rgba = convert_to_rgba(factory, frame, source_width, source_height)?;
+        clamp_to_max_side(source_width, source_height, rgba, max_side)
+    }
+
+    pub(super) fn probe_dimensions(path: &Path) -> Result<(u32, u32), String> {
+        let decoder = open_decoder(path)?;
+        let frame = first_frame(&decoder)?;
+        source_size(&frame)
+    }
+
+    pub(super) fn load_rgba(
+        path: &Path,
+        max_texture_side: u32,
+        prefer_thumbnail_or_scaled: bool,
+    ) -> Result<WicDecodedRaw, String> {
+        let factory = create_factory()?;
+        let decoder = open_decoder(path)?;
+        let frame = first_frame(&decoder)?;
+        let (source_width, source_height) = source_size(&frame)?;
+        let orientation = query_orientation(&frame);
+
+        let mut decoded = WicDecodedRaw {
+            source_width,
+            source_height,
+            wic_orientation: orientation,
+            // WIC frame decodes return stored (sensor) orientation; the EXIF tag is metadata.
+            frame_already_oriented: false,
+            ..WicDecodedRaw::default()
+        };
+        if !prefer_thumbnail_or_scaled {
+            // Full-image consumers are the ones that can apply a color profile; grid tiles
+            // must not pay a profile read each.
+            decoded.icc_profile = read_color_contexts(&frame).0;
+        }
+
+        if prefer_thumbnail_or_scaled && max_texture_side > 0 {
+            if let Some((width, height, rgba)) = decode_thumbnail(
+                &factory,
+                &frame,
+                &decoder,
+                source_width,
+                source_height,
+                max_texture_side,
+            ) {
+                // A preview whose long side follows the orientation-swapped frame was
+                // pre-rotated by the maker; report it so no display path rotates it twice.
+                decoded.thumbnail_already_oriented = orientation.is_some_and(|value| value >= 5)
+                    && aspect_close(source_height, source_width, width, height)
+                    && !aspect_close(source_width, source_height, width, height);
+                decoded.rgba = rgba;
+                decoded.width = width;
+                decoded.height = height;
+                decoded.used_thumbnail = true;
+                return Ok(decoded);
+            }
+        }
+
+        let (width, height, rgba) = decode_full_rgba(
+            &factory,
+            &frame,
+            source_width,
+            source_height,
+            max_texture_side,
+            prefer_thumbnail_or_scaled,
+        )?;
+        decoded.rgba = rgba;
+        decoded.width = width;
+        decoded.height = height;
+        Ok(decoded)
+    }
+
+    fn wide_query_name(name: &str) -> HSTRING {
+        HSTRING::from(name)
+    }
+
+    /// Read a WIC query value as text, clearing the PROPVARIANT on every path.
+    fn query_string(reader: &IWICMetadataQueryReader, name: &str) -> Option<String> {
+        let name = wide_query_name(name);
+        let mut variant = PROPVARIANT::default();
+        // SAFETY: `name` is a valid HSTRING and `variant` is a valid out slot.
+        let read = unsafe { reader.GetMetadataByName(&name, &mut variant) }.is_ok();
+        let value = if read {
+            // SAFETY: a successful query filled `variant`; the helper converts and we clear it.
+            unsafe { propvariant_to_string(&variant) }
+        } else {
+            None
+        };
+        // SAFETY: `variant` is either zero-initialized or was filled by GetMetadataByName.
+        unsafe {
+            let _ = PropVariantClear(&mut variant);
+        }
+        value
+    }
+
+    /// SAFETY: `variant` must hold an initialized PROPVARIANT.
+    unsafe fn propvariant_to_string(variant: &PROPVARIANT) -> Option<String> {
+        let ptr = PropVariantToStringAlloc(variant).ok()?;
+        let text = if ptr.is_null() {
+            None
+        } else {
+            ptr.to_string().ok()
+        };
+        CoTaskMemFree(Some(ptr.0 as *const c_void));
+        text
+    }
+
+    fn query_u32(reader: &IWICMetadataQueryReader, name: &str) -> Option<u32> {
+        query_string(reader, name).and_then(|value| value.trim().parse::<u32>().ok())
+    }
+
+    const ORIENTATION_QUERY_PATHS: &[&str] = &[
+        "System.Photo.Orientation",
+        "/ifd/{ushort=274}",
+        "/app1/ifd/{ushort=274}",
+        "/SubIFD/{ushort=274}",
+        "/xmp/{wstr=http://ns.adobe.com/tiff/1.0/}Orientation",
+    ];
+
+    fn query_orientation(frame: &IWICBitmapFrameDecode) -> Option<u8> {
+        // SAFETY: the frame is live; a container without metadata is an error, not a crash.
+        let reader = unsafe { frame.GetMetadataQueryReader() }.ok()?;
+        for path in ORIENTATION_QUERY_PATHS {
+            if let Some(value) = query_u32(&reader, path) {
+                if (1..=8).contains(&value) {
+                    return Some(value as u8);
+                }
+            }
+        }
+        None
+    }
+
+    /// All metadata paths the container exposes, capped so a pathological file cannot loop
+    /// forever. Each PWSTR is COM-allocated and freed here.
+    fn enumerate_paths(reader: &IWICMetadataQueryReader, cap: usize) -> Vec<String> {
+        // SAFETY: the reader is live; enumerators hand out COM strings we free below.
+        let Ok(enumerator) = (unsafe { reader.GetEnumerator() }) else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        loop {
+            let mut items = [PWSTR::null(); 16];
+            let mut fetched = 0_u32;
+            // SAFETY: `items` and `fetched` are valid for the duration of the call.
+            let hr = unsafe { enumerator.Next(&mut items, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            for item in items.iter().take(fetched as usize) {
+                if !item.is_null() {
+                    // SAFETY: the enumerator returned a NUL-terminated COM string.
+                    if let Ok(text) = unsafe { item.to_string() } {
+                        paths.push(text);
+                    }
+                    // SAFETY: the string came from the enumerator's COM allocation.
+                    unsafe { CoTaskMemFree(Some(item.0 as *const c_void)) };
+                }
+                if paths.len() >= cap {
+                    return paths;
+                }
+            }
+            if fetched < items.len() as u32 {
+                break;
+            }
+        }
+        paths
+    }
+
+    fn read_color_contexts(frame: &IWICBitmapFrameDecode) -> (Option<Vec<u8>>, Option<u32>) {
+        const MAX_CONTEXTS: usize = 4;
+        const MAX_ICC_BYTES: u32 = 8 * 1024 * 1024;
+        let mut contexts: [Option<IWICColorContext>; MAX_CONTEXTS] = Default::default();
+        let mut count = 0_u32;
+        // SAFETY: array and count are valid out params.
+        if unsafe { frame.GetColorContexts(&mut contexts, &mut count) }.is_err() {
+            return (None, None);
+        }
+        let mut profile = None;
+        let mut color_space = None;
+        for context in contexts.iter_mut().take(count as usize).flatten() {
+            // SAFETY: the context is live.
+            if let Ok(space) = unsafe { context.GetExifColorSpace() } {
+                if space != 0 {
+                    color_space = Some(space);
+                }
+            }
+            let mut actual = 0_u32;
+            // The generated binding always passes a buffer pointer, but WIC only reports the
+            // profile size when the buffer pointer is NULL, so ask the vtable directly.
+            // SAFETY: `context` is a live COM object and `actual` is a valid out slot.
+            let hr = unsafe {
+                let vtable = Interface::vtable(context);
+                (vtable.GetProfileBytes)(
+                    Interface::as_raw(context),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut actual,
+                )
+            };
+            if hr.is_err() || actual == 0 || actual > MAX_ICC_BYTES {
+                continue;
+            }
+            let mut buffer = vec![0_u8; actual as usize];
+            // SAFETY: `buffer` is `actual` bytes, exactly what WIC reported.
+            if unsafe { context.GetProfileBytes(&mut buffer, &mut actual) }.is_ok() {
+                buffer.truncate(actual as usize);
+                profile = Some(buffer);
+            }
+        }
+        (profile, color_space)
+    }
+
+    const EXIF_QUERY_FIELDS: &[(&str, &str)] = &[
+        ("System.Photo.Make", "Make"),
+        ("System.Photo.Model", "Model"),
+        ("System.Photo.DateTaken", "DateTimeOriginal"),
+        ("System.Photo.ExposureTime", "ExposureTime"),
+        ("System.Photo.FNumber", "FNumber"),
+        ("System.Photo.ISOSpeed", "ISO"),
+        ("System.Photo.FocalLength", "FocalLength"),
+        ("System.Photo.LensModel", "LensModel"),
+        ("System.Photo.Orientation", "Orientation"),
+    ];
+
+    const XMP_QUERY_FIELDS: &[(&str, &str)] = &[
+        (
+            "/xmp/{wstr=http://ns.adobe.com/tiff/1.0/}Orientation",
+            "tiff:Orientation",
+        ),
+        (
+            "/xmp/{wstr=http://ns.adobe.com/xap/1.0/}Rating",
+            "xmp:Rating",
+        ),
+        ("/xmp/{wstr=http://ns.adobe.com/xap/1.0/}Label", "xmp:Label"),
+        (
+            "/xmp/{wstr=http://ns.adobe.com/xap/1.0/}CreatorTool",
+            "xmp:CreatorTool",
+        ),
+        (
+            "/xmp/{wstr=http://purl.org/dc/elements/1.1/}title",
+            "dc:title",
+        ),
+        (
+            "/xmp/{wstr=http://purl.org/dc/elements/1.1/}description",
+            "dc:description",
+        ),
+        (
+            "/xmp/{wstr=http://purl.org/dc/elements/1.1/}rights",
+            "dc:rights",
+        ),
+        (
+            "/xmp/{wstr=http://purl.org/dc/elements/1.1/}creator",
+            "dc:creator",
+        ),
+    ];
+
+    #[cfg(test)]
+    pub(super) fn diagnostics(path: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(decoder) = open_decoder(path) else {
+            out.push("decoder: ERR".to_string());
+            return out;
+        };
+        let count = unsafe { decoder.GetFrameCount() }.unwrap_or(0);
+        out.push(format!("frame_count={count}"));
+        for index in 0..count.min(8) {
+            let Ok(frame) = (unsafe { decoder.GetFrame(index) }) else {
+                out.push(format!("frame{index}: ERR"));
+                continue;
+            };
+            if let Ok((width, height)) = source_size(&frame) {
+                out.push(format!("frame{index}={width}x{height}"));
+            }
+            if let Some(thumbnail) = thumbnail_source(&frame, &decoder) {
+                if let Some((width, height)) = source_dims(&thumbnail) {
+                    out.push(format!("  frame{index}_thumb={width}x{height}"));
+                }
+            }
+            // SAFETY: the frame is live; missing metadata is an error, not a crash.
+            if let Ok(reader) = unsafe { frame.GetMetadataQueryReader() } {
+                for query in [
+                    "/ifd/{ushort=256}",
+                    "/ifd/{ushort=257}",
+                    "/ifd/{ushort=279}",
+                    "/SubIFD/{ushort=256}",
+                    "/SubIFD/{ushort=257}",
+                    "System.Image.HorizontalSize",
+                    "System.Image.VerticalSize",
+                    "/app1/ifd/{ushort=256}",
+                    "/app1/ifd/{ushort=257}",
+                ] {
+                    if let Some(value) = query_string(&reader, query) {
+                        out.push(format!("    {query}={value}"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn probe_metadata(path: &Path, opts: &MetadataOptions) -> WicRawMetadata {
+        let mut out = WicRawMetadata::default();
+        if !opts.any_enabled() {
+            return out;
+        }
+        let Ok(decoder) = open_decoder(path) else {
+            return out;
+        };
+        let Ok(frame) = first_frame(&decoder) else {
+            return out;
+        };
+        // SAFETY: the frame is live.
+        let reader = unsafe { frame.GetMetadataQueryReader() }.ok();
+        if let Some(reader) = &reader {
+            if opts.exif || opts.xmp || opts.iptc {
+                out.available_paths = enumerate_paths(reader, 256);
+            }
+            if opts.exif {
+                out.orientation = query_orientation(&frame);
+                for (query, label) in EXIF_QUERY_FIELDS {
+                    if let Some(value) = query_string(reader, query) {
+                        if !value.is_empty() {
+                            out.exif_fields.push(((*label).to_string(), value));
+                        }
+                    }
+                }
+            }
+            if opts.xmp {
+                for (query, label) in XMP_QUERY_FIELDS {
+                    if let Some(value) = query_string(reader, query) {
+                        if !value.is_empty() {
+                            out.xmp_fields.push(((*label).to_string(), value));
+                        }
+                    }
+                }
+            }
+            if opts.iptc {
+                // IPTC lives under different container paths per format; enumerate and keep
+                // only the string values whose path names it.
+                let mut count = 0_usize;
+                for query in out.available_paths.iter().filter(|query| {
+                    let lower = query.to_ascii_lowercase();
+                    lower.contains("iptc") || lower.contains("app13")
+                }) {
+                    if count >= 64 {
+                        break;
+                    }
+                    if let Some(value) = query_string(reader, query) {
+                        if !value.is_empty() {
+                            out.iptc_fields.push((query.clone(), value));
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if opts.icc {
+            let (profile, color_space) = read_color_contexts(&frame);
+            out.icc_profile = profile;
+            out.color_space = color_space;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_within_preserves_aspect_and_never_zeroes_a_side() {
+        assert_eq!(fit_within(4000, 3000, 1024), (1024, 768));
+        assert_eq!(fit_within(3000, 4000, 1024), (768, 1024));
+        assert_eq!(fit_within(100, 50, 1024), (100, 50));
+        assert_eq!(fit_within(100, 50, 0), (100, 50));
+        let (width, height) = fit_within(10_000, 3, 16);
+        assert!(width >= 1 && height >= 1);
+        assert!(width <= 16 && height <= 16);
+    }
+
+    #[test]
+    fn thumbnail_must_be_large_enough_and_match_the_frame_aspect() {
+        // 3:2 frame, 3:2 preview at a usable size.
+        assert!(thumbnail_is_useful(1600, 1067, 6000, 4000, 512));
+        // Tiny preview for a big request is not worth upscaling.
+        assert!(!thumbnail_is_useful(160, 107, 6000, 4000, 512));
+        // A 1024 preview serves a 1024 request exactly and a 2048 one at 2x, but not 4096.
+        assert!(thumbnail_is_useful(1024, 683, 6000, 4000, 1024));
+        assert!(thumbnail_is_useful(1024, 683, 6000, 4000, 2048));
+        assert!(!thumbnail_is_useful(1024, 683, 6000, 4000, 4096));
+        // A panoramic preview of a 3:2 frame is letterboxed, not a thumbnail of the frame.
+        assert!(!thumbnail_is_useful(1600, 600, 6000, 4000, 512));
+        // Orientation-swapped previews are accepted: 4000x6000 rotated is 6000x4000.
+        assert!(thumbnail_is_useful(1600, 2400, 4000, 6000, 512));
+        assert!(!thumbnail_is_useful(0, 0, 6000, 4000, 512));
+        assert!(!thumbnail_is_useful(1600, 1067, 6000, 4000, 0));
+    }
+
+    #[test]
+    fn raw_extensions_are_supported_media() {
+        use crate::image_loader::{is_raw_image, is_supported_image, is_supported_media};
+        for name in [
+            "photo.cr2",
+            "photo.CR3",
+            "photo.nef",
+            "photo.arw",
+            "photo.dng",
+            "photo.raf",
+            "photo.orf",
+            "photo.rw2",
+            "photo.x3f",
+            "photo.3fr",
+            "photo.srw",
+        ] {
+            let path = Path::new(name);
+            assert!(is_raw_image(path), "{name} must be RAW");
+            assert!(is_supported_image(path), "{name} must be a supported image");
+            assert!(is_supported_media(path), "{name} must be supported media");
+        }
+        assert!(!is_raw_image(Path::new("photo.tif")));
+        assert!(is_supported_image(Path::new("photo.tif")));
+    }
+
+    /// Real-sample harness. Samples are CC0 RAW files downloaded from raw.pixls.us into the
+    /// untracked `.scratch/test-samples/raw/` directory; nothing here runs in a normal test
+    /// sweep. Run with: `cargo test --bin rust-image-viewer wic_raw -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs real RAW samples in .scratch/test-samples/raw (download from raw.pixls.us)"]
+    fn wic_raw_real_samples() {
+        let dir = std::env::var_os("RIV_RAW_SAMPLES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch/test-samples/raw")
+            });
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            eprintln!(
+                "no RAW samples at {} (set RIV_RAW_SAMPLES_DIR)",
+                dir.display()
+            );
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_file())
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "sample directory is empty");
+
+        let mut decoded = 0_usize;
+        for path in &paths {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            println!("\n== {name}");
+            for line in platform::diagnostics(path) {
+                println!("  {line}");
+            }
+            let dimensions = probe_wic_raw_dimensions(path);
+            println!("  probe: {dimensions:?}");
+            let full = load_wic_raw_rgba(path, 0, false);
+            match &full {
+                Ok(raw) => {
+                    decoded += 1;
+                    println!(
+                        "  full: {}x{} (source {}x{}) bytes={} orientation={:?} frame_oriented={}",
+                        raw.width,
+                        raw.height,
+                        raw.source_width,
+                        raw.source_height,
+                        raw.rgba.len(),
+                        raw.wic_orientation,
+                        raw.frame_already_oriented
+                    );
+                }
+                Err(err) => println!("  full: ERR {err}"),
+            }
+            let thumb = load_wic_raw_rgba(path, 256, true);
+            match &thumb {
+                Ok(raw) => println!(
+                    "  thumb256: {}x{} used_thumbnail={} thumb_oriented={}",
+                    raw.width, raw.height, raw.used_thumbnail, raw.thumbnail_already_oriented
+                ),
+                Err(err) => println!("  thumb256: ERR {err}"),
+            }
+            let scaled = load_wic_raw_rgba(path, 1024, false);
+            match &scaled {
+                Ok(raw) => println!(
+                    "  scaled1024: {}x{} (source {}x{})",
+                    raw.width, raw.height, raw.source_width, raw.source_height
+                ),
+                Err(err) => println!("  scaled1024: ERR {err}"),
+            }
+            let metadata = probe_wic_raw_metadata(path, &MetadataOptions::all_enabled());
+            println!(
+                "  metadata: orientation={:?} exif={:?} xmp={:?} iptc={} icc={} color_space={:?} paths={}",
+                metadata.orientation,
+                metadata.exif_fields,
+                metadata.xmp_fields,
+                metadata.iptc_fields.len(),
+                metadata.icc_profile.as_ref().map_or(0, Vec::len),
+                metadata.color_space,
+                metadata.available_paths.len()
+            );
+            for path_name in metadata.available_paths.iter().take(12) {
+                println!("    path: {path_name}");
+            }
+            assert!(dimensions.is_ok() || full.is_err());
+        }
+        println!("\ndecoded {decoded}/{} samples", paths.len());
+        // At least the DNG-class samples must decode when the codec is installed.
+        assert!(
+            decoded > 0,
+            "no sample decoded: is the Raw Image Extension installed?"
+        );
+    }
+
+    /// Metadata probes must cost nothing for disabled standards and must fill what container
+    /// parsing missed for proprietary RAW containers.
+    #[test]
+    #[ignore = "needs real RAW samples in .scratch/test-samples/raw (download from raw.pixls.us)"]
+    fn wic_raw_metadata_respects_options() {
+        let dir = std::env::var_os("RIV_RAW_SAMPLES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch/test-samples/raw")
+            });
+        let Some(sample) = std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .find(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cr3"))
+                })
+        }) else {
+            eprintln!("no CR3 sample in {}; skipping", dir.display());
+            return;
+        };
+
+        let none = probe_wic_raw_metadata(&sample, &MetadataOptions::none());
+        assert!(none.orientation.is_none());
+        assert!(none.exif_fields.is_empty());
+        assert!(none.xmp_fields.is_empty());
+        assert!(none.iptc_fields.is_empty());
+        assert!(none.icc_profile.is_none());
+        assert!(none.available_paths.is_empty());
+
+        let all = probe_wic_raw_metadata(&sample, &MetadataOptions::all_enabled());
+        println!("wic metadata: {all:?}");
+        assert!(all.orientation.is_some(), "CR3 must expose an orientation");
+
+        let exif_only = probe_wic_raw_metadata(
+            &sample,
+            &MetadataOptions {
+                xmp: false,
+                ..MetadataOptions::all_enabled()
+            },
+        );
+        assert!(exif_only.xmp_fields.is_empty());
+
+        // The public entry point falls back to WIC for standards our parser could not find.
+        let summary = crate::image_metadata::probe_metadata_from_path(
+            &sample,
+            &MetadataOptions::all_enabled(),
+        );
+        println!("summary: {summary:?}");
+        assert!(summary.exif.is_some(), "CR3 EXIF must come from WIC");
+        assert_eq!(
+            summary.exif.as_ref().and_then(|exif| exif.orientation),
+            all.orientation
+        );
+    }
+
+    /// Orientation behavior can only be observed on a file that has a non-1 orientation.
+    /// This copies the first sample and patches its TIFF Orientation tag to 6, then reports
+    /// whether WIC's frame and thumbnail dimensions follow the tag.
+    #[test]
+    #[ignore = "needs real RAW samples in .scratch/test-samples/raw (download from raw.pixls.us)"]
+    fn wic_raw_orientation_behavior() {
+        let dir = std::env::var_os("RIV_RAW_SAMPLES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch/test-samples/raw")
+            });
+        let Some(sample) = std::fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .find(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+                })
+        }) else {
+            eprintln!(
+                "no DNG sample in {}; skipping orientation test",
+                dir.display()
+            );
+            return;
+        };
+        let bytes = std::fs::read(&sample).expect("read sample");
+        // Find the little-endian TIFF Orientation tag (0x0112) with a SHORT value of 1.
+        let patched = patch_tiff_orientation(&bytes, 6);
+        let Some(patched) = patched else {
+            eprintln!("orientation tag not found in {}", sample.display());
+            return;
+        };
+        let temp =
+            std::env::temp_dir().join(format!("riv-wic-orientation-{}.dng", std::process::id()));
+        std::fs::write(&temp, &patched).expect("write patched sample");
+        let original = probe_wic_raw_dimensions(&sample);
+        let rotated = probe_wic_raw_dimensions(&temp);
+        let metadata = probe_wic_raw_metadata(&temp, &MetadataOptions::all_enabled());
+        println!("sample: {}", sample.display());
+        println!("  orientation tag after patch: {:?}", metadata.orientation);
+        println!("  frame size original: {original:?}");
+        println!("  frame size with orientation=6: {rotated:?}");
+        for (label, path) in [("original", &sample), ("orientation=6", &temp)] {
+            for (max_side, prefer) in [(0, false), (256, true), (1024, true)] {
+                match load_wic_raw_rgba(path, max_side, prefer) {
+                    Ok(raw) => println!(
+                        "  {label} side={max_side} prefer={prefer}: {}x{} source {}x{} thumbnail={} thumb_oriented={} frame_oriented={}",
+                        raw.width,
+                        raw.height,
+                        raw.source_width,
+                        raw.source_height,
+                        raw.used_thumbnail,
+                        raw.thumbnail_already_oriented,
+                        raw.frame_already_oriented
+                    ),
+                    Err(err) => println!("  {label} side={max_side} prefer={prefer}: ERR {err}"),
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&temp);
+        assert!(rotated.is_ok(), "patched DNG must still decode");
+        assert_eq!(
+            metadata.orientation,
+            Some(6),
+            "the patched orientation tag must be visible to WIC"
+        );
+        assert_eq!(
+            original.ok(),
+            rotated.ok(),
+            "WIC frame dimensions: orientation does not resize the decoded frame"
+        );
+    }
+
+    fn patch_tiff_orientation(bytes: &[u8], value: u16) -> Option<Vec<u8>> {
+        let mut out = bytes.to_vec();
+        let le = out.starts_with(b"II*\0");
+        let be = out.starts_with(b"MM\0*");
+        if !le && !be {
+            return None;
+        }
+        let read_u16 = |data: &[u8], offset: usize| -> Option<u16> {
+            let slice = data.get(offset..offset + 2)?;
+            Some(if le {
+                u16::from_le_bytes([slice[0], slice[1]])
+            } else {
+                u16::from_be_bytes([slice[0], slice[1]])
+            })
+        };
+        let read_u32 = |data: &[u8], offset: usize| -> Option<u32> {
+            let slice = data.get(offset..offset + 4)?;
+            Some(if le {
+                u32::from_le_bytes(slice.try_into().ok()?)
+            } else {
+                u32::from_be_bytes(slice.try_into().ok()?)
+            })
+        };
+        let ifd = read_u32(&out, 4)? as usize;
+        let count = read_u16(&out, ifd)? as usize;
+        for index in 0..count {
+            let entry = ifd + 2 + index * 12;
+            let tag = read_u16(&out, entry)?;
+            if tag == 0x0112 {
+                let field_type = read_u16(&out, entry + 2)?;
+                if field_type == 3 {
+                    let offset = entry + 8;
+                    if le {
+                        out[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+                    } else {
+                        out[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+                    }
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+}

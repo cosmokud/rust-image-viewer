@@ -431,3 +431,67 @@ pub(crate) fn temp_cache_path(test_name: &str) -> PathBuf {
         test_name
     ))
 }
+
+#[test]
+pub(crate) fn raw_containers_are_detected_and_plain_tiff_stays_tiff() {
+    let tiff_le = b"II*\0\x08\0\0\0";
+    let tiff_be = b"MM\0*\0\0\0\x08";
+    for name in [
+        "shot.dng", "shot.nef", "shot.arw", "shot.cr2", "shot.pef", "shot.sr2",
+    ] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(tiff_le, Path::new(name)),
+            Some(CachedFileType::Raw),
+            "{name} is a TIFF-container RAW"
+        );
+    }
+    assert_eq!(
+        detect_file_type_from_header_for_path(tiff_be, Path::new("scan.nef")),
+        Some(CachedFileType::Raw)
+    );
+    for name in ["photo.tif", "photo.tiff", "photo.jpg"] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(tiff_le, Path::new(name)),
+            Some(CachedFileType::Tiff),
+            "{name} keeps the plain TIFF classification"
+        );
+    }
+
+    // Vendor magics that are not plain TIFF containers.
+    let cr2 = b"II*\0\x10\0\0\0CR\x02\0";
+    assert_eq!(
+        detect_file_type_from_header_for_path(cr2, Path::new("canon.cr2")),
+        Some(CachedFileType::Raw)
+    );
+    let mut cr3 = Vec::new();
+    cr3.extend_from_slice(b"\0\0\0\x18ftypcrx ");
+    cr3.extend_from_slice(&[0u8; 8]);
+    assert_eq!(
+        detect_file_type_from_header_for_path(&cr3, Path::new("canon.cr3")),
+        Some(CachedFileType::Raw)
+    );
+    for (magic, name) in [
+        (b"FUJIFILMCCD-RAW 0201".as_slice(), "fuji.raf"),
+        (b"FOVb\0\0\0\0".as_slice(), "sigma.x3f"),
+        (b"\x00MRM\0\0\0\0".as_slice(), "minolta.mrw"),
+        (b"IIRO\x08\0\0\0".as_slice(), "olympus.orf"),
+        (b"IIRS\x08\0\0\0".as_slice(), "olympus2.orf"),
+        (b"IIU\0\x08\0\0\0".as_slice(), "panasonic.rw2"),
+        (b"IIII\0\0\0\x08".as_slice(), "phase.iiq"),
+    ] {
+        assert_eq!(
+            detect_file_type_from_header_for_path(magic, Path::new(name)),
+            Some(CachedFileType::Raw),
+            "{name} magic"
+        );
+    }
+}
+
+#[test]
+pub(crate) fn raw_file_type_is_image_media_and_round_trips() {
+    assert_eq!(CachedFileType::Raw.code(), 9);
+    assert_eq!(CachedFileType::from_code(9), Some(CachedFileType::Raw));
+    assert_eq!(CachedFileType::Raw.media_kind(), CachedMediaKind::Image);
+    assert_eq!(CachedFileType::Raw.extension(), "raw");
+    assert!(CachedMediaKind::Image.matches_file_type(CachedFileType::Raw));
+}

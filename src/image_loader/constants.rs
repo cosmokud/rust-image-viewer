@@ -33,9 +33,23 @@ use zune_image::image::Image as ZuneImage;
 
 pub(crate) const ZUNE_STATIC_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "psd"];
 
+/// Camera RAW extensions decoded through Windows WIC (Microsoft Raw Image Extension).
+/// Installed codecs vary per machine, so a listed extension is a request, not a promise:
+/// an undecodable file returns an `Err` instead of being treated as non-media.
+pub(crate) const RAW_IMAGE_EXTENSIONS: &[&str] = &[
+    "3fr", "ari", "arw", "bay", "cap", "cr2", "cr3", "crw", "dcr", "dcs", "dng", "drf", "eip",
+    "erf", "fff", "iiq", "k25", "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "obm", "orf",
+    "pef", "ptx", "pxn", "r3d", "raf", "raw", "rw2", "rwl", "rwz", "sr2", "srf", "srw", "x3f",
+];
+
 pub(crate) const ZUNE_JPEG_EXTENSIONS: &[&str] = &["jpg", "jpeg"];
 
 pub(crate) const WEBP_STREAM_CHANNEL_CAPACITY: usize = 96;
+
+/// Up to this texture side a RAW load is a grid/thumbnail request, so WIC may serve the
+/// embedded preview or a codec-scaled decode instead of a full demosaic. Solo and fullscreen
+/// requests above it get the full frame (scaled by the codec when it exceeds the limit).
+pub(crate) const RAW_THUMBNAIL_PREFERENCE_MAX_SIDE: u32 = 2048;
 
 pub(crate) const GIF_FRAME_WINDOW_SIZE: usize = 72;
 
