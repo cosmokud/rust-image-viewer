@@ -97,7 +97,7 @@ impl Config {
             subtitle_bg_color: [0, 0, 0],
             subtitle_bg_opacity: 71,
             subtitle_bottom_margin_percent: 3,
-            subtitle_exact_ass: false,
+            subtitle_exact_ass: true,
             startup_window_mode: StartupWindowMode::Floating,
             single_instance: true,
             check_for_updates: true,

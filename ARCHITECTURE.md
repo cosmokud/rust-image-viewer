@@ -1161,7 +1161,7 @@ uploaded video frame. Switching tracks or sidecars is a swap of parsed cues, no 
 no flush seek. The egui overlay in `src/app/video/subtitle_overlay.rs` draws them.
 
 ASS/SSA can additionally be rendered *exactly* (styles, positioning, karaoke) by libass through
-GStreamer's `assrender`, behind the **Exact .ASS rendering** toggle (`subtitle_exact_ass`, off by
+GStreamer's `assrender`, behind the **Exact .ASS rendering** toggle (`subtitle_exact_ass`, on by
 default). This is a standalone micro-pipeline in `ass_renderer.rs`, driven from the UI thread, and
 the main playback pipeline is untouched: `PLAY_FLAG_TEXT` stays off, so zero-copy D3D12 output,
 clock sync and 0 ms switching keep working. A transparent RGBA `appsrc` feeds `assrender`, whose

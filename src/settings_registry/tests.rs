@@ -963,7 +963,9 @@ mod tests {
         {
             assert_eq!(setting.tab, SettingsTab::Video, "{}", setting.key);
             let custom = match setting.kind {
-                SettingKind::Bool => SettingValue::Bool(true),
+                SettingKind::Bool => {
+                    SettingValue::Bool(get(&defaults, setting.id) != SettingValue::Bool(true))
+                }
                 SettingKind::Int { min, max, .. } => {
                     // Pick whichever bound differs from the shipped default.
                     if get(&defaults, setting.id) == SettingValue::Num(max as f64) {

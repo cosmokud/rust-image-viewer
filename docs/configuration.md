@@ -102,7 +102,7 @@ Subtitle appearance applies to external sidecars and embedded text tracks, in so
 | `subtitle_bg_color` | `0, 0, 0` | Pill background color as an RGB triplet. |
 | `subtitle_bg_opacity` | `71` | Pill opacity in percent (`0`-`100`). `0` draws no pill and no pill shadow, so text floats over the video. |
 | `subtitle_bottom_margin_percent` | `3` | Gap between the bottom subtitle block and the video edge, as a percent of the video height (`0`-`20`). |
-| `subtitle_exact_ass` | `false` | Render ASS/SSA subtitles with libass (GStreamer's `assrender`) instead of the app's text overlay, so their own styles, positioning and karaoke are exact. Needs the `assrender` plugin; SRT/VTT and any failed render keep the normal overlay. |
+| `subtitle_exact_ass` | `true` | Render ASS/SSA subtitles with libass (GStreamer's `assrender`) instead of the app's text overlay, so their own styles, positioning and karaoke are exact. Needs the `assrender` plugin; SRT/VTT and any failed render keep the normal overlay. |
 
 
 ## Performance
