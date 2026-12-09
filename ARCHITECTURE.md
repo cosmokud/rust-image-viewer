@@ -1303,6 +1303,12 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
   sanitized (`sanitize_preset_name`, reserved names, rename/delete/reset).
 - The window itself is drawn in `src/app/settings/` (`modal`, `tabs`, `rows`, `widgets`,
   `presets`, `values`, `actions`) as a **separate egui viewport**, searchable, with live apply.
+  The Files tab also carries one action that is not a preset value: **Set as default app**
+  re-runs the installer's association registration (`register_supported_file_associations` in
+  `src/app/platform.rs` — ProgIds `RustImageViewer.Image/Video/Raw` under
+  `HKCU\Software\Classes` plus each extension's `OpenWithProgids`, groups taken from the
+  `image_loader` extension constants, then `SHChangeNotify(SHCNE_ASSOCCHANGED)`); the same
+  three groups are declared for the installer in `Cargo.toml`'s packager metadata.
 
 Because the table and the accessors are separate, adding a setting means: one entry in
 `table.rs`, one arm in `value_of` and one in the matching `set_*` in `accessors.rs` — the settings

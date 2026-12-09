@@ -247,6 +247,158 @@ pub(crate) fn open_path_with_shell_dialog(
     })
 }
 
+/// File-association groups offered to Windows, mirroring the installer's packager metadata
+/// (`[[package.metadata.packager.file-associations]]` in `Cargo.toml`): one ProgId per media
+/// kind, with the extension lists taken from the same constants the indexer accepts.
+pub(crate) fn file_association_groups() -> [(&'static str, &'static str, &'static [&'static str]); 3]
+{
+    use crate::image_loader::{
+        RAW_IMAGE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS,
+    };
+    [
+        (
+            "RustImageViewer.Image",
+            "Image File",
+            SUPPORTED_IMAGE_EXTENSIONS,
+        ),
+        (
+            "RustImageViewer.Video",
+            "Video File",
+            SUPPORTED_VIDEO_EXTENSIONS,
+        ),
+        (
+            "RustImageViewer.Raw",
+            "Camera RAW File",
+            RAW_IMAGE_EXTENSIONS,
+        ),
+    ]
+}
+
+/// Registers `exe` with Windows for every supported image, video and camera RAW extension,
+/// exactly as the installer's file-associations page does (`APP_ASSOCIATE` in
+/// `packaging/nsis/installer.nsi`): per-kind ProgIds under `HKCU\Software\Classes` pointing at
+/// `exe`, each `.<ext>` defaulting to its ProgId and listed in `OpenWithProgids`. Returns how
+/// many extensions were registered. Writing the per-extension default only offers the app:
+/// where a `UserChoice` already names another app, Windows keeps it until the user picks this
+/// one in Settings or Open with.
+pub(crate) fn register_supported_file_associations(exe: &Path) -> Result<usize, String> {
+    #[cfg(target_os = "windows")]
+    {
+        register_supported_file_associations_windows(exe)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe;
+        Err("File associations are registered on Windows only".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn register_supported_file_associations_windows(exe: &Path) -> Result<usize, String> {
+    // `SHChangeNotify` is not bound in winapi 0.3.9's shellapi, so declare it directly
+    // (shell32 is already linked for the other shell calls in this module).
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const std::ffi::c_void,
+            dw_item2: *const std::ffi::c_void,
+        );
+    }
+
+    let exe = exe.to_string_lossy();
+    let command = format!("\"{exe}\" \"%1\"");
+    let icon = format!("\"{exe}\",0");
+    let mut count = 0_usize;
+    for (progid, description, extensions) in file_association_groups() {
+        reg_write_sz(&format!(r"Classes\{progid}"), None, description)?;
+        reg_write_sz(&format!(r"Classes\{progid}\DefaultIcon"), None, &icon)?;
+        reg_write_sz(&format!(r"Classes\{progid}\shell"), None, "open")?;
+        reg_write_sz(
+            &format!(r"Classes\{progid}\shell\open"),
+            None,
+            "Open with Rust Image Viewer",
+        )?;
+        reg_write_sz(
+            &format!(r"Classes\{progid}\shell\open\command"),
+            None,
+            &command,
+        )?;
+        for ext in extensions {
+            reg_write_sz(&format!(r"Classes\.{ext}"), None, progid)?;
+            reg_write_sz(
+                &format!(
+                    r"Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\OpenWithProgids"
+                ),
+                Some(progid),
+                "",
+            )?;
+            count += 1;
+        }
+    }
+    // Tell the shell associations changed, so Explorer and Open with pick the offer up now
+    // instead of after the next sign-in.
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, 0, std::ptr::null(), std::ptr::null());
+    }
+    Ok(count)
+}
+
+#[cfg(target_os = "windows")]
+fn reg_write_sz(subkey: &str, value: Option<&str>, data: &str) -> Result<(), String> {
+    use winapi::shared::minwindef::DWORD;
+    use winapi::um::winnt::{KEY_WRITE, REG_SZ};
+    use winapi::um::winreg::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER};
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // Callers pass the path under `Software\` (`Classes\...` is the writable half of what
+    // reads back as `HKEY_CLASSES_ROOT`).
+    let full_subkey = format!(r"Software\{subkey}");
+    let subkey_w = wide_nul(&full_subkey);
+    let mut key = std::ptr::null_mut();
+    let mut disposition: DWORD = 0;
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            KEY_WRITE,
+            std::ptr::null_mut(),
+            &mut key,
+            &mut disposition,
+        )
+    };
+    if status != 0 {
+        return Err(format!("creating {full_subkey} failed (error {status})"));
+    }
+    let value_w = value.map(wide_nul);
+    let data_w = wide_nul(data);
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            value_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            0,
+            REG_SZ,
+            data_w.as_ptr() as *const u8,
+            (data_w.len() * std::mem::size_of::<u16>()) as DWORD,
+        )
+    };
+    unsafe {
+        RegCloseKey(key);
+    }
+    if status != 0 {
+        return Err(format!("writing {full_subkey} failed (error {status})"));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn sh_open_folder_and_select_item(path: &Path) -> std::io::Result<()> {
     let mut should_uninitialize = false;
@@ -746,5 +898,39 @@ impl ImageViewer {
 
     pub(crate) fn in_floating_mode(&self) -> bool {
         !self.mode().is_fullscreen() && self.mode().is_solo()
+    }
+}
+
+#[cfg(test)]
+mod file_association_tests {
+    use super::file_association_groups;
+    use crate::image_loader::{
+        RAW_IMAGE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS,
+    };
+
+    /// The offered groups must stay the media kinds the indexer accepts: registering a type
+    /// the viewer cannot open (or missing one it can) would silently drift from the formats
+    /// table. The registry writes themselves are never exercised here.
+    #[test]
+    fn association_groups_match_supported_extensions() {
+        let groups = file_association_groups();
+        assert_eq!(groups[0].2, SUPPORTED_IMAGE_EXTENSIONS);
+        assert_eq!(groups[1].2, SUPPORTED_VIDEO_EXTENSIONS);
+        assert_eq!(groups[2].2, RAW_IMAGE_EXTENSIONS);
+        let total: usize = groups.iter().map(|group| group.2.len()).sum();
+        assert_eq!(
+            total,
+            SUPPORTED_IMAGE_EXTENSIONS.len()
+                + SUPPORTED_VIDEO_EXTENSIONS.len()
+                + RAW_IMAGE_EXTENSIONS.len()
+        );
+        let mut progids: Vec<&str> = groups.iter().map(|group| group.0).collect();
+        progids.sort_unstable();
+        progids.dedup();
+        assert_eq!(
+            progids.len(),
+            groups.len(),
+            "ProgIds must be unique per kind"
+        );
     }
 }

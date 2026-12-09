@@ -407,6 +407,11 @@ impl ImageViewer {
                                                                 self.draw_settings_groups(
                                                                     ui, &ids, read_only,
                                                                 );
+                                                                if tab
+                                                                    == crate::settings_registry::SettingsTab::Files
+                                                                {
+                                                                    self.draw_default_app_card(ui);
+                                                                }
                                                             }
                                                         }
                                                     } else {

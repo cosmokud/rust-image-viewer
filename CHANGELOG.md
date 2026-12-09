@@ -8,6 +8,8 @@
 
 - **Camera RAW viewing**: 40 camera RAW extensions (`.cr2`, `.cr3`, `.nef`, `.arw`, `.dng`, `.raf`, `.rw2`, `.orf` and 32 more — full list in the README formats table) now index, browse, and decode full-frame through Windows WIC in every mode; grid tiles use the embedded preview, and a format with no codec installed still falls back to that preview. Full RAW decoding requires the Microsoft Raw Image Extension from the Microsoft Store (or the camera maker's codec).
 
+- **Re-offer the default app from Settings**: the Files tab gains a **Default app** card whose **Set as default app** button re-runs the installer's file-association registration for the running exe — all supported image, video and camera RAW types (60) — handy after moving the portable exe or choosing another app by mistake. The installer now registers camera RAW types too.
+
 ## [0.5.4] - 2026-12-07
 
 ### Changed

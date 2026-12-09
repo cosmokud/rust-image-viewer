@@ -115,6 +115,11 @@ extensions = ["mp4", "mkv", "webm", "avi", "mov", "wmv", "flv", "m4v", "3gp", "o
 description = "Video File"
 name = "RustImageViewer.Video"
 
+[[package.metadata.packager.file-associations]]
+extensions = ["3fr", "ari", "arq", "arw", "bay", "cap", "cr2", "cr3", "crw", "dcr", "dcs", "dng", "drf", "eip", "erf", "fff", "iiq", "k25", "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "obm", "orf", "pef", "ptx", "pxn", "r3d", "raf", "raw", "rw2", "rwl", "rwz", "sr2", "srf", "srw", "x3f"]
+description = "Camera RAW File"
+name = "RustImageViewer.Raw"
+
 [package.metadata.packager.nsis]
 install-mode = "currentUser"
 template = "packaging/nsis/installer.nsi"

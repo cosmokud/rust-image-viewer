@@ -147,6 +147,89 @@ impl ImageViewer {
         self.finish_settings_edit(true);
     }
 
+    /// "Default app" card for the Files tab: re-runs the installer's file-association
+    /// registration for the running exe. An action, not a preset value, so it is not a
+    /// registry row (the Updates card's "Check now" is the same shape).
+    pub(crate) fn draw_default_app_card(&mut self, ui: &mut egui::Ui) {
+        Self::draw_settings_group_header(ui, "Default app");
+        let palette = ui_palette_for_ui(ui);
+        egui::Frame::NONE
+            .fill(palette.border)
+            .corner_radius(12.0)
+            .inner_margin(1)
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .fill(palette.surface)
+                    .corner_radius(11.0)
+                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let palette = ui_palette_for_ui(ui);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let label_slot =
+                                (ui.available_width() - SETTINGS_CONTROLS_MIN_WIDTH).max(90.0);
+                            ui.add_sized(
+                                [(label_slot - 6.0).max(40.0), SETTINGS_ROW_HEIGHT],
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "All supported image, video and RAW files",
+                                    )
+                                    .size(13.0)
+                                    .color(palette.text),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let label = "Set as default app";
+                                    let width = settings_button_width(ui, label);
+                                    if settings_button(
+                                        ui,
+                                        label,
+                                        egui::vec2(width, 26.0),
+                                        true,
+                                        SettingsButtonKind::Secondary,
+                                    )
+                                    .on_hover_text(
+                                        "Register Rust Image Viewer with Windows for every supported image, video and camera RAW file type, like the installer does. Windows may still ask you to confirm the choice in Settings or Open with.",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.register_default_app();
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+        ui.add_space(6.0);
+    }
+
+    /// Registers the running exe for every supported file type, then reports in the footer.
+    pub(crate) fn register_default_app(&mut self) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                self.set_settings_status(
+                    format!("Could not find this app's executable: {err}"),
+                    true,
+                );
+                return;
+            }
+        };
+        match register_supported_file_associations(&exe) {
+            Ok(count) => self.set_settings_status(
+                format!("Registered Rust Image Viewer for {count} file types"),
+                false,
+            ),
+            Err(err) => {
+                self.set_settings_status(format!("Could not register file types: {err}"), true)
+            }
+        }
+    }
+
     /// Width of the label column that fits the longest label in `ids`, so no row in the tab
     /// truncates its label while the dialog is wide enough to hold it.
     pub(crate) fn settings_label_column(ui: &egui::Ui, ids: &[usize]) -> f32 {
