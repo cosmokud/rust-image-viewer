@@ -17,6 +17,17 @@ impl ImageViewer {
         let mut chosen: Option<StashAction> = None;
         let close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
 
+        let screen_rect = ctx.content_rect();
+        // Keep the menu on screen: in a short window it sits high enough that its scroll area
+        // still shows rows.
+        let menu_pos = egui::pos2(
+            menu_pos.x,
+            menu_pos
+                .y
+                .min((screen_rect.max.y - 96.0).max(screen_rect.min.y + 8.0)),
+        );
+        let max_height = Self::menu_max_height(screen_rect, menu_pos.y + 8.0);
+
         let area = egui::Area::new(egui::Id::unique("stash_context_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(menu_pos)
@@ -36,27 +47,29 @@ impl ImageViewer {
                         // The rows paint from `available_width`; without this the Area hands
                         // them the whole screen.
                         ui.set_width(STASH_MENU_WIDTH);
-                        for entry in entries {
-                            match entry {
-                                StashMenuEntry::Separator => {
-                                    // Same rule as the viewer's file menu: egui's own separator
-                                    // spacing, no added gaps around it.
-                                    ui.separator();
-                                }
-                                StashMenuEntry::Action(action) => {
-                                    if self
-                                        .menu_action_row(
-                                            ui,
-                                            action.label(),
-                                            stash_action_icon(action),
-                                        )
-                                        .clicked()
-                                    {
-                                        chosen = Some(action);
+                        Self::menu_scroll_area(ui, max_height, |ui| {
+                            for entry in entries {
+                                match entry {
+                                    StashMenuEntry::Separator => {
+                                        // Same rule as the viewer's file menu: egui's own separator
+                                        // spacing, no added gaps around it.
+                                        ui.separator();
+                                    }
+                                    StashMenuEntry::Action(action) => {
+                                        if self
+                                            .menu_action_row(
+                                                ui,
+                                                action.label(),
+                                                stash_action_icon(action),
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen = Some(action);
+                                        }
                                     }
                                 }
                             }
-                        }
+                        });
                     });
             });
 

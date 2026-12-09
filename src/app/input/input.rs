@@ -625,6 +625,13 @@ impl ImageViewer {
                                 egui::Popup::toggle_id(ui.ctx(), app_menu_popup_id);
                             }
 
+                            // The pop-up hangs below the title bar; cap it to the room left on
+                            // screen so a short window scrolls instead of clipping its rows.
+                            let menu_max_height = Self::menu_max_height(
+                                ui.ctx().content_rect(),
+                                menu_button_response.rect.bottom() + 8.0,
+                            );
+
                             let _ = egui::Popup::from_response(&menu_button_response)
                                 .id(app_menu_popup_id)
                                 .open_memory(None)
@@ -636,69 +643,74 @@ impl ImageViewer {
                                     ui.set_width(self.title_bar_menu_content_width(ui.ctx()));
 
                                     let mut close_popup = false;
+                                    Self::menu_scroll_area(ui, menu_max_height, |ui| {
+                                        if let Some(target_index) =
+                                            self.current_fab_single_action_index()
+                                        {
+                                            if self.render_single_file_action_buttons(
+                                                ui,
+                                                target_index,
+                                                true,
+                                            ) {
+                                                close_popup = true;
+                                            }
+                                            ui.separator();
+                                        }
 
-                                    if let Some(target_index) =
-                                        self.current_fab_single_action_index()
-                                    {
-                                        if self.render_single_file_action_buttons(
-                                            ui,
-                                            target_index,
-                                            true,
-                                        ) {
+                                        if !self.image_list.is_empty() {
+                                            if self.render_marked_file_action_buttons(ui) {
+                                                close_popup = true;
+                                            }
+                                            ui.separator();
+                                        }
+
+                                        if self.mode().is_manga() {
+                                            if self
+                                                .menu_action_row(
+                                                    ui,
+                                                    PASTE_MARKED_INTO_FOLDER_LABEL,
+                                                    MenuActionIcon::Paste,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.request_paste_marked_files_into_current_folder();
+                                                close_popup = true;
+                                            }
+                                            ui.separator();
+                                        }
+
+                                        if self
+                                            .menu_action_row(ui, "Stash", MenuActionIcon::Stash)
+                                            .clicked()
+                                        {
+                                            self.open_stash(ui.ctx());
                                             close_popup = true;
                                         }
-                                        ui.separator();
-                                    }
 
-                                    if !self.image_list.is_empty() {
-                                        if self.render_marked_file_action_buttons(ui) {
-                                            close_popup = true;
-                                        }
-                                        ui.separator();
-                                    }
-
-                                    if self.mode().is_manga() {
                                         if self
                                             .menu_action_row(
                                                 ui,
-                                                PASTE_MARKED_INTO_FOLDER_LABEL,
-                                                MenuActionIcon::Paste,
+                                                "Settings",
+                                                MenuActionIcon::Settings,
                                             )
                                             .clicked()
                                         {
-                                            self.request_paste_marked_files_into_current_folder();
+                                            self.open_settings_modal(
+                                                ui.ctx(),
+                                                SettingsTabSlot::Tab(
+                                                    crate::settings_registry::SettingsTab::General,
+                                                ),
+                                            );
+                                            self.file_action_menu = None;
+                                            self.show_controls = true;
+                                            self.controls_show_time = Instant::now();
                                             close_popup = true;
                                         }
-                                        ui.separator();
-                                    }
 
-                                    if self
-                                        .menu_action_row(ui, "Stash", MenuActionIcon::Stash)
-                                        .clicked()
-                                    {
-                                        self.open_stash(ui.ctx());
-                                        close_popup = true;
-                                    }
-
-                                    if self
-                                        .menu_action_row(ui, "Settings", MenuActionIcon::Settings)
-                                        .clicked()
-                                    {
-                                        self.open_settings_modal(
-                                            ui.ctx(),
-                                            SettingsTabSlot::Tab(
-                                                crate::settings_registry::SettingsTab::General,
-                                            ),
-                                        );
-                                        self.file_action_menu = None;
-                                        self.show_controls = true;
-                                        self.controls_show_time = Instant::now();
-                                        close_popup = true;
-                                    }
-
-                                    if close_popup {
-                                        ui.close();
-                                    }
+                                        if close_popup {
+                                            ui.close();
+                                        }
+                                    });
 
                                     if ui.rect_contains_pointer(ui.min_rect()) {
                                         title_bar_menu_active = true;

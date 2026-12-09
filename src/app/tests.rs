@@ -3702,6 +3702,59 @@ pub(crate) fn apply_decoder_preferences_records_pending_preference_without_eager
 }
 
 #[test]
+pub(crate) fn menus_scroll_instead_of_running_off_a_short_window() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+    let raw_input = || {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        input
+    };
+
+    // The file action menu: anchored low in a short window, its whole list is taller than the
+    // window, so it must scroll inside it instead of running off the bottom edge.
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![PathBuf::from("sample.png")];
+    viewer.current_index = 0;
+    viewer.file_action_menu = Some(FileContextMenuState {
+        screen_pos: egui::pos2(310.0, 170.0),
+        target_index: 0,
+    });
+    for _ in 0..3 {
+        let mut frame = ctx.run_ui(raw_input(), |ui| {
+            viewer.draw_file_action_context_menu(ui.ctx());
+        });
+        frame.textures_delta.clear();
+    }
+    let menu_rect = egui::AreaState::load(&ctx, egui::Id::unique("file_action_menu"))
+        .expect("the file action menu is on screen")
+        .rect();
+    assert!(
+        menu_rect.max.y <= screen.max.y,
+        "the file action menu must scroll, not run off the screen: {menu_rect:?}"
+    );
+
+    // The stash menu: a selection long enough for every entry to be drawn.
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    viewer.stash.menu_pos = Some(egui::pos2(10.0, 170.0));
+    viewer.stash.selection.insert(PathBuf::from("sample.png"));
+    for _ in 0..3 {
+        let mut frame = ctx.run_ui(raw_input(), |ui| {
+            viewer.draw_stash_context_menu(ui.ctx());
+        });
+        frame.textures_delta.clear();
+    }
+    let menu_rect = egui::AreaState::load(&ctx, egui::Id::unique("stash_context_menu"))
+        .expect("the stash menu is on screen")
+        .rect();
+    assert!(
+        menu_rect.max.y <= screen.max.y,
+        "the stash menu must scroll, not run off the screen: {menu_rect:?}"
+    );
+}
+
+#[test]
 pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
     let ctx = egui::Context::default();
     // Fonts only exist once a frame has run; the width maths measures with them.

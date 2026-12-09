@@ -12,6 +12,27 @@ impl ImageViewer {
         self.file_action_menu.is_some() || self.chrome_text_menu.is_some()
     }
 
+    /// The tallest a menu may grow from `top` before it scrolls: down to the screen's bottom
+    /// edge, less a margin. The scroll area takes whatever is left, so even a window only a few
+    /// rows tall stays usable.
+    pub(crate) fn menu_max_height(screen: egui::Rect, top: f32) -> f32 {
+        (screen.max.y - top - 12.0).max(0.0)
+    }
+
+    /// A vertical scroll area for menu rows. The caller caps the height with
+    /// `menu_max_height`, so the scroll bar appears exactly when the window has no room for the
+    /// whole menu.
+    pub(crate) fn menu_scroll_area<R>(
+        ui: &mut egui::Ui,
+        max_height: f32,
+        content: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        egui::ScrollArea::vertical()
+            .max_height(max_height)
+            .show(ui, content)
+            .inner
+    }
+
     /// One pointer-anchored menu: the frame, the width clamp and the click-outside rules the
     /// file-action menu and the chrome text menu both obey. `content` returns `true` to close.
     pub(crate) fn pointer_menu(
@@ -34,6 +55,10 @@ impl ImageViewer {
             ),
         );
 
+        // The frame's inner margin, then the rows: the menu may use everything from there down
+        // to the screen's bottom edge, scrolling instead of running off it.
+        let max_height = Self::menu_max_height(screen_rect, menu_pos.y + 10.0);
+
         let menu_response = egui::Area::new(egui::Id::unique(id))
             .fixed_pos(menu_pos)
             .order(egui::Order::Foreground)
@@ -46,7 +71,7 @@ impl ImageViewer {
                     .inner_margin(10)
                     .show(ui, |ui| {
                         ui.set_width(content_width);
-                        content(ui)
+                        Self::menu_scroll_area(ui, max_height, content)
                     })
                     .inner
             });
