@@ -3774,6 +3774,347 @@ pub(crate) fn title_bar_menu_width_follows_its_widest_label() {
     );
 }
 
+/// A JPEG carrying one EXIF Orientation tag, enough for the metadata probe to report EXIF.
+fn write_exif_jpeg(dir: &Path) -> PathBuf {
+    // Little-endian TIFF: IFD0 with a single Orientation (0x0112) SHORT entry = 6.
+    let mut tiff = Vec::new();
+    tiff.extend(b"II");
+    tiff.extend(42u16.to_le_bytes());
+    tiff.extend(8u32.to_le_bytes());
+    tiff.extend(1u16.to_le_bytes());
+    tiff.extend(0x0112u16.to_le_bytes());
+    tiff.extend(3u16.to_le_bytes());
+    tiff.extend(1u32.to_le_bytes());
+    tiff.extend(6u16.to_le_bytes());
+    tiff.extend([0u8, 0]);
+    tiff.extend(0u32.to_le_bytes());
+
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend(tiff);
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    jpeg.extend(((app1.len() + 2) as u16).to_be_bytes());
+    jpeg.extend(app1);
+    jpeg.extend([0xFF, 0xD9]);
+
+    let path = dir.join("with_exif.jpg");
+    std::fs::write(&path, jpeg).unwrap();
+    path
+}
+
+#[test]
+pub(crate) fn file_action_menu_rows_keep_the_specified_order_and_separators() {
+    use FileMenuRow::*;
+
+    let dir = unique_subtitle_test_dir("file_menu_rows");
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![plain.clone()];
+    viewer.current_index = 0;
+
+    // No marked files: the marked block keeps only Mark All, between its separators.
+    assert_eq!(
+        viewer.file_action_menu_rows(0),
+        vec![
+            Single(SingleFileMenuAction::Mark),
+            Single(SingleFileMenuAction::Cut),
+            Single(SingleFileMenuAction::Copy),
+            Single(SingleFileMenuAction::Delete),
+            Single(SingleFileMenuAction::Rename),
+            Separator,
+            Marked(MarkedFileMenuAction::MarkAll),
+            Separator,
+            Open(OpenFileMenuAction::Location),
+            Open(OpenFileMenuAction::DefaultApp),
+            Open(OpenFileMenuAction::OpenWith),
+        ]
+    );
+
+    // Marked files add Unmark All after Mark All, then the marked operations.
+    viewer.marked_files.insert(plain.clone());
+    let marked_block: Vec<FileMenuRow> = viewer
+        .file_action_menu_rows(0)
+        .into_iter()
+        .filter(|row| matches!(row, Marked(_)))
+        .collect();
+    assert_eq!(
+        marked_block,
+        vec![
+            Marked(MarkedFileMenuAction::MarkAll),
+            Marked(MarkedFileMenuAction::UnmarkAll),
+            Marked(MarkedFileMenuAction::CutMarked),
+            Marked(MarkedFileMenuAction::CopyMarked),
+            Marked(MarkedFileMenuAction::DeleteMarked),
+            Marked(MarkedFileMenuAction::RenameMarked),
+        ]
+    );
+
+    // A file carrying metadata gets View Metadata behind its own separator.
+    viewer.image_list = vec![write_exif_jpeg(&dir)];
+    viewer.marked_files.clear();
+    let rows = viewer.file_action_menu_rows(0);
+    assert_eq!(
+        &rows[rows.len() - 2..],
+        &[Separator, ViewMetadata],
+        "View Metadata is last, behind a separator"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn file_menu_labels_use_the_concise_names() {
+    let dir = unique_subtitle_test_dir("file_menu_labels");
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![plain.clone()];
+    viewer.current_index = 0;
+
+    assert_eq!(
+        viewer.file_action_menu_labels(0),
+        vec![
+            "Mark",
+            "Cut",
+            "Copy",
+            "Delete",
+            "Rename",
+            "Mark All",
+            "Open File Location",
+            "Open in Default App",
+            "Open With...",
+        ]
+    );
+
+    viewer.marked_files.insert(plain);
+    let labels = viewer.file_action_menu_labels(0);
+    assert_eq!(labels[0], "Unmark");
+    assert_eq!(
+        &labels[6..],
+        &[
+            "Unmark All",
+            "Cut Marked",
+            "Copy Marked",
+            "Delete Marked",
+            "Rename Marked",
+            "Open File Location",
+            "Open in Default App",
+            "Open With...",
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn title_bar_menu_rows_keep_the_same_blocks_then_the_stash_rows() {
+    use FileMenuRow::*;
+
+    let dir = unique_subtitle_test_dir("title_bar_menu_rows");
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![plain.clone()];
+    viewer.current_index = 0;
+    assert_eq!(
+        viewer.title_bar_menu_rows(),
+        vec![
+            Single(SingleFileMenuAction::Mark),
+            Single(SingleFileMenuAction::Cut),
+            Single(SingleFileMenuAction::Copy),
+            Single(SingleFileMenuAction::Delete),
+            Single(SingleFileMenuAction::Rename),
+            Separator,
+            Marked(MarkedFileMenuAction::MarkAll),
+            Separator,
+            Open(OpenFileMenuAction::Location),
+            Open(OpenFileMenuAction::DefaultApp),
+            Open(OpenFileMenuAction::OpenWith),
+            Separator,
+            Stash,
+            Settings,
+        ]
+    );
+
+    // Metadata sits between two separators, right before the Stash group.
+    viewer.image_list = vec![write_exif_jpeg(&dir)];
+    let rows = viewer.title_bar_menu_rows();
+    assert_eq!(
+        &rows[rows.len() - 5..],
+        &[Separator, ViewMetadata, Separator, Stash, Settings]
+    );
+
+    // Manga mode has no single target: the marked block, a separator, paste, Stash, Settings.
+    let mut manga = ImageViewer::default();
+    manga.image_list = vec![plain];
+    set_test_mode(&mut manga, Mode::Strip(MangaLayoutMode::LongStrip));
+    let rows = manga.title_bar_menu_rows();
+    assert_eq!(
+        rows,
+        vec![
+            Marked(MarkedFileMenuAction::MarkAll),
+            Separator,
+            PasteMarkedIntoFolder,
+            Stash,
+            Settings,
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn view_metadata_row_needs_an_image_with_metadata_under_the_toggles() {
+    let dir = unique_subtitle_test_dir("view_metadata_gate");
+    let with_metadata = write_exif_jpeg(&dir);
+    let plain = dir.join("plain.png");
+    std::fs::write(&plain, b"not an image").unwrap();
+    let video = dir.join("clip.mp4");
+    std::fs::write(&video, b"not a video").unwrap();
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![with_metadata, plain, video];
+
+    assert!(viewer.view_metadata_menu_available(0), "EXIF is on");
+    assert!(!viewer.view_metadata_menu_available(1), "no metadata");
+    assert!(!viewer.view_metadata_menu_available(2), "not an image");
+    assert!(!viewer.view_metadata_menu_available(3), "out of range");
+
+    // Every standard off: nothing is probed and the row disappears.
+    viewer.config.metadata_exif = false;
+    assert!(!viewer.view_metadata_menu_available(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_opens_for_the_target_and_closes() {
+    let dir = unique_subtitle_test_dir("metadata_viewer_state");
+    let path = write_exif_jpeg(&dir);
+
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+
+    assert!(viewer.metadata_viewer.is_none());
+    viewer.open_metadata_viewer(&egui::Context::default(), 0);
+    assert_eq!(viewer.metadata_viewer.as_ref().unwrap().target_path, path);
+
+    // Reopening the same file keeps the window and its cached probe.
+    viewer.metadata_viewer.as_mut().unwrap().place_frames = 0;
+    viewer.open_metadata_viewer(&egui::Context::default(), 0);
+    assert_eq!(viewer.metadata_viewer.as_ref().unwrap().place_frames, 0);
+
+    let ctx = egui::Context::default();
+    viewer.close_metadata_viewer(&ctx);
+    assert!(viewer.metadata_viewer.is_none());
+
+    // An out-of-range target opens nothing.
+    viewer.open_metadata_viewer(&egui::Context::default(), 5);
+    assert!(viewer.metadata_viewer.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_reprobes_when_the_options_mask_changes() {
+    let dir = unique_subtitle_test_dir("metadata_viewer_refresh");
+    let path = write_exif_jpeg(&dir);
+
+    let mut state = MetadataViewerState::new(path);
+    let exif_only = MetadataOptions::default();
+    {
+        let cache = state.cache_for(&exif_only);
+        assert_eq!(cache.options_mask, exif_only.options_mask());
+        assert_eq!(
+            cache
+                .summary
+                .exif
+                .as_ref()
+                .and_then(|exif| exif.orientation),
+            Some(6)
+        );
+    }
+
+    // Same mask: the cached probe is kept as it is.
+    assert_eq!(
+        state.cache_for(&exif_only).options_mask,
+        exif_only.options_mask()
+    );
+
+    // A Settings toggle changes the mask: the next frame probes with the new standards.
+    let with_xmp = MetadataOptions {
+        xmp: true,
+        ..exif_only
+    };
+    assert_eq!(
+        state.cache_for(&with_xmp).options_mask,
+        with_xmp.options_mask()
+    );
+
+    let none = MetadataOptions::none();
+    let cache = state.cache_for(&none);
+    assert_eq!(cache.options_mask, 0);
+    assert!(!cache.summary.has_any());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_text_carries_header_sections_and_disabled_hint() {
+    let dir = unique_subtitle_test_dir("metadata_viewer_text");
+    let path = write_exif_jpeg(&dir);
+
+    let mut state = MetadataViewerState::new(path.clone());
+    let opts = MetadataOptions::default();
+    let cache = state.cache_for(&opts).clone();
+    let text = ImageViewer::metadata_viewer_text(&path, &cache, &opts);
+
+    assert!(text.contains("Format: JPEG"), "{text}");
+    assert!(text.contains("[EXIF]"), "{text}");
+    assert!(text.contains("Orientation: 6"), "{text}");
+    assert!(
+        text.contains(
+            "Disabled in Settings -> Image -> Metadata: IPTC, XMP, C2PA, ICC, MakerNotes"
+        ),
+        "{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn metadata_viewer_viewport_is_stable_and_distinct() {
+    assert_eq!(metadata_viewer_viewport_id(), metadata_viewer_viewport_id());
+    assert_ne!(metadata_viewer_viewport_id(), settings_viewport_id());
+    assert_ne!(metadata_viewer_viewport_id(), history_dialog_viewport_id());
+    assert_eq!(
+        ImageViewer::close_viewport_commands(),
+        [egui::ViewportCommand::Close]
+    );
+}
+
+#[test]
+pub(crate) fn file_action_menu_width_fits_its_new_labels() {
+    let ctx = egui::Context::default();
+    let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+    frame.textures_delta.clear();
+    let mut viewer = ImageViewer::default();
+    viewer.image_list = vec![std::path::PathBuf::from("sample.png")];
+    viewer.current_index = 0;
+
+    let width = viewer.file_action_menu_content_width(&ctx, 0);
+    for label in ["Open in Default App", "Mark All", "Rename Marked"] {
+        assert!(
+            width >= ImageViewer::menu_labels_content_width(&ctx, &[label]),
+            "{label} does not fit in {width}"
+        );
+    }
+}
+
 #[test]
 pub(crate) fn copy_path_follows_the_separator_setting() {
     let mut viewer = ImageViewer::default();

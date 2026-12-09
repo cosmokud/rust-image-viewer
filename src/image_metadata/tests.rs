@@ -767,7 +767,7 @@ fn toggle_gating_populates_only_enabled_standards() {
         "[IPTC]",
         "[XMP]",
         "[C2PA]",
-        "[ICC]",
+        "[ICC Color Profile]",
         "[MakerNotes]",
     ] {
         assert!(text.contains(section), "missing {section}");

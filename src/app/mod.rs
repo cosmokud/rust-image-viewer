@@ -215,6 +215,8 @@ pub(crate) struct ImageViewer {
     pub(crate) delete_dialog_place_frames: u8,
     /// Same, for the detached rename window.
     pub(crate) rename_dialog_place_frames: u8,
+    /// The detached View Metadata window, when it is open.
+    pub(crate) metadata_viewer: Option<MetadataViewerState>,
     /// File mutations that can still be undone, oldest first. RAM only.
     pub(crate) undo_history: Vec<HistoryAction>,
     /// Mutations undone and waiting to be redone, oldest first.
@@ -1227,6 +1229,7 @@ impl ImageViewer {
             rename_overlay: None,
             delete_dialog_place_frames: 0,
             rename_dialog_place_frames: 0,
+            metadata_viewer: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             history_confirm: None,

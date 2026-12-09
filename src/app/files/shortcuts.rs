@@ -184,17 +184,13 @@ impl ImageViewer {
         };
 
         let menu_content_width = self.file_action_menu_content_width(ctx, menu_state.target_index);
+        let rows = self.file_action_menu_rows(menu_state.target_index);
         let close_menu = Self::pointer_menu(
             ctx,
             "file_action_menu",
             menu_state.screen_pos,
             menu_content_width,
-            |ui| {
-                let single_closed =
-                    self.render_single_file_action_buttons(ui, menu_state.target_index, false);
-                ui.separator();
-                single_closed | self.render_marked_file_action_buttons(ui)
-            },
+            |ui| self.render_file_menu_rows(ui, &rows, Some(menu_state.target_index)),
         );
 
         if close_menu {

@@ -3,6 +3,8 @@
 #![allow(unused_imports)]
 
 use crate::app::*;
+use crate::image_loader::ProbedImageDims;
+use crate::image_metadata::{ImageMetadataSummary, MetadataOptions};
 use crate::prelude::*;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +27,51 @@ pub(crate) enum FileMarkVisual {
 pub(crate) struct FileContextMenuState {
     pub(crate) screen_pos: egui::Pos2,
     pub(crate) target_index: usize,
+}
+
+/// The detached View Metadata window: the file it was opened on and what was probed for it.
+#[derive(Clone, Debug)]
+pub(crate) struct MetadataViewerState {
+    pub(crate) target_path: PathBuf,
+    /// Summary and dimensions probed under one option mask. A mask change (a Settings toggle)
+    /// re-probes instead of showing standards the viewer no longer reads.
+    pub(crate) cached: Option<MetadataViewerCache>,
+    /// Frames left to re-center the window while its native window appears.
+    pub(crate) place_frames: u8,
+}
+
+impl MetadataViewerState {
+    pub(crate) fn new(target_path: PathBuf) -> Self {
+        Self {
+            target_path,
+            cached: None,
+            place_frames: DIALOG_WINDOW_PLACE_FRAMES,
+        }
+    }
+
+    /// The probe result for `opts`, read from the cache until the option mask changes.
+    pub(crate) fn cache_for(&mut self, opts: &MetadataOptions) -> &MetadataViewerCache {
+        let options_mask = opts.options_mask();
+        let stale = self
+            .cached
+            .as_ref()
+            .is_none_or(|cached| cached.options_mask != options_mask);
+        if stale {
+            self.cached = Some(MetadataViewerCache {
+                options_mask,
+                summary: probe_metadata_cached(&self.target_path, opts),
+                dims: crate::image_loader::probe_image_dim_info(&self.target_path, opts),
+            });
+        }
+        self.cached.as_ref().expect("just filled")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MetadataViewerCache {
+    pub(crate) options_mask: u16,
+    pub(crate) summary: ImageMetadataSummary,
+    pub(crate) dims: Option<ProbedImageDims>,
 }
 
 #[derive(Clone, Debug)]
@@ -375,6 +422,17 @@ pub(crate) fn rename_dialog_window_size(item_count: usize) -> egui::Vec2 {
 /// Native viewport that hosts the detached undo/redo confirmation dialog.
 pub(crate) fn history_dialog_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("history_confirmation_window")
+}
+
+/// Native viewport that hosts the detached View Metadata window.
+pub(crate) fn metadata_viewer_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("metadata_viewer_window")
+}
+
+/// Inner size of the View Metadata window: wide enough for a metadata line, tall enough for
+/// the header, a few cards and the footer without scrolling.
+pub(crate) fn metadata_viewer_window_size() -> egui::Vec2 {
+    egui::vec2(760.0, 720.0)
 }
 
 /// Undo/redo dialog size: the same shape as the delete confirmation, over the same files.
@@ -743,6 +801,7 @@ pub(crate) enum MenuActionIcon {
     OpenLocation,
     OpenDefaultApp,
     OpenWith,
+    ViewMetadata,
     Stash,
     StashRemove,
     Deselect,

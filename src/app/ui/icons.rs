@@ -94,6 +94,9 @@ impl ImageViewer {
             MenuActionIcon::OpenWith => {
                 egui::include_image!("../../../assets/lucide/app-window.svg")
             }
+            MenuActionIcon::ViewMetadata => {
+                egui::include_image!("../../../assets/lucide/info.svg")
+            }
             MenuActionIcon::Stash => {
                 egui::include_image!("../../../assets/lucide/briefcase-plus.svg")
             }

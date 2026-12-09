@@ -69,31 +69,81 @@ impl ImageViewer {
             || ctx.input(|input| input.key_pressed(egui::Key::Escape))
     }
 
-    pub(crate) fn render_single_file_action_buttons(
+    /// Draws `rows` in order and runs the chosen action. Returns `true` when an action ran,
+    /// which is the caller's signal to close the menu.
+    pub(crate) fn render_file_menu_rows(
         &mut self,
         ui: &mut egui::Ui,
-        target_index: usize,
-        current_labels: bool,
+        rows: &[FileMenuRow],
+        target_index: Option<usize>,
     ) -> bool {
-        let marked = self.is_index_marked(target_index);
+        let marked = target_index.is_some_and(|index| self.is_index_marked(index));
         let mut activated = false;
 
-        for action in SINGLE_FILE_MENU_ACTIONS {
-            // The open-with rows are their own group in the pointer menu; the title-bar
-            // pop-up keeps its single block of file actions.
-            if action.starts_group() && !current_labels {
-                ui.separator();
+        for row in rows {
+            let clicked = match *row {
+                FileMenuRow::Separator => {
+                    ui.separator();
+                    false
+                }
+                FileMenuRow::Single(action) => self
+                    .menu_action_row(ui, action.label(marked), action.icon(marked))
+                    .clicked(),
+                FileMenuRow::Marked(action) => self
+                    .menu_action_row(ui, action.label(), action.icon())
+                    .clicked(),
+                FileMenuRow::Open(action) => self
+                    .menu_action_row(ui, action.label(), action.icon())
+                    .clicked(),
+                FileMenuRow::ViewMetadata => self
+                    .menu_action_row(ui, VIEW_METADATA_LABEL, MenuActionIcon::ViewMetadata)
+                    .clicked(),
+                FileMenuRow::PasteMarkedIntoFolder => self
+                    .menu_action_row(ui, PASTE_MARKED_INTO_FOLDER_LABEL, MenuActionIcon::Paste)
+                    .clicked(),
+                FileMenuRow::Stash => self
+                    .menu_action_row(ui, "Stash", MenuActionIcon::Stash)
+                    .clicked(),
+                FileMenuRow::Settings => self
+                    .menu_action_row(ui, "Settings", MenuActionIcon::Settings)
+                    .clicked(),
+            };
+            if !clicked {
+                continue;
             }
-            if self
-                .menu_action_row(
-                    ui,
-                    action.label(current_labels, marked),
-                    action.icon(marked),
-                )
-                .clicked()
-            {
-                self.run_single_file_menu_action(action, target_index);
-                activated = true;
+
+            activated = true;
+            match *row {
+                FileMenuRow::Single(action) => {
+                    if let Some(target_index) = target_index {
+                        self.run_single_file_menu_action(action, target_index);
+                    }
+                }
+                FileMenuRow::Marked(action) => self.run_marked_file_menu_action(action),
+                FileMenuRow::Open(action) => {
+                    if let Some(target_index) = target_index {
+                        self.run_open_file_menu_action(action, target_index);
+                    }
+                }
+                FileMenuRow::ViewMetadata => {
+                    if let Some(target_index) = target_index {
+                        self.open_metadata_viewer(ui.ctx(), target_index);
+                    }
+                }
+                FileMenuRow::PasteMarkedIntoFolder => {
+                    self.request_paste_marked_files_into_current_folder()
+                }
+                FileMenuRow::Stash => self.open_stash(ui.ctx()),
+                FileMenuRow::Settings => {
+                    self.open_settings_modal(
+                        ui.ctx(),
+                        SettingsTabSlot::Tab(crate::settings_registry::SettingsTab::General),
+                    );
+                    self.file_action_menu = None;
+                    self.show_controls = true;
+                    self.controls_show_time = Instant::now();
+                }
+                FileMenuRow::Separator => {}
             }
         }
 
@@ -115,36 +165,15 @@ impl ImageViewer {
             ),
             SingleFileMenuAction::Delete => self.request_single_file_delete(target_index),
             SingleFileMenuAction::Rename => self.start_inline_rename_for_index(target_index),
-            SingleFileMenuAction::OpenLocation => self.open_file_location_for_index(target_index),
-            SingleFileMenuAction::OpenDefaultApp => {
-                self.open_in_default_app_for_index(target_index)
-            }
-            SingleFileMenuAction::OpenWith => self.open_with_dialog_for_index(target_index),
         }
     }
 
-    pub(crate) fn render_marked_file_action_buttons(&mut self, ui: &mut egui::Ui) -> bool {
-        if self.image_list.is_empty() {
-            return false;
+    fn run_open_file_menu_action(&mut self, action: OpenFileMenuAction, target_index: usize) {
+        match action {
+            OpenFileMenuAction::Location => self.open_file_location_for_index(target_index),
+            OpenFileMenuAction::DefaultApp => self.open_in_default_app_for_index(target_index),
+            OpenFileMenuAction::OpenWith => self.open_with_dialog_for_index(target_index),
         }
-
-        let has_marked = !self.collect_marked_paths_in_current_order().is_empty();
-        let mut activated = false;
-
-        for action in MARKED_FILE_MENU_ACTIONS {
-            if action.needs_marked() && !has_marked {
-                continue;
-            }
-            if self
-                .menu_action_row(ui, action.label(), action.icon())
-                .clicked()
-            {
-                self.run_marked_file_menu_action(action);
-                activated = true;
-            }
-        }
-
-        activated
     }
 
     fn run_marked_file_menu_action(&mut self, action: MarkedFileMenuAction) {

@@ -290,11 +290,20 @@ impl ImageMetadataSummary {
             || self.makernotes.is_some()
     }
 
-    /// Plain-text rendering used by the View Metadata dialog.
+    /// Plain-text rendering of every present standard, for copying.
     pub fn to_formatted_text(&self) -> String {
-        let mut out = String::new();
+        self.sections()
+            .into_iter()
+            .map(|(title, body)| format!("[{title}]\n{body}"))
+            .collect()
+    }
+
+    /// One card per present standard: the title the View Metadata dialog shows and the
+    /// plain-text body of key/value lines.
+    pub fn sections(&self) -> Vec<(&'static str, String)> {
+        let mut sections: Vec<(&'static str, String)> = Vec::new();
         if let Some(exif) = &self.exif {
-            out.push_str("[EXIF]\n");
+            let mut out = String::new();
             push_opt(
                 &mut out,
                 "Orientation",
@@ -323,9 +332,10 @@ impl ImageMetadataSummary {
             for (k, v) in &exif.fields {
                 out.push_str(&format!("{k}: {v}\n"));
             }
+            sections.push(("EXIF", out));
         }
         if let Some(iptc) = &self.iptc {
-            out.push_str("[IPTC]\n");
+            let mut out = String::new();
             push_opt(&mut out, "Creator", iptc.creator.clone());
             push_opt(&mut out, "Copyright", iptc.copyright.clone());
             push_opt(&mut out, "Headline", iptc.headline.clone());
@@ -341,9 +351,10 @@ impl ImageMetadataSummary {
             for (k, v) in &iptc.fields {
                 out.push_str(&format!("{k}: {v}\n"));
             }
+            sections.push(("IPTC", out));
         }
         if let Some(xmp) = &self.xmp {
-            out.push_str("[XMP]\n");
+            let mut out = String::new();
             push_opt(
                 &mut out,
                 "tiff:Orientation",
@@ -366,9 +377,10 @@ impl ImageMetadataSummary {
             for (k, v) in &xmp.fields {
                 out.push_str(&format!("{k}: {v}\n"));
             }
+            sections.push(("XMP", out));
         }
         if let Some(c2pa) = &self.c2pa {
-            out.push_str("[C2PA]\n");
+            let mut out = String::new();
             out.push_str(&format!("Manifests: {}\n", c2pa.manifest_count));
             push_opt(&mut out, "ActiveLabel", c2pa.active_label.clone());
             push_opt(&mut out, "ClaimGenerator", c2pa.claim_generator.clone());
@@ -388,9 +400,10 @@ impl ImageMetadataSummary {
             for (k, v) in &c2pa.fields {
                 out.push_str(&format!("{k}: {v}\n"));
             }
+            sections.push(("C2PA", out));
         }
         if let Some(icc) = &self.icc {
-            out.push_str("[ICC]\n");
+            let mut out = String::new();
             push_opt(&mut out, "Description", icc.description.clone());
             push_opt(&mut out, "ColorSpace", icc.color_space.clone());
             push_opt(&mut out, "PCS", icc.pcs.clone());
@@ -400,9 +413,10 @@ impl ImageMetadataSummary {
             for (k, v) in &icc.fields {
                 out.push_str(&format!("{k}: {v}\n"));
             }
+            sections.push(("ICC Color Profile", out));
         }
         if let Some(mn) = &self.makernotes {
-            out.push_str("[MakerNotes]\n");
+            let mut out = String::new();
             out.push_str(&format!("Vendor: {}\n", mn.vendor));
             out.push_str(&format!("Bytes: {}\n", mn.byte_len));
             out.push_str(&format!("Tags: {}\n", mn.tag_count));
@@ -414,8 +428,9 @@ impl ImageMetadataSummary {
             for (k, v) in &mn.fields {
                 out.push_str(&format!("{k}: {v}\n"));
             }
+            sections.push(("MakerNotes", out));
         }
-        out
+        sections
     }
 }
 
