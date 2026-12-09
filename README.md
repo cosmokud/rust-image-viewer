@@ -105,7 +105,7 @@ File types are detected directly by extension, and every supported image and vid
 
 Animated GIF and animated WebP play natively in floating, solo fullscreen, Long Strip, and Masonry modes without launching an external player.
 
-**RAW prerequisite:** RAW pixels come from Windows system codecs, not a bundled decoder, so install the free [**Microsoft Raw Image Extension**](https://apps.microsoft.com/detail/9nctdw2w1bh9) from the Microsoft Store (or your camera maker's WIC codec) for the formats you shoot. Without a codec for a format, its embedded JPEG preview may still show in grids, but the full-resolution image cannot be decoded.
+**RAW prerequisite:** RAW pixels come from Windows system codecs, not a bundled decoder, so install the free [**Microsoft Raw Image Extension**](https://apps.microsoft.com/detail/9nctdw2w1bh8?hl=en-US&gl=ID) from the Microsoft Store (or your camera maker's WIC codec) for the formats you shoot. Without a codec for a format, its embedded JPEG preview may still show in grids, but the full-resolution image cannot be decoded.
 
 ### Supported Video & Subtitle Formats
 
