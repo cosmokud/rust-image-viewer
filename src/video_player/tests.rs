@@ -3287,4 +3287,137 @@ mod tests {
             .is_empty());
         assert!(!player.active_subtitle_needs_cjk_fonts());
     }
+
+    /// A bitmap codec names the element that renders it; text and unknown ones name none.
+    #[test]
+    pub(crate) fn bitmap_subtitle_codecs_map_to_their_decoders() {
+        assert_eq!(bitmap_subtitle_decoder(Some("S_HDMV/PGS")), Some("pgsdec"));
+        assert_eq!(
+            bitmap_subtitle_decoder(Some("subpicture/x-dvd")),
+            Some("dvdsubdec")
+        );
+        assert_eq!(bitmap_subtitle_decoder(Some("S_VOBSUB")), Some("dvdsubdec"));
+        assert_eq!(
+            bitmap_subtitle_decoder(Some("S_DVBSUB")),
+            Some("dvbsuboverlay")
+        );
+        assert_eq!(bitmap_subtitle_decoder(Some("S_TEXT/UTF8")), None);
+        assert_eq!(bitmap_subtitle_decoder(None), None);
+
+        // Text and unknown codecs always keep the playbin path.
+        assert!(bitmap_subtitle_has_installed_decoder(None));
+        assert!(bitmap_subtitle_has_installed_decoder(Some("S_TEXT/ASS")));
+
+        // A known bitmap codec follows the live registry, never a guess.
+        if VideoPlayer::ensure_init().is_ok() {
+            for (codec, factory) in [
+                ("S_HDMV/PGS", "pgsdec"),
+                ("S_VOBSUB", "dvdsubdec"),
+                ("S_DVBSUB", "dvbsuboverlay"),
+            ] {
+                assert_eq!(
+                    bitmap_subtitle_has_installed_decoder(Some(codec)),
+                    gst::ElementFactory::find(factory).is_some(),
+                    "{codec}"
+                );
+            }
+        }
+    }
+
+    /// A PGS track with no installed decoder must never turn `PLAY_FLAG_TEXT` on: an empty
+    /// text branch is only a teardown race against the next D3D12 seek.
+    #[test]
+    pub(crate) fn undecodable_pgs_pick_never_activates_the_text_branch() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Ok(playbin) = gst::ElementFactory::make("playbin").build() else {
+            return;
+        };
+        let Ok(pipeline) = playbin.downcast::<gst::Pipeline>() else {
+            return;
+        };
+        let Some(mut player) =
+            VideoPlayer::new_test_stub_with_pipeline(pipeline, (1920, 1080), false, false, None)
+        else {
+            return;
+        };
+        player.create_params.path = PathBuf::from("movie.mkv");
+        player.embedded_subtitle_cache = embedded_cache_for_test(false, "S_HDMV/PGS", None, true);
+        player.push_test_frame(1920, 1080, Some(Duration::from_secs(2)));
+        assert!(player.get_frame().is_some());
+        let _control = player.attach_test_control_queue();
+        let playbin = player.pipeline.upcast_ref::<gst::Element>().clone();
+        disable_playbin_flags(&playbin, PLAY_FLAG_TEXT);
+
+        player
+            .set_subtitle_selection(VideoSubtitleSelection::Embedded(0))
+            .expect("the PGS pick is accepted");
+
+        let switch_queued = {
+            let queue = player.control_queue.as_ref().expect("control queue");
+            let queued = queue.commands.lock();
+            queued
+                .iter()
+                .any(|command| matches!(command, ControlCommand::SetSubtitle(_)))
+        };
+        if bitmap_subtitle_has_installed_decoder(Some("S_HDMV/PGS")) {
+            assert!(
+                switch_queued,
+                "with a decoder the playbin text branch is still used"
+            );
+        } else {
+            assert!(
+                !switch_queued,
+                "no decoder: the pick must not touch the pipeline"
+            );
+            assert!(!playbin_flag_enabled(&playbin, PLAY_FLAG_TEXT));
+        }
+        assert_eq!(
+            player.current_subtitle_selection(),
+            VideoSubtitleSelection::Embedded(0)
+        );
+    }
+
+    /// A seek that times out demotes the decoders of its pipeline, so the reload after the UI
+    /// drops the wedged player does not autoplug the same hung decoder again.
+    #[test]
+    pub(crate) fn a_timed_out_seek_demotes_its_pipeline_decoders() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let _guard = DEMOTION_TEST_LOCK.lock();
+        let Ok(decoder) = gst::ElementFactory::make("d3d12h265dec").build() else {
+            return;
+        };
+        let before = live_decoder_rank("d3d12h265dec");
+        if before == gst::Rank::NONE
+            || software_fallback_for("d3d12h265dec", decoder_installed).is_none()
+        {
+            return;
+        }
+        let pipeline = gst::Pipeline::new();
+        assert!(pipeline.add(&decoder).is_ok());
+        let state = test_video_state();
+        let since = Instant::now();
+        let owner = next_load_owner();
+        {
+            let _scope = LoadOwnerScope::enter(owner);
+            let hung = run_seek_gst(&state, &pipeline, "test-hung-seek", || {
+                std::thread::sleep(Duration::from_secs(4));
+            });
+            assert!(
+                hung.is_none(),
+                "the seek reported a result after its timeout"
+            );
+        }
+        assert!(
+            state.is_wedged(),
+            "a timed-out seek marks the pipeline wedged"
+        );
+        assert_eq!(live_decoder_rank("d3d12h265dec"), gst::Rank::NONE);
+
+        drop(RestoreDecoderRanks { since, owner });
+        assert_eq!(live_decoder_rank("d3d12h265dec"), before);
+    }
 }

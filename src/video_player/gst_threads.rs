@@ -119,17 +119,13 @@ pub(crate) fn spawn_control_thread(
                         let _ = pipeline.state(gst::ClockTime::from_mseconds(500));
 
                         let seek_pipeline = pipeline.clone();
-                        let seek = run_control_gst(
-                            &worker_state,
-                            "control-seek",
-                            SEEK_TIMEOUT,
-                            move || {
+                        let seek =
+                            run_seek_gst(&worker_state, &pipeline, "control-seek", move || {
                                 seek_pipeline.seek_simple(
                                     gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                                     gst::ClockTime::ZERO,
                                 )
-                            },
-                        );
+                            });
                         match seek {
                             Some(Ok(())) => {}
                             Some(Err(err)) => {
@@ -233,15 +229,11 @@ pub(crate) fn spawn_control_thread(
                         );
 
                         let seek_pipeline = pipeline.clone();
-                        let seek = run_control_gst(
-                            &worker_state,
-                            "control-seek",
-                            SEEK_TIMEOUT,
-                            move || {
+                        let seek =
+                            run_seek_gst(&worker_state, &pipeline, "control-seek", move || {
                                 seek_pipeline
                                     .seek_simple(VideoPlayer::seek_flags_for_mode(mode), target)
-                            },
-                        );
+                            });
                         match seek {
                             Some(Ok(())) => {
                                 if paused {
@@ -296,7 +288,7 @@ pub(crate) fn apply_flush_seek(
 ) -> CommandOutcome {
     state.set_control_seek_active(true);
     let seek_pipeline = pipeline.clone();
-    let seek = run_control_gst(state, "control-flush-seek", SEEK_TIMEOUT, move || {
+    let seek = run_seek_gst(state, pipeline, "control-flush-seek", move || {
         seek_pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)
     });
     state.set_control_seek_active(false);
@@ -347,6 +339,24 @@ fn run_control_gst<T: Send + 'static>(
     let result = run_gst_with_timeout(thread_name, timeout, f);
     if result.is_none() {
         state.mark_wedged();
+    }
+    result
+}
+
+/// [`run_control_gst`] for a seek: a timeout also demotes this pipeline's decoders.
+///
+/// The decoder that hung the seek would be autoplugged again by the reload the UI does after
+/// dropping the wedged player, so the retry has to see it demoted. Demotions are process-wide,
+/// which is what lets this run on the control thread the pipeline belongs to.
+pub(crate) fn run_seek_gst<T: Send + 'static>(
+    state: &VideoState,
+    pipeline: &gst::Pipeline,
+    thread_name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let result = run_control_gst(state, thread_name, SEEK_TIMEOUT, f);
+    if result.is_none() {
+        demote_active_decoders(pipeline);
     }
     result
 }

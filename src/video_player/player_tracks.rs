@@ -74,6 +74,47 @@ pub(crate) fn pipeline_uses_legacy_track_selection(pipeline: &gst::Pipeline) -> 
     pipeline.find_property("n-audio").is_some() && pipeline.find_property("n-text").is_some()
 }
 
+/// The GStreamer element that renders a bitmap subtitle codec, when the app knows one.
+///
+/// `None` for text, unknown and not-yet-parsed codecs: they keep the existing playbin path.
+pub(crate) fn bitmap_subtitle_decoder(codec: Option<&str>) -> Option<&'static str> {
+    let codec = codec?.trim().to_ascii_uppercase();
+    if codec.contains("PGS") {
+        Some("pgsdec")
+    } else if codec.contains("VOBSUB") || codec.contains("DVD") {
+        Some("dvdsubdec")
+    } else if codec.contains("DVB") {
+        Some("dvbsuboverlay")
+    } else {
+        None
+    }
+}
+
+/// Whether `playbin` can actually render this bitmap subtitle codec.
+///
+/// A bitmap track whose decoder is not installed can never paint anything: turning
+/// `PLAY_FLAG_TEXT` on for it only builds a text branch that has to be torn down again, and
+/// that teardown races the next D3D12 seek. Text and unknown codecs answer `true`, keeping
+/// the existing playbin path. The registry is probed once; it does not change at runtime.
+pub(crate) fn bitmap_subtitle_has_installed_decoder(codec: Option<&str>) -> bool {
+    static INSTALLED: OnceLock<[bool; 3]> = OnceLock::new();
+    let Some(factory) = bitmap_subtitle_decoder(codec) else {
+        return true;
+    };
+    let [pgs, dvd, dvb] = *INSTALLED.get_or_init(|| {
+        [
+            gst::ElementFactory::find("pgsdec").is_some(),
+            gst::ElementFactory::find("dvdsubdec").is_some(),
+            gst::ElementFactory::find("dvbsuboverlay").is_some(),
+        ]
+    });
+    match factory {
+        "pgsdec" => pgs,
+        "dvdsubdec" => dvd,
+        _ => dvb,
+    }
+}
+
 /// The default audio selection: playbin's own active track when it names one of the enumerated
 /// tracks, otherwise the selection already in place.
 pub(crate) fn adopted_audio_selection(
@@ -320,6 +361,28 @@ impl VideoPlayer {
             .unwrap_or(false)
     }
 
+    /// Whether `playbin`'s text branch can render this embedded track at all.
+    ///
+    /// A text track always can (and so can one whose header has not landed yet, keeping the
+    /// old behaviour). A bitmap track can only when its codec's decoder is installed: with
+    /// none, activating `PLAY_FLAG_TEXT` builds an empty text branch that renders nothing and
+    /// must be torn down on the next flag write, and that teardown races a D3D12 seek.
+    pub(crate) fn embedded_track_has_text_renderer(&self, index: i32) -> bool {
+        if index < 0
+            || !self
+                .embedded_subtitle_cache
+                .track_is_bitmap(index as usize)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        bitmap_subtitle_has_installed_decoder(
+            self.embedded_subtitle_cache
+                .track_codec(index as usize)
+                .as_deref(),
+        )
+    }
+
     /// Whether picking `selection` needs a rebuilt pipeline instead of a live switch.
     ///
     /// Never for `Off` or `External`: an external sidecar is parsed into memory and drawn from
@@ -333,7 +396,9 @@ impl VideoPlayer {
         match selection {
             VideoSubtitleSelection::Off | VideoSubtitleSelection::External(_) => false,
             VideoSubtitleSelection::Embedded(index) => {
-                !self.embedded_track_uses_app_overlay(*index) && self.text_branch_needs_rebuild()
+                !self.embedded_track_uses_app_overlay(*index)
+                    && self.embedded_track_has_text_renderer(*index)
+                    && self.text_branch_needs_rebuild()
             }
         }
     }
@@ -729,6 +794,17 @@ impl VideoPlayer {
                 self.active_external_subtitle = None;
                 self.loaded_external_subtitle = None;
 
+                // A bitmap track no installed decoder can render: keeping the selection is
+                // all there is. Turning `PLAY_FLAG_TEXT` on would only build a text branch
+                // that paints nothing and has to be torn down again mid-seek.
+                if !self.embedded_track_has_text_renderer(index) {
+                    self.subtitle_selection = VideoSubtitleSelection::Embedded(index);
+                    if self.subtitle_output_enabled() {
+                        self.disable_embedded_subtitle_output(sync)?;
+                    }
+                    return Ok(());
+                }
+
                 let streams = if self.uses_legacy_track_selection() {
                     None
                 } else {
@@ -1103,7 +1179,14 @@ pub(crate) fn apply_subtitle_switch(
     match &switch.selection {
         // No pipeline text output: the app draws the sidecar from its parsed cues.
         VideoSubtitleSelection::Off | VideoSubtitleSelection::External(_) => {
-            disable_playbin_flags(playbin, PLAY_FLAG_TEXT)
+            let text_was_on = playbin_flag_enabled(playbin, PLAY_FLAG_TEXT);
+            disable_playbin_flags(playbin, PLAY_FLAG_TEXT);
+            if text_was_on {
+                // Clearing the flag tears `playsink`'s text branch down asynchronously. This
+                // runs on the control thread, serialized before the next queued seek: waiting
+                // for the teardown here keeps it from racing that seek on a D3D12 pipeline.
+                let _ = pipeline.state(gst::ClockTime::from_mseconds(250));
+            }
         }
         VideoSubtitleSelection::Embedded(_) => enable_playbin_flags(playbin, PLAY_FLAG_TEXT),
     }

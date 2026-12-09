@@ -107,6 +107,9 @@ impl VideoPlayer {
             Some(result) => result.map_err(|e| format!("Failed to seek: {}", e)),
             None => {
                 self.state.mark_wedged();
+                // The decoder that hung the seek would be autoplugged again on the reload:
+                // demote the ones this pipeline uses so the retry actually decodes.
+                demote_active_decoders(&self.pipeline);
                 Err(
                     "Timed out while seeking: the video pipeline is unresponsive (a hardware \
                      decoder hang)."

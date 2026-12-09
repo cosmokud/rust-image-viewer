@@ -266,8 +266,7 @@ impl EmbeddedSubtitleCache {
     }
 
     /// The codec name of a track, once the header has been parsed.
-    #[cfg(test)]
-    fn track_codec(&self, index: usize) -> Option<String> {
+    pub(crate) fn track_codec(&self, index: usize) -> Option<String> {
         self.shared
             .lock()
             .tracks
@@ -2635,15 +2634,21 @@ mod tests {
         assert!(player.embedded_track_uses_app_overlay(0));
         assert!(!player.needs_subtitle_rebuild(&VideoSubtitleSelection::Embedded(0)));
 
-        // Bitmap: nothing app-side can draw it, so a torn-down text branch needs a rebuild.
+        // Bitmap: nothing app-side can draw it. Only a playbin that actually has its decoder
+        // needs a rebuild once the text branch is torn down.
         player.embedded_subtitle_cache = seed(false, "S_HDMV/PGS");
         assert!(!player.embedded_track_uses_app_overlay(0));
+        let pgs_decodable = bitmap_subtitle_has_installed_decoder(Some("S_HDMV/PGS"));
+        assert_eq!(player.embedded_track_has_text_renderer(0), pgs_decodable);
         disable_playbin_flags(
             player.pipeline().upcast_ref::<gst::Element>(),
             PLAY_FLAG_TEXT,
         );
         assert!(player.text_branch_needs_rebuild());
-        assert!(player.needs_subtitle_rebuild(&VideoSubtitleSelection::Embedded(0)));
+        assert_eq!(
+            player.needs_subtitle_rebuild(&VideoSubtitleSelection::Embedded(0)),
+            pgs_decodable
+        );
         assert!(!player.needs_subtitle_rebuild(&VideoSubtitleSelection::Off));
         assert!(
             !player.needs_subtitle_rebuild(&VideoSubtitleSelection::External(PathBuf::from(
