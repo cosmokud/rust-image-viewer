@@ -22,6 +22,8 @@
 
 - **Subtitle and audio track switching actually works**: the best external sidecar auto-attaches on open, embedded text tracks are extracted sparsely and switched in memory on the frame clock, and Off, volume and your picks survive pipeline swaps — instead of a switch silently stopping subtitle rendering for the rest of the file.
 - **Menus in small windows**: file menus now scroll only when the window itself has no room for them.
+- **Launching with a camera RAW file no longer crashes before the window exists**: the startup dimension probe ran the WIC RAW path on the main thread, which initializes COM as multithreaded and caches that per thread, so winit's `OleInitialize` (STA) failed with `RPC_E_CHANGED_MODE` and the app died. The probe now runs on a scoped worker thread whose COM is dropped when it exits, and a panicked probe reads as unknown dimensions instead of taking the app down.
+- **Settings toggle labels no longer elide beside empty space**: on a narrow dialog every row reserved the full controls minimum width, so a 40 pt toggle still truncated its label while the space sat empty next to it. A toggle row now reserves only what the toggle needs, and sub-toggles are indented one tab stop without shrinking the label slot, so "Orientation" and "Adjustments" stay whole.
 
 ## [0.5.4] - 2026-12-07
 
