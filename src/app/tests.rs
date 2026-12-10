@@ -3209,6 +3209,57 @@ pub(crate) fn masonry_warmup_completion_locks_authoritative_dimensions_against_l
 }
 
 #[test]
+pub(crate) fn cancelling_masonry_warmup_to_gallery_preserves_resume_progress() {
+    let mut viewer = masonry_test_viewer(1920.0, 6);
+    // Simulate a warmup interrupted partway: only indices 0..3 have probed dimensions.
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        loader.dimension_cache.remove(&4);
+        loader.dimension_cache.remove(&5);
+    }
+    viewer.masonry_metadata_preload_active = true;
+    viewer.masonry_metadata_preload_total = 6;
+    viewer.masonry_metadata_preload_loaded = 3;
+    viewer.masonry_metadata_preload_cursor = 3;
+    viewer.masonry_metadata_preload_list_signature = viewer.image_list_signature;
+    viewer.masonry_metadata_preload_defer_first_tick = false;
+
+    viewer.cancel_masonry_metadata_preload_to_gallery();
+
+    assert_eq!(
+        viewer.mode().layout(),
+        MangaLayoutMode::Gallery,
+        "close on the masonry load modal must land in Gallery"
+    );
+    assert!(!viewer.masonry_metadata_preload_active);
+    assert_eq!(viewer.masonry_metadata_preload_total, 6);
+    assert_eq!(viewer.masonry_metadata_preload_loaded, 3);
+    assert_eq!(viewer.masonry_metadata_preload_cursor, 3);
+    assert_eq!(
+        viewer.masonry_metadata_preload_list_signature,
+        viewer.image_list_signature
+    );
+    let folder = viewer
+        .current_masonry_metadata_folder_key()
+        .expect("folder key");
+    let snapshot = viewer
+        .masonry_folder_metadata_ram_cache
+        .peek_entries_for_folder(folder.as_path())
+        .expect("partial dimensions must be persisted to the folder RAM snapshot");
+    assert_eq!(snapshot.len(), 4);
+
+    // Re-entering Masonry resumes the same warmup instead of restarting it.
+    viewer.toggle_masonry_mode();
+
+    assert_eq!(viewer.mode().layout(), MangaLayoutMode::Masonry);
+    assert!(
+        viewer.masonry_metadata_preload_active,
+        "returning to Masonry must resume the interrupted warmup"
+    );
+    assert_eq!(viewer.masonry_metadata_preload_loaded, 3);
+    assert_eq!(viewer.masonry_metadata_preload_cursor, 3);
+}
+
+#[test]
 pub(crate) fn manga_settle_upgrade_wake_includes_settle_debounce_remaining() {
     let mut viewer = ImageViewer::default();
     viewer.mode_transition(ModeEvent::EnterFullscreen);
