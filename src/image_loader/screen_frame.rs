@@ -125,6 +125,36 @@ impl LoadedImage {
         opts: &crate::image_metadata::MetadataOptions,
         prefer_raw_thumbnail_or_scaled: bool,
     ) -> Result<Self, String> {
+        if extension_is(path, "gif") {
+            // One composited frame now; the caller streams the rest in the background when
+            // `animation_stream_kind` qualifies the file (over-budget GIFs take the windowed
+            // loader instead). Decoding the whole animation here is what made large GIFs
+            // spin for seconds before showing anything.
+            return Self::load_gif_first_frame_with_options(
+                path,
+                max_texture_side,
+                gif_filter,
+                opts,
+            );
+        }
+        if extension_is(path, "png") && Self::is_animated_png(path) {
+            // Animated PNG first frame (composited), like the WebP fast path below.
+            return match Self::load_apng_first_frame_with_options(
+                path,
+                max_texture_side,
+                gif_filter,
+                opts,
+            ) {
+                Ok(img) => Ok(img),
+                Err(_) => Self::load_static_with_options(
+                    path,
+                    max_texture_side,
+                    downscale_filter,
+                    opts,
+                    prefer_raw_thumbnail_or_scaled,
+                ),
+            };
+        }
         if extension_is(path, "webp") {
             // Try to decode just the first frame of an animated WebP.
             match Self::load_webp_first_frame_with_options(path, max_texture_side, gif_filter, opts)
@@ -140,8 +170,7 @@ impl LoadedImage {
                 ),
             }
         } else {
-            // Non-WebP: use the normal full loader (GIFs are fast enough with
-            // the existing code; this fast-path is specifically for WebP).
+            // Everything else: the normal full loader.
             Self::load_with_max_texture_side_and_options(
                 path,
                 max_texture_side,

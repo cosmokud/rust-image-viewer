@@ -44,17 +44,36 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             metadata_options,
         } => {
             // Primary Solo/Floating load: never trade the frame for an embedded RAW preview.
-            let result = LoadedImage::load_first_frame_only_with_options(
+            // Streamable animations (WebP, and GIFs under the full-decode budget) load frame 1
+            // here and stream the rest in the background; everything else loads in one piece
+            // (over-budget GIFs take the windowed loader, statics decode normally).
+            let stream_kind = LoadedImage::animation_stream_kind(
                 &path,
                 Some(max_texture_side),
-                downscale_filter,
-                gif_filter,
                 &metadata_options,
-                false,
-            )
-            .map(|image| AsyncImageLoad {
+            );
+            let loaded = if stream_kind.is_some() {
+                LoadedImage::load_first_frame_only_with_options(
+                    &path,
+                    Some(max_texture_side),
+                    downscale_filter,
+                    gif_filter,
+                    &metadata_options,
+                    false,
+                )
+            } else {
+                LoadedImage::load_with_max_texture_side_and_options(
+                    &path,
+                    Some(max_texture_side),
+                    downscale_filter,
+                    gif_filter,
+                    &metadata_options,
+                    false,
+                )
+            };
+            let result = loaded.map(|image| AsyncImageLoad {
                 image,
-                is_animated_webp: LoadedImage::is_animated_webp(&path),
+                stream_kind,
                 max_texture_side,
                 gif_filter,
             });
@@ -506,7 +525,7 @@ pub(crate) fn load_solo_probe_image_with_options(
     .ok()?;
     image.reset_animation_to_first_frame();
 
-    let is_animated_webp = LoadedImage::is_animated_webp(path);
+    let stream_kind = LoadedImage::animation_stream_kind(path, Some(max_texture_side), opts);
     let frame = image.current_frame_data().clone();
 
     if frame.memory_bytes() > DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES {
@@ -518,7 +537,7 @@ pub(crate) fn load_solo_probe_image_with_options(
         first_frame: frame,
         original_width: image.original_width,
         original_height: image.original_height,
-        is_animated_webp,
+        stream_kind,
     })
 }
 
@@ -549,11 +568,12 @@ pub(crate) fn load_folder_placeholder_thumbnail(
                 true,
             )?;
             let frame = cached.first_frame;
-            let media_kind = if animated_by_ext || cached.is_animated_webp || frame.delay_ms > 0 {
-                FolderPlaceholderThumbnailMediaKind::AnimatedImage
-            } else {
-                FolderPlaceholderThumbnailMediaKind::StaticImage
-            };
+            let media_kind =
+                if animated_by_ext || cached.stream_kind.is_some() || frame.delay_ms > 0 {
+                    FolderPlaceholderThumbnailMediaKind::AnimatedImage
+                } else {
+                    FolderPlaceholderThumbnailMediaKind::StaticImage
+                };
 
             let color_image = frame.color_image.unwrap_or_else(|| {
                 crate::texture_upload::rgba_vec_to_color_image(

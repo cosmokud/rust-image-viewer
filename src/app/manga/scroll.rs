@@ -358,10 +358,20 @@ impl ImageViewer {
         self.clear_manga_video_textures();
         self.manga_video_preview_resume_secs.clear();
 
+        // Park every resident animation at its current frame before dropping the
+        // decoded frames: the resume-by-path entries below survive this clear, but
+        // only if they are written first (cold strip->Solo used to restart at 0).
+        let park_indices: Vec<usize> = self.manga_animated_images.keys().copied().collect();
+        for idx in park_indices {
+            self.manga_park_anim(idx);
+        }
         // Clear animated images and streaming state
         self.manga_animated_images.clear();
         self.manga_anim_failed.clear();
         self.manga_anim_seekbar_total_frames.clear();
+        // (Resume-by-path intentionally survives runtime-cache clears, like video's.)
+        self.manga_anim_preps.clear();
+        self.manga_anim_placeholder_uploads.clear();
 
         self.reset_masonry_metadata_preload();
     }

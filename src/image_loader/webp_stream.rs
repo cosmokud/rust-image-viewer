@@ -53,6 +53,7 @@ impl LoadedImage {
             max_texture_side,
             filter,
             &MetadataOptions::default(),
+            1,
         )
     }
 
@@ -62,6 +63,7 @@ impl LoadedImage {
         max_texture_side: Option<u32>,
         filter: FilterType,
         opts: &MetadataOptions,
+        skip_frames: usize,
     ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
         if !Self::is_animated_webp(path) {
             return None;
@@ -72,7 +74,7 @@ impl LoadedImage {
         let opts = *opts;
 
         crate::async_runtime::spawn_blocking_or_thread("webp-stream", move || {
-            Self::stream_webp_frames(&path, max_texture_side, filter, &tx, &opts);
+            Self::stream_webp_frames(&path, max_texture_side, filter, &tx, &opts, skip_frames);
         });
 
         Some(rx)
@@ -84,6 +86,7 @@ impl LoadedImage {
         filter: FilterType,
         tx: &crossbeam_channel::Sender<ImageFrame>,
         opts: &MetadataOptions,
+        skip_frames: usize,
     ) {
         use webp_animation::Decoder;
 
@@ -149,8 +152,9 @@ impl LoadedImage {
                 Err(_) => (width, height, data.to_vec()),
             };
 
-            // Skip the first frame — the caller already has it.
-            if frame_index > 0 {
+            // Skip frames the caller already holds (frame 1, or a parked decoded prefix
+            // when resuming); they are still decoded to keep canvas state correct.
+            if frame_index >= skip_frames {
                 let img_frame = ImageFrame::from_rgba(pixels, final_w, final_h, delay_ms);
                 // If send fails, the receiver was dropped (user navigated away).
                 if tx.send(img_frame).is_err() {

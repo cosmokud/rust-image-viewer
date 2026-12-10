@@ -8,7 +8,8 @@ use crate::prelude::*;
 impl ImageViewer {
     pub(crate) fn draw_video_playback_unavailable_controls_inner(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let play_btn = ui.add(egui::Button::new("▶").min_size(egui::vec2(32.0, 24.0)));
+            let play_btn =
+                Self::video_control_icon_button(ui, VideoControlIcon::Play, "Play", None, false);
             if play_btn.clicked() {
                 self.queue_video_playback_unavailable_popup();
             }

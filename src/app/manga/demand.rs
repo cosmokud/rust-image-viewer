@@ -201,12 +201,13 @@ impl ImageViewer {
     ///
     /// Records `manga_texture_missing_since` immediately on draw so placeholder spinner timing
     /// and demand-repair never depend on `manga_repair_visible_textures()` running later.
+    /// Returns true when painted, so play glyphs can yield to it (spinner takes priority).
     pub(crate) fn manga_paint_placeholder_spinner(
         &mut self,
         ui: &egui::Ui,
         index: usize,
         rect: egui::Rect,
-    ) {
+    ) -> bool {
         let is_video = self
             .image_list
             .get(index)
@@ -217,7 +218,7 @@ impl ImageViewer {
                 .as_ref()
                 .is_some_and(|loader| loader.is_retry_settled(index, is_video));
         if retry_blocked {
-            return;
+            return false;
         }
 
         let since = *self
@@ -226,7 +227,7 @@ impl ImageViewer {
             .or_insert_with(Instant::now);
 
         if !self.config.show_loading_spinners {
-            return;
+            return false;
         }
 
         let pending_for = Some(since.elapsed());
@@ -235,12 +236,13 @@ impl ImageViewer {
             retry_blocked,
             self.manga_placeholder_spinners_left,
         ) {
-            return;
+            return false;
         }
 
         // Must be the egui clock, not `Instant`: the spinner only turns when we repaint.
         paint_loading_spinner(ui.painter(), rect, ui.input(|input| input.time));
         self.manga_placeholder_spinners_left -= 1;
+        true
     }
 
     /// Soonest wake-up for a visible tile whose `MANGA_TEXTURE_HEAL_MAX` budget was spent in the

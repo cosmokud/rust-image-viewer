@@ -48,26 +48,38 @@ impl ImageViewer {
         // Update the native window title (taskbar title) using Unicode-safe conversion.
         self.pending_window_title = Some(self.compute_window_title_for_path(path));
 
-        // Preserve outgoing solo video's resume timestamp and last frame when navigating to
-        // another item in solo mode while a strip/grid cache is resident.
-        let outgoing_solo_video_texture = if self.mode().is_solo()
-            && matches!(self.current_media_type, Some(MediaType::Video))
-            && (self.has_resident_masonry_runtime_cache()
-                || self.mode_state.strip_return_layout().is_some())
-        {
-            let prev_path = self
-                .current_video_path
-                .clone()
-                .or_else(|| self.current_media_path());
-            if prev_path.as_ref().is_some_and(|prev| prev != path) {
-                self.sync_solo_video_position_to_manga_resume();
-                self.capture_solo_video_texture_for_manga_return()
+        // Preserve outgoing solo video's resume timestamp when navigating to another
+        // item in solo mode (unconditionally, like the animation sync below — a
+        // session opened straight into Solo has no strip cache, but navigating away
+        // and back must still resume where playback stopped). Its last-frame texture
+        // only transfers while a strip/grid cache is resident to receive it.
+        let outgoing_solo_video_texture =
+            if self.mode().is_solo() && matches!(self.current_media_type, Some(MediaType::Video)) {
+                let prev_path = self
+                    .current_video_path
+                    .clone()
+                    .or_else(|| self.current_media_path());
+                if prev_path.as_ref().is_some_and(|prev| prev != path) {
+                    self.sync_solo_video_position_to_manga_resume();
+                    if self.has_resident_masonry_runtime_cache()
+                        || self.mode_state.strip_return_layout().is_some()
+                    {
+                        self.capture_solo_video_texture_for_manga_return()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
+
+        // Preserve outgoing solo animation's frame + decoded frames the same way, so the
+        // tile placeholder resumes where Solo left it even when navigating within Solo.
+        if self.mode().is_solo() && self.image.as_ref().is_some_and(|img| img.path != *path) {
+            self.sync_solo_anim_position_to_manga_resume();
+        }
 
         // Determine media type up-front so we can decide whether to keep a placeholder frame.
         let is_folder_entry = self.is_folder_navigation_entry_path(path.as_path());
@@ -365,6 +377,18 @@ impl ImageViewer {
                     self.solo_target_texture_side_for_path(path, MediaType::Image, true);
                 let max_tex =
                     Self::solo_image_load_texture_side(target_lod_side, self.max_texture_side);
+
+                // Strip->Solo animation handoff first: the focused strip animation (frames
+                // + live stream) moves over untouched, so Solo continues at the parked
+                // frame with no re-decode pause, like the video player handoff.
+                if self.try_install_solo_anim_handoff(path, max_tex, false) {
+                    if !defer_directory_work_for_fast_startup {
+                        self.schedule_solo_probe_window(path, media_type);
+                    }
+                    self.perf_metrics
+                        .record(Metric::LoadMediaPrepareMs, load_media_start.elapsed());
+                    return;
+                }
 
                 if self.try_load_image_from_decoded_cache(path, max_tex, gif_filter, false) {
                     if !defer_directory_work_for_fast_startup {

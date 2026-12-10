@@ -52,6 +52,14 @@ impl ImageViewer {
                         }
                         Err(crossbeam_channel::TryRecvError::Empty) => break,
                         Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            if let Some(pending) = self.anim_resume_pending.take() {
+                                if let Some(img) = self.image.as_mut() {
+                                    if !img.frames.is_empty() {
+                                        img.set_frame(pending.min(img.frame_count() - 1));
+                                    }
+                                }
+                                self.retained_media_placeholder_visible = false;
+                            }
                             self.reset_fullscreen_anim_stream_state();
                             break;
                         }
@@ -59,11 +67,83 @@ impl ImageViewer {
                 }
                 if got_frames {
                     needs_repaint = true;
+                    // Jump to the placeholder's parked frame once the stream reaches it.
+                    if let Some(pending) = self.anim_resume_pending {
+                        if let Some(img) = self.image.as_mut() {
+                            if pending < img.frame_count() {
+                                img.set_frame(pending);
+                                self.anim_resume_pending = None;
+                                self.retained_media_placeholder_visible = false;
+                            }
+                        }
+                    }
                 }
             }
             // While still streaming, keep polling at a high rate.
             if !self.anim_stream_done {
                 ctx.request_repaint_after(Duration::from_millis(16));
+            }
+
+            // Drain a Solo-resolution upgrade above a handed-off strip animation. Frames
+            // collect until they cover the playhead (or the upgrade stream ends), then
+            // swap in wholesale and keep streaming into the swapped frames — playback
+            // never pauses for the re-decode, mirroring the video HQ hot-swap.
+            if self.anim_upgrade_rx.is_some() {
+                const MAX_UPGRADE_FRAMES_PER_TICK: usize = 8;
+                let mut drained_this_tick = 0usize;
+                let mut upgrade_disconnected = false;
+                loop {
+                    if drained_this_tick >= MAX_UPGRADE_FRAMES_PER_TICK {
+                        break;
+                    }
+                    let Some(rx) = self.anim_upgrade_rx.as_ref() else {
+                        break;
+                    };
+                    match rx.try_recv() {
+                        Ok(frame) => {
+                            self.anim_upgrade_frames.push(frame);
+                            drained_this_tick += 1;
+                            needs_repaint = true;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            upgrade_disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if upgrade_disconnected {
+                    self.anim_upgrade_ended = true;
+                    self.anim_upgrade_rx = None;
+                }
+                let playhead = self
+                    .image
+                    .as_ref()
+                    .map(|img| img.current_frame_index())
+                    .unwrap_or(0);
+                if !self.anim_upgrade_frames.is_empty()
+                    && (self.anim_upgrade_frames.len() > playhead || self.anim_upgrade_ended)
+                {
+                    if let Some(img) = self.image.as_mut() {
+                        let current = img.current_frame_index();
+                        img.frames = std::mem::take(&mut self.anim_upgrade_frames);
+                        if !img.frames.is_empty() {
+                            img.set_frame(current);
+                        }
+                    }
+                    if self.anim_upgrade_ended {
+                        self.anim_stream_rx = None;
+                        self.anim_stream_done = true;
+                    } else {
+                        self.anim_stream_rx = self.anim_upgrade_rx.take();
+                        self.anim_stream_done = false;
+                    }
+                    self.anim_upgrade_ended = false;
+                    needs_repaint = true;
+                }
+                if self.anim_upgrade_rx.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
             }
         }
 
@@ -150,7 +230,15 @@ impl ImageViewer {
                 .map(Self::frame_delay_for_fps);
 
             // Only update animation if not paused and we have more than one frame.
-            let frame_changed = if allow_animation && !self.gif_paused && img.is_animated() {
+            // While a resume frame is still streaming in, hold still: playing frames
+            // 0..n first and then jumping reads as a flash of the wrong frame — the
+            // retained strip placeholder (already at the parked frame) stays up instead,
+            // exactly like a video warming up behind its last-frame texture.
+            let frame_changed = if allow_animation
+                && !self.gif_paused
+                && self.anim_resume_pending.is_none()
+                && img.is_animated()
+            {
                 // If we are still streaming and the current frame is the last
                 // available one, hold it until the next frame arrives instead of
                 // wrapping back to frame 0. Once streaming is done, normal
@@ -185,10 +273,11 @@ impl ImageViewer {
                 false
             };
 
-            if self.texture.is_none()
-                || frame_changed
-                || self.texture_frame != img.current_frame_index()
-                || static_mipmap_upgrade_needed
+            if self.anim_resume_pending.is_none()
+                && (self.texture.is_none()
+                    || frame_changed
+                    || self.texture_frame != img.current_frame_index()
+                    || static_mipmap_upgrade_needed)
             {
                 let frame = img.current_frame_data();
                 // This should already be constrained in the loader, but keep this guard to
@@ -402,7 +491,9 @@ impl ImageViewer {
     /// `self.texture` while `self.image` is present, upload the current frame immediately so
     /// the current frame never renders a blank background in `CentralPanel`.
     pub(crate) fn ensure_current_solo_image_texture_uploaded(&mut self, ctx: &egui::Context) {
-        if self.mode().is_manga() || self.texture.is_some() {
+        // A pending resume frame holds the retained placeholder: uploading the current
+        // (frame 0) frame here was the first-frame flash on strip->Solo entry.
+        if self.mode().is_manga() || self.texture.is_some() || self.anim_resume_pending.is_some() {
             return;
         }
         let solo_current_display_min_side = self.solo_current_display_min_side();

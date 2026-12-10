@@ -17,6 +17,11 @@ impl ImageViewer {
 
         self.sync_current_index_to_visible_media();
         self.sync_solo_video_position_to_manga_resume();
+        // (The animation capture happens below, only on the preserved-cache branch;
+        // the other branch goes through toggle_manga_mode, which captures/installs.)
+        // A Solo pause must not leak into strip/masonry: every placeholder would sit
+        // frozen until something else happened to toggle it back.
+        self.gif_paused = false;
         let return_video_texture = self.capture_solo_video_texture_for_manga_return();
         let return_video_player = self.capture_solo_video_player_for_strip_entry();
         self.reset_gif_seek_interaction_state();
@@ -83,8 +88,16 @@ impl ImageViewer {
             .mode()
             .resets_long_strip_on_exit(self.config.manga_long_strip_reset_fit_on_fullscreen_exit);
 
-        if reuse_masonry_cache || preserve_resident_masonry_cache || reuse_strip_cache {
+        let preserved_return =
+            reuse_masonry_cache || preserve_resident_masonry_cache || reuse_strip_cache;
+        let return_anim_capture = if preserved_return {
+            self.capture_solo_anim_for_manga_return()
+        } else {
+            None
+        };
+        if preserved_return {
             self.enter_manga_mode_from_preserved_strip_cache();
+            self.install_captured_solo_anim(return_anim_capture);
         } else {
             if (layout_mode).is_grid() {
                 self.clear_manga_runtime_cache(true);

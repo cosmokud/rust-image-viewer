@@ -28,6 +28,58 @@ impl ImageViewer {
         }
     }
 
+    /// Animated-image counterpart of the video texture/player capture: take the Solo
+    /// animation (recording its frame as the resume point) and leave a one-frame stub so
+    /// mode-switch placeholder/dimension logic keeps working. The captured image installs
+    /// into the manga entry only after the strip-entry refresh, which clears runtime
+    /// caches — installing earlier would lose it (video captures install here for the
+    /// same reason).
+    pub(crate) fn capture_solo_anim_for_manga_return(
+        &mut self,
+    ) -> Option<(PathBuf, crate::image_loader::LoadedImage)> {
+        let img = self.image.as_ref()?;
+        if img.frames.is_empty() || (!img.is_animated() && self.anim_stream_rx.is_none()) {
+            return None;
+        }
+        let path = img.path.clone();
+        self.manga_anim_resume_by_path
+            .insert(path.clone(), img.current_frame_index());
+        let solo_img = self.image.take()?;
+        let stub_frame = solo_img.current_frame_data().clone();
+        let (ow, oh) = (solo_img.original_width, solo_img.original_height);
+        self.image = Some(crate::image_loader::LoadedImage::from_single_frame(
+            path.clone(),
+            stub_frame,
+            ow,
+            oh,
+        ));
+        Some((path, solo_img))
+    }
+
+    pub(crate) fn install_captured_solo_anim(
+        &mut self,
+        captured: Option<(PathBuf, crate::image_loader::LoadedImage)>,
+    ) {
+        let Some((path, img)) = captured else {
+            return;
+        };
+        if let Some(idx) = self
+            .image_list
+            .iter()
+            .position(|candidate| candidate == &path)
+        {
+            self.manga_animated_images.insert(idx, img);
+            self.manga_anim_placeholder_uploads.insert(idx);
+        }
+    }
+
+    /// Immediate capture+install, for Solo-internal navigation (no strip-entry refresh
+    /// follows, so nothing wipes the transfer).
+    pub(crate) fn sync_solo_anim_position_to_manga_resume(&mut self) {
+        let captured = self.capture_solo_anim_for_manga_return();
+        self.install_captured_solo_anim(captured);
+    }
+
     pub(crate) fn sync_solo_video_position_to_manga_resume(&mut self) {
         if !matches!(self.current_media_type, Some(MediaType::Video)) {
             return;

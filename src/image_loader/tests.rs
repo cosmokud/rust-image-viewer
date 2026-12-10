@@ -328,11 +328,22 @@ pub(crate) fn large_but_allowed_image_still_decodes_and_resizes() {
 
 /// A real GIF stream, encoded frame by frame, with a controllable tail cut.
 pub(crate) fn write_gif(path: &Path, frames: u16) {
+    write_gif_sized(path, frames, 32);
+}
+
+/// [`write_gif`] at a chosen square size: large enough that the estimated decoded size
+/// crosses the full-decode budget and the loader picks windowed storage.
+pub(crate) fn write_gif_sized(path: &Path, frames: u16, side: u16) {
     let mut file = fs::File::create(path).unwrap();
-    let mut encoder = gif::Encoder::new(&mut file, 32, 32, &[]).unwrap();
+    let mut encoder = gif::Encoder::new(&mut file, side, side, &[]).unwrap();
     encoder.set_repeat(gif::Repeat::Infinite).unwrap();
     for delay in 0..frames {
-        let mut frame = gif::Frame::from_rgba_speed(32, 32, &mut vec![0u8; 32 * 32 * 4], 10);
+        let mut frame = gif::Frame::from_rgba_speed(
+            side,
+            side,
+            &mut vec![0u8; side as usize * side as usize * 4],
+            10,
+        );
         frame.delay = delay.max(1) * 4;
         encoder.write_frame(&frame).unwrap();
     }
@@ -428,13 +439,14 @@ pub(crate) fn truncated_gif_window_reseek_does_not_turn_into_an_error() {
     let root = unique_temp_dir("image_loader_truncated_gif_window");
     fs::create_dir_all(&root).unwrap();
     let path = root.join("long_cut.gif");
-    // More frames than the window keeps, so `load_gif` picks windowed storage.
-    write_gif(&path, 200);
+    // Sized so the estimated decoded size crosses the full-decode budget:
+    // `load_gif` picks windowed storage (130 frames x 1024x1024 x 8 B > 1 GiB).
+    write_gif_sized(&path, 130, 1024);
     truncate_tail(&path, 40);
 
     let mut loaded = LoadedImage::load_with_max_texture_side(
         &path,
-        Some(32),
+        Some(1024),
         FilterType::Triangle,
         FilterType::Nearest,
     )
@@ -446,6 +458,203 @@ pub(crate) fn truncated_gif_window_reseek_does_not_turn_into_an_error() {
     // before the cut must survive instead of the seek failing outright.
     loaded.set_frame(total.saturating_sub(1));
     assert!(!loaded.frames.is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn gif_window_crossing_uses_background_prefetch() {
+    let root = unique_temp_dir("image_loader_gif_window_prefetch");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("prefetch.gif");
+    // Sized so the estimated decoded size crosses the full-decode budget:
+    // `load_gif` picks windowed storage (130 frames x 1024x1024 x 8 B > 1 GiB).
+    write_gif_sized(&path, 130, 1024);
+
+    let mut loaded = LoadedImage::load_with_max_texture_side(
+        &path,
+        Some(1024),
+        FilterType::Triangle,
+        FilterType::Nearest,
+    )
+    .expect("a long GIF must load");
+    assert!(
+        matches!(loaded.animation_storage, AnimationStorage::GifWindow(_)),
+        "an over-budget GIF must use windowed storage"
+    );
+
+    // Stepping into the second half of the first window starts the background decode of
+    // the next window; playback crosses into it at frame `GIF_FRAME_WINDOW_SIZE`.
+    loaded.set_frame(GIF_FRAME_WINDOW_SIZE / 2);
+    let crossing = GIF_FRAME_WINDOW_SIZE;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        loaded.set_frame(GIF_FRAME_WINDOW_SIZE / 2 + 1);
+        let prefetched = match &loaded.animation_storage {
+            AnimationStorage::GifWindow(state) => match &state.prefetched {
+                Some((start, frames)) => {
+                    *start <= crossing && crossing < start.saturating_add(frames.len())
+                }
+                None => false,
+            },
+            AnimationStorage::FullyDecoded => false,
+        };
+        if prefetched {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the next GIF window was never prefetched in the background"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // The crossing consumes the prefetched window (no synchronous re-decode from frame 0)
+    // and immediately starts prefetching the window after it.
+    loaded.set_frame(crossing);
+    assert_eq!(loaded.current_frame_index(), crossing);
+    match &loaded.animation_storage {
+        AnimationStorage::GifWindow(state) => {
+            assert_eq!(state.window_start, crossing - GIF_FRAME_WINDOW_SIZE / 2);
+            assert!(
+                state.prefetch_rx.is_some() || state.prefetched.is_some(),
+                "adopting a prefetched window must kick off the next prefetch"
+            );
+        }
+        AnimationStorage::FullyDecoded => panic!("windowed storage must be kept"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn gif_under_full_decode_budget_seeks_without_redecoding() {
+    let root = unique_temp_dir("image_loader_gif_full_decode");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("full.gif");
+    write_gif(&path, 200);
+
+    let mut loaded = LoadedImage::load_with_max_texture_side(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        FilterType::Nearest,
+    )
+    .expect("a long GIF must load");
+    assert!(
+        matches!(loaded.animation_storage, AnimationStorage::FullyDecoded),
+        "a GIF under the full-decode budget must decode every frame up front"
+    );
+    assert_eq!(loaded.frame_count(), 200);
+
+    // Every seek is a plain frame swap, forward, backward and to the loop wrap.
+    for target in [199usize, 0, 150, 3] {
+        loaded.set_frame(target);
+        assert_eq!(loaded.current_frame_index(), target);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn gif_block_scan_counts_frames_and_delays_without_decoding() {
+    let root = unique_temp_dir("image_loader_gif_block_scan");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("scan.gif");
+    write_gif(&path, 200);
+
+    let scan = LoadedImage::scan_gif_info(&path, Some(32)).expect("scan must succeed");
+    assert_eq!(scan.total_frames, 200);
+    assert!(!scan.truncated);
+    assert_eq!((scan.source_width, scan.source_height), (32, 32));
+    // write_gif sets frame i's delay to max(i, 1) * 4 centiseconds.
+    for (i, delay) in scan.frame_delays_ms.iter().enumerate() {
+        assert_eq!(*delay, LoadedImage::gif_delay_ms((i.max(1) * 4) as u16));
+    }
+
+    // A cut tail counts only the frames completed before the cut and flags truncation.
+    truncate_tail(&path, 60);
+    let cut = LoadedImage::scan_gif_info(&path, Some(32)).expect("truncated scan must succeed");
+    assert!(cut.truncated);
+    assert!(cut.total_frames < 200 && cut.total_frames > 0);
+    assert_eq!(cut.frame_delays_ms.len(), cut.total_frames);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn gif_stream_sends_every_frame_but_the_first() {
+    let root = unique_temp_dir("image_loader_gif_stream");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("stream.gif");
+    write_gif(&path, 200);
+    let opts = crate::image_metadata::MetadataOptions::default();
+
+    // The stream plan qualifies this GIF (under the full-decode budget)…
+    assert!(matches!(
+        LoadedImage::animation_stream_kind(&path, Some(32), &opts),
+        Some(crate::image_loader::AnimationFormat::Gif)
+    ));
+    // …the first frame loads alone, instantly renderable…
+    let first = LoadedImage::load_first_frame_only_with_options(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        FilterType::Triangle,
+        &opts,
+        false,
+    )
+    .expect("first frame must load");
+    assert_eq!(first.frame_count(), 1);
+
+    // …and the background stream delivers frames 2..=200 in order.
+    let rx = LoadedImage::start_streaming_gif_with_options(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        &opts,
+        1,
+    )
+    .expect("stream must start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut streamed = Vec::new();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(frame) => streamed.push(frame),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                assert!(std::time::Instant::now() < deadline, "GIF stream stalled");
+            }
+        }
+    }
+    assert_eq!(streamed.len(), 199);
+    // Frame 2 (index 1) carries its own delay: max(1, 1) * 4 cs.
+    assert_eq!(streamed[0].delay_ms, LoadedImage::gif_delay_ms(4));
+    assert_eq!(streamed[198].delay_ms, LoadedImage::gif_delay_ms(199 * 4));
+
+    // Resuming from a parked prefix: skipping the 150 frames already held sends only the rest.
+    let rx = LoadedImage::start_streaming_gif_with_options(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        &opts,
+        150,
+    )
+    .expect("resume stream must start");
+    let mut resumed = 0usize;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(_) => resumed += 1,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "GIF resume stream stalled"
+                );
+            }
+        }
+    }
+    assert_eq!(resumed, 50);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -786,4 +995,359 @@ pub(crate) fn truncated_webp_with_a_single_complete_frame_is_left_alone() {
     assert!(sanitize_truncated_animated_webp(truncated).is_none());
     // Decoding it directly may fail, but it must never panic.
     let _ = webp_animation::Decoder::new(truncated);
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *entry = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn apng_chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(ty);
+    out.extend_from_slice(data);
+    let mut crc_data = ty.to_vec();
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(&crc_data).to_be_bytes());
+}
+
+fn apng_zlib_rect(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut raw = Vec::new();
+    for row in 0..h as usize {
+        raw.push(0u8);
+        raw.extend_from_slice(&rgba[row * w as usize * 4..(row + 1) * w as usize * 4]);
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn apng_solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+    px.repeat(w as usize * h as usize)
+}
+
+struct ApngTestFrame {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    delay_num: u16,
+    delay_den: u16,
+    dispose: u8,
+    blend: u8,
+}
+
+/// Build an APNG: when `poster` is set it becomes the default image (not part of the
+/// animation) and every animation frame travels in `fdAT`; otherwise frame 0 rides in
+/// `IDAT` behind its `fcTL`.
+fn write_apng(
+    path: &Path,
+    canvas_w: u32,
+    canvas_h: u32,
+    frames: &[ApngTestFrame],
+    poster: Option<&[u8]>,
+) {
+    let mut out: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&canvas_w.to_be_bytes());
+    ihdr.extend_from_slice(&canvas_h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    apng_chunk(&mut out, b"IHDR", &ihdr);
+    let mut actl = Vec::new();
+    actl.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    apng_chunk(&mut out, b"acTL", &actl);
+
+    let fctl = |seq: u32, f: &ApngTestFrame| {
+        let mut d = Vec::new();
+        d.extend_from_slice(&seq.to_be_bytes());
+        d.extend_from_slice(&f.w.to_be_bytes());
+        d.extend_from_slice(&f.h.to_be_bytes());
+        d.extend_from_slice(&f.x.to_be_bytes());
+        d.extend_from_slice(&f.y.to_be_bytes());
+        d.extend_from_slice(&f.delay_num.to_be_bytes());
+        d.extend_from_slice(&f.delay_den.to_be_bytes());
+        d.extend_from_slice(&[f.dispose, f.blend]);
+        d
+    };
+
+    let mut seq = 0u32;
+    if let Some(poster_rgba) = poster {
+        apng_chunk(
+            &mut out,
+            b"IDAT",
+            &apng_zlib_rect(canvas_w, canvas_h, poster_rgba),
+        );
+        for f in frames {
+            apng_chunk(&mut out, b"fcTL", &fctl(seq, f));
+            seq += 1;
+            let mut data = seq.to_be_bytes().to_vec();
+            seq += 1;
+            data.extend_from_slice(&apng_zlib_rect(f.w, f.h, &f.rgba));
+            apng_chunk(&mut out, b"fdAT", &data);
+        }
+    } else {
+        for (i, f) in frames.iter().enumerate() {
+            apng_chunk(&mut out, b"fcTL", &fctl(seq, f));
+            seq += 1;
+            let zlib = apng_zlib_rect(f.w, f.h, &f.rgba);
+            if i == 0 {
+                apng_chunk(&mut out, b"IDAT", &zlib);
+            } else {
+                let mut data = seq.to_be_bytes().to_vec();
+                seq += 1;
+                data.extend_from_slice(&zlib);
+                apng_chunk(&mut out, b"fdAT", &data);
+            }
+        }
+    }
+    apng_chunk(&mut out, b"IEND", &[]);
+    fs::write(path, out).unwrap();
+}
+
+fn apng_px(frame: &ImageFrame, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * frame.width + x) * 4) as usize;
+    frame.pixels[i..i + 4].try_into().unwrap()
+}
+
+#[test]
+pub(crate) fn apng_probe_distinguishes_static_png() {
+    let root = unique_temp_dir("image_loader_apng_probe");
+    fs::create_dir_all(&root).unwrap();
+    let anim = root.join("anim.png");
+    write_apng(
+        &anim,
+        8,
+        8,
+        &[
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [255, 0, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [0, 255, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+        ],
+        None,
+    );
+    assert!(LoadedImage::is_animated_png(&anim));
+    assert_eq!(LoadedImage::apng_canvas_info(&anim), Some((8, 8, 2)));
+
+    let still = root.join("still.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]))
+        .save(&still)
+        .unwrap();
+    assert!(!LoadedImage::is_animated_png(&still));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn apng_load_composites_blend_and_dispose() {
+    let root = unique_temp_dir("image_loader_apng_load");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("anim.png");
+    write_apng(
+        &path,
+        8,
+        8,
+        &[
+            // Full red, SOURCE, keep.
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [255, 0, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            // 4x4 green at (2,2), SOURCE, dispose BACKGROUND after display.
+            ApngTestFrame {
+                x: 2,
+                y: 2,
+                w: 4,
+                h: 4,
+                rgba: apng_solid(4, 4, [0, 255, 0, 255]),
+                delay_num: 5,
+                delay_den: 100,
+                dispose: 1,
+                blend: 0,
+            },
+            // 2x2 half-alpha blue at (0,0), OVER red, dispose PREVIOUS after display.
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+                rgba: apng_solid(2, 2, [0, 0, 255, 128]),
+                delay_num: 0,
+                delay_den: 100,
+                dispose: 2,
+                blend: 1,
+            },
+            // 1x1 yellow at (7,7), SOURCE.
+            ApngTestFrame {
+                x: 7,
+                y: 7,
+                w: 1,
+                h: 1,
+                rgba: apng_solid(1, 1, [255, 255, 0, 255]),
+                delay_num: 2,
+                delay_den: 4,
+                dispose: 0,
+                blend: 0,
+            },
+        ],
+        None,
+    );
+
+    let loaded = LoadedImage::load_apng_with_options(
+        &path,
+        Some(8),
+        FilterType::Triangle,
+        &crate::image_metadata::MetadataOptions::default(),
+    )
+    .expect("APNG must load");
+    assert_eq!(loaded.frame_count(), 4);
+    let delays: Vec<u32> = loaded.frames.iter().map(|f| f.delay_ms).collect();
+    assert_eq!(delays, [100, 50, 100, 500]);
+
+    assert_eq!(apng_px(&loaded.frames[0], 0, 0), [255, 0, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[1], 3, 3), [0, 255, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[1], 0, 0), [255, 0, 0, 255]);
+    // OVER: half-alpha blue over red.
+    assert_eq!(apng_px(&loaded.frames[2], 0, 0), [127, 0, 128, 255]);
+    // BACKGROUND disposal cleared only frame 1's rect.
+    assert_eq!(apng_px(&loaded.frames[2], 3, 3), [0, 0, 0, 0]);
+    // PREVIOUS disposal restored frame 2's rect to red.
+    assert_eq!(apng_px(&loaded.frames[3], 0, 0), [255, 0, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[3], 7, 7), [255, 255, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[3], 3, 3), [0, 0, 0, 0]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn apng_poster_is_skipped_and_stream_delivers_rest() {
+    let root = unique_temp_dir("image_loader_apng_stream");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("poster.png");
+    let poster = apng_solid(8, 8, [255, 255, 255, 255]);
+    write_apng(
+        &path,
+        8,
+        8,
+        &[
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [255, 0, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [0, 255, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [0, 0, 255, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+        ],
+        Some(&poster),
+    );
+    let opts = crate::image_metadata::MetadataOptions::default();
+    assert!(matches!(
+        LoadedImage::animation_stream_kind(&path, Some(8), &opts),
+        Some(crate::image_loader::AnimationFormat::Apng)
+    ));
+
+    // First frame via the fast path is the first *animation* frame, not the poster.
+    let first = LoadedImage::load_apng_first_frame_with_options(
+        &path,
+        Some(8),
+        FilterType::Triangle,
+        &opts,
+    )
+    .expect("first APNG frame must load");
+    assert_eq!(first.frame_count(), 1);
+    assert_eq!(apng_px(&first.frames[0], 0, 0), [255, 0, 0, 255]);
+
+    let rx = LoadedImage::start_streaming_apng_with_options(
+        &path,
+        Some(8),
+        FilterType::Triangle,
+        &opts,
+        1,
+    )
+    .expect("APNG stream must start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut streamed = Vec::new();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(frame) => streamed.push(frame),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                assert!(std::time::Instant::now() < deadline, "APNG stream stalled");
+            }
+        }
+    }
+    assert_eq!(streamed.len(), 2);
+    assert_eq!(apng_px(&streamed[0], 0, 0), [0, 255, 0, 255]);
+    assert_eq!(apng_px(&streamed[1], 0, 0), [0, 0, 255, 255]);
+
+    let _ = fs::remove_dir_all(&root);
 }

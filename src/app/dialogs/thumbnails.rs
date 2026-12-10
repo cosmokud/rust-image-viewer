@@ -408,8 +408,9 @@ impl ImageViewer {
                         return None;
                     }
                 };
-                let animated =
-                    cached.first_frame.delay_ms > 0 || cached.is_animated_webp || animated_by_ext;
+                let animated = cached.first_frame.delay_ms > 0
+                    || cached.stream_kind.is_some()
+                    || animated_by_ext;
                 let kind = if animated {
                     crate::texture_upload::UploadKind::AnimatedFrame
                 } else {

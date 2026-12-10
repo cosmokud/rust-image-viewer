@@ -98,7 +98,7 @@ All keys live under **Apply Metadata** in Settings → Image and apply live; tur
 | `videos_only_navigation`         | `true`     | Skip non-video files when navigating in video-like playback mode.                                         |
 | `priority_previous_file_binding` | `pageup`   | Priority shortcut for previous file while a solo video is playing (`none` disables).                      |
 | `priority_next_file_binding`     | `pagedown` | Priority shortcut for next file while a solo video is playing (`none` disables).                          |
-| `priority_play_pause_binding`    | `space`    | Priority shortcut for play/pause while a solo video is open (`none` disables).                            |
+| `priority_play_pause_binding`    | `space`    | Priority shortcut for play/pause while a solo video or animated image is open (`none` disables).                            |
 
 ### Subtitles
 
@@ -126,6 +126,7 @@ Subtitle appearance applies to external sidecars and embedded text tracks, in so
 | ----------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `show_fps_update_interval_ms`       | `500`   | Diagnostics overlay refresh cadence in milliseconds.                                                                                                                                                                                                        |
 | `show_loading_spinners`             | `true`  | Animate a loading spinner on Long Strip, Masonry, and Gallery tiles waiting more than 300 ms for their texture.                                                                                                                                             |
+| `anim_hover_delay_ms`               | `0`     | Delay in milliseconds after an animated tile (GIF/WebP/APNG) becomes hovered/centered before its preparation starts; `0` is instant (including mid-scroll). Higher values debounce scroll churn so passed-over tiles never decode. |
 | `use_hardware_acceleration`         | `true`  | Master switch for hardware-accelerated paths.                                                                                                                                                                                                               |
 | `enable_d3d12`                      | `true`  | Prefer D3D12 decoders (falls back to D3D11).                                                                                                                                                                                                                |
 | `max_decode_megapixels`             | `256`   | Largest still image the decoder opens, in decimal megapixels (`width x height / 1,000,000`); raise it for 150-200 MP panoramas, lower it to cap RAM. The Settings slider covers 8-1024; typing in the number box or editing this key accepts any larger value (e.g. `10000`) as it stands. |

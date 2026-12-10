@@ -69,7 +69,7 @@ Bindings are context-aware — the same key can do different things in different
 
 | Action       | Default |
 | ------------ | ------- |
-| Play / pause | `space` |
+| Play / pause (solo video or animated image) | `space` |
 | Mute         | `m`     |
 
 ## Stash

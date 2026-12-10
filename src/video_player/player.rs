@@ -45,6 +45,11 @@ pub struct VideoPlayer {
     // decoder), so we run queries on a helper thread and reuse the last good value for
     // a short interval to keep per-frame UI polling cheap.
     pub(crate) last_position: Cell<Option<(Instant, Option<Duration>)>>,
+    /// Target of the most recent seek and when it was sent. While the seek flushes
+    /// and prerolls, pipeline position queries answer 0 or nothing, which flashed
+    /// seekbar thumbs to the left edge after every commit seek; `position()`
+    /// serves this target until a real query lands near it (or it ages out).
+    pub(crate) seek_target: Cell<Option<(Duration, Instant)>>,
     /// True once the wedged pipeline was reported to the UI, so it surfaces once instead of
     /// raising the same notice every frame. The wedge itself lives on [`VideoState`], shared
     /// with the control thread.

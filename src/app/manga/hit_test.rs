@@ -69,6 +69,11 @@ impl ImageViewer {
             self.pending_masonry_solo_reentry = None;
             self.sync_current_index_to_visible_media();
             self.sync_solo_video_position_to_manga_resume();
+            // Captured now, installed after the strip-entry refresh below (which clears
+            // runtime caches), mirroring the video texture/player capture-install pair.
+            let return_anim_capture = self.capture_solo_anim_for_manga_return();
+            // A Solo pause must not leak into strip/masonry (see enter.rs).
+            self.gif_paused = false;
             let entering_grid = self.mode().is_grid();
             let preferred_masonry_path = if entering_grid {
                 self.current_media_path()
@@ -235,6 +240,7 @@ impl ImageViewer {
             if let Some((path, player)) = return_video_player {
                 self.install_manga_video_player_for_path(path, player);
             }
+            self.install_captured_solo_anim(return_anim_capture);
 
             self.manga_force_immediate_preload_update();
             return;

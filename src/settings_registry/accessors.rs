@@ -202,6 +202,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         153 => SettingValue::Bool(config.metadata_c2pa),
         154 => SettingValue::Bool(config.metadata_icc),
         155 => SettingValue::Bool(config.metadata_makernotes),
+        156 => SettingValue::Num(config.anim_hover_delay_ms as f64),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -295,6 +296,7 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         139 => config.subtitle_text_opacity = value as u8,
         145 => config.subtitle_bg_opacity = value as u8,
         146 => config.subtitle_bottom_margin_percent = value as u8,
+        156 => config.anim_hover_delay_ms = value.max(0.0) as u32,
         _ => {}
     }
 }

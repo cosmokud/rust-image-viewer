@@ -1309,6 +1309,550 @@ pub(crate) fn the_solo_view_keeps_the_grid_it_left_behind() {
 }
 
 #[test]
+pub(crate) fn suspend_captures_focused_anim_for_solo_handoff() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.manga_focused_anim_index = Some(0);
+    viewer.manga_animated_images.insert(
+        0,
+        crate::image_loader::LoadedImage {
+            path: path.clone(),
+            frames: (0..3)
+                .map(|_| ImageFrame {
+                    pixels: vec![255, 0, 0, 255],
+                    width: 8,
+                    height: 8,
+                    delay_ms: 100,
+                    color_image: None,
+                })
+                .collect(),
+            current_frame: 1,
+            last_frame_time: std::time::Instant::now(),
+            original_width: 8,
+            original_height: 8,
+            animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+        },
+    );
+
+    viewer.manga_suspend_runtime_for_solo_fullscreen();
+
+    // The focused entry moved into the handoff stash instead of being dropped with the rest.
+    assert!(viewer.manga_animated_images.is_empty());
+    let stash = viewer
+        .pending_solo_anim_handoff
+        .as_ref()
+        .expect("focused animation must be captured for Solo handoff");
+    assert_eq!(stash.img.frame_count(), 3);
+    assert_eq!(stash.img.current_frame_index(), 1);
+    assert!(stash.done);
+    assert!(stash.rx.is_none());
+    assert_eq!(viewer.manga_anim_resume_by_path.get(&path), Some(&1));
+}
+
+#[test]
+pub(crate) fn solo_anim_handoff_installs_frames_and_starts_upgrade() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.pending_solo_anim_handoff = Some(crate::app::state::PendingAnimHandoff {
+        img: crate::image_loader::LoadedImage {
+            path: path.clone(),
+            frames: (0..3)
+                .map(|_| ImageFrame {
+                    pixels: vec![255, 0, 0, 255],
+                    width: 8,
+                    height: 8,
+                    delay_ms: 100,
+                    color_image: None,
+                })
+                .collect(),
+            current_frame: 2,
+            last_frame_time: std::time::Instant::now(),
+            original_width: 800,
+            original_height: 450,
+            animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+        },
+        rx: None,
+        done: true,
+    });
+
+    assert!(viewer.try_install_solo_anim_handoff(&path, 1024, false));
+    let img = viewer.image.as_ref().expect("handoff image installed");
+    assert_eq!(img.frame_count(), 3);
+    assert_eq!(img.current_frame_index(), 2);
+    assert!(viewer.anim_stream_done);
+    // Tile-size frames below Solo target: the upgrade stream must be running.
+    assert!(viewer.anim_upgrade_rx.is_some());
+    // A second install attempt finds no stash.
+    assert!(!viewer.try_install_solo_anim_handoff(&path, 1024, false));
+}
+
+#[test]
+pub(crate) fn anim_prep_spawns_instantly_while_wheel_scrolling() {
+    // Mouse input carries no guard for animations: prep spawns the moment focus
+    // lands on a tile, even with wheel navigation still active (wheel grace,
+    // glide). The delayed-until-settled behavior read as a frozen placeholder
+    // long after the wheel had stopped.
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.set_image_list_raw(vec![std::path::PathBuf::from("anim.gif")]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+    viewer.last_manga_wheel_input_at = Some(std::time::Instant::now());
+    assert!(viewer.masonry_navigation_active_for_heavy_work());
+
+    let ctx = egui::Context::default();
+    viewer.manga_update_animated_textures(&ctx);
+    assert!(
+        viewer.manga_anim_preps.contains_key(&0),
+        "wheel scrolling must not hold animation prep"
+    );
+    assert!(!viewer.manga_anim_input_hold_pending(0));
+}
+
+#[test]
+pub(crate) fn anim_prep_holds_while_keyboard_scroll_key_is_held() {
+    // Keyboard-held is the one remaining hold: focus keeps churning through tiles
+    // while a scroll key is down, so prep waits for the release, then fires.
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.set_image_list_raw(vec![std::path::PathBuf::from("anim.gif")]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    assert!(viewer.manga_keyboard_navigation_held(&ctx));
+
+    viewer.manga_update_animated_textures(&ctx);
+    assert!(
+        !viewer.manga_anim_preps.contains_key(&0),
+        "prep must hold while the scroll key is still held"
+    );
+    assert!(viewer.manga_anim_input_hold_pending(0));
+
+    // Key released: the very next update spawns the prep.
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    assert!(!viewer.manga_keyboard_navigation_held(&ctx));
+    viewer.manga_update_animated_textures(&ctx);
+    assert!(
+        viewer.manga_anim_preps.contains_key(&0),
+        "prep must spawn immediately once the key is released"
+    );
+}
+
+#[test]
+pub(crate) fn video_focus_holds_play_while_keyboard_scroll_key_is_held() {
+    // Video counterpart of the anim held-key hold: a resident player's resume
+    // seek/play must not fire while a scroll key is still held; the trigger is
+    // deferred to the release frame via pending_play_after_paint.
+    let Some(mut player) = VideoPlayer::new_test_stub((320, 180), true, false, None) else {
+        return;
+    };
+    let _wake_rx = player.attach_test_control_queue();
+    player.push_test_frame(320, 180, Some(Duration::ZERO));
+
+    let mut viewer = ImageViewer::default();
+    let path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+    viewer.manga_video_players.insert(0, player);
+    viewer.manga_video_player_paths.insert(0, path);
+    viewer.manga_video_pending_play_after_paint = Some(0);
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        !viewer.manga_video_players[&0].is_playing(),
+        "play must hold while the scroll key is still held"
+    );
+    assert_eq!(viewer.manga_video_pending_play_after_paint, Some(0));
+    assert_eq!(viewer.manga_focused_video_index, Some(0));
+
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        viewer.manga_video_players[&0].is_playing(),
+        "play must fire on the release frame"
+    );
+    assert_eq!(viewer.manga_video_pending_play_after_paint, None);
+}
+
+#[test]
+pub(crate) fn video_focus_holds_spawn_while_keyboard_scroll_key_is_held() {
+    // The load spawn obeys the same hold: no pipeline starts for a tile focused
+    // by a still-held scroll key; releasing the key spawns it on that update.
+    let mut viewer = ImageViewer::default();
+    viewer.set_image_list_raw(vec![PathBuf::from("clip_0.mp4")]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        viewer.pending_manga_video_load.is_none(),
+        "spawn must hold while the scroll key is still held"
+    );
+
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        viewer.pending_manga_video_load.is_some(),
+        "spawn must fire on the release frame"
+    );
+}
+
+#[test]
+pub(crate) fn anim_stream_drain_applies_the_parked_resume_frame() {
+    // Regression: the drain-side resume apply sat in a dead `else if` branch, so a
+    // frame parked past the decoded frontier (far jump away and back) never took
+    // effect when the stream reached it — playback restarted from frame 0 and
+    // only jumped at stream end via the clamp.
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+    let frame = |current_frame: usize| crate::image_loader::LoadedImage {
+        path: path.clone(),
+        frames: (0..2)
+            .map(|_| ImageFrame {
+                pixels: vec![255, 0, 0, 255],
+                width: 1,
+                height: 1,
+                delay_ms: 100,
+                color_image: None,
+            })
+            .collect(),
+        current_frame,
+        last_frame_time: Instant::now(),
+        original_width: 1,
+        original_height: 1,
+        animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+    };
+    viewer.manga_animated_images.insert(0, frame(0));
+    viewer.manga_anim_resume_by_path.insert(path, 3);
+    let (tx, rx) = crossbeam_channel::bounded::<ImageFrame>(4);
+    for _ in 0..2 {
+        tx.send(ImageFrame {
+            pixels: vec![0, 255, 0, 255],
+            width: 1,
+            height: 1,
+            delay_ms: 100,
+            color_image: None,
+        })
+        .unwrap();
+    }
+    viewer.manga_anim_streams.insert(0, rx);
+    viewer.manga_anim_stream_done.insert(0, false);
+
+    let ctx = egui::Context::default();
+    viewer.manga_update_animated_textures(&ctx);
+
+    let img = viewer
+        .manga_animated_images
+        .get(&0)
+        .expect("streamed entry must stay resident");
+    assert_eq!(img.frame_count(), 4);
+    assert_eq!(
+        img.current_frame_index(),
+        3,
+        "resume frame must apply mid-stream"
+    );
+    assert!(viewer.manga_anim_resume_by_path.is_empty());
+    assert!(viewer.manga_anim_placeholder_uploads.contains(&0));
+}
+
+#[test]
+pub(crate) fn clearing_the_runtime_cache_parks_resident_anim_frames() {
+    // The runtime-cache clear used to drop decoded animations without saving
+    // their frame (the resume map survives the clear, but nothing wrote it),
+    // so the cold strip->Solo path restarted at frame 0.
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.manga_animated_images.insert(
+        0,
+        crate::image_loader::LoadedImage {
+            path: path.clone(),
+            frames: (0..3)
+                .map(|_| ImageFrame {
+                    pixels: vec![255, 0, 0, 255],
+                    width: 1,
+                    height: 1,
+                    delay_ms: 100,
+                    color_image: None,
+                })
+                .collect(),
+            current_frame: 2,
+            last_frame_time: Instant::now(),
+            original_width: 1,
+            original_height: 1,
+            animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+        },
+    );
+
+    viewer.clear_manga_runtime_cache(false);
+
+    assert!(viewer.manga_animated_images.is_empty());
+    assert_eq!(viewer.manga_anim_resume_by_path.get(&path), Some(&2));
+}
+
+#[test]
+pub(crate) fn clearing_the_runtime_cache_records_video_positions() {
+    // Video counterpart of the anim park above: player clearing recorded nothing,
+    // so a runtime-cache clear (list refresh, settings reload) dropped a playing
+    // tile's position while anim placeholders kept theirs.
+    let Some(player) =
+        VideoPlayer::new_test_stub((1280, 720), true, false, Some(Duration::from_secs(33)))
+    else {
+        return;
+    };
+    let mut viewer = ImageViewer::default();
+    let path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.manga_video_players.insert(0, player);
+    viewer.manga_video_player_paths.insert(0, path.clone());
+
+    viewer.clear_manga_runtime_cache(false);
+
+    assert!(viewer.manga_video_players.is_empty());
+    assert_eq!(
+        viewer.manga_video_preview_resume_by_path.get(&path),
+        Some(&33.0),
+        "clearing players must record their positions first"
+    );
+}
+
+#[test]
+pub(crate) fn solo_to_solo_navigation_records_the_outgoing_video_position_without_a_strip_cache() {
+    // The outgoing-position sync used to require a resident strip cache; a
+    // session opened straight into Solo lost the position on navigate-away/back
+    // (the animation sync in the same function never had the gate).
+    let Some(player) =
+        VideoPlayer::new_test_stub((1920, 1080), false, true, Some(Duration::from_secs(21)))
+    else {
+        return;
+    };
+    let mut viewer = ImageViewer::default();
+    let video_a = PathBuf::from("video_a.mp4");
+    let video_b = PathBuf::from("video_b.mp4");
+    viewer.set_image_list_raw(vec![video_a.clone(), video_b.clone()]);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    assert!(viewer.mode_state.strip_return_layout().is_none());
+    viewer.set_current_index_clamped(1);
+    viewer.current_media_type = Some(MediaType::Video);
+    viewer.current_video_path = Some(video_b.clone());
+    viewer.video_player = Some(player);
+
+    viewer.load_media_internal(&video_a, false);
+
+    assert_eq!(
+        viewer.manga_video_preview_resume_by_path.get(&video_b),
+        Some(&21.0),
+        "outgoing Solo video position must record even without a strip cache"
+    );
+}
+
+#[test]
+pub(crate) fn anim_hover_delay_defers_prep_until_focus_is_stable() {
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.set_image_list_raw(vec![std::path::PathBuf::from("anim.gif")]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+    viewer.config.anim_hover_delay_ms = 60_000;
+
+    let ctx = egui::Context::default();
+    viewer.manga_update_animated_textures(&ctx);
+    assert!(
+        !viewer.manga_anim_preps.contains_key(&0),
+        "prep must wait out the configured hover delay"
+    );
+    assert!(viewer.manga_anim_focus_delay_pending(0));
+
+    // Focus has now been stable well past the delay: prep spawns.
+    viewer.manga_anim_focus_since = Some((
+        0,
+        std::time::Instant::now() - std::time::Duration::from_secs(120),
+    ));
+    viewer.manga_update_animated_textures(&ctx);
+    assert!(viewer.manga_anim_preps.contains_key(&0));
+    assert!(!viewer.manga_anim_focus_delay_pending(0));
+}
+
+#[test]
+pub(crate) fn solo_anim_frame_transfers_to_manga_placeholder_on_resume_sync() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    let frames: Vec<ImageFrame> = (0..3)
+        .map(|_| ImageFrame {
+            pixels: vec![255, 0, 0, 255],
+            width: 1,
+            height: 1,
+            delay_ms: 100,
+            color_image: None,
+        })
+        .collect();
+    viewer.image = Some(crate::image_loader::LoadedImage {
+        path: path.clone(),
+        frames,
+        current_frame: 2,
+        last_frame_time: std::time::Instant::now(),
+        original_width: 1,
+        original_height: 1,
+        animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+    });
+
+    viewer.sync_solo_anim_position_to_manga_resume();
+
+    assert_eq!(viewer.manga_anim_resume_by_path.get(&path), Some(&2));
+    let parked = viewer
+        .manga_animated_images
+        .get(&0)
+        .expect("solo frames must transfer to the manga entry");
+    assert_eq!(parked.frame_count(), 3);
+    assert_eq!(parked.current_frame_index(), 2);
+    assert!(viewer.manga_anim_placeholder_uploads.contains(&0));
+    // A one-frame stub stays behind for mode-switch placeholder/dimension logic.
+    assert_eq!(viewer.image.as_ref().map(|img| img.frame_count()), Some(1));
+    assert_eq!(
+        viewer.image.as_ref().map(|img| img.display_dimensions()),
+        Some((1, 1))
+    );
+}
+
+#[test]
+pub(crate) fn returning_from_solo_unpauses_and_parks_the_anim_placeholder() {
+    // Real files: the strip-entry refresh rescans the directory and rebuilds the list.
+    let dir = std::env::temp_dir().join(format!(
+        "riv_solo_anim_return_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<std::path::PathBuf> = (0..8)
+        .map(|index| {
+            let path = dir.join(format!("page{index}.png"));
+            std::fs::write(&path, b"").unwrap();
+            path
+        })
+        .collect();
+    let path = files[3].clone();
+
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.set_image_list_raw(files);
+    viewer.set_current_index_clamped(3);
+    viewer.manga_loader = Some(crate::manga_loader::MangaLoader::new());
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        for index in 0..8 {
+            loader.dimension_cache.insert(
+                index,
+                (
+                    1000,
+                    1200 + index as u32 * 300,
+                    crate::manga_loader::MangaMediaType::StaticImage,
+                ),
+            );
+        }
+    }
+    // Solo fullscreen at frame 2 of a 3-frame animation, paused there.
+    set_test_mode(&mut viewer, Mode::FullscreenSolo(MangaLayoutMode::Masonry));
+    viewer.gif_paused = true;
+    let frames: Vec<ImageFrame> = (0..3)
+        .map(|_| ImageFrame {
+            pixels: vec![255, 0, 0, 255],
+            width: 1,
+            height: 1,
+            delay_ms: 100,
+            color_image: None,
+        })
+        .collect();
+    viewer.image = Some(crate::image_loader::LoadedImage {
+        path: path.clone(),
+        frames,
+        current_frame: 2,
+        last_frame_time: std::time::Instant::now(),
+        original_width: 1,
+        original_height: 1,
+        animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+    });
+
+    viewer.toggle_manga_mode();
+
+    // The Solo pause must not leak into strip/masonry (every placeholder would freeze).
+    assert!(!viewer.gif_paused);
+    assert_eq!(viewer.manga_anim_resume_by_path.get(&path), Some(&2));
+    assert_eq!(
+        viewer
+            .manga_animated_images
+            .values()
+            .map(|img| img.current_frame_index())
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 pub(crate) fn returning_to_masonry_restores_the_grid_and_the_camera() {
     let mut viewer = masonry_test_viewer(1920.0, 8);
     viewer.zoom = 1.0;
@@ -5063,7 +5607,7 @@ pub(crate) fn solo_to_masonry_and_gallery_handoff_installs_surface_and_live_play
         // When cursor is NOT hovering the tile, manga_update_video_focus records resume position,
         // clears focus, and keeps both live player and last-frame surface intact.
         viewer.manga_hovered_media_index = None;
-        viewer.manga_update_video_focus();
+        viewer.manga_update_video_focus(&egui::Context::default());
         assert_eq!(viewer.manga_focused_video_index, None);
         assert!(
             viewer.manga_video_players.contains_key(&0),
@@ -5298,7 +5842,7 @@ pub(crate) fn longstrip_scroll_past_video_to_image_retains_last_frame_until_offs
     viewer.manga_scroll_target = 450.0;
     assert_eq!(viewer.manga_get_focused_media_index(), 1);
 
-    viewer.manga_update_video_focus();
+    viewer.manga_update_video_focus(&egui::Context::default());
 
     assert_eq!(viewer.manga_focused_video_index, None);
     assert!(
@@ -5415,7 +5959,7 @@ pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_start
         );
 
         // Frame N+1: manga_update_video_focus consumes pending_play_after_paint and calls play_async.
-        viewer.manga_update_video_focus();
+        viewer.manga_update_video_focus(&egui::Context::default());
         assert_eq!(
             viewer.manga_video_pending_play_after_paint, None,
             "pending_play_after_paint must be consumed on Frame N+1 in {:?}",
@@ -5491,7 +6035,7 @@ pub(crate) fn deferred_manga_play_clears_on_unhover_and_resumes_on_solo_handoff(
         assert_eq!(viewer.manga_video_pending_play_after_paint, Some(0));
 
         viewer.manga_hovered_media_index = None;
-        viewer.manga_update_video_focus();
+        viewer.manga_update_video_focus(&egui::Context::default());
         assert_eq!(viewer.manga_video_pending_play_after_paint, None);
         assert!(!viewer
             .manga_video_players
@@ -7844,7 +8388,7 @@ fn zooming_a_full_size_raw_never_requests_another_decode() {
             },
             original_width: 7968,
             original_height: 5320,
-            is_animated_webp: false,
+            stream_kind: None,
         }),
     );
 

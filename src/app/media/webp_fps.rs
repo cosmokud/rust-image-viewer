@@ -143,9 +143,16 @@ impl ImageViewer {
             // === Bottom row: controls ===
             ui.horizontal(|ui| {
                 // Play/Pause button
-                let play_btn = ui.add(
-                    egui::Button::new(if self.gif_paused { "▶" } else { "⏸" })
-                        .min_size(egui::vec2(32.0, 24.0)),
+                let play_btn = Self::video_control_icon_button(
+                    ui,
+                    if self.gif_paused {
+                        VideoControlIcon::Play
+                    } else {
+                        VideoControlIcon::Pause
+                    },
+                    if self.gif_paused { "Play" } else { "Pause" },
+                    None,
+                    false,
                 );
 
                 if play_btn.clicked() {

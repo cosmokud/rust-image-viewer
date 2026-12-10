@@ -1071,7 +1071,7 @@ pub(crate) struct ImageViewer {
     /// Tracks which animated media path initialized the current custom FPS value.
     pub(crate) webp_fps_custom_media_path: Option<PathBuf>,
     /// Fast memoized WEBP animation probes for strip/masonry placeholder overlays.
-    pub(crate) webp_animation_probe_cache: HashMap<PathBuf, (FileStamp, bool)>,
+    pub(crate) animation_probe_cache: HashMap<PathBuf, (FileStamp, bool)>,
 
     // ============ BACKGROUND ANIMATION STREAMING ============
     /// Receiver that yields individual `ImageFrame`s as they are decoded on a
@@ -1084,6 +1084,16 @@ pub(crate) struct ImageViewer {
     pub(crate) anim_stream_done: bool,
     /// Stabilized frame count for the GIF/WebP seekbar while streaming.
     pub(crate) anim_seekbar_total_frames: Option<usize>,
+    /// Solo frame to jump to once the stream reaches it (the frame the manga placeholder
+    /// was parked at), mirroring video preview resume into Solo.
+    pub(crate) anim_resume_pending: Option<usize>,
+    /// Focused strip animation captured for Solo entry (see PendingAnimHandoff).
+    pub(crate) pending_solo_anim_handoff: Option<PendingAnimHandoff>,
+    /// Background Solo-resolution re-stream after a handoff: frames collect here until
+    /// the buffer covers the playhead, then swap into `self.image` wholesale.
+    pub(crate) anim_upgrade_rx: Option<crossbeam_channel::Receiver<ImageFrame>>,
+    pub(crate) anim_upgrade_frames: Vec<ImageFrame>,
+    pub(crate) anim_upgrade_ended: bool,
 
     /// Per-index streaming receivers for manga mode animated WebPs.
     /// Multiple animations can stream in parallel (one per visible animated item).
@@ -1096,6 +1106,24 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_anim_failed: HashSet<usize>,
     /// Stabilized frame count for manga seekbars while streaming.
     pub(crate) manga_anim_seekbar_total_frames: HashMap<usize, usize>,
+    /// Frame each animated image was parked at (by path, like video preview resume): the
+    /// tile keeps showing that frame as its placeholder and playback resumes from it.
+    pub(crate) manga_anim_resume_by_path: HashMap<PathBuf, usize>,
+    /// In-flight asynchronous preparations of focused animated images (first frame or
+    /// windowed load on a worker). Scrolling never waits on these; the tile keeps showing
+    /// its thumbnail until the prep lands.
+    pub(crate) manga_anim_preps: HashMap<usize, crossbeam_channel::Receiver<MangaAnimPrepResult>>,
+    /// When the current focused animated index first became focused (hover/center
+    /// stability timer for the anim_hover_delay_ms debounce; any scroll source that
+    /// churns focus resets it).
+    pub(crate) manga_anim_focus_since: Option<(usize, Instant)>,
+    /// Parked animated indices whose current frame still needs uploading into the tile
+    /// texture slot (e.g. frames transferred back from Solo).
+    pub(crate) manga_anim_placeholder_uploads: HashSet<usize>,
+    /// Whether a keyboard scroll binding (pan/page keys for the current layout) was
+    /// physically held at the last animated-texture update. Animation prep holds only
+    /// for this — mouse scrolling/hovering never delays a placeholder's playback.
+    pub(crate) manga_anim_keyboard_nav_held: bool,
 
     // ============ MANGA VIDEO CONTROLS FIELDS ============
     /// Whether seeking is active in manga mode video controls
@@ -1646,17 +1674,27 @@ impl ImageViewer {
             webp_custom_fps_input: Self::ANIMATED_IMAGE_CUSTOM_DEFAULT_FPS.to_string(),
             webp_show_custom_fps_slider: true,
             webp_fps_custom_media_path: None,
-            webp_animation_probe_cache: HashMap::new(),
+            animation_probe_cache: HashMap::new(),
 
             // Background animation streaming fields
             anim_stream_rx: None,
             anim_stream_path: None,
             anim_stream_done: true,
             anim_seekbar_total_frames: None,
+            anim_resume_pending: None,
+            pending_solo_anim_handoff: None,
+            anim_upgrade_rx: None,
+            anim_upgrade_frames: Vec::new(),
+            anim_upgrade_ended: false,
             manga_anim_streams: HashMap::new(),
             manga_anim_stream_done: HashMap::new(),
             manga_anim_failed: HashSet::new(),
             manga_anim_seekbar_total_frames: HashMap::new(),
+            manga_anim_resume_by_path: HashMap::new(),
+            manga_anim_preps: HashMap::new(),
+            manga_anim_focus_since: None,
+            manga_anim_placeholder_uploads: HashSet::new(),
+            manga_anim_keyboard_nav_held: false,
 
             // Manga video controls fields
             manga_video_seeking: false,

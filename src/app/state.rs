@@ -1334,9 +1334,27 @@ pub(crate) struct PendingMangaFocusedVideoLoad {
 
 pub(crate) struct AsyncImageLoad {
     pub(crate) image: LoadedImage,
-    pub(crate) is_animated_webp: bool,
+    pub(crate) stream_kind: Option<crate::image_loader::AnimationFormat>,
     pub(crate) max_texture_side: u32,
     pub(crate) gif_filter: FilterType,
+}
+
+/// Outcome of preparing a focused manga animated image on a worker thread: either the first
+/// frame of a streamable animation (the rest follows over the stream channel), a complete
+/// animation loaded in one piece (windowed GIF / non-streamable), or a decode failure.
+pub(crate) enum MangaAnimPrepResult {
+    Streamed(LoadedImage),
+    Complete(LoadedImage),
+    Failed,
+}
+
+/// A focused strip animation captured at Solo entry, mirroring the video player handoff:
+/// decoded frames and the live stream receiver move to Solo untouched (no re-decode, no
+/// restart from frame 0), and a Solo-resolution upgrade stream swaps in behind playback.
+pub(crate) struct PendingAnimHandoff {
+    pub(crate) img: LoadedImage,
+    pub(crate) rx: Option<crossbeam_channel::Receiver<ImageFrame>>,
+    pub(crate) done: bool,
 }
 
 #[derive(Clone)]

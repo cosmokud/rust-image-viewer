@@ -131,6 +131,52 @@ impl ImageViewer {
             .any(|binding| Self::mouse_binding_triggered(binding, input))
     }
 
+    /// True while any *keyboard* binding for this layout's scroll actions (pan/page
+    /// keys) is physically held. Mouse bindings for the same actions deliberately do
+    /// not count: mouse-driven scrolling and hover start animation prep instantly,
+    /// while held keyboard scroll keys keep churning the focused tile and prep waits
+    /// for the release. Animations only — video prep keeps the navigation guard.
+    pub(crate) fn manga_keyboard_navigation_held(&self, ctx: &egui::Context) -> bool {
+        if !self.mode().is_manga() {
+            return false;
+        }
+        let actions: &[Action] = if self.mode().is_masonry() {
+            &[
+                Action::MasonryPanUp,
+                Action::MasonryPanDown,
+                Action::MasonryPanUp2,
+                Action::MasonryPanDown2,
+                Action::MasonryPanUp3,
+                Action::MasonryPanDown3,
+            ]
+        } else {
+            &[
+                Action::MangaPanUp,
+                Action::MangaPanDown,
+                Action::MangaPreviousImageFit,
+                Action::MangaNextImageFit,
+                Action::MangaPreviousImage,
+                Action::MangaNextImage,
+            ]
+        };
+        ctx.input(|input| {
+            let ctrl = input.modifiers.ctrl;
+            let shift = input.modifiers.shift;
+            let alt = input.modifiers.alt;
+            actions.iter().any(|&action| {
+                self.config.get_bindings(action).iter().any(|binding| {
+                    matches!(
+                        binding,
+                        InputBinding::Key(_)
+                            | InputBinding::KeyWithCtrl(_)
+                            | InputBinding::KeyWithShift(_)
+                            | InputBinding::KeyWithAlt(_)
+                    ) && self.binding_down(binding, input, ctrl, shift, alt)
+                })
+            })
+        })
+    }
+
     pub(crate) fn solo_video_playback_mode_active(&self) -> bool {
         self.mode().is_solo()
             && matches!(self.current_media_type, Some(MediaType::Video))
@@ -145,15 +191,31 @@ impl ImageViewer {
                 .is_some_and(|player| player.is_playing())
     }
 
+    /// Animated GIF/WebP/APNG currently in Solo: decoded with more than one frame,
+    /// or still streaming its first frame in (only frame 1 resident so far).
+    /// `anim_stream_rx`/`anim_stream_done` are format-agnostic — they are only set
+    /// for the gif/webp/apng streamers picked by `animation_stream_kind`.
+    pub(crate) fn solo_animated_image_active(&self) -> bool {
+        self.mode().is_solo()
+            && matches!(self.current_media_type, Some(MediaType::Image))
+            && (self.image.as_ref().is_some_and(|img| img.is_animated())
+                || self.anim_stream_rx.is_some()
+                || !self.anim_stream_done)
+    }
+
     pub(crate) fn try_handle_video_priority_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        if self.mode().is_manga() || !self.video_navigation_mode_active() {
+        if self.mode().is_manga()
+            || (!self.video_navigation_mode_active() && !self.solo_animated_image_active())
+        {
             return false;
         }
 
-        let media_playing = if self.solo_video_playback_mode_active() {
+        let video_playback_active = self.solo_video_playback_mode_active();
+        let animated_image_active = self.solo_animated_image_active();
+        let media_playing = if video_playback_active {
             self.solo_video_playing_active()
         } else {
-            self.image.as_ref().is_some_and(|img| img.is_animated()) && !self.gif_paused
+            animated_image_active && !self.gif_paused
         };
         let (prev_pressed, next_pressed, pause_pressed) = ctx.input(|input| {
             let ctrl = input.modifiers.ctrl;
@@ -176,7 +238,9 @@ impl ImageViewer {
                     .is_some_and(|binding| {
                         self.binding_triggered(binding, input, ctrl, shift, alt)
                     });
-            let pause_pressed = self.solo_video_playback_mode_active()
+            // The priority play/pause binding (Space by default) pauses solo animated
+            // images too, ahead of file-marking — not just solo videos.
+            let pause_pressed = (video_playback_active || animated_image_active)
                 && self
                     .config
                     .video_priority_play_pause_binding
@@ -245,5 +309,113 @@ impl ImageViewer {
         self.solo_video_frame_pts = None;
         self.clear_staged_solo_video_upgrade();
         self.show_video_controls = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_loader::{AnimationStorage, ImageFrame, LoadedImage};
+
+    fn solo_image_viewer(file_name: &str, frame_count: usize) -> ImageViewer {
+        let path = std::path::PathBuf::from(file_name);
+        let mut viewer = ImageViewer::default();
+        viewer
+            .mode_state
+            .set_mode(Mode::FullscreenSolo(MangaLayoutMode::LongStrip));
+        viewer.image_list = vec![path.clone()];
+        viewer.current_index = 0;
+        viewer.current_media_type = Some(MediaType::Image);
+        viewer.image = Some(LoadedImage {
+            path,
+            frames: (0..frame_count)
+                .map(|_| ImageFrame {
+                    pixels: vec![255, 0, 0, 255],
+                    width: 1,
+                    height: 1,
+                    delay_ms: 100,
+                    color_image: None,
+                })
+                .collect(),
+            current_frame: 0,
+            last_frame_time: std::time::Instant::now(),
+            original_width: 1,
+            original_height: 1,
+            animation_storage: AnimationStorage::FullyDecoded,
+        });
+        viewer
+    }
+
+    fn press_space(viewer: &mut ImageViewer) {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(raw, |ui| viewer.handle_input(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn space_pauses_solo_animated_images_instead_of_marking() {
+        // Every animated format, decoded or still streaming its first frame in.
+        for file_name in ["sample.gif", "sample.webp", "sample.png"] {
+            for streaming_only in [false, true] {
+                let mut viewer = solo_image_viewer(file_name, if streaming_only { 1 } else { 3 });
+                let _stream_tx = streaming_only.then(|| {
+                    let (tx, rx) = crossbeam_channel::bounded::<ImageFrame>(1);
+                    viewer.anim_stream_rx = Some(rx);
+                    viewer.anim_stream_done = false;
+                    tx
+                });
+                assert!(
+                    viewer.solo_animated_image_active(),
+                    "{file_name} streaming_only={streaming_only} must count as animated"
+                );
+
+                press_space(&mut viewer);
+                assert!(viewer.gif_paused, "{file_name}: Space must pause");
+                assert!(
+                    viewer.marked_files.is_empty(),
+                    "{file_name}: Space must not mark"
+                );
+
+                press_space(&mut viewer);
+                assert!(!viewer.gif_paused, "{file_name}: second Space resumes");
+                assert!(
+                    viewer.marked_files.is_empty(),
+                    "{file_name}: still unmarked"
+                );
+            }
+        }
+
+        // A still image keeps Space-to-mark.
+        let mut viewer = solo_image_viewer("sample.png", 1);
+        assert!(!viewer.solo_animated_image_active());
+        press_space(&mut viewer);
+        assert!(!viewer.gif_paused);
+        assert!(viewer
+            .marked_files
+            .contains(&std::path::PathBuf::from("sample.png")));
+
+        // Disabling the priority binding restores marking for animated images too.
+        let mut viewer = solo_image_viewer("sample.gif", 3);
+        viewer.config.video_priority_play_pause_binding = None;
+        press_space(&mut viewer);
+        assert!(!viewer.gif_paused);
+        assert!(viewer
+            .marked_files
+            .contains(&std::path::PathBuf::from("sample.gif")));
+
+        // Strip/masonry is not Solo: the pause must not leak there.
+        let mut viewer = solo_image_viewer("sample.gif", 3);
+        viewer
+            .mode_state
+            .set_mode(Mode::Strip(MangaLayoutMode::LongStrip));
+        assert!(!viewer.solo_animated_image_active());
     }
 }

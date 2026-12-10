@@ -63,7 +63,7 @@ impl ImageViewer {
         max_texture_side: u32,
         cached: &CachedDecodedImage,
     ) {
-        if cached.is_animated_webp {
+        if cached.stream_kind.is_some() {
             return;
         }
 
@@ -173,7 +173,7 @@ impl ImageViewer {
         if !preserve_view_on_complete {
             self.consume_deferred_media_view_reset();
         }
-        let cached_texture = if cached.is_animated_webp {
+        let cached_texture = if cached.stream_kind.is_some() {
             None
         } else {
             self.cached_solo_image_texture_entry_for_frame(path, &key, &cached.first_frame)
@@ -185,16 +185,30 @@ impl ImageViewer {
             cached.original_width,
             cached.original_height,
         ));
-        self.retained_media_placeholder_visible = false;
+        // A parked resume frame holds on the retained strip placeholder instead of
+        // flashing frame 0 while the restarted stream catches up.
+        let resume_pending_candidate = if cached.stream_kind.is_some() {
+            self.manga_anim_resume_by_path
+                .get(path)
+                .copied()
+                .filter(|frame| *frame > 0)
+        } else {
+            None
+        };
         if let Some((texture, dims, mipmap_enabled)) = cached_texture {
+            self.retained_media_placeholder_visible = false;
             self.texture = Some(texture);
             self.image_texture_dims = Some(dims);
             self.image_texture_mipmap_enabled = mipmap_enabled;
             self.texture_frame = 0;
             self.perf_metrics.count(Metric::SoloImageTextureCacheHit, 1);
+        } else if resume_pending_candidate.is_some() {
+            self.retained_media_placeholder_visible = true;
+            self.texture_frame = usize::MAX;
         } else {
+            self.retained_media_placeholder_visible = false;
             self.clear_current_image_texture_upload();
-            if !cached.is_animated_webp {
+            if cached.stream_kind.is_none() {
                 self.perf_metrics
                     .count(Metric::SoloImageTextureCacheMiss, 1);
             }
@@ -206,22 +220,91 @@ impl ImageViewer {
         }
         self.error_message = None;
 
-        if cached.is_animated_webp {
-            if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
+        if cached.stream_kind.is_some() {
+            if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                 path,
                 Some(max_texture_side),
                 gif_filter,
                 &self.metadata_options(),
+                1,
             ) {
                 self.anim_stream_rx = Some(rx);
                 self.anim_stream_path = Some(path.clone());
                 self.anim_stream_done = false;
+                self.anim_resume_pending = resume_pending_candidate;
                 self.anim_seekbar_total_frames =
                     Some(self.image.as_ref().map(|i| i.frame_count()).unwrap_or(1));
             }
         }
 
         true
+    }
+
+    /// Install a strip animation captured for Solo entry: its decoded frames and live
+    /// stream move over untouched, so playback continues at the parked frame with no
+    /// re-decode pause — the animated-image counterpart of the video player handoff.
+    /// A Solo-resolution upgrade stream starts in the background when the transferred
+    /// frames are below Solo target size and swaps in once it covers the playhead.
+    pub(crate) fn try_install_solo_anim_handoff(
+        &mut self,
+        path: &PathBuf,
+        max_texture_side: u32,
+        preserve_view_on_complete: bool,
+    ) -> bool {
+        let Some(stash) = self.pending_solo_anim_handoff.take() else {
+            return false;
+        };
+        if stash.img.path != *path {
+            return false;
+        }
+        if !preserve_view_on_complete {
+            self.consume_deferred_media_view_reset();
+        }
+        self.image = Some(stash.img);
+        self.retained_media_placeholder_visible = false;
+        self.clear_current_image_texture_upload();
+        self.image_changed =
+            Self::solo_image_load_completion_should_apply_layout(preserve_view_on_complete);
+        if !preserve_view_on_complete {
+            self.pending_media_layout = false;
+        }
+        self.error_message = None;
+        self.anim_stream_rx = stash.rx;
+        self.anim_stream_path = Some(path.clone());
+        self.anim_stream_done = stash.done;
+        self.anim_resume_pending = None;
+        self.anim_seekbar_total_frames =
+            Some(self.image.as_ref().map(|i| i.frame_count()).unwrap_or(1));
+        self.start_anim_upgrade_if_needed(path, max_texture_side);
+        true
+    }
+
+    fn start_anim_upgrade_if_needed(&mut self, path: &PathBuf, max_texture_side: u32) {
+        self.anim_upgrade_rx = None;
+        self.anim_upgrade_frames.clear();
+        self.anim_upgrade_ended = false;
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        let Some(frame) = img.frames.first() else {
+            return;
+        };
+        let (display_w, display_h) = img.display_dimensions();
+        let (target_w, target_h) =
+            LoadedImage::target_dimensions(display_w, display_h, Some(max_texture_side));
+        if frame.width >= target_w && frame.height >= target_h {
+            return;
+        }
+        let gif_filter = self.config.gif_resize_filter.to_image_filter();
+        if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
+            path,
+            Some(max_texture_side),
+            gif_filter,
+            &self.metadata_options(),
+            0,
+        ) {
+            self.anim_upgrade_rx = Some(rx);
+        }
     }
 
     pub(crate) fn has_valid_decoded_image_cache_entry(
@@ -234,17 +317,6 @@ impl ImageViewer {
             crate::cache_key::KeyScope::TextureSide(max_texture_side),
         )
         .unwrap_or_default();
-        let path_is_gif = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("gif"))
-            .unwrap_or(false);
-        if path_is_gif {
-            self.decoded_image_cache.invalidate(&key);
-            self.remove_solo_image_texture_cache_entry(&key);
-            return false;
-        }
-
         let Some(cached) = self.decoded_image_cache.get(&key) else {
             return false;
         };
@@ -269,15 +341,16 @@ impl ImageViewer {
         path: &PathBuf,
         max_texture_side: u32,
         image: &LoadedImage,
-        is_animated_webp: bool,
+        stream_kind: Option<crate::image_loader::AnimationFormat>,
     ) {
         let Some(stamp) = file_stamp_for_path(path) else {
             return;
         };
 
-        // Keep single-frame cache entries for static images and animated WebP.
-        // Animated GIFs need their full frame source to stay playable.
-        if image.is_animated() && !is_animated_webp {
+        // Keep single-frame cache entries for static images and streamed animations (the
+        // stream restarts on a cache hit). Non-streamed animations (windowed GIFs) hold
+        // their frames in the live image, so a first-frame cache entry would freeze them.
+        if image.is_animated() && stream_kind.is_none() {
             return;
         }
 
@@ -298,7 +371,7 @@ impl ImageViewer {
                 first_frame: frame.clone(),
                 original_width: image.original_width,
                 original_height: image.original_height,
-                is_animated_webp,
+                stream_kind,
             }),
         );
     }

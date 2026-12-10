@@ -703,6 +703,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             has_output_dimensions: output_dimensions.is_some(),
             last_frame_pts: None,
             last_position: Cell::new(None),
+            seek_target: Cell::new(None),
             wedged_reported: false,
             last_frame_at: Cell::new(None),
             play_started_at: Cell::new(None),

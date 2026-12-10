@@ -267,6 +267,10 @@ pub struct Config {
     pub manga_mipmap_min_side: u32,
     /// Animate a spinner on tiles that have been waiting for their texture.
     pub show_loading_spinners: bool,
+    /// Delay (ms) before a newly focused animated tile starts preparing/streaming.
+    /// 0 (the default) starts immediately on hover/center, including mid-scroll; higher
+    /// values debounce focus churn while scrolling so passed-over tiles never decode.
+    pub anim_hover_delay_ms: u32,
 
     // ============ IMAGE METADATA ============
     /// Probe and apply EXIF camera tags, including orientation/rotation/flip.

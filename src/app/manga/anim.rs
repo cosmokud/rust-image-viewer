@@ -6,12 +6,15 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    pub(crate) fn manga_reset_anim_to_first_frame(
-        &mut self,
-        ctx: &egui::Context,
-        idx: usize,
-        stream_done: bool,
-    ) {
+    fn manga_anim_filter(&self) -> FilterType {
+        if self.manga_should_force_triangle_filters() {
+            FilterType::Triangle
+        } else {
+            self.config.gif_resize_filter.to_image_filter()
+        }
+    }
+
+    pub(crate) fn manga_anim_target_side(&mut self, idx: usize) -> u32 {
         let cached_side_floor = self
             .image_list
             .get(idx)
@@ -22,25 +25,19 @@ impl ImageViewer {
             .map(|(w, h)| w.max(h).max(1))
             .unwrap_or(1)
             .min(self.max_texture_side.max(1));
-        let target_side = self
-            .manga_target_texture_side_for_dynamic_media(idx, MangaMediaType::AnimatedImage)
-            .max(cached_side_floor);
-        let reset_filter = if self.manga_should_force_triangle_filters() {
-            FilterType::Triangle
-        } else {
-            self.config.gif_resize_filter.to_image_filter()
-        };
+        self.manga_target_texture_side_for_dynamic_media(idx, MangaMediaType::AnimatedImage)
+            .max(cached_side_floor)
+    }
+
+    /// Upload an animated entry's current frame into its tile texture slot. Used to put a
+    /// parked placeholder frame on screen without playing.
+    pub(crate) fn manga_upload_anim_frame_texture(&mut self, ctx: &egui::Context, idx: usize) {
+        let target_side = self.manga_anim_target_side(idx);
+        let filter = self.manga_anim_filter();
         let policy = base_upload_policy_inputs(self)
             .policy(crate::texture_upload::UploadKind::MangaAnimatedFrame);
 
-        if let Some(img) = self.manga_animated_images.get_mut(&idx) {
-            if !stream_done && img.frame_count() > 1 {
-                img.trim_streamed_frames_to_first();
-            }
-            img.reset_animation_to_first_frame();
-            img.last_frame_time = Instant::now();
-
-            // Force the texture back to the first frame so off-focus items stay static.
+        if let Some(img) = self.manga_animated_images.get(&idx) {
             let frame = img.current_frame_data();
             let frame_color = frame.color_image.clone();
             let frame_pixels = &frame.pixels;
@@ -58,7 +55,7 @@ impl ImageViewer {
                 frame_pixels,
                 frame_size,
                 target_side,
-                reset_filter,
+                filter,
                 &policy,
             );
             let was_existing_slot = slot.is_some();
@@ -83,6 +80,256 @@ impl ImageViewer {
                 }
             }
         }
+    }
+
+    /// True while a focused animation is inside its configured hover-delay window
+    /// (preparation deliberately not started yet). The tile spinner covers the wait.
+    pub(crate) fn manga_anim_focus_delay_pending(&self, idx: usize) -> bool {
+        let delay_ms = self.config.anim_hover_delay_ms;
+        delay_ms > 0
+            && self.manga_focused_anim_index == Some(idx)
+            && matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() < std::time::Duration::from_millis(delay_ms as u64))
+    }
+
+    /// True while a focused animation's prep is held because a keyboard scroll key is
+    /// still held down (see `manga_keyboard_navigation_held`): the tile is frozen on its
+    /// thumbnail and owes the user a spinner. Mouse input never holds prep.
+    pub(crate) fn manga_anim_input_hold_pending(&self, idx: usize) -> bool {
+        self.manga_focused_anim_index == Some(idx)
+            && self.manga_anim_keyboard_nav_held
+            && !self.manga_anim_preps.contains_key(&idx)
+            && !self.manga_anim_streams.contains_key(&idx)
+            && self
+                .manga_animated_images
+                .get(&idx)
+                .is_none_or(|img| img.frame_count() <= 1)
+    }
+
+    /// True while a streamed resume frame is still past the decoded frontier: playback
+    /// holds still (the tile texture keeps showing the parked placeholder frame) until
+    /// the stream delivers it, exactly like Solo's `anim_resume_pending` hold. Windowed
+    /// GIFs never wait — their resume applies by seeking the window (see below).
+    pub(crate) fn manga_anim_resume_awaiting_stream(&self, idx: usize) -> bool {
+        let Some(path) = self.image_list.get(idx) else {
+            return false;
+        };
+        let Some(&saved) = self.manga_anim_resume_by_path.get(path) else {
+            return false;
+        };
+        self.manga_animated_images.get(&idx).is_some_and(|img| {
+            matches!(
+                img.animation_storage,
+                crate::image_loader::AnimationStorage::FullyDecoded
+            ) && saved >= img.frame_count()
+        })
+    }
+
+    /// Park a focused animation where it stands: remember its frame (the tile texture already
+    /// shows it) so refocusing — or opening Solo — resumes from the same frame, like video
+    /// preview resume. Decoded frames stay resident; a later stream restart skips them.
+    pub(crate) fn manga_park_anim(&mut self, idx: usize) {
+        let Some(path) = self.image_list.get(idx).cloned() else {
+            return;
+        };
+        if let Some(img) = self.manga_animated_images.get(&idx) {
+            let frame = img.current_frame_index();
+            self.manga_anim_resume_by_path.insert(path, frame);
+        }
+    }
+
+    /// Jump an entry to its parked frame when that frame is resident. Returns true when
+    /// applied now; a frame past the decoded frontier stays pending for the stream drain.
+    /// Windowed GIFs park by global frame number, so their resume seeks the window
+    /// directly (the existing seek-cost caveat applies, same as a seekbar scrub).
+    pub(crate) fn manga_apply_anim_resume(&mut self, idx: usize) -> bool {
+        let Some(path) = self.image_list.get(idx).cloned() else {
+            return false;
+        };
+        let Some(&saved) = self.manga_anim_resume_by_path.get(&path) else {
+            return false;
+        };
+        if let Some(img) = self.manga_animated_images.get_mut(&idx) {
+            let windowed = matches!(
+                img.animation_storage,
+                crate::image_loader::AnimationStorage::GifWindow(_)
+            );
+            if windowed || saved < img.frame_count() {
+                img.set_frame(saved);
+                self.manga_anim_resume_by_path.remove(&path);
+                self.manga_anim_placeholder_uploads.insert(idx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clamp a pending resume to the last resident frame (stream ended short of it).
+    pub(crate) fn manga_clamp_anim_resume(&mut self, idx: usize) {
+        let Some(path) = self.image_list.get(idx).cloned() else {
+            return;
+        };
+        let Some(saved) = self.manga_anim_resume_by_path.remove(&path) else {
+            return;
+        };
+        if let Some(img) = self.manga_animated_images.get_mut(&idx) {
+            if !img.frames.is_empty() {
+                let windowed = matches!(
+                    img.animation_storage,
+                    crate::image_loader::AnimationStorage::GifWindow(_)
+                );
+                if windowed {
+                    img.set_frame(saved);
+                } else {
+                    img.set_frame(saved.min(img.frame_count() - 1));
+                }
+                self.manga_anim_placeholder_uploads.insert(idx);
+            }
+        }
+    }
+
+    /// Prepare the focused animation on a worker thread. Scrolling/focus changes never wait
+    /// for this decode the way videos never wait for theirs: the tile keeps its thumbnail
+    /// texture until the prep lands.
+    pub(crate) fn manga_spawn_anim_prep(
+        &mut self,
+        idx: usize,
+        path: PathBuf,
+        target_side: u32,
+        downscale_filter: FilterType,
+        gif_filter: FilterType,
+    ) {
+        let (tx, rx) = crossbeam_channel::bounded::<MangaAnimPrepResult>(1);
+        let opts = self.metadata_options();
+        crate::async_runtime::spawn_blocking_or_thread("manga-anim-prep", move || {
+            let result = match LoadedImage::animation_stream_kind(&path, Some(target_side), &opts) {
+                Some(_) => LoadedImage::load_first_frame_only_with_options(
+                    &path,
+                    Some(target_side),
+                    downscale_filter,
+                    gif_filter,
+                    &opts,
+                    true,
+                )
+                .map(MangaAnimPrepResult::Streamed),
+                None => LoadedImage::load_with_max_texture_side_and_options(
+                    &path,
+                    Some(target_side),
+                    downscale_filter,
+                    gif_filter,
+                    &opts,
+                    true,
+                )
+                .map(MangaAnimPrepResult::Complete),
+            };
+            let _ = tx.send(result.unwrap_or(MangaAnimPrepResult::Failed));
+        });
+        self.manga_anim_preps.insert(idx, rx);
+    }
+
+    fn manga_apply_anim_prep(&mut self, idx: usize, result: MangaAnimPrepResult) {
+        match result {
+            MangaAnimPrepResult::Streamed(img) => {
+                if self.manga_animated_images.contains_key(&idx) {
+                    return;
+                }
+                let path = img.path.clone();
+                let base_frames = img.frame_count();
+                self.manga_animated_images.insert(idx, img);
+                let target_side = self.manga_anim_target_side(idx);
+                let filter = self.manga_anim_filter();
+                match LoadedImage::start_streaming_animation_with_options(
+                    &path,
+                    Some(target_side),
+                    filter,
+                    &self.metadata_options(),
+                    base_frames,
+                ) {
+                    Some(rx) => {
+                        self.manga_anim_streams.insert(idx, rx);
+                        self.manga_anim_stream_done.insert(idx, false);
+                        self.manga_anim_seekbar_total_frames
+                            .entry(idx)
+                            .or_insert(base_frames);
+                    }
+                    None => {
+                        self.manga_anim_stream_done.insert(idx, true);
+                    }
+                }
+                self.manga_apply_anim_resume(idx);
+            }
+            MangaAnimPrepResult::Complete(img) => {
+                if self.manga_animated_images.contains_key(&idx) {
+                    return;
+                }
+                let animated = img.is_animated();
+                let total_frames = img.frame_count();
+                self.manga_animated_images.insert(idx, img);
+                self.manga_anim_stream_done.insert(idx, true);
+                if animated {
+                    self.manga_anim_seekbar_total_frames
+                        .insert(idx, total_frames.max(1));
+                    self.manga_apply_anim_resume(idx);
+                } else {
+                    // Decoded, but not as animation: a single usable frame is all this
+                    // file has. Show it as a still instead of retrying.
+                    self.manga_anim_seekbar_total_frames.remove(&idx);
+                    self.manga_anim_failed.insert(idx);
+                }
+            }
+            MangaAnimPrepResult::Failed => {
+                let has_thumbnail = self
+                    .image_list
+                    .get(idx)
+                    .is_some_and(|path| self.manga_texture_cache.contains_for_path(idx, path));
+                if has_thumbnail {
+                    // The tile already shows a frame; only the animation is unavailable,
+                    // so it stays a still image.
+                    self.manga_anim_failed.insert(idx);
+                } else {
+                    // Nothing drawable at all: X card, and no further decodes.
+                    self.manga_mark_media_unloadable(idx);
+                }
+            }
+        }
+    }
+
+    /// Land finished animation preparations. Returns true when anything landed.
+    pub(crate) fn manga_drain_anim_preps(&mut self) -> bool {
+        let mut landed = false;
+        let indices: Vec<usize> = self.manga_anim_preps.keys().copied().collect();
+        for idx in indices {
+            let Some(rx) = self.manga_anim_preps.get(&idx) else {
+                continue;
+            };
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.manga_anim_preps.remove(&idx);
+                    self.manga_apply_anim_prep(idx, result);
+                    landed = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.manga_anim_preps.remove(&idx);
+                    self.manga_anim_failed.insert(idx);
+                    landed = true;
+                }
+            }
+        }
+        landed
+    }
+
+    /// Upload parked placeholder frames that still owe the tile texture an upload.
+    pub(crate) fn manga_drain_anim_placeholder_uploads(&mut self, ctx: &egui::Context) -> bool {
+        if self.manga_anim_placeholder_uploads.is_empty() {
+            return false;
+        }
+        let pending: Vec<usize> = self.manga_anim_placeholder_uploads.drain().collect();
+        for idx in pending {
+            if self.manga_animated_images.contains_key(&idx) {
+                self.manga_upload_anim_frame_texture(ctx, idx);
+            }
+        }
+        true
     }
 
     /// Outstanding-demand signal for the preload pump: a visible item is neither in flight nor

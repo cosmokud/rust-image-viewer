@@ -311,7 +311,7 @@ impl ImageViewer {
                             &path,
                             loaded.max_texture_side,
                             &loaded.image,
-                            loaded.is_animated_webp,
+                            loaded.stream_kind,
                         );
                         self.clear_solo_decode_failure(&path);
                         self.solo_dim_memo_store(
@@ -319,7 +319,12 @@ impl ImageViewer {
                             self.metadata_options().options_mask(),
                             loaded.image.display_dimensions(),
                         );
-                        self.clear_current_image_texture_upload();
+                        // Resume where the manga placeholder was parked, like video preview
+                        // handoff: streamed animations apply it when the stream reaches the
+                        // frame; complete/windowed loads apply it immediately. The retained
+                        // placeholder texture is cleared only once that is settled below —
+                        // clearing it up front flashed frame 0 while the stream caught up.
+                        let resume_frame = self.manga_anim_resume_by_path.get(&path).copied();
                         self.image = Some(loaded.image);
                         self.image_changed = Self::solo_image_load_completion_should_apply_layout(
                             pending.preserve_view_on_complete,
@@ -333,12 +338,13 @@ impl ImageViewer {
                             self.schedule_solo_probe_window(&path, Some(MediaType::Image));
                         }
 
-                        if loaded.is_animated_webp {
-                            if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
+                        if loaded.stream_kind.is_some() {
+                            if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                                 &path,
                                 Some(loaded.max_texture_side),
                                 loaded.gif_filter,
                                 &self.metadata_options(),
+                                1,
                             ) {
                                 self.anim_stream_rx = Some(rx);
                                 self.anim_stream_path = Some(path);
@@ -349,6 +355,20 @@ impl ImageViewer {
                                         .map(|image| image.frame_count())
                                         .unwrap_or(1),
                                 );
+                                if resume_frame.is_some_and(|frame| frame > 0) {
+                                    self.anim_resume_pending = resume_frame;
+                                    self.retained_media_placeholder_visible = true;
+                                    self.texture_frame = usize::MAX;
+                                } else {
+                                    self.clear_current_image_texture_upload();
+                                }
+                                continue;
+                            }
+                        }
+                        self.clear_current_image_texture_upload();
+                        if loaded.stream_kind.is_none() {
+                            if let (Some(frame), Some(img)) = (resume_frame, self.image.as_mut()) {
+                                img.set_frame(frame);
                             }
                         }
                     }

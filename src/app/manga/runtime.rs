@@ -11,6 +11,10 @@ impl ImageViewer {
         self.anim_stream_path = None;
         self.anim_stream_done = true;
         self.anim_seekbar_total_frames = None;
+        self.anim_resume_pending = None;
+        self.anim_upgrade_rx = None;
+        self.anim_upgrade_frames.clear();
+        self.anim_upgrade_ended = false;
     }
 
     pub(crate) fn reset_gif_seek_interaction_state(&mut self) {
@@ -109,6 +113,15 @@ impl ImageViewer {
     }
 
     pub(crate) fn clear_manga_video_players(&mut self) {
+        // Record every player's position first (the suspend path already syncs all
+        // explicitly; harmless to repeat): clearing through the runtime-cache path
+        // (list refresh, settings reload) used to drop players leaving only a
+        // stale-or-missing resume timestamp, so playback restarted at 0 — the
+        // placeholder texture and the resume position must be saved together.
+        let indices: Vec<usize> = self.manga_video_players.keys().copied().collect();
+        for idx in indices {
+            self.sync_manga_video_position_to_resume(idx);
+        }
         self.manga_video_pending_play_after_paint = None;
         self.manga_video_players.clear();
         self.manga_video_player_paths.clear();
@@ -150,8 +163,11 @@ impl ImageViewer {
         if let Some(keep_path) = keep_path {
             self.manga_video_preview_resume_by_path
                 .retain(|path, _| path.as_path() == keep_path);
+            self.manga_anim_resume_by_path
+                .retain(|path, _| path.as_path() == keep_path);
         } else {
             self.manga_video_preview_resume_by_path.clear();
+            self.manga_anim_resume_by_path.clear();
         }
     }
 

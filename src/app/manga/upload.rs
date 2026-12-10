@@ -659,6 +659,28 @@ impl ImageViewer {
                 continue;
             };
 
+            // A parked animation owns this tile's placeholder frame: a fresh first-frame
+            // thumbnail must not overwrite the resumed frame parked there.
+            let placeholder_owned = self
+                .manga_anim_resume_by_path
+                .get(&decoded.path)
+                .copied()
+                .unwrap_or(0)
+                > 0
+                || self
+                    .manga_animated_images
+                    .get(&decoded.index)
+                    .is_some_and(|img| img.current_frame_index() > 0);
+            if placeholder_owned {
+                if let Some(started_at) = self.manga_ttv_pending.remove(&decoded.index) {
+                    self.manga_record_ttv_sample(started_at.elapsed());
+                }
+                if let Some(loader) = self.manga_loader.as_mut() {
+                    loader.note_probe_succeeded(decoded.index);
+                }
+                continue;
+            }
+
             // Never hand an oversized payload to the GPU: `color_image` would copy it whole and
             // texture creation would fail anyway. Treat it as an upload failure so the tile falls
             // back to the placeholder instead of pinning another full-size RGBA copy.

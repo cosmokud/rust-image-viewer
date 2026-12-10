@@ -36,7 +36,7 @@ pub(crate) struct CachedDecodedImage {
     pub(crate) first_frame: ImageFrame,
     pub(crate) original_width: u32,
     pub(crate) original_height: u32,
-    pub(crate) is_animated_webp: bool,
+    pub(crate) stream_kind: Option<crate::image_loader::AnimationFormat>,
 }
 
 #[derive(Clone)]
