@@ -37,8 +37,12 @@ pub(crate) struct CachedRecord {
     pub(crate) crop_height: u32,
     /// The [`crate::image_metadata::probe_flags`] bits consulted when this was probed.
     pub(crate) probed_flags: u8,
+    /// File identity at probe time (`len()` + modified nanos); `0,0` skips validation.
     pub(crate) file_size: u64,
     pub(crate) modified_nanos: u64,
+    /// Unix seconds when this record was written; `0` for records migrated from the
+    /// pre-stamp format (unknown age, so eviction treats them as the oldest).
+    pub(crate) cached_at_secs: u64,
 }
 
 impl CachedRecord {
@@ -72,8 +76,8 @@ impl CachedRecord {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        // Video records carry the display size itself: there is no orientation/crop to apply
-        // and no metadata probe behind them.
+        // Video dimensions are display sizes, not frame sizes: they do not depend on
+        // EXIF/XMP probe flags, so a record probed without those standards still answers.
         if expected_kind == CachedMediaKind::Video {
             return Some((self.width, self.height));
         }

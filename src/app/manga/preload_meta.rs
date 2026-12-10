@@ -341,7 +341,23 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn draw_masonry_metadata_loading_overlay(&self, ctx: &egui::Context) {
+    /// Cancel masonry layout generation and continue in Gallery instead.
+    ///
+    /// Probing is paused, not discarded: `pause_masonry_metadata_preload` keeps the
+    /// preload total/loaded/cursor for the current list, and the partial dimensions are
+    /// persisted to the folder RAM snapshot, so re-entering Masonry resumes the warmup
+    /// where it left off (`begin_masonry_metadata_preload`'s resume path).
+    pub(crate) fn cancel_masonry_metadata_preload_to_gallery(&mut self) {
+        self.persist_current_masonry_folder_metadata_snapshot();
+        if self.mode().layout() == MangaLayoutMode::Masonry {
+            self.toggle_gallery_mode();
+        }
+        // The Gallery switch already pauses via `maybe_begin_masonry_metadata_preload`;
+        // pause again so the overlay hold is always cleared here.
+        self.pause_masonry_metadata_preload();
+    }
+
+    pub(crate) fn draw_masonry_metadata_loading_overlay(&mut self, ctx: &egui::Context) {
         if !self.masonry_metadata_overlay_visible() {
             return;
         }
@@ -352,7 +368,9 @@ impl ImageViewer {
         let progress_text = format!("Warming layout  {} / {}", loaded, total);
         let screen_rect = ctx.content_rect();
         let panel_width = (screen_rect.width() - 48.0).clamp(280.0, 420.0);
-        let panel_size = egui::vec2(panel_width, 144.0);
+        let panel_size = egui::vec2(panel_width, 156.0);
+        let mut minimize_clicked = false;
+        let mut close_clicked = false;
 
         egui::Area::new(egui::Id::unique("masonry_metadata_loading_overlay"))
             .order(egui::Order::Foreground)
@@ -375,26 +393,68 @@ impl ImageViewer {
                 );
 
                 ui.painter().text(
-                    egui::pos2(panel_rect.center().x, panel_rect.min.y + 34.0),
+                    egui::pos2(panel_rect.center().x, panel_rect.min.y + 46.0),
                     egui::Align2::CENTER_CENTER,
                     "Preparing masonry layout",
                     egui::FontId::proportional(20.0),
                     chrome.preload_title,
                 );
                 ui.painter().text(
-                    egui::pos2(panel_rect.center().x, panel_rect.min.y + 64.0),
+                    egui::pos2(panel_rect.center().x, panel_rect.min.y + 76.0),
                     egui::Align2::CENTER_CENTER,
                     progress_text,
                     egui::FontId::proportional(14.0),
                     chrome.preload_body,
                 );
                 ui.painter().text(
-                    egui::pos2(panel_rect.center().x, panel_rect.min.y + 88.0),
+                    egui::pos2(panel_rect.center().x, panel_rect.min.y + 100.0),
                     egui::Align2::CENTER_CENTER,
-                    "Navigation is paused until the layout stabilizes.",
+                    "Progress is kept — close to continue in Gallery.",
                     egui::FontId::proportional(12.0),
                     chrome.preload_muted,
                 );
+
+                // Window controls: minimize keeps the warmup running in the background;
+                // close cancels into Gallery without losing probed progress.
+                let button_size = egui::vec2(30.0, 30.0);
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(panel_rect.max.x - 38.0, panel_rect.min.y + 8.0),
+                    button_size,
+                );
+                let minimize_rect = egui::Rect::from_min_size(
+                    egui::pos2(panel_rect.max.x - 72.0, panel_rect.min.y + 8.0),
+                    button_size,
+                );
+                let corner_button = egui::Button::new(
+                    egui::RichText::new("−")
+                        .size(16.0)
+                        .color(chrome.preload_body),
+                )
+                .fill(chrome.preload_track)
+                .corner_radius(egui::CornerRadius::same(8));
+                if ui
+                    .put(minimize_rect, corner_button)
+                    .on_hover_text("Minimize — keep preparing the layout in the background")
+                    .clicked()
+                {
+                    minimize_clicked = true;
+                }
+                let corner_button = egui::Button::new(
+                    egui::RichText::new("✕")
+                        .size(13.0)
+                        .color(chrome.preload_body),
+                )
+                .fill(chrome.preload_track)
+                .corner_radius(egui::CornerRadius::same(8));
+                if ui
+                    .put(close_rect, corner_button)
+                    .on_hover_text(
+                        "Close — continue in Gallery; layout progress is kept and resumes later",
+                    )
+                    .clicked()
+                {
+                    close_clicked = true;
+                }
 
                 let bar_rect = egui::Rect::from_min_size(
                     egui::pos2(panel_rect.min.x + 24.0, panel_rect.max.y - 30.0),
@@ -414,6 +474,15 @@ impl ImageViewer {
                         .rect_filled(fill_rect, 5.0, chrome.preload_fill);
                 }
             });
+
+        if minimize_clicked {
+            // Same path as the title-bar minimize button; the minimized frame branch
+            // keeps ticking the warmup so generation continues in the background.
+            self.request_minimize = true;
+        }
+        if close_clicked {
+            self.cancel_masonry_metadata_preload_to_gallery();
+        }
     }
 
     pub(crate) fn clear_manga_runtime_workloads(&mut self) {

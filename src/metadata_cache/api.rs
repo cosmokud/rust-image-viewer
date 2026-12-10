@@ -177,5 +177,6 @@ pub(crate) fn resolve_record(
         probed_flags: probed.probed_flags,
         file_size,
         modified_nanos,
+        cached_at_secs: unix_now_secs(),
     })
 }

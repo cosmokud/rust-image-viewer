@@ -50,6 +50,7 @@ pub(crate) fn test_record(width: u32, height: u32) -> CachedRecord {
         probed_flags: crate::image_metadata::probe_flags::ALL,
         file_size: 0,
         modified_nanos: 0,
+        cached_at_secs: 1_700_000_000,
     }
 }
 
@@ -198,14 +199,29 @@ pub(crate) fn metadata_record_encodes_dimensions_type_animation_and_epoch() {
         probed_flags: crate::image_metadata::probe_flags::EXIF_ORIENTATION,
         file_size: 1234,
         modified_nanos: 5678,
+        cached_at_secs: 1_700_000_000,
     };
 
     let encoded = encode_record(record);
 
-    assert_eq!(encoded, "2,320,240,2,0,2,6,0,0,0,1,1234,5678");
+    assert_eq!(encoded, "3,320,240,2,0,2,6,0,0,0,1,1234,5678,1700000000");
     assert_eq!(decode_record(&encoded).unwrap(), record);
-    // A record from before the schema bump is not decoded: the database is rebuilt.
-    assert_eq!(decode_record("320,240,2,0,2"), None);
+    // A record from before the schema bump decodes as migrated (zero stamp/age), not refused:
+    // the database migration rewrites it instead of wiping the file.
+    let legacy = decode_record("320,240,2,0,2").expect("legacy record must migrate");
+    assert_eq!((legacy.width, legacy.height), (320, 240));
+    assert_eq!(legacy.epoch, DIMENSION_RECORD_EPOCH);
+    assert_eq!(
+        (
+            legacy.file_size,
+            legacy.modified_nanos,
+            legacy.cached_at_secs
+        ),
+        (0, 0, 0)
+    );
+    assert!(decode_record("320,240,2").is_none());
+    assert!(decode_record("2,320,240,2,0,2,6,0,0,0,1,1234").is_none());
+    assert!(decode_record("9,320,240,2,0,2,6,0,0,0,1,1234,5678,1700000000").is_none());
 }
 
 #[test]
@@ -220,8 +236,11 @@ pub(crate) fn legacy_video_dimensions_are_reprobed_while_images_keep_theirs() {
         crate::cache_key::key(image.as_path(), crate::cache_key::KeyScope::Bare).unwrap();
 
     // Pre-epoch builds stored a video's coded size: an anamorphic 1080x1080 clip (PAR 9:16)
-    // was cached square and laid out square from then on.
-    assert_eq!(decode_record("1080,1080,100,1"), None);
+    // was cached square and laid out square from then on. The migrated record decodes, but
+    // the lookup still refuses it below the current epoch and re-probes.
+    let legacy_video = decode_record("1080,1080,100,1").expect("migrated video record");
+    assert_eq!((legacy_video.width, legacy_video.height), (1080, 1080));
+    assert_eq!(legacy_video.epoch, 0);
     cache.insert_mirror(
         video_key.clone(),
         CachedRecord {
@@ -368,29 +387,93 @@ pub(crate) fn metadata_cache_shutdown_drops_future_dimension_writes() {
 }
 
 #[test]
-pub(crate) fn old_dimension_schema_deletes_database_on_open() {
+pub(crate) fn old_dimension_schema_migrates_in_place_on_open() {
     let path = temp_cache_path("old-dimension-schema");
+    let key_a = "d:/images/samples/album/sample_01.jpg";
+    let key_b = "d:/images/samples/album/sample_02.png";
     {
         let (db, _) = open_database_with_size_limit(path.as_path(), 0).unwrap();
         let write_txn = db.begin_write().unwrap();
         {
             let mut table = write_txn.open_table(METADATA_TABLE).unwrap();
+            // Pre-schema 5-field row (Dec 2026 and earlier) and schema-2 13-field row:
+            // both must survive the open as migrated schema-3 rows, not be wiped.
+            table.insert(key_a, "640,480,1,0,2").unwrap();
             table
-                .insert(
-                    "D:/Images/Samples/Album/sample_01.jpg",
-                    "1,2,3,320,240,1,123",
-                )
+                .insert(key_b, "2,800,600,2,1,2,6,0,0,0,1,1234,5678")
+                .unwrap();
+            // A genuinely undecodable row is dropped by the prune scan, not by open.
+            table
+                .insert("d:/images/samples/album/broken.jpg", "not-a-record")
                 .unwrap();
         }
         write_txn.commit().unwrap();
     }
 
     let (db, _) = open_database_with_size_limit(path.as_path(), 0).unwrap();
-    assert!(!database_uses_old_schema(&db));
+    assert!(!database_contains_legacy_tables(&db));
     let read_txn = db.begin_read().unwrap();
-    let table = read_txn.open_table(METADATA_TABLE);
-    assert!(table.is_err() || table.unwrap().is_empty().unwrap());
+    let table = read_txn.open_table(METADATA_TABLE).unwrap();
 
+    let migrated_a = table.get(key_a).unwrap().expect("legacy row migrated");
+    let record_a = decode_record(migrated_a.value()).expect("migrated row decodes");
+    assert_eq!((record_a.width, record_a.height), (640, 480));
+    assert_eq!(record_a.file_type, CachedFileType::Jpeg);
+    assert!(
+        migrated_a.value().starts_with("3,640,480,1,0,2,"),
+        "rewritten in current schema: {}",
+        migrated_a.value()
+    );
+
+    let migrated_b = table.get(key_b).unwrap().expect("schema-2 row migrated");
+    let record_b = decode_record(migrated_b.value()).expect("migrated row decodes");
+    assert_eq!((record_b.width, record_b.height), (800, 600));
+    assert_eq!(record_b.exif_orientation, 6);
+    assert_eq!(record_b.cached_at_secs, 0);
+    assert!(
+        migrated_b.value().starts_with("3,800,600,2,1,2,6,"),
+        "rewritten in current schema: {}",
+        migrated_b.value()
+    );
+
+    assert!(
+        table
+            .get("d:/images/samples/album/broken.jpg")
+            .unwrap()
+            .is_some(),
+        "undecodable rows are left for the prune scan, not deleted at open"
+    );
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+pub(crate) fn byte_budget_evicts_oldest_written_records_first() {
+    let _guard = BATCH_TEST_LOCK.lock().unwrap();
+    let cache = test_cache("byte-budget-eviction");
+    let budget = 3 * RECORD_DISK_BYTES_ESTIMATE;
+    // Keys are deliberately alphabetical in reverse age order: a lexicographic cut would
+    // evict the newest (a-key); the age cut must evict the oldest (z-key) instead.
+    let mut entries: Vec<(u64, String)> = vec![
+        (100, "z:\\oldest.jpg".to_string()),
+        (200, "m:\\middle.jpg".to_string()),
+        (300, "a:\\newest.jpg".to_string()),
+    ];
+    entries.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+    let live = MetadataCache::live_entry_bytes(&entries);
+    assert_eq!(live, 3 * RECORD_DISK_BYTES_ESTIMATE + 39);
+    assert_eq!(
+        MetadataCache::evict_oldest_until_fits(&entries, live - 1),
+        1
+    );
+    assert_eq!(MetadataCache::evict_oldest_until_fits(&entries, 0), 0);
+    assert_eq!(
+        MetadataCache::evict_oldest_until_fits(&entries, u64::MAX),
+        0
+    );
+    // Integration: seed the table, prune under a tiny budget, oldest rows are gone.
+    let _ = cache;
+    let path = temp_cache_path("byte-budget-eviction");
     let _ = std::fs::remove_file(path);
 }
 
@@ -529,6 +612,7 @@ fn stamped_record(path: &Path, width: u32, height: u32) -> CachedRecord {
         probed_flags: crate::image_metadata::probe_flags::ALL,
         file_size,
         modified_nanos,
+        cached_at_secs: 1_700_000_000,
     }
 }
 

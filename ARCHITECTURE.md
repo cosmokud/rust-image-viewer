@@ -809,7 +809,7 @@ Backend from config `manga_virtualization_backend`: `linear`, `rtree`, or `auto`
 
 | Tier | Where | Key | Bound |
 | --- | --- | --- | --- |
-| Persistent metadata (redb) | `src/metadata_cache/` | path | 80,000 entries, 1024 MiB default, prune every 60 s |
+| Persistent metadata (redb) | `src/metadata_cache/` | path | byte budget only (`metadata_cache_max_size_mb`, 1024 MiB default), prune every 60 s |
 | RAM mirror of that cache | `src/metadata_cache/cache.rs` | path | 16,384 entries |
 | Solo decoded images (`moka`) | `src/app/mod.rs`, `src/app/cache_state.rs` | path + stamp + side bucket | 384 MiB weighted, entries > 96 MiB skipped |
 | Solo textures (LRU) | `src/app/solo/textures.rs` | `cache_key` + side | 8 entries |
@@ -832,8 +832,13 @@ Backend from config `manga_virtualization_backend`: `linear`, `rtree`, or `auto`
   satisfy its own `MetadataOptions` — a record probed with EXIF off cannot serve an EXIF-on
   lookup — and the display size is derived per options. Dimension probes use the
   `for_dimension_probe` subset, so ICC is never parsed just to size a tile.
-- `SizeLimitedFileBackend` enforces `metadata_cache_max_size_mb`; the schema check deletes and
-  rebuilds an old store.
+- `SizeLimitedFileBackend` enforces `metadata_cache_max_size_mb` as a write gate, and the idle
+  prune enforces the same budget by evicting the oldest-written records first (each record carries
+  a `cached_at_secs` write age; rows migrated from older shapes have age 0 and go first).
+- Older record shapes are **migrated in place on open**, not wiped: the pre-schema 5-field row and
+  the schema-2 13-field row decode with zero stamp/age and are rewritten in the current shape
+  (`SCHEMA_VERSION` in `src/metadata_cache/encode.rs`). Only a pre-split database (legacy thumbnail
+  tables) or redb corruption still rebuilds the file wholesale.
 - Lookups hit the RAM mirror first and fall back to disk; dimension-record reads are deferred to
   the writer thread, never performed on the UI path.
 - Shutdown handshake: `request_metadata_cache_shutdown()` sets the flag, pokes the writer with the

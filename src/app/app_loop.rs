@@ -177,6 +177,13 @@ impl ImageViewer {
                     player.pause_async();
                 }
             }
+            // Masonry warmup is background work: keep its batch tick advancing while
+            // minimized (the loader workers do the probing) instead of stalling the
+            // layout generation until the window is restored.
+            if self.mode().is_masonry() && self.masonry_metadata_preload_active {
+                self.tick_masonry_metadata_preload();
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
             // Don't request repaint when minimized - OS will handle restore
             return;
         }
