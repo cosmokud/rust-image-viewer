@@ -267,6 +267,19 @@ pub(crate) fn decode_limits_in_config_ini_are_not_limited_to_the_slider_range() 
     assert_eq!(below.large_decode_threshold_megapixels, 1);
 }
 
+#[test]
+pub(crate) fn anim_hover_delay_defaults_to_zero_and_parses() {
+    assert_eq!(Config::parse_ini("").anim_hover_delay_ms, 0);
+    assert_eq!(
+        Config::parse_ini("[Performance]\nanim_hover_delay_ms = 250\n").anim_hover_delay_ms,
+        250
+    );
+    assert_eq!(
+        Config::parse_ini("[Performance]\nanimated_hover_delay_ms = 125\n").anim_hover_delay_ms,
+        125
+    );
+}
+
 /// Old `config.ini` files may still contain the retired CUDA keys; parsing them must silently
 /// ignore those keys without dropping surrounding Performance settings.
 #[test]

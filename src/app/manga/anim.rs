@@ -82,6 +82,15 @@ impl ImageViewer {
         }
     }
 
+    /// True while a focused animation is inside its configured hover-delay window
+    /// (preparation deliberately not started yet). The tile spinner covers the wait.
+    pub(crate) fn manga_anim_focus_delay_pending(&self, idx: usize) -> bool {
+        let delay_ms = self.config.anim_hover_delay_ms;
+        delay_ms > 0
+            && self.manga_focused_anim_index == Some(idx)
+            && matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() < std::time::Duration::from_millis(delay_ms as u64))
+    }
+
     /// Park a focused animation where it stands: remember its frame (the tile texture already
     /// shows it) so refocusing — or opening Solo — resumes from the same frame, like video
     /// preview resume. Decoded frames stay resident; a later stream restart skips them.

@@ -1975,4 +1975,21 @@ pub const SETTINGS: &[Setting] = &[
         unused: false,
         action: None,
     },
+    Setting {
+        id: 156,
+        key: "anim_hover_delay_ms",
+        tab: SettingsTab::Performance,
+        label: "Animated hover delay (ms)",
+        group: "Animation",
+        help: "Wait this long after an animated tile (GIF/WebP/APNG) becomes hovered or centered before its preparation starts (0 ms = instant, the default). Higher values debounce focus churn while scrolling, so tiles you merely pass over never decode; the tile shows the loading spinner during the wait.",
+        kind: SettingKind::Int {
+            min: 0,
+            max: 2000,
+            slider_only: false,
+            hard_min: 0,
+        },
+        applies: Applies::Live,
+        unused: false,
+        action: None,
+    },
 ];

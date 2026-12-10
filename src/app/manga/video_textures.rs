@@ -18,15 +18,12 @@ impl ImageViewer {
             return false;
         }
 
-        if self.mode().is_masonry() && self.masonry_navigation_active_for_heavy_work() {
-            if let Some(prev_idx) = self.manga_focused_anim_index {
-                self.manga_park_anim(prev_idx);
-            }
-            self.manga_anim_streams.clear();
-            self.manga_anim_preps.clear();
-            self.manga_focused_anim_index = None;
-            return false;
-        }
+        // No navigation gate here: preparation is fully async (worker-thread prep +
+        // stream threads), so a tile scrolling under a stationary cursor starts loading
+        // the moment it becomes hovered — exactly like a manual cursor move. Loader
+        // demand/retry work stays deferred during navigation elsewhere; animation
+        // prep used to clear streams and return early for the whole scroll (+ wheel
+        // grace), which read as a frozen placeholder until the scroll fully settled.
 
         let mut needs_repaint = false;
         let mut anim_render_failed: Vec<usize> = Vec::new();
@@ -45,6 +42,31 @@ impl ImageViewer {
         // Determine which animated image should be active (center of viewport).
         let focused_anim_idx = self.manga_get_focused_animated_index();
         self.manga_focused_anim_index = focused_anim_idx;
+
+        // Focus-stability debounce for starting work (anim_hover_delay_ms, default 0 =
+        // instant on any hover/center change). Every scroll source — wheel, scrollbar,
+        // PageUp/PageDown, Home/End, arrow keys, autoscroll, programmatic jumps — moves
+        // the viewport and therefore churns the focused index, resetting this timer;
+        // no per-input tracking is needed for coverage.
+        match focused_anim_idx {
+            Some(idx) => {
+                let stable = matches!(self.manga_anim_focus_since, Some((i, _)) if i == idx);
+                if !stable {
+                    self.manga_anim_focus_since = Some((idx, Instant::now()));
+                }
+            }
+            None => self.manga_anim_focus_since = None,
+        }
+        let anim_delay = Duration::from_millis(self.config.anim_hover_delay_ms as u64);
+        let focus_settled = anim_delay.is_zero()
+            || focused_anim_idx.is_some_and(|idx| {
+                matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() >= anim_delay)
+            });
+        if !focus_settled {
+            if let Some((_, since)) = self.manga_anim_focus_since {
+                ctx.request_repaint_after(anim_delay.saturating_sub(since.elapsed()));
+            }
+        }
 
         // Ensure only one animated-image stream is active at a time.
         // Any non-focused stream is dropped and its animation parked at the current
@@ -116,7 +138,7 @@ impl ImageViewer {
                 || self.manga_anim_preps.contains_key(&idx);
             // Already tried and failed?
             let failed = self.manga_anim_failed.contains(&idx);
-            if !already_complete && !busy && !failed {
+            if !already_complete && !busy && !failed && focus_settled {
                 if let Some(path) = self.image_list.get(idx).cloned() {
                     // Breadcrumb before the animated decode, as for static/video decodes.
                     let target_side = self.manga_anim_target_side(idx);

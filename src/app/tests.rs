@@ -1389,6 +1389,55 @@ pub(crate) fn solo_anim_handoff_installs_frames_and_starts_upgrade() {
 }
 
 #[test]
+pub(crate) fn anim_prep_spawns_for_hovered_tile_during_scroll_navigation() {
+    // Regression: the animated update used to return early while wheel navigation was
+    // active, clearing streams/preps — a tile scrolling under a stationary cursor stayed
+    // frozen until the scroll fully settled, while moving the cursor manually was instant.
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.set_image_list_raw(vec![std::path::PathBuf::from("anim.gif")]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+    viewer.last_manga_wheel_input_at = Some(std::time::Instant::now());
+    assert!(viewer.masonry_navigation_active_for_heavy_work());
+
+    let ctx = egui::Context::default();
+    viewer.manga_update_animated_textures(&ctx);
+
+    assert!(
+        viewer.manga_anim_preps.contains_key(&0),
+        "hover prep must spawn immediately even while scroll navigation is active"
+    );
+}
+
+#[test]
+pub(crate) fn anim_hover_delay_defers_prep_until_focus_is_stable() {
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.set_image_list_raw(vec![std::path::PathBuf::from("anim.gif")]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+    viewer.config.anim_hover_delay_ms = 60_000;
+
+    let ctx = egui::Context::default();
+    viewer.manga_update_animated_textures(&ctx);
+    assert!(
+        !viewer.manga_anim_preps.contains_key(&0),
+        "prep must wait out the configured hover delay"
+    );
+    assert!(viewer.manga_anim_focus_delay_pending(0));
+
+    // Focus has now been stable well past the delay: prep spawns.
+    viewer.manga_anim_focus_since = Some((
+        0,
+        std::time::Instant::now() - std::time::Duration::from_secs(120),
+    ));
+    viewer.manga_update_animated_textures(&ctx);
+    assert!(viewer.manga_anim_preps.contains_key(&0));
+    assert!(!viewer.manga_anim_focus_delay_pending(0));
+}
+
+#[test]
 pub(crate) fn solo_anim_frame_transfers_to_manga_placeholder_on_resume_sync() {
     let mut viewer = ImageViewer::default();
     let path = std::path::PathBuf::from("anim.gif");

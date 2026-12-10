@@ -1113,6 +1113,10 @@ pub(crate) struct ImageViewer {
     /// windowed load on a worker). Scrolling never waits on these; the tile keeps showing
     /// its thumbnail until the prep lands.
     pub(crate) manga_anim_preps: HashMap<usize, crossbeam_channel::Receiver<MangaAnimPrepResult>>,
+    /// When the current focused animated index first became focused (hover/center
+    /// stability timer for the anim_hover_delay_ms debounce; any scroll source that
+    /// churns focus resets it).
+    pub(crate) manga_anim_focus_since: Option<(usize, Instant)>,
     /// Parked animated indices whose current frame still needs uploading into the tile
     /// texture slot (e.g. frames transferred back from Solo).
     pub(crate) manga_anim_placeholder_uploads: HashSet<usize>,
@@ -1684,6 +1688,7 @@ impl ImageViewer {
             manga_anim_seekbar_total_frames: HashMap::new(),
             manga_anim_resume_by_path: HashMap::new(),
             manga_anim_preps: HashMap::new(),
+            manga_anim_focus_since: None,
             manga_anim_placeholder_uploads: HashSet::new(),
 
             // Manga video controls fields
