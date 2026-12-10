@@ -166,7 +166,15 @@ impl ImageViewer {
                 .map(Self::frame_delay_for_fps);
 
             // Only update animation if not paused and we have more than one frame.
-            let frame_changed = if allow_animation && !self.gif_paused && img.is_animated() {
+            // While a resume frame is still streaming in, hold still: playing frames
+            // 0..n first and then jumping reads as a flash of the wrong frame — the
+            // retained strip placeholder (already at the parked frame) stays up instead,
+            // exactly like a video warming up behind its last-frame texture.
+            let frame_changed = if allow_animation
+                && !self.gif_paused
+                && self.anim_resume_pending.is_none()
+                && img.is_animated()
+            {
                 // If we are still streaming and the current frame is the last
                 // available one, hold it until the next frame arrives instead of
                 // wrapping back to frame 0. Once streaming is done, normal
@@ -201,10 +209,11 @@ impl ImageViewer {
                 false
             };
 
-            if self.texture.is_none()
-                || frame_changed
-                || self.texture_frame != img.current_frame_index()
-                || static_mipmap_upgrade_needed
+            if self.anim_resume_pending.is_none()
+                && (self.texture.is_none()
+                    || frame_changed
+                    || self.texture_frame != img.current_frame_index()
+                    || static_mipmap_upgrade_needed)
             {
                 let frame = img.current_frame_data();
                 // This should already be constrained in the loader, but keep this guard to

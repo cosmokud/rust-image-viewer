@@ -69,6 +69,12 @@ impl ImageViewer {
             None
         };
 
+        // Preserve outgoing solo animation's frame + decoded frames the same way, so the
+        // tile placeholder resumes where Solo left it even when navigating within Solo.
+        if self.mode().is_solo() && self.image.as_ref().is_some_and(|img| img.path != *path) {
+            self.sync_solo_anim_position_to_manga_resume();
+        }
+
         // Determine media type up-front so we can decide whether to keep a placeholder frame.
         let is_folder_entry = self.is_folder_navigation_entry_path(path.as_path());
         let media_type = if is_folder_entry {

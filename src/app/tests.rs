@@ -1351,6 +1351,82 @@ pub(crate) fn solo_anim_frame_transfers_to_manga_placeholder_on_resume_sync() {
 }
 
 #[test]
+pub(crate) fn returning_from_solo_unpauses_and_parks_the_anim_placeholder() {
+    // Real files: the strip-entry refresh rescans the directory and rebuilds the list.
+    let dir = std::env::temp_dir().join(format!(
+        "riv_solo_anim_return_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<std::path::PathBuf> = (0..8)
+        .map(|index| {
+            let path = dir.join(format!("page{index}.png"));
+            std::fs::write(&path, b"").unwrap();
+            path
+        })
+        .collect();
+    let path = files[3].clone();
+
+    let mut viewer = ImageViewer::default();
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.set_image_list_raw(files);
+    viewer.set_current_index_clamped(3);
+    viewer.manga_loader = Some(crate::manga_loader::MangaLoader::new());
+    if let Some(loader) = viewer.manga_loader.as_mut() {
+        for index in 0..8 {
+            loader.dimension_cache.insert(
+                index,
+                (
+                    1000,
+                    1200 + index as u32 * 300,
+                    crate::manga_loader::MangaMediaType::StaticImage,
+                ),
+            );
+        }
+    }
+    // Solo fullscreen at frame 2 of a 3-frame animation, paused there.
+    set_test_mode(&mut viewer, Mode::FullscreenSolo(MangaLayoutMode::Masonry));
+    viewer.gif_paused = true;
+    let frames: Vec<ImageFrame> = (0..3)
+        .map(|_| ImageFrame {
+            pixels: vec![255, 0, 0, 255],
+            width: 1,
+            height: 1,
+            delay_ms: 100,
+            color_image: None,
+        })
+        .collect();
+    viewer.image = Some(crate::image_loader::LoadedImage {
+        path: path.clone(),
+        frames,
+        current_frame: 2,
+        last_frame_time: std::time::Instant::now(),
+        original_width: 1,
+        original_height: 1,
+        animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+    });
+
+    viewer.toggle_manga_mode();
+
+    // The Solo pause must not leak into strip/masonry (every placeholder would freeze).
+    assert!(!viewer.gif_paused);
+    assert_eq!(viewer.manga_anim_resume_by_path.get(&path), Some(&2));
+    assert_eq!(
+        viewer
+            .manga_animated_images
+            .values()
+            .map(|img| img.current_frame_index())
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 pub(crate) fn returning_to_masonry_restores_the_grid_and_the_camera() {
     let mut viewer = masonry_test_viewer(1920.0, 8);
     viewer.zoom = 1.0;

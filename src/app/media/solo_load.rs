@@ -338,7 +338,7 @@ impl ImageViewer {
                         }
 
                         if loaded.stream_kind.is_some() {
-                            self.anim_resume_pending = resume_frame;
+                            self.anim_resume_pending = resume_frame.filter(|frame| *frame > 0);
                             if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                                 &path,
                                 Some(loaded.max_texture_side),

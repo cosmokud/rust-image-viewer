@@ -217,7 +217,11 @@ impl ImageViewer {
                 self.anim_stream_rx = Some(rx);
                 self.anim_stream_path = Some(path.clone());
                 self.anim_stream_done = false;
-                self.anim_resume_pending = self.manga_anim_resume_by_path.get(path).copied();
+                self.anim_resume_pending = self
+                    .manga_anim_resume_by_path
+                    .get(path)
+                    .copied()
+                    .filter(|frame| *frame > 0);
                 self.anim_seekbar_total_frames =
                     Some(self.image.as_ref().map(|i| i.frame_count()).unwrap_or(1));
             }
