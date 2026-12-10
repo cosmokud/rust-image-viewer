@@ -46,31 +46,55 @@ pub enum InputBinding {
     // Scroll wheel
     ScrollUp,
     ScrollDown,
+    ScrollLeft,
+    ScrollRight,
     // Scroll wheel with modifiers
     CtrlScrollUp,
     CtrlScrollDown,
+    CtrlScrollLeft,
+    CtrlScrollRight,
     ShiftScrollUp,
     ShiftScrollDown,
+    ShiftScrollLeft,
+    ShiftScrollRight,
     // Key modifiers
     KeyWithCtrl(egui::Key),
     KeyWithShift(egui::Key),
     KeyWithAlt(egui::Key),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShortcutModifier {
-    Ctrl,
-    Shift,
-    Alt,
+/// A modifier combination held for a shortcut (e.g. Ctrl alone, or Ctrl+Shift).
+/// Text form joins the held modifiers with `+` in ctrl/shift/alt order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShortcutModifier {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
 }
 
 impl ShortcutModifier {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Ctrl => "ctrl",
-            Self::Shift => "shift",
-            Self::Alt => "alt",
+    pub const CTRL: Self = Self {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+
+    pub fn is_empty(&self) -> bool {
+        !self.ctrl && !self.shift && !self.alt
+    }
+
+    pub fn as_str(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("ctrl");
         }
+        if self.shift {
+            parts.push("shift");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        parts.join("+")
     }
 }
 
@@ -83,6 +107,8 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
         match scroll_str {
             "scroll_up" | "wheel_up" => return Some(InputBinding::CtrlScrollUp),
             "scroll_down" | "wheel_down" => return Some(InputBinding::CtrlScrollDown),
+            "scroll_left" | "wheel_left" => return Some(InputBinding::CtrlScrollLeft),
+            "scroll_right" | "wheel_right" => return Some(InputBinding::CtrlScrollRight),
             _ => return parse_key(scroll_str).map(InputBinding::KeyWithCtrl),
         }
     }
@@ -90,6 +116,8 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
         match key_str {
             "scroll_up" | "wheel_up" => return Some(InputBinding::ShiftScrollUp),
             "scroll_down" | "wheel_down" => return Some(InputBinding::ShiftScrollDown),
+            "scroll_left" | "wheel_left" => return Some(InputBinding::ShiftScrollLeft),
+            "scroll_right" | "wheel_right" => return Some(InputBinding::ShiftScrollRight),
             _ => return parse_key(key_str).map(InputBinding::KeyWithShift),
         }
     }
@@ -106,6 +134,8 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
         "mouse5" | "mouse_5" | "xbutton2" => return Some(InputBinding::Mouse5),
         "scroll_up" | "wheel_up" => return Some(InputBinding::ScrollUp),
         "scroll_down" | "wheel_down" => return Some(InputBinding::ScrollDown),
+        "scroll_left" | "wheel_left" => return Some(InputBinding::ScrollLeft),
+        "scroll_right" | "wheel_right" => return Some(InputBinding::ScrollRight),
         _ => {}
     }
 

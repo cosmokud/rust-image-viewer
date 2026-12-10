@@ -469,6 +469,34 @@ mod tests {
         // Two notches in one event advance two files, no more.
         wheel_frame(&mut viewer, -2.0);
         assert_eq!(viewer.current_index, 2);
+        // Horizontal wheel bindings tick the same way, one detent per file.
+        viewer
+            .config
+            .replace_action_bindings(Action::NextImage, &[InputBinding::ScrollRight]);
+        viewer
+            .config
+            .replace_action_bindings(Action::PreviousImage, &[InputBinding::ScrollLeft]);
+        let wheel_frame_x = |viewer: &mut ImageViewer, dx: f32| {
+            let mut raw = egui::RawInput::default();
+            if dx != 0.0 {
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(dx, 0.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(raw, |ui| viewer.handle_input(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        wheel_frame_x(&mut viewer, 1.0);
+        assert_eq!(viewer.current_index, 3);
+        wheel_frame(&mut viewer, 0.0);
+        wheel_frame_x(&mut viewer, 0.0);
+        assert_eq!(viewer.current_index, 3);
+        wheel_frame_x(&mut viewer, -1.0);
+        assert_eq!(viewer.current_index, 2);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 

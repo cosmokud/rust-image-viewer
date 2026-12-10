@@ -296,46 +296,55 @@ impl ImageViewer {
                     .or(live_pointer_fallback),
                 ctx.content_rect(),
             );
-        let (scroll_up_ticks, scroll_down_ticks) = if scroll_guards_ok {
-            let raw_scroll_steps = ctx.input(|i| {
-                let mut total = 0.0f32;
-                for e in &i.raw.events {
-                    let egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        modifiers,
-                        ..
-                    } = e
-                    else {
-                        continue;
+        let (scroll_up_ticks, scroll_down_ticks, scroll_left_ticks, scroll_right_ticks) =
+            if scroll_guards_ok {
+                let (raw_scroll_steps, raw_scroll_steps_x) = ctx.input(|i| {
+                    let normalize = |unit: &egui::MouseWheelUnit, value: f32| match unit {
+                        // One physical detent arrives as 1.0 line units: winit
+                        // divides the Windows wheel delta (120 per notch) by
+                        // WHEEL_DELTA, so a single click is exactly one tick.
+                        egui::MouseWheelUnit::Line => value,
+                        egui::MouseWheelUnit::Page => value,
+                        egui::MouseWheelUnit::Point => value / 50.0,
                     };
-                    if modifiers.ctrl || modifiers.shift || modifiers.alt {
-                        continue;
+                    let (mut total_y, mut total_x) = (0.0f32, 0.0f32);
+                    for e in &i.raw.events {
+                        let egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                            ..
+                        } = e
+                        else {
+                            continue;
+                        };
+                        if modifiers.ctrl || modifiers.shift || modifiers.alt {
+                            continue;
+                        }
+                        if delta.y.is_finite() && delta.y != 0.0 {
+                            total_y += normalize(unit, delta.y).clamp(-6.0, 6.0);
+                        }
+                        if delta.x.is_finite() && delta.x != 0.0 {
+                            total_x += normalize(unit, delta.x).clamp(-6.0, 6.0);
+                        }
                     }
-                    let dy = delta.y;
-                    if !dy.is_finite() || dy == 0.0 {
-                        continue;
-                    }
-                    // One physical detent arrives as 1.0 line units: winit
-                    // divides the Windows wheel delta (120 per notch) by
-                    // WHEEL_DELTA, so a single click is exactly one tick.
-                    let steps = match unit {
-                        egui::MouseWheelUnit::Line => dy,
-                        egui::MouseWheelUnit::Page => dy,
-                        egui::MouseWheelUnit::Point => dy / 50.0,
-                    };
-                    total += steps.clamp(-6.0, 6.0);
-                }
-                total
-            });
-            Self::discrete_scroll_tick_counts(
-                &mut self.solo_scroll_tick_accumulator,
-                raw_scroll_steps,
-            )
-        } else {
-            self.solo_scroll_tick_accumulator = 0.0;
-            (0, 0)
-        };
+                    (total_y, total_x)
+                });
+                let (up, down) = Self::discrete_scroll_tick_counts(
+                    &mut self.solo_scroll_tick_accumulator,
+                    raw_scroll_steps,
+                );
+                // Positive x steps are scroll_right ticks (see binding_triggered).
+                let (right, left) = Self::discrete_scroll_tick_counts(
+                    &mut self.solo_scroll_tick_accumulator_x,
+                    raw_scroll_steps_x,
+                );
+                (up, down, left, right)
+            } else {
+                self.solo_scroll_tick_accumulator = 0.0;
+                self.solo_scroll_tick_accumulator_x = 0.0;
+                (0, 0, 0, 0)
+            };
 
         ctx.input(|input| {
             let ctrl = input.modifiers.ctrl;
@@ -533,10 +542,28 @@ impl ImageViewer {
                                 }
                             }
                         }
+                        InputBinding::ScrollLeft => {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_left_ticks {
+                                    actions_to_run.push(action);
+                                }
+                            }
+                        }
+                        InputBinding::ScrollRight => {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_right_ticks {
+                                    actions_to_run.push(action);
+                                }
+                            }
+                        }
                         InputBinding::CtrlScrollUp
                         | InputBinding::CtrlScrollDown
+                        | InputBinding::CtrlScrollLeft
+                        | InputBinding::CtrlScrollRight
                         | InputBinding::ShiftScrollUp
-                        | InputBinding::ShiftScrollDown => {}
+                        | InputBinding::ShiftScrollDown
+                        | InputBinding::ShiftScrollLeft
+                        | InputBinding::ShiftScrollRight => {}
                         InputBinding::MouseLeft | InputBinding::MouseRight => {}
                     }
                 }

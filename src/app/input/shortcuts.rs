@@ -48,10 +48,16 @@ impl ImageViewer {
             InputBinding::Mouse5 => input.pointer.button_pressed(egui::PointerButton::Extra2),
             InputBinding::ScrollUp => input.smooth_scroll_delta.y > 0.0,
             InputBinding::ScrollDown => input.smooth_scroll_delta.y < 0.0,
+            InputBinding::ScrollRight => input.smooth_scroll_delta.x > 0.0,
+            InputBinding::ScrollLeft => input.smooth_scroll_delta.x < 0.0,
             InputBinding::CtrlScrollUp
             | InputBinding::CtrlScrollDown
+            | InputBinding::CtrlScrollLeft
+            | InputBinding::CtrlScrollRight
             | InputBinding::ShiftScrollUp
-            | InputBinding::ShiftScrollDown => false,
+            | InputBinding::ShiftScrollDown
+            | InputBinding::ShiftScrollLeft
+            | InputBinding::ShiftScrollRight => false,
         }
     }
 
@@ -75,10 +81,16 @@ impl ImageViewer {
             InputBinding::Mouse5 => input.pointer.button_down(egui::PointerButton::Extra2),
             InputBinding::ScrollUp
             | InputBinding::ScrollDown
+            | InputBinding::ScrollLeft
+            | InputBinding::ScrollRight
             | InputBinding::CtrlScrollUp
             | InputBinding::CtrlScrollDown
+            | InputBinding::CtrlScrollLeft
+            | InputBinding::CtrlScrollRight
             | InputBinding::ShiftScrollUp
-            | InputBinding::ShiftScrollDown => false,
+            | InputBinding::ShiftScrollDown
+            | InputBinding::ShiftScrollLeft
+            | InputBinding::ShiftScrollRight => false,
         }
     }
 

@@ -931,6 +931,43 @@ mod tests {
     }
 
     #[test]
+    pub(crate) fn horizontal_scroll_f13_and_modifier_combos_roundtrip() {
+        use crate::config::{Action, InputBinding, ShortcutModifier};
+        let preset = "[Shortcuts]\nnext_image = scroll_right, ctrl+scroll_left, f13\ntoggle_mark_file = ctrl+shift\n";
+        let (values, warnings) = parse_preset(preset);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut config = Config::default();
+        assert!(apply_values(&mut config, &values).is_empty());
+        assert_eq!(
+            config.get_bindings(Action::NextImage),
+            vec![
+                InputBinding::ScrollRight,
+                InputBinding::CtrlScrollLeft,
+                InputBinding::Key(egui::Key::F13),
+            ]
+        );
+        assert_eq!(
+            config.toggle_mark_file,
+            Some(ShortcutModifier {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            })
+        );
+        let rendered = render_preset("horiz", false, &capture(&config));
+        assert!(rendered.contains("\nnext_image = scroll_right, ctrl+scroll_left, f13\n"));
+        assert!(rendered.contains("\ntoggle_mark_file = ctrl+shift\n"));
+        // An unknown modifier token rejects the whole value.
+        let toggle_id = setting_index_for_key("toggle_mark_file").unwrap();
+        assert!(set(
+            &mut config,
+            toggle_id,
+            &SettingValue::Text("ctrl+bogus".to_string())
+        )
+        .is_err());
+    }
+
+    #[test]
     pub(crate) fn binding_list_rejects_invalid_tokens_and_reset_zoom_roundtrips() {
         let mut config = Config::default();
         let exit_id = setting_index_for_key("exit").unwrap();

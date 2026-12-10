@@ -25,10 +25,16 @@ impl ImageViewer {
             InputBinding::Mouse5 => "Mouse 5".to_string(),
             InputBinding::ScrollUp => "Wheel Up".to_string(),
             InputBinding::ScrollDown => "Wheel Down".to_string(),
+            InputBinding::ScrollLeft => "Wheel Left".to_string(),
+            InputBinding::ScrollRight => "Wheel Right".to_string(),
             InputBinding::CtrlScrollUp => "Ctrl + Wheel Up".to_string(),
             InputBinding::CtrlScrollDown => "Ctrl + Wheel Down".to_string(),
+            InputBinding::CtrlScrollLeft => "Ctrl + Wheel Left".to_string(),
+            InputBinding::CtrlScrollRight => "Ctrl + Wheel Right".to_string(),
             InputBinding::ShiftScrollUp => "Shift + Wheel Up".to_string(),
             InputBinding::ShiftScrollDown => "Shift + Wheel Down".to_string(),
+            InputBinding::ShiftScrollLeft => "Shift + Wheel Left".to_string(),
+            InputBinding::ShiftScrollRight => "Shift + Wheel Right".to_string(),
         }
     }
 

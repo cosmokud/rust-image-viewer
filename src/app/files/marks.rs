@@ -28,11 +28,9 @@ impl ImageViewer {
         modifier: ShortcutModifier,
         modifiers: egui::Modifiers,
     ) -> bool {
-        match modifier {
-            ShortcutModifier::Ctrl => modifiers.ctrl && !modifiers.shift && !modifiers.alt,
-            ShortcutModifier::Shift => !modifiers.ctrl && modifiers.shift && !modifiers.alt,
-            ShortcutModifier::Alt => !modifiers.ctrl && !modifiers.shift && modifiers.alt,
-        }
+        modifiers.ctrl == modifier.ctrl
+            && modifiers.shift == modifier.shift
+            && modifiers.alt == modifier.alt
     }
 
     pub(crate) fn is_markable_index(&self, index: usize) -> bool {

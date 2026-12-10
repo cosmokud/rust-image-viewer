@@ -101,6 +101,7 @@ impl Default for SettingsModal {
             save_due_at: None,
             row_rects: Vec::new(),
             row_menu: None,
+            capture: None,
             row_menu_rect: None,
         }
     }
@@ -818,6 +819,8 @@ pub(crate) struct ImageViewer {
     /// Fractional wheel-tick backlog for discrete scroll-bound actions in solo mode:
     /// whole ticks fire once each, sub-tick remainders carry over between frames.
     pub(crate) solo_scroll_tick_accumulator: f32,
+    /// Horizontal twin of `solo_scroll_tick_accumulator` for `scroll_left/right` bindings.
+    pub(crate) solo_scroll_tick_accumulator_x: f32,
 
     /// Cached total height of all pages in manga mode for the current zoom/screen height.
     /// This avoids an O(n) scan on every scroll tick for large folders.
@@ -1551,6 +1554,7 @@ impl ImageViewer {
             manga_autoscroll_middle_hold_started_at: None,
             manga_shift_wheel_pan_velocity_x: 0.0,
             solo_scroll_tick_accumulator: 0.0,
+            solo_scroll_tick_accumulator_x: 0.0,
 
             manga_total_height_cache: 0.0,
             manga_total_height_cache_zoom: 1.0,

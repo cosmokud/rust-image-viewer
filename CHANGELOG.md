@@ -6,6 +6,7 @@
 
 - **Pan shortcuts split by direction**: Settings → Shortcuts now has separate Pan up/down/left/right rows in Floating+Fullscreen, Long Strip, and Masonry (plus new `pan_left`/`pan_right`, `manga_pan_left`/`manga_pan_right`, and `masonry_pan_left`/`masonry_pan_right` preset keys), while the existing Pan rows keep only mouse-drag panning. Defaults preserve the old wheel feel (Ctrl+wheel vertical, Shift+wheel horizontal, named by viewport direction). Legacy single-list `pan`/`manga_pan`/`masonry_pan` preset values migrate on load into the drag and directional rows unless the new keys are already customized.
 - **Legacy no-GStreamer installer renamed**: releases from 0.5.7 ship it as `rust-image-viewer_<version>_x64-setup-legacy-no-gstreamer.exe` (was `-setup-no-gstreamer-legacy.exe`), so the legacy installers sort together. Older releases keep the old name; the in-app updater falls back to it for this variant.
+- **Capture input for shortcuts**: right-clicking a shortcut row in Settings → Shortcuts now offers **Capture input**, which dims the dialog behind a modal and waits for any key, mouse button, or wheel movement — including horizontal scroll (`scroll_left`/`scroll_right`, also with `ctrl+`/`shift+`) and macro keys `f13`–`f24`. After capturing, the modal stays open showing the binding with ✓/✕ buttons (clicks on the modal itself never count as capture); ✓ appends it to binding-list rows and replaces it on single-binding rows. Toggle-mark modifier rows record combinations such as `ctrl+shift` when you release the held keys.
 
 ### Fixed
 

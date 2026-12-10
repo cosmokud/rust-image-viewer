@@ -112,6 +112,7 @@ impl ImageViewer {
             });
         // The built-in Default preset is a read-only reference: every control is disabled.
         let read_only = self.settings.pending_confirm.is_some()
+            || self.settings.capture.is_some()
             || !self
                 .settings
                 .selected
@@ -206,9 +207,12 @@ impl ImageViewer {
             }
 
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-                // Esc closes the reset confirmation first, then clears search, then the dialog.
+                // Esc while capturing is capture input (or discards a captured one,
+                // handled in draw_settings_capture); it never drives the dialog here.
                 if self.settings.pending_confirm.is_some() {
                     self.settings.pending_confirm = None;
+                } else if self.settings.capture.is_some() {
+                    // Handled by the capture modal below.
                 } else if self.settings.search.is_empty() {
                     close_modal = true;
                 } else {
@@ -577,6 +581,7 @@ impl ImageViewer {
             // right-clicked anywhere on the page resolves to the row under the pointer.
             self.open_settings_row_menu(ctx);
             self.draw_settings_row_menu(ctx);
+            self.draw_settings_capture(ctx);
         });
 
         ctx.set_style_of(theme, viewer_style);
@@ -617,6 +622,7 @@ impl ImageViewer {
             self.settings.requested_rect = None;
             self.settings.rename = None;
             self.settings.pending_confirm = None;
+            self.settings.capture = None;
         }
     }
 }

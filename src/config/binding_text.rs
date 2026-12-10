@@ -37,10 +37,16 @@ pub(crate) fn binding_to_string(binding: &InputBinding) -> String {
         InputBinding::Mouse5 => "mouse5".to_string(),
         InputBinding::ScrollUp => "scroll_up".to_string(),
         InputBinding::ScrollDown => "scroll_down".to_string(),
+        InputBinding::ScrollLeft => "scroll_left".to_string(),
+        InputBinding::ScrollRight => "scroll_right".to_string(),
         InputBinding::CtrlScrollUp => "ctrl+scroll_up".to_string(),
         InputBinding::CtrlScrollDown => "ctrl+scroll_down".to_string(),
+        InputBinding::CtrlScrollLeft => "ctrl+scroll_left".to_string(),
+        InputBinding::CtrlScrollRight => "ctrl+scroll_right".to_string(),
         InputBinding::ShiftScrollUp => "shift+scroll_up".to_string(),
         InputBinding::ShiftScrollDown => "shift+scroll_down".to_string(),
+        InputBinding::ShiftScrollLeft => "shift+scroll_left".to_string(),
+        InputBinding::ShiftScrollRight => "shift+scroll_right".to_string(),
         InputBinding::KeyWithCtrl(key) => format!("ctrl+{}", key_to_string(key)),
         InputBinding::KeyWithShift(key) => format!("shift+{}", key_to_string(key)),
         InputBinding::KeyWithAlt(key) => format!("alt+{}", key_to_string(key)),
@@ -59,9 +65,8 @@ pub(crate) fn optional_mark_key_to_string(key: Option<&egui::Key>) -> String {
 
 pub(crate) fn optional_shortcut_modifier_to_string(modifier: Option<&ShortcutModifier>) -> String {
     modifier
-        .map(ShortcutModifier::as_str)
-        .unwrap_or("none")
-        .to_string()
+        .map(|modifier| modifier.as_str())
+        .unwrap_or_else(|| "none".to_string())
 }
 
 pub(crate) fn key_to_string(key: &egui::Key) -> String {

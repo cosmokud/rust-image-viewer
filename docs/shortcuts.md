@@ -87,7 +87,7 @@ Bindings are context-aware — the same key can do different things in different
 
 ## Custom shortcuts
 
-Shortcuts live in your active preset file (`presets/<name>.ini`, default `presets/user.ini`) under `[Shortcuts]` and can also be edited in Settings → Shortcuts. Leave a value empty to disable the default binding. Legacy `gallery_*` shortcut keys are accepted as deprecated aliases for the canonical `masonry_*` keys. Legacy single-list `pan` / `manga_pan` / `masonry_pan` values (mouse drag plus wheel bindings in one list) are migrated on load into the drag row and the per-direction pan rows, unless the new per-direction keys are already customized.
+Shortcuts live in your active preset file (`presets/<name>.ini`, default `presets/user.ini`) under `[Shortcuts]` and can also be edited in Settings → Shortcuts. Leave a value empty to disable the default binding. Right-click any shortcut row in Settings → Shortcuts and choose **Capture input** to bind by pressing instead of typing: the modal waits for any key, mouse button, or wheel movement (including horizontal scroll and macro keys such as `f13`), then shows what it captured — press ✓ to append it to the row (✓ replaces the value on single-binding, key, and modifier rows), or ✕ to discard. On a modifier row, hold the combination and release it to record combos such as `ctrl+shift`. Legacy `gallery_*` shortcut keys are accepted as deprecated aliases for the canonical `masonry_*` keys. Legacy single-list `pan` / `manga_pan` / `masonry_pan` values (mouse drag plus wheel bindings in one list) are migrated on load into the drag row and the per-direction pan rows, unless the new per-direction keys are already customized.
 
 ```ini
 [Shortcuts]
@@ -101,10 +101,10 @@ masonry_goto_file = enter
 | Type          | Values                                                                                                  |
 | ------------- | ------------------------------------------------------------------------------------------------------- |
 | Mouse buttons | `mouse_left`, `mouse_right`, `mouse_middle`, `mouse4`, `mouse5`                                         |
-| Scroll wheel  | `scroll_up`, `scroll_down`                                                                              |
+| Scroll wheel  | `scroll_up`, `scroll_down`, `scroll_left`, `scroll_right` (each also as `ctrl+…` / `shift+…`)       |
 | Modifiers     | `ctrl+<key>`, `shift+<key>`, `alt+<key>`                                                                |
 | Letters       | `a` – `z`                                                                                               |
 | Numbers       | `0` – `9`                                                                                               |
-| Function keys | `f1` – `f12`                                                                                            |
+| Function keys | `f1` – `f24` (macro keys `f13`+ supported)                                                              |
 | Arrow keys    | `left`, `right`, `up`, `down`                                                                           |
 | Special keys  | `escape`, `enter`, `space`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown` |

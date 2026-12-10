@@ -35,13 +35,27 @@ impl TextureFilter {
 }
 
 impl ShortcutModifier {
+    /// Parses a modifier combination: `ctrl`, `shift`, `alt`, or `+`-joined
+    /// combinations such as `ctrl+shift`. Anything else is rejected.
     pub fn from_str(s: &str) -> Option<Self> {
-        match s.trim().to_lowercase().as_str() {
-            "ctrl" | "control" => Some(Self::Ctrl),
-            "shift" => Some(Self::Shift),
-            "alt" => Some(Self::Alt),
-            _ => None,
+        let lowered = s.trim().to_lowercase();
+        let mut modifier = Self {
+            ctrl: false,
+            shift: false,
+            alt: false,
+        };
+        for token in lowered.split('+') {
+            match token.trim() {
+                "ctrl" | "control" => modifier.ctrl = true,
+                "shift" => modifier.shift = true,
+                "alt" => modifier.alt = true,
+                _ => return None,
+            }
         }
+        if modifier.is_empty() {
+            return None;
+        }
+        Some(modifier)
     }
 }
 

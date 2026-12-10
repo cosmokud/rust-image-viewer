@@ -24,6 +24,10 @@ impl ImageViewer {
     /// hit test compensates for the small gap between two rows: a click a few pixels outside a
     /// row still lands on it instead of doing nothing.
     pub(crate) fn open_settings_row_menu(&mut self, ctx: &egui::Context) {
+        // A capture in progress owns the dialog: no new row menu opens behind it.
+        if self.settings.capture.is_some() {
+            return;
+        }
         if !ctx.input(|input| input.pointer.secondary_clicked()) {
             return;
         }
@@ -86,6 +90,15 @@ impl ImageViewer {
 
         let screen = ctx.content_rect();
         let width = ROW_MENU_WIDTH.min(screen.width());
+        // Capture input only applies to rows holding a binding, a key, or a modifier.
+        let show_capture = matches!(
+            setting.control(),
+            crate::settings_registry::RowControl::BindingListText
+                | crate::settings_registry::RowControl::BindingText
+                | crate::settings_registry::RowControl::KeyText
+                | crate::settings_registry::RowControl::ModifierText
+        );
+        let item_count: f32 = if show_capture { 2.0 } else { 1.0 };
         let pos = egui::pos2(
             menu.pos.x.clamp(
                 screen.min.x + 8.0,
@@ -93,11 +106,13 @@ impl ImageViewer {
             ),
             menu.pos.y.clamp(
                 screen.min.y + 8.0,
-                (screen.max.y - ROW_MENU_ITEM_HEIGHT - 16.0).max(screen.min.y + 8.0),
+                (screen.max.y - item_count * (ROW_MENU_ITEM_HEIGHT + 2.0) - 16.0)
+                    .max(screen.min.y + 8.0),
             ),
         );
 
         let mut reset = false;
+        let mut capture = false;
         let response = egui::Area::new(egui::Id::unique("settings_row_menu"))
             .order(egui::Order::Tooltip)
             .pivot(egui::Align2::LEFT_TOP)
@@ -129,6 +144,18 @@ impl ImageViewer {
                                 {
                                     reset = true;
                                 }
+                                if show_capture
+                                    && settings_row_menu_item(
+                                        ui,
+                                        "Capture input",
+                                        &Self::settings_text_value(&self.config, menu.id),
+                                        width - 14.0,
+                                        editable,
+                                    )
+                                    .clicked()
+                                {
+                                    capture = true;
+                                }
                             });
                     });
             });
@@ -138,6 +165,11 @@ impl ImageViewer {
         if reset {
             self.close_settings_row_menu();
             self.reset_setting_to_default(ctx, menu.id);
+            return;
+        }
+        if capture {
+            self.close_settings_row_menu();
+            self.begin_settings_capture(ctx, menu.id);
             return;
         }
         // Any click outside the menu closes it. A click inside the menu lands on the entry, and a
@@ -303,5 +335,536 @@ pub(crate) fn settings_row_menu_item(
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
+    }
+}
+
+impl ImageViewer {
+    /// Starts awaiting input for one row (row menu → Capture input). Any text field
+    /// holding focus behind the coming modal gives it up, so keystrokes cannot leak
+    /// into a row while capture is armed.
+    pub(crate) fn begin_settings_capture(&mut self, ctx: &egui::Context, id: usize) {
+        ctx.memory_mut(|memory| memory.stop_text_input());
+        self.settings.capture = Some(SettingsCapture {
+            id,
+            captured: None,
+            held_modifiers: None,
+            prev_macro_mask: Self::capture_macro_key_mask(),
+        });
+    }
+
+    /// Bitmask of macro keys F13–F24 (VK_F13–VK_F24) physically down right now.
+    /// Polled because some macro tools send these in ways egui/winit may drop.
+    fn capture_macro_key_mask() -> u32 {
+        let mut mask = 0u32;
+        for bit in 0..12u32 {
+            if global_mouse_button_down(0x7C + bit) {
+                mask |= 1 << bit;
+            }
+        }
+        mask
+    }
+
+    fn macro_key_for_bit(bit: u32) -> egui::Key {
+        match bit {
+            0 => egui::Key::F13,
+            1 => egui::Key::F14,
+            2 => egui::Key::F15,
+            3 => egui::Key::F16,
+            4 => egui::Key::F17,
+            5 => egui::Key::F18,
+            6 => egui::Key::F19,
+            7 => egui::Key::F20,
+            8 => egui::Key::F21,
+            9 => egui::Key::F22,
+            10 => egui::Key::F23,
+            _ => egui::Key::F24,
+        }
+    }
+
+    /// The binding a key press records: exactly one held modifier becomes the
+    /// matching `KeyWith*` variant; several held modifiers collapse to
+    /// ctrl, then shift, then alt (binding rows only carry one modifier).
+    fn capture_binding_for_key(key: egui::Key, modifiers: egui::Modifiers) -> InputBinding {
+        if modifiers.ctrl {
+            InputBinding::KeyWithCtrl(key)
+        } else if modifiers.shift {
+            InputBinding::KeyWithShift(key)
+        } else if modifiers.alt {
+            InputBinding::KeyWithAlt(key)
+        } else {
+            InputBinding::Key(key)
+        }
+    }
+
+    /// The binding a wheel event records, on its dominant axis, with the
+    /// held modifier folded in the same way as for keys.
+    fn capture_binding_for_wheel(
+        delta: egui::Vec2,
+        modifiers: egui::Modifiers,
+    ) -> Option<InputBinding> {
+        if delta == egui::Vec2::ZERO {
+            return None;
+        }
+        let horizontal = delta.x.abs() > delta.y.abs();
+        let positive = if horizontal {
+            delta.x > 0.0
+        } else {
+            delta.y > 0.0
+        };
+        Some(
+            match (horizontal, positive, modifiers.ctrl, modifiers.shift) {
+                (false, true, true, _) => InputBinding::CtrlScrollUp,
+                (false, false, true, _) => InputBinding::CtrlScrollDown,
+                (false, true, _, true) => InputBinding::ShiftScrollUp,
+                (false, false, _, true) => InputBinding::ShiftScrollDown,
+                (false, true, ..) => InputBinding::ScrollUp,
+                (false, false, ..) => InputBinding::ScrollDown,
+                (true, true, true, _) => InputBinding::CtrlScrollRight,
+                (true, false, true, _) => InputBinding::CtrlScrollLeft,
+                (true, true, _, true) => InputBinding::ShiftScrollRight,
+                (true, false, _, true) => InputBinding::ShiftScrollLeft,
+                (true, true, ..) => InputBinding::ScrollRight,
+                (true, false, ..) => InputBinding::ScrollLeft,
+            },
+        )
+    }
+
+    /// The first input captured this frame, in event order: key presses and wheel
+    /// events from the raw stream, then mouse-button presses (never presses landing
+    /// on the modal card itself, so its buttons cannot capture themselves), then
+    /// newly pressed macro keys from the polled fallback.
+    fn poll_settings_capture_candidate(
+        &self,
+        ctx: &egui::Context,
+        prev_macro_mask: &mut u32,
+        card_rect: Option<egui::Rect>,
+    ) -> Option<InputBinding> {
+        let events = ctx.input(|input| input.raw.events.clone());
+        for event in &events {
+            match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => return Some(Self::capture_binding_for_key(*key, *modifiers)),
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } => {
+                    if let Some(binding) = Self::capture_binding_for_wheel(*delta, *modifiers) {
+                        return Some(binding);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let press_pos = ctx.input(|input| input.pointer.interact_pos());
+        let inside_card =
+            press_pos.is_some_and(|pos| card_rect.is_some_and(|rect| rect.contains(pos)));
+        if !inside_card {
+            for (button, binding) in [
+                (egui::PointerButton::Primary, InputBinding::MouseLeft),
+                (egui::PointerButton::Secondary, InputBinding::MouseRight),
+                (egui::PointerButton::Middle, InputBinding::MouseMiddle),
+                (egui::PointerButton::Extra1, InputBinding::Mouse4),
+                (egui::PointerButton::Extra2, InputBinding::Mouse5),
+            ] {
+                if ctx.input(|input| input.pointer.button_pressed(button)) {
+                    return Some(binding);
+                }
+            }
+        }
+        let mask = Self::capture_macro_key_mask();
+        let newly_down = mask & !*prev_macro_mask;
+        *prev_macro_mask = mask;
+        if newly_down != 0 {
+            let modifiers = ctx.input(|input| input.modifiers);
+            return Some(Self::capture_binding_for_key(
+                Self::macro_key_for_bit(newly_down.trailing_zeros()),
+                modifiers,
+            ));
+        }
+        None
+    }
+
+    /// Applies the captured text: binding lists append (deduplicated by the
+    /// registry setter), single-binding/key/modifier rows replace.
+    fn apply_settings_capture(&mut self, ctx: &egui::Context, capture: &SettingsCapture) {
+        let Some(captured) = capture.captured.as_ref() else {
+            return;
+        };
+        let setting = &crate::settings_registry::SETTINGS[capture.id];
+        let new_text = if matches!(
+            setting.control(),
+            crate::settings_registry::RowControl::BindingListText
+        ) {
+            let current = Self::settings_text_value(&self.config, capture.id);
+            if current
+                .split(',')
+                .any(|token| token.trim() == captured.as_str())
+            {
+                current
+            } else if current.trim().is_empty() {
+                captured.clone()
+            } else {
+                format!("{current}, {captured}")
+            }
+        } else {
+            captured.clone()
+        };
+        match crate::settings_registry::set(
+            &mut self.config,
+            capture.id,
+            &crate::settings_registry::SettingValue::Text(new_text),
+        ) {
+            Ok(()) => {
+                self.refresh_settings_mirrors();
+                self.apply_app_consequences(ctx, std::iter::once(capture.id));
+                self.finish_settings_edit(true);
+                self.load_selected_preset_values();
+                self.set_settings_status(
+                    format!("Captured '{}' → {captured}", setting.label),
+                    false,
+                );
+            }
+            Err(err) => self.set_settings_status(err, true),
+        }
+    }
+
+    /// The full-screen dimmed capture modal (same backdrop/card pattern as the
+    /// preset confirmation): waits for any input, then stays open showing the
+    /// captured binding with big ✓/✕ buttons. Clicks on the card itself
+    /// never count as captured mouse input.
+    pub(crate) fn draw_settings_capture(&mut self, ctx: &egui::Context) {
+        let Some(mut capture) = self.settings.capture.clone() else {
+            return;
+        };
+        // Keep frames coming while armed so the macro-key poll runs even when idle.
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        let screen = ctx.content_rect();
+        let palette = ui_palette_for_ctx(ctx);
+        let setting = &crate::settings_registry::SETTINGS[capture.id];
+        // Backdrop: dims the whole dialog and sinks clicks so rows underneath
+        // cannot be edited or misclicked while capture is armed.
+        egui::Area::new(egui::Id::unique("settings_capture_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, 0.0, palette.modal_scrim);
+            });
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let panel_width = 400.0_f32.min((screen.width() - 40.0).max(260.0));
+        let response = egui::Area::new(egui::Id::unique("settings_capture_dialog"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.allocate_ui(egui::vec2(panel_width, 0.0), |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.border)
+                        .corner_radius(14.0)
+                        .inner_margin(1)
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .fill(palette.window)
+                                .corner_radius(13.0)
+                                .inner_margin(egui::Margin::symmetric(20, 18))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(panel_width - 42.0);
+                                    ui.label(
+                                        egui::RichText::new("Capture input")
+                                            .size(15.0)
+                                            .color(palette.text_strong),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(setting.label)
+                                            .size(12.0)
+                                            .color(palette.text_dim),
+                                    );
+                                    ui.add_space(12.0);
+                                    match &capture.captured {
+                                        Some(captured) => {
+                                            ui.label(
+                                                egui::RichText::new(captured.clone())
+                                                    .monospace()
+                                                    .size(20.0)
+                                                    .color(palette.text_strong),
+                                            );
+                                        }
+                                        None => {
+                                            let hint = if matches!(
+                                                setting.control(),
+                                                crate::settings_registry::RowControl::ModifierText
+                                            ) {
+                                                "Hold the modifier combination, then release it."
+                                            } else {
+                                                "Press any key, mouse button, or scroll — Esc captures Escape."
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(hint)
+                                                    .size(12.5)
+                                                    .color(palette.text_dim),
+                                            );
+                                        }
+                                    }
+                                    ui.add_space(16.0);
+                                    ui.horizontal(|ui| {
+                                        let gap = ui.spacing().item_spacing.x;
+                                        if capture.captured.is_some() {
+                                            let half =
+                                                egui::vec2((ui.available_width() - gap) * 0.5, 44.0);
+                                            if settings_button(
+                                                ui,
+                                                "✓",
+                                                half,
+                                                true,
+                                                SettingsButtonKind::Primary,
+                                            )
+                                            .clicked()
+                                            {
+                                                confirm = true;
+                                            }
+                                            if settings_button(
+                                                ui,
+                                                "✕",
+                                                half,
+                                                true,
+                                                SettingsButtonKind::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                cancel = true;
+                                            }
+                                        } else if settings_button(
+                                            ui,
+                                            "✕",
+                                            egui::vec2(ui.available_width(), 44.0),
+                                            true,
+                                            SettingsButtonKind::Secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            cancel = true;
+                                        }
+                                    });
+                                });
+                        });
+                });
+            });
+        let card_rect = Some(response.response.rect);
+
+        if confirm {
+            self.settings.capture = None;
+            self.apply_settings_capture(ctx, &capture);
+            return;
+        }
+        if cancel {
+            self.settings.capture = None;
+            return;
+        }
+        // Captured stage: further input is ignored, except Esc discards (the
+        // dialog's own Esc handling stays out of the way while capture is armed).
+        if capture.captured.is_some() {
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.settings.capture = None;
+                return;
+            }
+            self.settings.capture = Some(capture);
+            return;
+        }
+        if matches!(
+            setting.control(),
+            crate::settings_registry::RowControl::ModifierText
+        ) {
+            // Modifier rows record on release: track the held combo, and when
+            // everything is released the last held combo is the captured value.
+            let modifiers = ctx.input(|input| ShortcutModifier {
+                ctrl: input.modifiers.ctrl,
+                shift: input.modifiers.shift,
+                alt: input.modifiers.alt,
+            });
+            if !modifiers.is_empty() {
+                capture.held_modifiers = Some(modifiers);
+            } else if let Some(held) = capture.held_modifiers {
+                capture.captured = Some(held.as_str());
+            }
+        } else if let Some(binding) =
+            self.poll_settings_capture_candidate(ctx, &mut capture.prev_macro_mask, card_rect)
+        {
+            capture.captured = Some(match setting.control() {
+                crate::settings_registry::RowControl::KeyText => match binding {
+                    InputBinding::Key(key)
+                    | InputBinding::KeyWithCtrl(key)
+                    | InputBinding::KeyWithShift(key)
+                    | InputBinding::KeyWithAlt(key) => crate::config::key_to_string(&key),
+                    _ => String::new(),
+                },
+                _ => crate::config::binding_to_string(&binding),
+            })
+            .filter(|text| !text.is_empty());
+        }
+        self.settings.capture = Some(capture);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_capture_frame(viewer: &mut ImageViewer, ctx: &egui::Context, raw: egui::RawInput) {
+        let mut out = ctx.run_ui(raw, |ui| viewer.draw_settings_capture(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    fn key_raw(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
+        key_raw_pressed(key, modifiers, true)
+    }
+
+    fn key_raw_pressed(
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        pressed: bool,
+    ) -> egui::RawInput {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+        raw
+    }
+
+    #[test]
+    fn capture_mappings_cover_keys_wheel_axes_and_modifiers() {
+        let plain = egui::Modifiers::default();
+        let mut ctrl = plain;
+        ctrl.ctrl = true;
+        let mut shift = plain;
+        shift.shift = true;
+        assert_eq!(
+            ImageViewer::capture_binding_for_key(egui::Key::F13, plain),
+            InputBinding::Key(egui::Key::F13)
+        );
+        assert_eq!(
+            ImageViewer::capture_binding_for_key(egui::Key::K, ctrl),
+            InputBinding::KeyWithCtrl(egui::Key::K)
+        );
+        let mut ctrl_shift = ctrl;
+        ctrl_shift.shift = true;
+        assert_eq!(
+            ImageViewer::capture_binding_for_key(egui::Key::K, ctrl_shift),
+            InputBinding::KeyWithCtrl(egui::Key::K)
+        );
+        assert_eq!(
+            ImageViewer::capture_binding_for_wheel(egui::vec2(0.0, -1.0), plain),
+            Some(InputBinding::ScrollDown)
+        );
+        assert_eq!(
+            ImageViewer::capture_binding_for_wheel(egui::vec2(1.0, 0.0), plain),
+            Some(InputBinding::ScrollRight)
+        );
+        assert_eq!(
+            ImageViewer::capture_binding_for_wheel(egui::vec2(-2.0, 0.5), shift),
+            Some(InputBinding::ShiftScrollLeft)
+        );
+        assert_eq!(
+            ImageViewer::capture_binding_for_wheel(egui::vec2(0.0, 1.0), ctrl_shift,),
+            Some(InputBinding::CtrlScrollUp)
+        );
+    }
+
+    #[test]
+    fn capture_poll_records_key_and_applies_by_appending() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            key_raw(egui::Key::K, egui::Modifiers::default()),
+        );
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("k"));
+        viewer.apply_settings_capture(&ctx, &capture);
+        // Default next_image bindings plus the appended capture, deduplicated.
+        assert!(viewer
+            .config
+            .get_bindings(Action::NextImage)
+            .contains(&InputBinding::Key(egui::Key::K)));
+        assert!(viewer
+            .config
+            .get_bindings(Action::NextImage)
+            .contains(&InputBinding::Key(egui::Key::ArrowRight)));
+    }
+
+    #[test]
+    fn capture_poll_records_horizontal_wheel() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(1.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        run_capture_frame(&mut viewer, &ctx, raw);
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|c| c.captured.as_deref()),
+            Some("scroll_right")
+        );
+    }
+
+    #[test]
+    fn capture_modifier_row_records_combo_on_release() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("toggle_mark_file").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let mut held = egui::Modifiers::default();
+        held.ctrl = true;
+        held.shift = true;
+        let mut raw_held = egui::RawInput::default();
+        raw_held.events.push(egui::Event::ModifiersChanged(held));
+        run_capture_frame(&mut viewer, &ctx, raw_held);
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|c| c.captured.as_deref()),
+            None,
+            "still held: nothing recorded yet"
+        );
+        let mut raw_released = egui::RawInput::default();
+        raw_released
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::default()));
+        run_capture_frame(&mut viewer, &ctx, raw_released);
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("ctrl+shift"));
+        viewer.apply_settings_capture(&ctx, &capture);
+        assert_eq!(
+            viewer.config.toggle_mark_file,
+            Some(ShortcutModifier {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            })
+        );
     }
 }
