@@ -895,9 +895,11 @@ fallback (`image_decode.rs`). Techniques:
 
 ### 9.2 GIF (`gif_decode.rs`)
 
-`gif` + `gif-dispose` for frame decode and disposal. Large GIFs switch to a sliding window
-(`GIF_FRAME_WINDOW_SIZE = 72`, threshold `GIF_WINDOW_MODE_THRESHOLD_BYTES = 96 MiB`) so RAM stays
-bounded. Since 0.4.3 a corrupt GIF is marked unloadable immediately instead of being retried in
+`gif` + `gif-dispose` for frame decode and disposal. GIFs decode in full up front (every frame
+in RAM, so seeking is a plain frame swap, as with streamed WebP) until the estimated decoded
+size crosses `GIF_FULL_DECODE_BUDGET_BYTES = 1 GiB`; past that, a sliding window
+(`GIF_FRAME_WINDOW_SIZE = 72`) keeps RAM bounded, with the next window prefetched in the
+background during playback. Since 0.4.3 a corrupt GIF is marked unloadable immediately instead of being retried in
 strip/masonry.
 
 ### 9.3 Animated WebP (`webp_stream.rs`, `webp_frames.rs`)

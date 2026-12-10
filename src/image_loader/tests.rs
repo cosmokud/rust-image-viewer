@@ -328,11 +328,22 @@ pub(crate) fn large_but_allowed_image_still_decodes_and_resizes() {
 
 /// A real GIF stream, encoded frame by frame, with a controllable tail cut.
 pub(crate) fn write_gif(path: &Path, frames: u16) {
+    write_gif_sized(path, frames, 32);
+}
+
+/// [`write_gif`] at a chosen square size: large enough that the estimated decoded size
+/// crosses the full-decode budget and the loader picks windowed storage.
+pub(crate) fn write_gif_sized(path: &Path, frames: u16, side: u16) {
     let mut file = fs::File::create(path).unwrap();
-    let mut encoder = gif::Encoder::new(&mut file, 32, 32, &[]).unwrap();
+    let mut encoder = gif::Encoder::new(&mut file, side, side, &[]).unwrap();
     encoder.set_repeat(gif::Repeat::Infinite).unwrap();
     for delay in 0..frames {
-        let mut frame = gif::Frame::from_rgba_speed(32, 32, &mut vec![0u8; 32 * 32 * 4], 10);
+        let mut frame = gif::Frame::from_rgba_speed(
+            side,
+            side,
+            &mut vec![0u8; side as usize * side as usize * 4],
+            10,
+        );
         frame.delay = delay.max(1) * 4;
         encoder.write_frame(&frame).unwrap();
     }
@@ -428,13 +439,14 @@ pub(crate) fn truncated_gif_window_reseek_does_not_turn_into_an_error() {
     let root = unique_temp_dir("image_loader_truncated_gif_window");
     fs::create_dir_all(&root).unwrap();
     let path = root.join("long_cut.gif");
-    // More frames than the window keeps, so `load_gif` picks windowed storage.
-    write_gif(&path, 200);
+    // Sized so the estimated decoded size crosses the full-decode budget:
+    // `load_gif` picks windowed storage (130 frames x 1024x1024 x 8 B > 1 GiB).
+    write_gif_sized(&path, 130, 1024);
     truncate_tail(&path, 40);
 
     let mut loaded = LoadedImage::load_with_max_texture_side(
         &path,
-        Some(32),
+        Some(1024),
         FilterType::Triangle,
         FilterType::Nearest,
     )
@@ -455,19 +467,20 @@ pub(crate) fn gif_window_crossing_uses_background_prefetch() {
     let root = unique_temp_dir("image_loader_gif_window_prefetch");
     fs::create_dir_all(&root).unwrap();
     let path = root.join("prefetch.gif");
-    // More frames than the window keeps, so `load_gif` picks windowed storage.
-    write_gif(&path, 200);
+    // Sized so the estimated decoded size crosses the full-decode budget:
+    // `load_gif` picks windowed storage (130 frames x 1024x1024 x 8 B > 1 GiB).
+    write_gif_sized(&path, 130, 1024);
 
     let mut loaded = LoadedImage::load_with_max_texture_side(
         &path,
-        Some(32),
+        Some(1024),
         FilterType::Triangle,
         FilterType::Nearest,
     )
     .expect("a long GIF must load");
     assert!(
         matches!(loaded.animation_storage, AnimationStorage::GifWindow(_)),
-        "200 frames must use windowed storage"
+        "an over-budget GIF must use windowed storage"
     );
 
     // Stepping into the second half of the first window starts the background decode of
@@ -509,6 +522,35 @@ pub(crate) fn gif_window_crossing_uses_background_prefetch() {
             );
         }
         AnimationStorage::FullyDecoded => panic!("windowed storage must be kept"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn gif_under_full_decode_budget_seeks_without_redecoding() {
+    let root = unique_temp_dir("image_loader_gif_full_decode");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("full.gif");
+    write_gif(&path, 200);
+
+    let mut loaded = LoadedImage::load_with_max_texture_side(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        FilterType::Nearest,
+    )
+    .expect("a long GIF must load");
+    assert!(
+        matches!(loaded.animation_storage, AnimationStorage::FullyDecoded),
+        "a GIF under the full-decode budget must decode every frame up front"
+    );
+    assert_eq!(loaded.frame_count(), 200);
+
+    // Every seek is a plain frame swap, forward, backward and to the loop wrap.
+    for target in [199usize, 0, 150, 3] {
+        loaded.set_frame(target);
+        assert_eq!(loaded.current_frame_index(), target);
     }
 
     let _ = fs::remove_dir_all(&root);

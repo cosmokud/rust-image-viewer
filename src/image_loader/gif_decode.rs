@@ -69,8 +69,11 @@ impl LoadedImage {
             .saturating_mul(8)
             .saturating_mul(scan.total_frames);
 
-        let use_window_mode = estimated_total_bytes >= GIF_WINDOW_MODE_THRESHOLD_BYTES
-            || scan.total_frames > GIF_FRAME_WINDOW_SIZE.saturating_mul(2);
+        // Fully decode unless the whole animation would hold too much RAM: a decoded GIF
+        // seeks like WebP (every frame already in memory), while the window's re-decode per
+        // segment is what made seeking and loop wraps hitch. The window stays only as the
+        // bound for GIFs past the budget.
+        let use_window_mode = estimated_total_bytes >= GIF_FULL_DECODE_BUDGET_BYTES;
 
         if !use_window_mode {
             let mut frames = Self::decode_gif_disposal_range_with_visual(

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **Large GIFs no longer stutter every few seconds**: GIFs too big to hold fully decoded play through a sliding 72-frame window, and crossing into the next window re-decoded the stream from frame 0 on the UI thread — a freeze of several hundred milliseconds every couple of seconds, growing toward the end of the file and again at every loop. The next window now decodes on a background worker while the current one plays and is swapped in on the crossing; an unanticipated seek still decodes synchronously as before.
+- **Large GIFs no longer stutter every few seconds, and seeking is smooth**: GIFs past the old 96 MiB decoded-size budget played through a 72-frame sliding window, and crossing into the next window re-decoded the stream from frame 0 on the UI thread — a freeze of several hundred milliseconds every couple of seconds in playback, and the same hitch on every seek or scrub step that left the window. GIFs now decode in full up front like streamed animated WebP (every frame in RAM, so seeking is a plain frame swap) up to a 1 GiB estimated decoded-size budget; only past that budget does the window remain, and there the next window prefetches in the background during playback instead of decoding on the UI thread at the crossing.
 
 ## [0.5.5] - 2026-12-10
 

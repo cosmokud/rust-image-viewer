@@ -54,4 +54,8 @@ pub(crate) const RAW_THUMBNAIL_PREFERENCE_MAX_SIDE: u32 = 2048;
 
 pub(crate) const GIF_FRAME_WINDOW_SIZE: usize = 72;
 
-pub(crate) const GIF_WINDOW_MODE_THRESHOLD_BYTES: usize = 96 * 1024 * 1024;
+/// Estimated decoded bytes (RGBA pixels + pre-built ColorImage, 8 bytes/px summed over all
+/// frames) up to which a GIF is decoded in full up front — the same all-frames-in-RAM model
+/// animated WebP streaming uses, which makes seeking a plain frame swap. Only above this
+/// budget does the sliding window keep RAM bounded for monster GIFs.
+pub(crate) const GIF_FULL_DECODE_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
