@@ -389,8 +389,8 @@ pub(crate) fn metadata_cache_shutdown_drops_future_dimension_writes() {
 #[test]
 pub(crate) fn old_dimension_schema_migrates_in_place_on_open() {
     let path = temp_cache_path("old-dimension-schema");
-    let key_a = "d:/images/samples/album/sample_01.jpg";
-    let key_b = "d:/images/samples/album/sample_02.png";
+    let key_a = "images/samples/album/sample_01.jpg";
+    let key_b = "images/samples/album/sample_02.png";
     {
         let (db, _) = open_database_with_size_limit(path.as_path(), 0).unwrap();
         let write_txn = db.begin_write().unwrap();
@@ -404,7 +404,7 @@ pub(crate) fn old_dimension_schema_migrates_in_place_on_open() {
                 .unwrap();
             // A genuinely undecodable row is dropped by the prune scan, not by open.
             table
-                .insert("d:/images/samples/album/broken.jpg", "not-a-record")
+                .insert("images/samples/album/broken.jpg", "not-a-record")
                 .unwrap();
         }
         write_txn.commit().unwrap();
@@ -438,7 +438,7 @@ pub(crate) fn old_dimension_schema_migrates_in_place_on_open() {
 
     assert!(
         table
-            .get("d:/images/samples/album/broken.jpg")
+            .get("images/samples/album/broken.jpg")
             .unwrap()
             .is_some(),
         "undecodable rows are left for the prune scan, not deleted at open"
@@ -455,9 +455,9 @@ pub(crate) fn byte_budget_evicts_oldest_written_records_first() {
     // Keys are deliberately alphabetical in reverse age order: a lexicographic cut would
     // evict the newest (a-key); the age cut must evict the oldest (z-key) instead.
     let mut entries: Vec<(u64, String)> = vec![
-        (100, "z:\\oldest.jpg".to_string()),
-        (200, "m:\\middle.jpg".to_string()),
-        (300, "a:\\newest.jpg".to_string()),
+        (100, "zz-oldest.jpg".to_string()),
+        (200, "mm-middle.jpg".to_string()),
+        (300, "aa-newest.jpg".to_string()),
     ];
     entries.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
     let live = MetadataCache::live_entry_bytes(&entries);
