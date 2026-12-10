@@ -125,7 +125,7 @@ impl ImageViewer {
                 palette.accent
             }
         } else if hovered {
-            palette.surface_active
+            palette.toggle_off_track_hover
         } else {
             palette.toggle_off_track
         };

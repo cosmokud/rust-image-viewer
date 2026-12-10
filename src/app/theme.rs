@@ -226,6 +226,8 @@ pub(crate) struct UiPalette {
     pub(crate) accent_text: egui::Color32,
     /// Off-state toggle track fill.
     pub(crate) toggle_off_track: egui::Color32,
+    /// Off-state toggle track fill while hovered.
+    pub(crate) toggle_off_track_hover: egui::Color32,
     /// Custom context-menu container fill and outer border.
     pub(crate) menu_bg: egui::Color32,
     pub(crate) menu_border: egui::Color32,
@@ -261,7 +263,8 @@ pub(crate) const DARK_PALETTE: UiPalette = UiPalette {
     text_faint: egui::Color32::from_rgb(112, 115, 121),
     accent: egui::Color32::from_rgb(214, 216, 220),
     accent_text: egui::Color32::from_rgb(22, 23, 26),
-    toggle_off_track: egui::Color32::from_rgb(41, 42, 47),
+    toggle_off_track: egui::Color32::from_rgb(63, 64, 71),
+    toggle_off_track_hover: egui::Color32::from_rgb(79, 80, 86),
     menu_bg: egui::Color32::from_rgba_unmultiplied_const(18, 22, 28, 244),
     menu_border: egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 36),
     menu_text: egui::Color32::WHITE,
@@ -292,6 +295,7 @@ pub(crate) const LIGHT_PALETTE: UiPalette = UiPalette {
     accent: egui::Color32::from_rgb(34, 38, 46),
     accent_text: egui::Color32::from_rgb(250, 251, 253),
     toggle_off_track: egui::Color32::from_rgb(206, 211, 220),
+    toggle_off_track_hover: egui::Color32::from_rgb(190, 195, 204),
     menu_bg: egui::Color32::from_rgba_unmultiplied_const(250, 251, 252, 248),
     menu_border: egui::Color32::from_rgba_unmultiplied_const(24, 28, 36, 46),
     menu_text: egui::Color32::from_rgb(20, 22, 26),
@@ -915,6 +919,37 @@ mod tests {
         assert_eq!(
             DARK_PALETTE.danger_text,
             egui::Color32::from_rgb(255, 225, 225)
+        );
+    }
+
+    #[test]
+    fn dark_off_toggle_track_reads_against_its_card() {
+        // Regression: the off track was `surface`, the exact fill of the card the toggles
+        // sit on, so an off toggle merged into the window background in dark mode.
+        let d = &DARK_PALETTE;
+        assert_ne!(d.toggle_off_track, d.surface);
+        assert!(
+            contrast_ratio(d.toggle_off_track, d.surface) >= 1.35,
+            "dark off-track must read against the card it sits on: {:.2}",
+            contrast_ratio(d.toggle_off_track, d.surface)
+        );
+        assert!(
+            contrast_ratio(d.toggle_off_track_hover, d.toggle_off_track) >= 1.25,
+            "dark off-track hover must differ from idle: {:.2}",
+            contrast_ratio(d.toggle_off_track_hover, d.toggle_off_track)
+        );
+        assert!(
+            contrast_ratio(d.toggle_off_track, d.text_dim) >= 3.0,
+            "dark off-track must stay apart from its knob: {:.2}",
+            contrast_ratio(d.toggle_off_track, d.text_dim)
+        );
+
+        let l = &LIGHT_PALETTE;
+        assert_ne!(l.toggle_off_track_hover, l.toggle_off_track);
+        assert!(
+            contrast_ratio(l.toggle_off_track_hover, l.toggle_off_track) >= 1.15,
+            "light off-track hover must differ from idle: {:.2}",
+            contrast_ratio(l.toggle_off_track_hover, l.toggle_off_track)
         );
     }
 
