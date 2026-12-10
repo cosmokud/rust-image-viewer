@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- **Wheel navigation no longer skips files**: discrete actions bound to the scroll wheel in solo/floating use (such as next/previous file) fired once per frame for egui's whole ~13-frame smooth-scroll tail, so one notch could jump 5–10+ files. They now accumulate raw wheel steps and fire exactly once per physical notch (backlog clamped to 3 ticks).
+- **Wheel navigation no longer skips files**: discrete actions bound to the scroll wheel in solo/floating use (such as next/previous file) fired once per frame for egui's whole ~13-frame smooth-scroll tail, so one notch could jump 5–10+ files. They now accumulate raw wheel steps and fire exactly once per physical notch — one detent click moves exactly one file, while fast spinning still navigates proportionally fast.
 
 ## [0.5.6] - 2026-12-10
 

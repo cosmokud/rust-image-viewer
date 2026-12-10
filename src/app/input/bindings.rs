@@ -398,10 +398,11 @@ mod tests {
             (0, 0)
         );
         assert_eq!(acc, 0.0);
-        // A huge flick is clamped to a 3-tick backlog instead of queueing a long run.
+        // A huge flick is clamped to the 25-tick sanity bound instead of
+        // queueing an unbounded run from one oversized event.
         assert_eq!(
-            ImageViewer::discrete_scroll_tick_counts(&mut acc, 25.0),
-            (3, 0)
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, 100.0),
+            (25, 0)
         );
         assert_eq!(acc, 0.0);
     }
@@ -454,8 +455,8 @@ mod tests {
             let mut out = ctx.run_ui(raw, |ui| viewer.handle_input(ui.ctx()));
             out.textures_delta.clear();
         };
-        // One Windows notch down (3 line units) advances exactly one file...
-        wheel_frame(&mut viewer, -3.0);
+        // One click down (one detent = 1.0 line units) advances exactly one file...
+        wheel_frame(&mut viewer, -1.0);
         assert_eq!(viewer.current_index, 1);
         // ...and the smooth-scroll tail frames that follow do not advance further.
         for _ in 0..8 {
@@ -463,10 +464,10 @@ mod tests {
         }
         assert_eq!(viewer.current_index, 1);
         // One notch up returns to the first file.
-        wheel_frame(&mut viewer, 3.0);
+        wheel_frame(&mut viewer, 1.0);
         assert_eq!(viewer.current_index, 0);
         // Two notches in one event advance two files, no more.
-        wheel_frame(&mut viewer, -6.0);
+        wheel_frame(&mut viewer, -2.0);
         assert_eq!(viewer.current_index, 2);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

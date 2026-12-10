@@ -316,9 +316,11 @@ impl ImageViewer {
                     if !dy.is_finite() || dy == 0.0 {
                         continue;
                     }
-                    // One Windows notch arrives as 3 line units (see draw_image).
+                    // One physical detent arrives as 1.0 line units: winit
+                    // divides the Windows wheel delta (120 per notch) by
+                    // WHEEL_DELTA, so a single click is exactly one tick.
                     let steps = match unit {
-                        egui::MouseWheelUnit::Line => dy / 3.0,
+                        egui::MouseWheelUnit::Line => dy,
                         egui::MouseWheelUnit::Page => dy,
                         egui::MouseWheelUnit::Point => dy / 50.0,
                     };
