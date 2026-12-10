@@ -11,6 +11,17 @@ $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
 # attribution generator reports exactly what this script stages.
 . (Join-Path $repoRoot "scripts\gstreamer-runtime.ps1")
 
+# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
+# running binary, so the link would fail with "Access is denied" at the very end of the
+# build. Lives here rather than in `build.rs` because a build script cannot tell a final
+# binary build from `cargo test --release`, and tests must not kill the app.
+function Stop-RunningApp {
+    $null = & taskkill /F /IM rust-image-viewer.exe 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Stopped the running rust-image-viewer.exe so the link can replace it."
+    }
+}
+
 function Ensure-CargoPackager {
     if (-not (Get-Command cargo-packager -ErrorAction SilentlyContinue)) {
         Write-Host "cargo-packager not found. Installing with cargo..."
@@ -73,6 +84,7 @@ function Build-ReleaseBinary {
 
     $binaryPath = Join-Path $RepoRoot ("target\release\{0}.exe" -f $BinaryName)
     Write-Host "Building release binary once for both installer variants..."
+    Stop-RunningApp
     cargo build --release
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
@@ -114,6 +126,7 @@ function Build-LegacyBinary {
     try {
         $env:RUSTFLAGS = "-C target-cpu=x86-64-v2"
         $env:CARGO_TARGET_DIR = Join-Path $RepoRoot "target\legacy"
+        Stop-RunningApp
         cargo build --release
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
