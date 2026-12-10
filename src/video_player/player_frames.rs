@@ -186,6 +186,7 @@ impl VideoPlayer {
             has_output_dimensions,
             last_frame_pts,
             last_position: Cell::new(None),
+            seek_target: Cell::new(None),
             wedged_reported: false,
             last_frame_at: Cell::new(None),
             play_started_at: Cell::new(None),
@@ -370,8 +371,10 @@ impl VideoPlayer {
         // Mirrors what `seek_to_time(0.0)` + `play()` did inline before the queue existed.
         self.state.clear_frames();
         // The 100ms position cache still holds the pre-seek time: a stalled-window check right
-        // after the restart would otherwise read the old position.
+        // after the restart would otherwise read the old position. The seek target follows
+        // the position to the restart point for the same reason.
         self.last_position.set(None);
+        self.seek_target.set(Some((Duration::ZERO, Instant::now())));
         self.last_frame_pts = None;
         self.eos_seen = false;
         self.last_frame_at.set(None);

@@ -2571,6 +2571,33 @@ mod tests {
         );
     }
 
+    #[test]
+    pub(crate) fn position_holds_the_seek_target_until_the_query_lands() {
+        // Regression: after a commit seek the pipeline answers 0/nothing while it
+        // flushes and prerolls, so seekbar thumbs flashed to the left edge until
+        // the prerolled frame landed. The seek target is served instead until a
+        // real query lands near it or the target ages out.
+        let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, true, None) else {
+            return;
+        };
+        let _control = player.attach_test_control_queue();
+
+        let _ = player.seek_to_clock_time(gst::ClockTime::from_seconds(3), VideoSeekMode::Keyframe);
+        assert_eq!(
+            player.position(),
+            Some(Duration::from_secs(3)),
+            "the unlanded seek must report its target, not the pipeline's transient 0/none"
+        );
+
+        // Aged out: the correction drops and the real (absent) query shows through.
+        player.seek_target.set(Some((
+            Duration::from_secs(3),
+            Instant::now() - Duration::from_secs(10),
+        )));
+        assert_ne!(player.position(), Some(Duration::from_secs(3)));
+        assert!(player.seek_target.get().is_none());
+    }
+
     /// `seek_to_clock_time` and a control-thread flush seek can overlap: neither may close the
     /// stall detector's seek window while the other is still in it.
     #[test]

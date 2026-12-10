@@ -56,6 +56,14 @@ impl VideoPlayer {
         target: gst::ClockTime,
         mode: VideoSeekMode,
     ) -> Result<(), String> {
+        // Remember the target before either path runs: position queries answer
+        // 0/nothing while the seek flushes and prerolls (see `seek_target`).
+        if target.nseconds() != u64::MAX {
+            self.seek_target.set(Some((
+                Duration::from_nanos(target.nseconds()),
+                Instant::now(),
+            )));
+        }
         // The UI thread only enqueues: a seek on a wedged pipeline would freeze the drawing
         // frame for the whole `SEEK_TIMEOUT`. The control thread runs it, closes the seek
         // window it opens here, and primes a paused pipeline's frame afterwards.
@@ -159,23 +167,32 @@ impl VideoPlayer {
         const QUERY_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
         let now = Instant::now();
-        if let Some((queried_at, cached)) = self.last_position.get() {
+        let result = if let Some((queried_at, cached)) = self.last_position.get() {
             if now.duration_since(queried_at) < QUERY_MIN_INTERVAL {
-                return cached;
+                cached
+            } else if !self.pipeline_reads_allowed() {
+                // A wedged pipeline, an in-flight seek or track switch, or one queued on the
+                // control thread: never spawn a (250ms, possibly leaking) query thread into
+                // `playbin`. Serve the last known position instead.
+                self.last_position
+                    .get()
+                    .and_then(|(_, cached)| cached)
+                    .or(self.last_frame_pts)
+            } else {
+                self.query_position_now(now)
             }
-        }
-
-        // A wedged pipeline, an in-flight seek or track switch, or one queued on the control
-        // thread: never spawn a (250ms, possibly leaking) query thread into `playbin`. Serve
-        // the last known position instead.
-        if !self.pipeline_reads_allowed() {
-            return self
-                .last_position
+        } else if !self.pipeline_reads_allowed() {
+            self.last_position
                 .get()
                 .and_then(|(_, cached)| cached)
-                .or(self.last_frame_pts);
-        }
+                .or(self.last_frame_pts)
+        } else {
+            self.query_position_now(now)
+        };
+        self.seek_corrected_position(result)
+    }
 
+    fn query_position_now(&self, now: Instant) -> Option<Duration> {
         let pipeline = self.pipeline.clone();
         // `None` here means the query timed out (helper thread abandoned), NOT that the
         // pipeline reported no position — those come back as `Some(None)`.
@@ -191,6 +208,24 @@ impl VideoPlayer {
         let result = query_result.flatten();
         self.last_position.set(Some((now, result)));
         result
+    }
+
+    /// While a seek is still flushing/prerolling, the pipeline reports 0 or nothing;
+    /// serve the seek target instead so positions (seekbar thumb, time label) hold
+    /// at the committed spot. The target clears once a real query lands within a
+    /// second of it (keyframe seeks may land earlier — those keep showing the
+    /// target until the age bound) or after 2.5 s, whichever comes first.
+    fn seek_corrected_position(&self, queried: Option<Duration>) -> Option<Duration> {
+        let Some((target, sent_at)) = self.seek_target.get() else {
+            return queried;
+        };
+        let landed =
+            queried.is_some_and(|pos| (pos.as_secs_f64() - target.as_secs_f64()).abs() <= 1.0);
+        if landed || sent_at.elapsed() > Duration::from_millis(2500) {
+            self.seek_target.set(None);
+            return queried;
+        }
+        Some(target)
     }
 }
 
