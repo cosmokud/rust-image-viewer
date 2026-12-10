@@ -134,6 +134,14 @@ pub(crate) enum AnimationStorage {
     GifWindow(GifWindowState),
 }
 
+/// An animated format whose frames can be streamed in the background after the first frame:
+/// the loader decodes frame 1 instantly, then a worker sends the rest over a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnimationFormat {
+    Gif,
+    Webp,
+}
+
 pub(crate) struct GifWindowState {
     pub(crate) path: PathBuf,
     pub(crate) gif_filter: FilterType,

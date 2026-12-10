@@ -583,6 +583,54 @@ pub(crate) fn gif_block_scan_counts_frames_and_delays_without_decoding() {
 }
 
 #[test]
+pub(crate) fn gif_stream_sends_every_frame_but_the_first() {
+    let root = unique_temp_dir("image_loader_gif_stream");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("stream.gif");
+    write_gif(&path, 200);
+    let opts = crate::image_metadata::MetadataOptions::default();
+
+    // The stream plan qualifies this GIF (under the full-decode budget)…
+    assert!(matches!(
+        LoadedImage::animation_stream_kind(&path, Some(32), &opts),
+        Some(crate::image_loader::AnimationFormat::Gif)
+    ));
+    // …the first frame loads alone, instantly renderable…
+    let first = LoadedImage::load_first_frame_only_with_options(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        FilterType::Triangle,
+        &opts,
+        false,
+    )
+    .expect("first frame must load");
+    assert_eq!(first.frame_count(), 1);
+
+    // …and the background stream delivers frames 2..=200 in order.
+    let rx =
+        LoadedImage::start_streaming_gif_with_options(&path, Some(32), FilterType::Triangle, &opts)
+            .expect("stream must start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut streamed = Vec::new();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(frame) => streamed.push(frame),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                assert!(std::time::Instant::now() < deadline, "GIF stream stalled");
+            }
+        }
+    }
+    assert_eq!(streamed.len(), 199);
+    // Frame 2 (index 1) carries its own delay: max(1, 1) * 4 cs.
+    assert_eq!(streamed[0].delay_ms, LoadedImage::gif_delay_ms(4));
+    assert_eq!(streamed[198].delay_ms, LoadedImage::gif_delay_ms(199 * 4));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 pub(crate) fn gif_with_no_readable_frame_is_an_error() {
     let root = unique_temp_dir("image_loader_unreadable_gif");
     fs::create_dir_all(&root).unwrap();

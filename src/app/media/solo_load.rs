@@ -311,7 +311,7 @@ impl ImageViewer {
                             &path,
                             loaded.max_texture_side,
                             &loaded.image,
-                            loaded.is_animated_webp,
+                            loaded.stream_kind,
                         );
                         self.clear_solo_decode_failure(&path);
                         self.solo_dim_memo_store(
@@ -333,8 +333,8 @@ impl ImageViewer {
                             self.schedule_solo_probe_window(&path, Some(MediaType::Image));
                         }
 
-                        if loaded.is_animated_webp {
-                            if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
+                        if loaded.stream_kind.is_some() {
+                            if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                                 &path,
                                 Some(loaded.max_texture_side),
                                 loaded.gif_filter,

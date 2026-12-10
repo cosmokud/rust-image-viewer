@@ -1334,7 +1334,7 @@ pub(crate) struct PendingMangaFocusedVideoLoad {
 
 pub(crate) struct AsyncImageLoad {
     pub(crate) image: LoadedImage,
-    pub(crate) is_animated_webp: bool,
+    pub(crate) stream_kind: Option<crate::image_loader::AnimationFormat>,
     pub(crate) max_texture_side: u32,
     pub(crate) gif_filter: FilterType,
 }

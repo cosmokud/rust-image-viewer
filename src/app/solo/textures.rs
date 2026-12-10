@@ -63,7 +63,7 @@ impl ImageViewer {
         max_texture_side: u32,
         cached: &CachedDecodedImage,
     ) {
-        if cached.is_animated_webp {
+        if cached.stream_kind.is_some() {
             return;
         }
 
@@ -173,7 +173,7 @@ impl ImageViewer {
         if !preserve_view_on_complete {
             self.consume_deferred_media_view_reset();
         }
-        let cached_texture = if cached.is_animated_webp {
+        let cached_texture = if cached.stream_kind.is_some() {
             None
         } else {
             self.cached_solo_image_texture_entry_for_frame(path, &key, &cached.first_frame)
@@ -194,7 +194,7 @@ impl ImageViewer {
             self.perf_metrics.count(Metric::SoloImageTextureCacheHit, 1);
         } else {
             self.clear_current_image_texture_upload();
-            if !cached.is_animated_webp {
+            if cached.stream_kind.is_none() {
                 self.perf_metrics
                     .count(Metric::SoloImageTextureCacheMiss, 1);
             }
@@ -206,8 +206,8 @@ impl ImageViewer {
         }
         self.error_message = None;
 
-        if cached.is_animated_webp {
-            if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
+        if cached.stream_kind.is_some() {
+            if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                 path,
                 Some(max_texture_side),
                 gif_filter,
@@ -234,17 +234,6 @@ impl ImageViewer {
             crate::cache_key::KeyScope::TextureSide(max_texture_side),
         )
         .unwrap_or_default();
-        let path_is_gif = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("gif"))
-            .unwrap_or(false);
-        if path_is_gif {
-            self.decoded_image_cache.invalidate(&key);
-            self.remove_solo_image_texture_cache_entry(&key);
-            return false;
-        }
-
         let Some(cached) = self.decoded_image_cache.get(&key) else {
             return false;
         };
@@ -269,15 +258,16 @@ impl ImageViewer {
         path: &PathBuf,
         max_texture_side: u32,
         image: &LoadedImage,
-        is_animated_webp: bool,
+        stream_kind: Option<crate::image_loader::AnimationFormat>,
     ) {
         let Some(stamp) = file_stamp_for_path(path) else {
             return;
         };
 
-        // Keep single-frame cache entries for static images and animated WebP.
-        // Animated GIFs need their full frame source to stay playable.
-        if image.is_animated() && !is_animated_webp {
+        // Keep single-frame cache entries for static images and streamed animations (the
+        // stream restarts on a cache hit). Non-streamed animations (windowed GIFs) hold
+        // their frames in the live image, so a first-frame cache entry would freeze them.
+        if image.is_animated() && stream_kind.is_none() {
             return;
         }
 
@@ -298,7 +288,7 @@ impl ImageViewer {
                 first_frame: frame.clone(),
                 original_width: image.original_width,
                 original_height: image.original_height,
-                is_animated_webp,
+                stream_kind,
             }),
         );
     }

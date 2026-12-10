@@ -7758,7 +7758,7 @@ fn zooming_a_full_size_raw_never_requests_another_decode() {
             },
             original_width: 7968,
             original_height: 5320,
-            is_animated_webp: false,
+            stream_kind: None,
         }),
     );
 

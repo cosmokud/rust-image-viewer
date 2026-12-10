@@ -150,6 +150,115 @@ impl LoadedImage {
         })
     }
 
+    /// Start streaming GIF frames in the background, mirroring animated WebP: the caller
+    /// already holds frame 1 from `load_gif_first_frame`, and each following composited frame
+    /// is sent as soon as it decodes. Returns `None` for non-GIF paths. Callers gate on
+    /// `animation_stream_kind`, which keeps over-budget GIFs on the windowed loader; the
+    /// thread re-checks the budget as a safety net.
+    #[allow(dead_code)]
+    pub(crate) fn start_streaming_gif(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        filter: FilterType,
+    ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
+        Self::start_streaming_gif_with_options(
+            path,
+            max_texture_side,
+            filter,
+            &MetadataOptions::default(),
+        )
+    }
+
+    pub(crate) fn start_streaming_gif_with_options(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        filter: FilterType,
+        opts: &MetadataOptions,
+    ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
+        if !extension_is(path, "gif") {
+            return None;
+        }
+        let (tx, rx) = crossbeam_channel::bounded::<ImageFrame>(WEBP_STREAM_CHANNEL_CAPACITY);
+        let path = path.to_path_buf();
+        let opts = *opts;
+        crate::async_runtime::spawn_blocking_or_thread("gif-stream", move || {
+            Self::stream_gif_frames(&path, max_texture_side, filter, &tx, &opts);
+        });
+        Some(rx)
+    }
+
+    pub(crate) fn stream_gif_frames(
+        path: &Path,
+        max_texture_side: Option<u32>,
+        filter: FilterType,
+        tx: &crossbeam_channel::Sender<ImageFrame>,
+        opts: &MetadataOptions,
+    ) {
+        use gif::DecodeOptions;
+        use gif_dispose::Screen;
+
+        let reader = match open_media_reader(path) {
+            Ok(reader) => reader,
+            Err(_) => return,
+        };
+        let mut decoder = DecodeOptions::new();
+        decoder.set_color_output(gif::ColorOutput::Indexed);
+        let mut decoder = match decoder.read_info(reader) {
+            Ok(decoder) => decoder,
+            Err(_) => return,
+        };
+        let (width, height) = (decoder.width() as u32, decoder.height() as u32);
+        if let Some(err) = decode_budget_error(width, height) {
+            crate::diag::trace("gif-stream-skip", &format!("huge frame: {}", err));
+            return;
+        }
+
+        let visual = probe_effective_visual_from_path(path, opts);
+        let (source_width, source_height) =
+            crate::image_metadata::effective_display_dims(width, height, &visual);
+        let (target_width, target_height) =
+            Self::target_dimensions(source_width, source_height, max_texture_side);
+
+        let mut screen = Screen::new_decoder(&decoder);
+        const MAX_FRAMES_SAFETY: usize = 4000;
+        let mut sent_bytes: usize = 0;
+        for frame_index in 0..MAX_FRAMES_SAFETY {
+            let raw_frame = match decoder.read_next_frame() {
+                Ok(Some(frame)) => frame,
+                // Clean end, or a corrupt/truncated tail: frames already sent stay usable,
+                // exactly as in the tolerant range decode.
+                Ok(None) | Err(_) => return,
+            };
+            let delay_ms = Self::gif_delay_ms(raw_frame.delay);
+            if screen.blit_frame(raw_frame).is_err() {
+                return;
+            }
+            // Skip sending frame 0: the caller already displays it. It still had to be
+            // composited here, since disposal state builds up from the first frame.
+            if frame_index > 0 {
+                let frame = match Self::screen_frame_with_visual(
+                    &mut screen,
+                    target_width,
+                    target_height,
+                    filter,
+                    delay_ms,
+                    &visual,
+                ) {
+                    Ok(frame) => frame,
+                    Err(_) => return,
+                };
+                sent_bytes = sent_bytes.saturating_add(frame.memory_bytes());
+                if tx.send(frame).is_err() {
+                    return;
+                }
+                if sent_bytes >= GIF_FULL_DECODE_BUDGET_BYTES {
+                    // Safety net for callers that streamed without the plan check.
+                    return;
+                }
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn scan_gif_info(
         path: &Path,

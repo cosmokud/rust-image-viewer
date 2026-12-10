@@ -123,7 +123,14 @@ impl ImageViewer {
                         )
                         .max(cached_side_floor);
 
-                    if LoadedImage::is_animated_webp(&path) {
+                    let stream_kind = LoadedImage::animation_stream_kind(
+                        &path,
+                        Some(target_side),
+                        &self.metadata_options(),
+                    );
+                    if stream_kind.is_some() {
+                        // Streamable animation (WebP, or GIF under the full-decode budget):
+                        // frame 1 now, the rest from the background worker.
                         // Breadcrumb before the animated decode, as for static/video decodes.
                         crate::diag::note_file(idx, "anim-start", || {
                             format!(
@@ -132,7 +139,7 @@ impl ImageViewer {
                                 std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0)
                             )
                         });
-                        if let Some(rx) = LoadedImage::start_streaming_webp_with_options(
+                        if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                             &path,
                             Some(target_side),
                             active_gif_filter,
@@ -171,7 +178,8 @@ impl ImageViewer {
                             self.manga_anim_failed.insert(idx);
                         }
                     } else {
-                        // GIF (and any other non-WebP animated image): load the full animation directly.
+                        // Over-budget GIFs (windowed storage) and anything else animated:
+                        // load the animation directly.
                         match LoadedImage::load_with_max_texture_side_and_options(
                             &path,
                             Some(target_side),
