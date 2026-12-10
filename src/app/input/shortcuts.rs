@@ -6,6 +6,25 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Fold one frame's raw wheel steps (1.0 = one physical notch) into whole ticks:
+    /// returns `(up_ticks, down_ticks)`, carrying the sub-tick remainder in the
+    /// accumulator. The backlog is clamped to ±3 ticks so one huge flick cannot
+    /// queue up a long run of discrete actions.
+    pub(crate) fn discrete_scroll_tick_counts(accumulator: &mut f32, steps: f32) -> (u32, u32) {
+        *accumulator = (*accumulator + steps).clamp(-3.0, 3.0);
+        let mut up = 0;
+        while *accumulator >= 1.0 {
+            up += 1;
+            *accumulator -= 1.0;
+        }
+        let mut down = 0;
+        while *accumulator <= -1.0 {
+            down += 1;
+            *accumulator += 1.0;
+        }
+        (up, down)
+    }
+
     pub(crate) fn binding_triggered(
         &self,
         binding: &InputBinding,

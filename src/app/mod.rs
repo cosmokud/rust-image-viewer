@@ -815,6 +815,9 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_autoscroll_middle_hold_started_at: Option<Instant>,
     /// Horizontal velocity used for smooth shift+wheel panning in strip/masonry layouts.
     pub(crate) manga_shift_wheel_pan_velocity_x: f32,
+    /// Fractional wheel-tick backlog for discrete scroll-bound actions in solo mode:
+    /// whole ticks fire once each, sub-tick remainders carry over between frames.
+    pub(crate) solo_scroll_tick_accumulator: f32,
 
     /// Cached total height of all pages in manga mode for the current zoom/screen height.
     /// This avoids an O(n) scan on every scroll tick for large folders.
@@ -1547,6 +1550,7 @@ impl ImageViewer {
             manga_autoscroll_cancel_on_middle_release: false,
             manga_autoscroll_middle_hold_started_at: None,
             manga_shift_wheel_pan_velocity_x: 0.0,
+            solo_scroll_tick_accumulator: 0.0,
 
             manga_total_height_cache: 0.0,
             manga_total_height_cache_zoom: 1.0,

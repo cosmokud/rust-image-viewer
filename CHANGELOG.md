@@ -7,6 +7,10 @@
 - **Pan shortcuts split by direction**: Settings → Shortcuts now has separate Pan up/down/left/right rows in Floating+Fullscreen, Long Strip, and Masonry (plus new `pan_left`/`pan_right`, `manga_pan_left`/`manga_pan_right`, and `masonry_pan_left`/`masonry_pan_right` preset keys), while the existing Pan rows keep only mouse-drag panning. Defaults preserve the old wheel feel (Ctrl+wheel vertical, Shift+wheel horizontal, named by viewport direction). Legacy single-list `pan`/`manga_pan`/`masonry_pan` preset values migrate on load into the drag and directional rows unless the new keys are already customized.
 - **Legacy no-GStreamer installer renamed**: releases from 0.5.7 ship it as `rust-image-viewer_<version>_x64-setup-legacy-no-gstreamer.exe` (was `-setup-no-gstreamer-legacy.exe`), so the legacy installers sort together. Older releases keep the old name; the in-app updater falls back to it for this variant.
 
+### Fixed
+
+- **Wheel navigation no longer skips files**: discrete actions bound to the scroll wheel in solo/floating use (such as next/previous file) fired once per frame for egui's whole ~13-frame smooth-scroll tail, so one notch could jump 5–10+ files. They now accumulate raw wheel steps and fire exactly once per physical notch (backlog clamped to 3 ticks).
+
 ## [0.5.6] - 2026-12-10
 
 ### Added

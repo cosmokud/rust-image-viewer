@@ -285,6 +285,56 @@ impl ImageViewer {
             None
         };
 
+        // Discrete scroll-bound actions (e.g. Next/Previous file on the wheel) fire
+        // once per physical notch: egui reports a smooth-scroll tail for ~13 frames
+        // per notch, so gating on `smooth_scroll_delta` alone skipped many files
+        // per tick. Accumulate raw wheel steps into whole ticks instead.
+        let scroll_guards_ok = !self.mode().is_strip()
+            && !slider_wheel_guard_active
+            && !self.pointer_over_shortcut_blocking_ui(
+                ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                    .or(live_pointer_fallback),
+                ctx.content_rect(),
+            );
+        let (scroll_up_ticks, scroll_down_ticks) = if scroll_guards_ok {
+            let raw_scroll_steps = ctx.input(|i| {
+                let mut total = 0.0f32;
+                for e in &i.raw.events {
+                    let egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } = e
+                    else {
+                        continue;
+                    };
+                    if modifiers.ctrl || modifiers.shift || modifiers.alt {
+                        continue;
+                    }
+                    let dy = delta.y;
+                    if !dy.is_finite() || dy == 0.0 {
+                        continue;
+                    }
+                    // One Windows notch arrives as 3 line units (see draw_image).
+                    let steps = match unit {
+                        egui::MouseWheelUnit::Line => dy / 3.0,
+                        egui::MouseWheelUnit::Page => dy,
+                        egui::MouseWheelUnit::Point => dy / 50.0,
+                    };
+                    total += steps.clamp(-6.0, 6.0);
+                }
+                total
+            });
+            Self::discrete_scroll_tick_counts(
+                &mut self.solo_scroll_tick_accumulator,
+                raw_scroll_steps,
+            )
+        } else {
+            self.solo_scroll_tick_accumulator = 0.0;
+            (0, 0)
+        };
+
         ctx.input(|input| {
             let ctrl = input.modifiers.ctrl;
             let shift = input.modifiers.shift;
@@ -468,23 +518,15 @@ impl ImageViewer {
                             }
                         }
                         InputBinding::ScrollUp => {
-                            if !manga_fullscreen
-                                && !pointer_over_shortcut_ui
-                                && !slider_wheel_guard_active
-                                && input.smooth_scroll_delta.y > 0.0
-                            {
-                                if action != Action::ZoomIn && action != Action::ZoomOut {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_up_ticks {
                                     actions_to_run.push(action);
                                 }
                             }
                         }
                         InputBinding::ScrollDown => {
-                            if !manga_fullscreen
-                                && !pointer_over_shortcut_ui
-                                && !slider_wheel_guard_active
-                                && input.smooth_scroll_delta.y < 0.0
-                            {
-                                if action != Action::ZoomIn && action != Action::ZoomOut {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_down_ticks {
                                     actions_to_run.push(action);
                                 }
                             }

@@ -365,6 +365,113 @@ mod tests {
     }
 
     #[test]
+    fn discrete_scroll_ticks_fire_once_per_notch() {
+        let mut acc = 0.0f32;
+        // One physical notch (one tick of steps) fires exactly once.
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -1.0),
+            (0, 1)
+        );
+        assert_eq!(acc, 0.0);
+        // Sub-tick steps accumulate until they complete a tick.
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.4),
+            (0, 0)
+        );
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.4),
+            (0, 0)
+        );
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.4),
+            (0, 1)
+        );
+        assert!(acc < 0.0 && acc > -0.5, "remainder carries over: {acc}");
+        // Opposite steps cancel the remainder.
+        acc = 0.0;
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.5),
+            (0, 0)
+        );
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, 0.5),
+            (0, 0)
+        );
+        assert_eq!(acc, 0.0);
+        // A huge flick is clamped to a 3-tick backlog instead of queueing a long run.
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, 25.0),
+            (3, 0)
+        );
+        assert_eq!(acc, 0.0);
+    }
+
+    #[test]
+    fn solo_wheel_notch_navigates_exactly_one_file() {
+        let mut viewer = solo_image_viewer("sample_0.png", 1);
+        // Distinct decodable entries: copies of the shipped icon in a temp dir
+        // (identical paths would collapse to index 0 in the loader's lookup).
+        let icon_bytes = std::fs::read("assets/icon.png").expect("shipped icon reads");
+        let temp_dir =
+            std::env::temp_dir().join(format!("riv_solo_wheel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("temp dir creates");
+        viewer.image_list = (0..20)
+            .map(|i| {
+                let path = temp_dir.join(format!("sample_{i:02}.png"));
+                std::fs::write(&path, &icon_bytes).expect("temp image writes");
+                path
+            })
+            .collect();
+        viewer.current_index = 0;
+        // Seed the directory cache as the app's own scan would, so the loader's
+        // list lookup keeps all 20 entries instead of collapsing to the loaded path.
+        viewer.media_directory_index.apply_directory_scan_result(
+            crate::media_index::DirectoryScanResult {
+                directory: temp_dir.clone(),
+                files: viewer.image_list.clone(),
+                modified_at: std::fs::metadata(&temp_dir).and_then(|m| m.modified()).ok(),
+            },
+        );
+        viewer
+            .config
+            .replace_action_bindings(Action::NextImage, &[InputBinding::ScrollDown]);
+        viewer
+            .config
+            .replace_action_bindings(Action::PreviousImage, &[InputBinding::ScrollUp]);
+        let ctx = egui::Context::default();
+        let wheel_frame = |viewer: &mut ImageViewer, dy: f32| {
+            let mut raw = egui::RawInput::default();
+            if dy != 0.0 {
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(raw, |ui| viewer.handle_input(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        // One Windows notch down (3 line units) advances exactly one file...
+        wheel_frame(&mut viewer, -3.0);
+        assert_eq!(viewer.current_index, 1);
+        // ...and the smooth-scroll tail frames that follow do not advance further.
+        for _ in 0..8 {
+            wheel_frame(&mut viewer, 0.0);
+        }
+        assert_eq!(viewer.current_index, 1);
+        // One notch up returns to the first file.
+        wheel_frame(&mut viewer, 3.0);
+        assert_eq!(viewer.current_index, 0);
+        // Two notches in one event advance two files, no more.
+        wheel_frame(&mut viewer, -6.0);
+        assert_eq!(viewer.current_index, 2);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn space_pauses_solo_animated_images_instead_of_marking() {
         // Every animated format, decoded or still streaming its first frame in.
         for file_name in ["sample.gif", "sample.webp", "sample.png"] {
