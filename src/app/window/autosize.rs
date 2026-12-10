@@ -58,6 +58,7 @@ impl ImageViewer {
                                         img.set_frame(pending.min(img.frame_count() - 1));
                                     }
                                 }
+                                self.retained_media_placeholder_visible = false;
                             }
                             self.reset_fullscreen_anim_stream_state();
                             break;
@@ -72,6 +73,7 @@ impl ImageViewer {
                             if pending < img.frame_count() {
                                 img.set_frame(pending);
                                 self.anim_resume_pending = None;
+                                self.retained_media_placeholder_visible = false;
                             }
                         }
                     }
@@ -427,7 +429,9 @@ impl ImageViewer {
     /// `self.texture` while `self.image` is present, upload the current frame immediately so
     /// the current frame never renders a blank background in `CentralPanel`.
     pub(crate) fn ensure_current_solo_image_texture_uploaded(&mut self, ctx: &egui::Context) {
-        if self.mode().is_manga() || self.texture.is_some() {
+        // A pending resume frame holds the retained placeholder: uploading the current
+        // (frame 0) frame here was the first-frame flash on strip->Solo entry.
+        if self.mode().is_manga() || self.texture.is_some() || self.anim_resume_pending.is_some() {
             return;
         }
         let solo_current_display_min_side = self.solo_current_display_min_side();

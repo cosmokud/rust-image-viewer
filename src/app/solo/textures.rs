@@ -185,14 +185,28 @@ impl ImageViewer {
             cached.original_width,
             cached.original_height,
         ));
-        self.retained_media_placeholder_visible = false;
+        // A parked resume frame holds on the retained strip placeholder instead of
+        // flashing frame 0 while the restarted stream catches up.
+        let resume_pending_candidate = if cached.stream_kind.is_some() {
+            self.manga_anim_resume_by_path
+                .get(path)
+                .copied()
+                .filter(|frame| *frame > 0)
+        } else {
+            None
+        };
         if let Some((texture, dims, mipmap_enabled)) = cached_texture {
+            self.retained_media_placeholder_visible = false;
             self.texture = Some(texture);
             self.image_texture_dims = Some(dims);
             self.image_texture_mipmap_enabled = mipmap_enabled;
             self.texture_frame = 0;
             self.perf_metrics.count(Metric::SoloImageTextureCacheHit, 1);
+        } else if resume_pending_candidate.is_some() {
+            self.retained_media_placeholder_visible = true;
+            self.texture_frame = usize::MAX;
         } else {
+            self.retained_media_placeholder_visible = false;
             self.clear_current_image_texture_upload();
             if cached.stream_kind.is_none() {
                 self.perf_metrics
@@ -217,11 +231,7 @@ impl ImageViewer {
                 self.anim_stream_rx = Some(rx);
                 self.anim_stream_path = Some(path.clone());
                 self.anim_stream_done = false;
-                self.anim_resume_pending = self
-                    .manga_anim_resume_by_path
-                    .get(path)
-                    .copied()
-                    .filter(|frame| *frame > 0);
+                self.anim_resume_pending = resume_pending_candidate;
                 self.anim_seekbar_total_frames =
                     Some(self.image.as_ref().map(|i| i.frame_count()).unwrap_or(1));
             }

@@ -319,10 +319,11 @@ impl ImageViewer {
                             self.metadata_options().options_mask(),
                             loaded.image.display_dimensions(),
                         );
-                        self.clear_current_image_texture_upload();
                         // Resume where the manga placeholder was parked, like video preview
                         // handoff: streamed animations apply it when the stream reaches the
-                        // frame; complete/windowed loads apply it immediately.
+                        // frame; complete/windowed loads apply it immediately. The retained
+                        // placeholder texture is cleared only once that is settled below —
+                        // clearing it up front flashed frame 0 while the stream caught up.
                         let resume_frame = self.manga_anim_resume_by_path.get(&path).copied();
                         self.image = Some(loaded.image);
                         self.image_changed = Self::solo_image_load_completion_should_apply_layout(
@@ -338,7 +339,6 @@ impl ImageViewer {
                         }
 
                         if loaded.stream_kind.is_some() {
-                            self.anim_resume_pending = resume_frame.filter(|frame| *frame > 0);
                             if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                                 &path,
                                 Some(loaded.max_texture_side),
@@ -355,10 +355,21 @@ impl ImageViewer {
                                         .map(|image| image.frame_count())
                                         .unwrap_or(1),
                                 );
+                                if resume_frame.is_some_and(|frame| frame > 0) {
+                                    self.anim_resume_pending = resume_frame;
+                                    self.retained_media_placeholder_visible = true;
+                                    self.texture_frame = usize::MAX;
+                                } else {
+                                    self.clear_current_image_texture_upload();
+                                }
+                                continue;
                             }
-                        } else if let (Some(frame), Some(img)) = (resume_frame, self.image.as_mut())
-                        {
-                            img.set_frame(frame);
+                        }
+                        self.clear_current_image_texture_upload();
+                        if loaded.stream_kind.is_none() {
+                            if let (Some(frame), Some(img)) = (resume_frame, self.image.as_mut()) {
+                                img.set_frame(frame);
+                            }
                         }
                     }
                     Err(err) => {
