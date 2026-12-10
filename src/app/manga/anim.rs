@@ -91,18 +91,37 @@ impl ImageViewer {
             && matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() < std::time::Duration::from_millis(delay_ms as u64))
     }
 
-    /// True while a focused animation's prep is held only because scroll input is still
-    /// active (see the input guard in `manga_update_animated_textures`): the tile is
-    /// frozen on its thumbnail and owes the user a spinner.
+    /// True while a focused animation's prep is held because a keyboard scroll key is
+    /// still held down (see `manga_keyboard_navigation_held`): the tile is frozen on its
+    /// thumbnail and owes the user a spinner. Mouse input never holds prep.
     pub(crate) fn manga_anim_input_hold_pending(&self, idx: usize) -> bool {
         self.manga_focused_anim_index == Some(idx)
-            && self.manga_navigation_active_for_heavy_work()
+            && self.manga_anim_keyboard_nav_held
             && !self.manga_anim_preps.contains_key(&idx)
             && !self.manga_anim_streams.contains_key(&idx)
             && self
                 .manga_animated_images
                 .get(&idx)
                 .is_none_or(|img| img.frame_count() <= 1)
+    }
+
+    /// True while a streamed resume frame is still past the decoded frontier: playback
+    /// holds still (the tile texture keeps showing the parked placeholder frame) until
+    /// the stream delivers it, exactly like Solo's `anim_resume_pending` hold. Windowed
+    /// GIFs never wait — their resume applies by seeking the window (see below).
+    pub(crate) fn manga_anim_resume_awaiting_stream(&self, idx: usize) -> bool {
+        let Some(path) = self.image_list.get(idx) else {
+            return false;
+        };
+        let Some(&saved) = self.manga_anim_resume_by_path.get(path) else {
+            return false;
+        };
+        self.manga_animated_images.get(&idx).is_some_and(|img| {
+            matches!(
+                img.animation_storage,
+                crate::image_loader::AnimationStorage::FullyDecoded
+            ) && saved >= img.frame_count()
+        })
     }
 
     /// Park a focused animation where it stands: remember its frame (the tile texture already
@@ -120,6 +139,8 @@ impl ImageViewer {
 
     /// Jump an entry to its parked frame when that frame is resident. Returns true when
     /// applied now; a frame past the decoded frontier stays pending for the stream drain.
+    /// Windowed GIFs park by global frame number, so their resume seeks the window
+    /// directly (the existing seek-cost caveat applies, same as a seekbar scrub).
     pub(crate) fn manga_apply_anim_resume(&mut self, idx: usize) -> bool {
         let Some(path) = self.image_list.get(idx).cloned() else {
             return false;
@@ -128,7 +149,11 @@ impl ImageViewer {
             return false;
         };
         if let Some(img) = self.manga_animated_images.get_mut(&idx) {
-            if saved < img.frame_count() {
+            let windowed = matches!(
+                img.animation_storage,
+                crate::image_loader::AnimationStorage::GifWindow(_)
+            );
+            if windowed || saved < img.frame_count() {
                 img.set_frame(saved);
                 self.manga_anim_resume_by_path.remove(&path);
                 self.manga_anim_placeholder_uploads.insert(idx);
@@ -148,7 +173,15 @@ impl ImageViewer {
         };
         if let Some(img) = self.manga_animated_images.get_mut(&idx) {
             if !img.frames.is_empty() {
-                img.set_frame(saved.min(img.frame_count() - 1));
+                let windowed = matches!(
+                    img.animation_storage,
+                    crate::image_loader::AnimationStorage::GifWindow(_)
+                );
+                if windowed {
+                    img.set_frame(saved);
+                } else {
+                    img.set_frame(saved.min(img.frame_count() - 1));
+                }
                 self.manga_anim_placeholder_uploads.insert(idx);
             }
         }

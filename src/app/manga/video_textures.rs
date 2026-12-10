@@ -24,6 +24,7 @@ impl ImageViewer {
         // demand/retry work stays deferred during navigation elsewhere; animation
         // prep used to clear streams and return early for the whole scroll (+ wheel
         // grace), which read as a frozen placeholder until the scroll fully settled.
+        // The one remaining hold is keyboard-specific (below).
 
         let mut needs_repaint = false;
         let mut anim_render_failed: Vec<usize> = Vec::new();
@@ -62,13 +63,14 @@ impl ImageViewer {
             || focused_anim_idx.is_some_and(|idx| {
                 matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() >= anim_delay)
             });
-        // Input guard: while the user is still scrolling by any means (wheel ticks and
-        // their grace, key-scroll glides, scrollbar drags, panning, autoscroll — all
-        // covered by the navigation-activity detector's velocity/target/recent-input
-        // terms), hold prep/restart spawns so passed-over tiles never decode. The
-        // moment input stops, spawns fire on the next tick (scheduled below).
-        let input_active = self.manga_navigation_active_for_heavy_work();
-        let prep_allowed = focus_settled && !input_active;
+        // Input hold, animations only: mouse input (wheel, cursor movement, scrollbar,
+        // pan) never delays prep — the moment focus lands on a tile its prep/stream
+        // starts, even mid-glide. Held keyboard scroll keys are the exception: while
+        // the user still holds one, focus keeps churning through tiles, so prep waits
+        // for the release and then fires on the next tick (16 ms repaint while held).
+        let keyboard_held = self.manga_keyboard_navigation_held(ctx);
+        self.manga_anim_keyboard_nav_held = keyboard_held;
+        let prep_allowed = focus_settled && !keyboard_held;
         if !prep_allowed && focused_anim_idx.is_some() {
             if !focus_settled {
                 if let Some((_, since)) = self.manga_anim_focus_since {
@@ -224,7 +226,8 @@ impl ImageViewer {
                         }
                     }
                 }
-            } else if drained_this_tick > 0 {
+            }
+            if drained_this_tick > 0 {
                 // A parked resume frame may have just become resident.
                 self.manga_apply_anim_resume(idx);
             }
@@ -283,8 +286,14 @@ impl ImageViewer {
                 None
             };
 
+            // A resume frame still streaming in holds playback/upload still: the tile
+            // texture keeps showing the parked placeholder frame instead of flashing
+            // frames 0..n (same hold Solo applies via `anim_resume_pending`).
+            let resume_awaiting = self.manga_anim_resume_awaiting_stream(idx);
             if let Some(img) = self.manga_animated_images.get_mut(&idx) {
-                let frame_changed = if !self.gif_paused && img.frame_count() > 1 {
+                let frame_changed = if resume_awaiting {
+                    false
+                } else if !self.gif_paused && img.frame_count() > 1 {
                     // If still streaming and on the last frame, hold rather than wrap.
                     if !stream_done && img.current_frame_index() + 1 >= img.frame_count() {
                         false
@@ -301,7 +310,7 @@ impl ImageViewer {
                     .image_list
                     .get(idx)
                     .is_some_and(|path| self.manga_texture_cache.contains_for_path(idx, path));
-                if frame_changed || !cache_entry_matches {
+                if !resume_awaiting && (frame_changed || !cache_entry_matches) {
                     let frame = img.current_frame_data();
                     let frame_color = frame.color_image.clone();
                     let frame_pixels = &frame.pixels;
@@ -388,6 +397,11 @@ impl ImageViewer {
             .collect();
 
         for idx in indices_to_remove {
+            // Park before dropping the decoded frames: saving the frame is one map
+            // insert, and without it a far jump (Home/End, a long scroll away) resets
+            // the placeholder to frame 0 on return even though the tile texture and
+            // its parked frame survived.
+            self.manga_park_anim(idx);
             self.manga_animated_images.remove(&idx);
             self.manga_anim_preps.remove(&idx);
             self.manga_anim_placeholder_uploads.remove(&idx);

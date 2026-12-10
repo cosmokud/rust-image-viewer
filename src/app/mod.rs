@@ -1120,6 +1120,10 @@ pub(crate) struct ImageViewer {
     /// Parked animated indices whose current frame still needs uploading into the tile
     /// texture slot (e.g. frames transferred back from Solo).
     pub(crate) manga_anim_placeholder_uploads: HashSet<usize>,
+    /// Whether a keyboard scroll binding (pan/page keys for the current layout) was
+    /// physically held at the last animated-texture update. Animation prep holds only
+    /// for this — mouse scrolling/hovering never delays a placeholder's playback.
+    pub(crate) manga_anim_keyboard_nav_held: bool,
 
     // ============ MANGA VIDEO CONTROLS FIELDS ============
     /// Whether seeking is active in manga mode video controls
@@ -1690,6 +1694,7 @@ impl ImageViewer {
             manga_anim_preps: HashMap::new(),
             manga_anim_focus_since: None,
             manga_anim_placeholder_uploads: HashSet::new(),
+            manga_anim_keyboard_nav_held: false,
 
             // Manga video controls fields
             manga_video_seeking: false,

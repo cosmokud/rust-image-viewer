@@ -931,7 +931,14 @@ texture already shows that frame, decoded frames stay resident, and refocusing r
 stream past them (`skip_frames`) and jumps back to the parked frame once resident. Entering
 Solo seeds the same frame as a pending resume applied when the stream reaches it; leaving Solo
 transfers the decoded frames to the manga entry (a one-frame stub stays in the Solo slot), so
-the placeholder resumes where Solo stopped.
+the placeholder resumes where Solo stopped. The park is written at every drop of the decoded
+frames — focus loss, the ±5-visible eviction, and the runtime-cache clear — so far jumps
+(Home/End) keep the position; the stream drain applies a pending resume the tick its frame
+lands and playback/upload hold still until then, like Solo's pending-resume hold. Animation
+prep has no navigation guard: mouse scrolling/hover spawns it instantly, and only a
+physically held keyboard scroll binding (`manga_keyboard_navigation_held`) delays it until
+release. Videos keep the navigation-activity guard for heavy work; their positions are
+recorded at the matching drop points (`clear_manga_video_players`, Solo-internal navigation).
 
 ### 9.5 Image metadata (`src/image_metadata/`)
 

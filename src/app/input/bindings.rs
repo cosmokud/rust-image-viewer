@@ -131,6 +131,52 @@ impl ImageViewer {
             .any(|binding| Self::mouse_binding_triggered(binding, input))
     }
 
+    /// True while any *keyboard* binding for this layout's scroll actions (pan/page
+    /// keys) is physically held. Mouse bindings for the same actions deliberately do
+    /// not count: mouse-driven scrolling and hover start animation prep instantly,
+    /// while held keyboard scroll keys keep churning the focused tile and prep waits
+    /// for the release. Animations only — video prep keeps the navigation guard.
+    pub(crate) fn manga_keyboard_navigation_held(&self, ctx: &egui::Context) -> bool {
+        if !self.mode().is_manga() {
+            return false;
+        }
+        let actions: &[Action] = if self.mode().is_masonry() {
+            &[
+                Action::MasonryPanUp,
+                Action::MasonryPanDown,
+                Action::MasonryPanUp2,
+                Action::MasonryPanDown2,
+                Action::MasonryPanUp3,
+                Action::MasonryPanDown3,
+            ]
+        } else {
+            &[
+                Action::MangaPanUp,
+                Action::MangaPanDown,
+                Action::MangaPreviousImageFit,
+                Action::MangaNextImageFit,
+                Action::MangaPreviousImage,
+                Action::MangaNextImage,
+            ]
+        };
+        ctx.input(|input| {
+            let ctrl = input.modifiers.ctrl;
+            let shift = input.modifiers.shift;
+            let alt = input.modifiers.alt;
+            actions.iter().any(|&action| {
+                self.config.get_bindings(action).iter().any(|binding| {
+                    matches!(
+                        binding,
+                        InputBinding::Key(_)
+                            | InputBinding::KeyWithCtrl(_)
+                            | InputBinding::KeyWithShift(_)
+                            | InputBinding::KeyWithAlt(_)
+                    ) && self.binding_down(binding, input, ctrl, shift, alt)
+                })
+            })
+        })
+    }
+
     pub(crate) fn solo_video_playback_mode_active(&self) -> bool {
         self.mode().is_solo()
             && matches!(self.current_media_type, Some(MediaType::Video))

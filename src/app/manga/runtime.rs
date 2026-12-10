@@ -113,6 +113,15 @@ impl ImageViewer {
     }
 
     pub(crate) fn clear_manga_video_players(&mut self) {
+        // Record every player's position first (the suspend path already syncs all
+        // explicitly; harmless to repeat): clearing through the runtime-cache path
+        // (list refresh, settings reload) used to drop players leaving only a
+        // stale-or-missing resume timestamp, so playback restarted at 0 — the
+        // placeholder texture and the resume position must be saved together.
+        let indices: Vec<usize> = self.manga_video_players.keys().copied().collect();
+        for idx in indices {
+            self.sync_manga_video_position_to_resume(idx);
+        }
         self.manga_video_pending_play_after_paint = None;
         self.manga_video_players.clear();
         self.manga_video_player_paths.clear();
