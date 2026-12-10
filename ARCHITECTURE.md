@@ -895,9 +895,11 @@ fallback (`image_decode.rs`). Techniques:
 
 ### 9.2 GIF (`gif_decode.rs`)
 
-`gif` + `gif-dispose` for frame decode and disposal. GIFs decode in full up front (every frame
-in RAM, so seeking is a plain frame swap, as with streamed WebP) until the estimated decoded
-size crosses `GIF_FULL_DECODE_BUDGET_BYTES = 1 GiB`; past that, a sliding window
+`gif` + `gif-dispose` for frame decode and disposal. Frame counting/delays come from a
+block walk that skips pixel data instead of LZW-decoding every frame. GIFs under
+`GIF_FULL_DECODE_BUDGET_BYTES = 1 GiB` (estimated decoded size) stream like WebP: first frame
+immediately, the rest from a background worker into the same all-frames-in-RAM store, so
+seeking is a plain frame swap. Past that budget, a sliding window
 (`GIF_FRAME_WINDOW_SIZE = 72`) keeps RAM bounded, with the next window prefetched in the
 background during playback. Since 0.4.3 a corrupt GIF is marked unloadable immediately instead of being retried in
 strip/masonry.
@@ -908,10 +910,18 @@ Two phases: decode the first frame for immediate display, then stream the rest o
 channel (`WEBP_STREAM_CHANNEL_CAPACITY = 96`) once the item is actually in use. Detection is
 memoized per file stamp so dense browsing does not re-probe the same file.
 
+Animated PNG (`apng.rs`) follows the same two phases. A chunk walk (no decoding) finds `acTL`
+before the first `IDAT` for detection and the declared frame count for the stream-plan budget;
+zune-png iterates the frames (poster excluded via `is_part_of_seq`) and this crate composites
+each rect onto a full-canvas buffer with its own rect-local blend/dispose handling — zune's
+built-in post-processing clears the whole canvas on BACKGROUND disposal. Which formats stream
+is decided in one place (`anim_stream.rs`: `animation_stream_kind` + the streaming dispatcher),
+keyed on each format's budget.
+
 ### 9.4 Shared animation interface (`animation.rs`)
 
-`set_frame`, `position_fraction`, `current_delay_ms`, `update_animation` etc. work for both GIF
-and animated WebP, which is what lets one seekbar serve both (§12.6).
+`set_frame`, `position_fraction`, `current_delay_ms`, `update_animation` etc. work for GIF,
+animated WebP and APNG alike, which is what lets one seekbar serve all of them (§12.6).
 
 ### 9.5 Image metadata (`src/image_metadata/`)
 

@@ -4055,6 +4055,7 @@ dependencies = [
  "winres",
  "zune-core",
  "zune-image",
+ "zune-png",
 ]
 
 [[package]]

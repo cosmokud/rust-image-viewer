@@ -58,6 +58,23 @@ impl LoadedImage {
             return (estimated_bytes < GIF_FULL_DECODE_BUDGET_BYTES)
                 .then_some(AnimationFormat::Gif);
         }
+        if extension_is(path, "png") {
+            let (canvas_w, canvas_h, num_frames) = Self::apng_canvas_info(path)?;
+            if num_frames <= 1 || num_frames > 20000 {
+                return None;
+            }
+            let visual = crate::image_metadata::probe_effective_visual_from_path(path, opts);
+            let (display_w, display_h) =
+                crate::image_metadata::effective_display_dims(canvas_w, canvas_h, &visual);
+            let (target_w, target_h) =
+                Self::target_dimensions(display_w, display_h, max_texture_side);
+            let estimated_bytes = (target_w as usize)
+                .saturating_mul(target_h as usize)
+                .saturating_mul(8)
+                .saturating_mul(num_frames as usize);
+            return (estimated_bytes < GIF_FULL_DECODE_BUDGET_BYTES)
+                .then_some(AnimationFormat::Apng);
+        }
         None
     }
 
@@ -88,6 +105,8 @@ impl LoadedImage {
             Self::start_streaming_gif_with_options(path, max_texture_side, filter, opts)
         } else if extension_is(path, "webp") {
             Self::start_streaming_webp_with_options(path, max_texture_side, filter, opts)
+        } else if extension_is(path, "png") {
+            Self::start_streaming_apng_with_options(path, max_texture_side, filter, opts)
         } else {
             None
         }

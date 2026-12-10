@@ -1071,7 +1071,7 @@ pub(crate) struct ImageViewer {
     /// Tracks which animated media path initialized the current custom FPS value.
     pub(crate) webp_fps_custom_media_path: Option<PathBuf>,
     /// Fast memoized WEBP animation probes for strip/masonry placeholder overlays.
-    pub(crate) webp_animation_probe_cache: HashMap<PathBuf, (FileStamp, bool)>,
+    pub(crate) animation_probe_cache: HashMap<PathBuf, (FileStamp, bool)>,
 
     // ============ BACKGROUND ANIMATION STREAMING ============
     /// Receiver that yields individual `ImageFrame`s as they are decoded on a
@@ -1646,7 +1646,7 @@ impl ImageViewer {
             webp_custom_fps_input: Self::ANIMATED_IMAGE_CUSTOM_DEFAULT_FPS.to_string(),
             webp_show_custom_fps_slider: true,
             webp_fps_custom_media_path: None,
-            webp_animation_probe_cache: HashMap::new(),
+            animation_probe_cache: HashMap::new(),
 
             // Background animation streaming fields
             anim_stream_rx: None,

@@ -123,13 +123,15 @@ impl ImageViewer {
 
     pub(crate) fn animated_image_label_for_path(path: Option<&PathBuf>) -> &'static str {
         if let Some(path) = path {
-            let is_webp = path
+            let ext = path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("webp"))
-                .unwrap_or(false);
-            if is_webp {
+                .map(|ext| ext.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "webp" {
                 "WEBP"
+            } else if ext == "png" {
+                "APNG"
             } else {
                 "GIF"
             }

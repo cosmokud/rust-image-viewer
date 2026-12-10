@@ -29,6 +29,7 @@ wgpu = "30.0"
 # Image handling
 image = { version = "0.25", default-features = false, features = ["webp", "ico", "tiff"] }
 zune-core = "0.5"
+zune-png = "0.5"
 # `jpeg-xl` is not used for JPEG XL: no extension list in src/ accepts the format.
 # zune-image 0.5's webp codec has an unconditional `use jxl_oxide::color::WhitePoint::E`
 # (src/codecs/webp.rs:6 upstream), so the feature is what keeps webp compiling.

@@ -967,3 +967,353 @@ pub(crate) fn truncated_webp_with_a_single_complete_frame_is_left_alone() {
     // Decoding it directly may fail, but it must never panic.
     let _ = webp_animation::Decoder::new(truncated);
 }
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *entry = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn apng_chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(ty);
+    out.extend_from_slice(data);
+    let mut crc_data = ty.to_vec();
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(&crc_data).to_be_bytes());
+}
+
+fn apng_zlib_rect(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut raw = Vec::new();
+    for row in 0..h as usize {
+        raw.push(0u8);
+        raw.extend_from_slice(&rgba[row * w as usize * 4..(row + 1) * w as usize * 4]);
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn apng_solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+    px.repeat(w as usize * h as usize)
+}
+
+struct ApngTestFrame {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    delay_num: u16,
+    delay_den: u16,
+    dispose: u8,
+    blend: u8,
+}
+
+/// Build an APNG: when `poster` is set it becomes the default image (not part of the
+/// animation) and every animation frame travels in `fdAT`; otherwise frame 0 rides in
+/// `IDAT` behind its `fcTL`.
+fn write_apng(
+    path: &Path,
+    canvas_w: u32,
+    canvas_h: u32,
+    frames: &[ApngTestFrame],
+    poster: Option<&[u8]>,
+) {
+    let mut out: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&canvas_w.to_be_bytes());
+    ihdr.extend_from_slice(&canvas_h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    apng_chunk(&mut out, b"IHDR", &ihdr);
+    let mut actl = Vec::new();
+    actl.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    apng_chunk(&mut out, b"acTL", &actl);
+
+    let fctl = |seq: u32, f: &ApngTestFrame| {
+        let mut d = Vec::new();
+        d.extend_from_slice(&seq.to_be_bytes());
+        d.extend_from_slice(&f.w.to_be_bytes());
+        d.extend_from_slice(&f.h.to_be_bytes());
+        d.extend_from_slice(&f.x.to_be_bytes());
+        d.extend_from_slice(&f.y.to_be_bytes());
+        d.extend_from_slice(&f.delay_num.to_be_bytes());
+        d.extend_from_slice(&f.delay_den.to_be_bytes());
+        d.extend_from_slice(&[f.dispose, f.blend]);
+        d
+    };
+
+    let mut seq = 0u32;
+    if let Some(poster_rgba) = poster {
+        apng_chunk(
+            &mut out,
+            b"IDAT",
+            &apng_zlib_rect(canvas_w, canvas_h, poster_rgba),
+        );
+        for f in frames {
+            apng_chunk(&mut out, b"fcTL", &fctl(seq, f));
+            seq += 1;
+            let mut data = seq.to_be_bytes().to_vec();
+            seq += 1;
+            data.extend_from_slice(&apng_zlib_rect(f.w, f.h, &f.rgba));
+            apng_chunk(&mut out, b"fdAT", &data);
+        }
+    } else {
+        for (i, f) in frames.iter().enumerate() {
+            apng_chunk(&mut out, b"fcTL", &fctl(seq, f));
+            seq += 1;
+            let zlib = apng_zlib_rect(f.w, f.h, &f.rgba);
+            if i == 0 {
+                apng_chunk(&mut out, b"IDAT", &zlib);
+            } else {
+                let mut data = seq.to_be_bytes().to_vec();
+                seq += 1;
+                data.extend_from_slice(&zlib);
+                apng_chunk(&mut out, b"fdAT", &data);
+            }
+        }
+    }
+    apng_chunk(&mut out, b"IEND", &[]);
+    fs::write(path, out).unwrap();
+}
+
+fn apng_px(frame: &ImageFrame, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * frame.width + x) * 4) as usize;
+    frame.pixels[i..i + 4].try_into().unwrap()
+}
+
+#[test]
+pub(crate) fn apng_probe_distinguishes_static_png() {
+    let root = unique_temp_dir("image_loader_apng_probe");
+    fs::create_dir_all(&root).unwrap();
+    let anim = root.join("anim.png");
+    write_apng(
+        &anim,
+        8,
+        8,
+        &[
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [255, 0, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [0, 255, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+        ],
+        None,
+    );
+    assert!(LoadedImage::is_animated_png(&anim));
+    assert_eq!(LoadedImage::apng_canvas_info(&anim), Some((8, 8, 2)));
+
+    let still = root.join("still.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]))
+        .save(&still)
+        .unwrap();
+    assert!(!LoadedImage::is_animated_png(&still));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn apng_load_composites_blend_and_dispose() {
+    let root = unique_temp_dir("image_loader_apng_load");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("anim.png");
+    write_apng(
+        &path,
+        8,
+        8,
+        &[
+            // Full red, SOURCE, keep.
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [255, 0, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            // 4x4 green at (2,2), SOURCE, dispose BACKGROUND after display.
+            ApngTestFrame {
+                x: 2,
+                y: 2,
+                w: 4,
+                h: 4,
+                rgba: apng_solid(4, 4, [0, 255, 0, 255]),
+                delay_num: 5,
+                delay_den: 100,
+                dispose: 1,
+                blend: 0,
+            },
+            // 2x2 half-alpha blue at (0,0), OVER red, dispose PREVIOUS after display.
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+                rgba: apng_solid(2, 2, [0, 0, 255, 128]),
+                delay_num: 0,
+                delay_den: 100,
+                dispose: 2,
+                blend: 1,
+            },
+            // 1x1 yellow at (7,7), SOURCE.
+            ApngTestFrame {
+                x: 7,
+                y: 7,
+                w: 1,
+                h: 1,
+                rgba: apng_solid(1, 1, [255, 255, 0, 255]),
+                delay_num: 2,
+                delay_den: 4,
+                dispose: 0,
+                blend: 0,
+            },
+        ],
+        None,
+    );
+
+    let loaded = LoadedImage::load_apng_with_options(
+        &path,
+        Some(8),
+        FilterType::Triangle,
+        &crate::image_metadata::MetadataOptions::default(),
+    )
+    .expect("APNG must load");
+    assert_eq!(loaded.frame_count(), 4);
+    let delays: Vec<u32> = loaded.frames.iter().map(|f| f.delay_ms).collect();
+    assert_eq!(delays, [100, 50, 100, 500]);
+
+    assert_eq!(apng_px(&loaded.frames[0], 0, 0), [255, 0, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[1], 3, 3), [0, 255, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[1], 0, 0), [255, 0, 0, 255]);
+    // OVER: half-alpha blue over red.
+    assert_eq!(apng_px(&loaded.frames[2], 0, 0), [127, 0, 128, 255]);
+    // BACKGROUND disposal cleared only frame 1's rect.
+    assert_eq!(apng_px(&loaded.frames[2], 3, 3), [0, 0, 0, 0]);
+    // PREVIOUS disposal restored frame 2's rect to red.
+    assert_eq!(apng_px(&loaded.frames[3], 0, 0), [255, 0, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[3], 7, 7), [255, 255, 0, 255]);
+    assert_eq!(apng_px(&loaded.frames[3], 3, 3), [0, 0, 0, 0]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn apng_poster_is_skipped_and_stream_delivers_rest() {
+    let root = unique_temp_dir("image_loader_apng_stream");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("poster.png");
+    let poster = apng_solid(8, 8, [255, 255, 255, 255]);
+    write_apng(
+        &path,
+        8,
+        8,
+        &[
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [255, 0, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [0, 255, 0, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+            ApngTestFrame {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                rgba: apng_solid(8, 8, [0, 0, 255, 255]),
+                delay_num: 1,
+                delay_den: 10,
+                dispose: 0,
+                blend: 0,
+            },
+        ],
+        Some(&poster),
+    );
+    let opts = crate::image_metadata::MetadataOptions::default();
+    assert!(matches!(
+        LoadedImage::animation_stream_kind(&path, Some(8), &opts),
+        Some(crate::image_loader::AnimationFormat::Apng)
+    ));
+
+    // First frame via the fast path is the first *animation* frame, not the poster.
+    let first = LoadedImage::load_apng_first_frame_with_options(
+        &path,
+        Some(8),
+        FilterType::Triangle,
+        &opts,
+    )
+    .expect("first APNG frame must load");
+    assert_eq!(first.frame_count(), 1);
+    assert_eq!(apng_px(&first.frames[0], 0, 0), [255, 0, 0, 255]);
+
+    let rx =
+        LoadedImage::start_streaming_apng_with_options(&path, Some(8), FilterType::Triangle, &opts)
+            .expect("APNG stream must start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut streamed = Vec::new();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(frame) => streamed.push(frame),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                assert!(std::time::Instant::now() < deadline, "APNG stream stalled");
+            }
+        }
+    }
+    assert_eq!(streamed.len(), 2);
+    assert_eq!(apng_px(&streamed[0], 0, 0), [0, 255, 0, 255]);
+    assert_eq!(apng_px(&streamed[1], 0, 0), [0, 0, 255, 255]);
+
+    let _ = fs::remove_dir_all(&root);
+}

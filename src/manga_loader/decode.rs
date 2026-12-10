@@ -394,6 +394,7 @@ impl MangaLoader {
                 // Loading the full animation in a scroll pass made one long GIF pay a whole
                 // stream count plus window composite for a thumbnail nobody sees animate.
                 let is_animated_webp = LoadedImage::is_animated_webp(&req.path);
+                let is_apng = LoadedImage::is_animated_png(&req.path);
                 let is_gif = req
                     .path
                     .extension()
@@ -405,6 +406,7 @@ impl MangaLoader {
 
                 if req.allow_vertical_tiling
                     && !is_animated_webp
+                    && !is_apng
                     && !is_gif
                     && should_tile_vertically(original_width, original_height, req.max_texture_side)
                 {
@@ -487,7 +489,7 @@ impl MangaLoader {
 
                 // Grid/manga tiles are thumbnail requests: RAW may serve a preview or a
                 // codec-scaled decode instead of a full demosaic.
-                let mut img = if is_animated_webp || is_gif {
+                let mut img = if is_animated_webp || is_gif || is_apng {
                     LoadedImage::load_first_frame_thumbnail_with_options(
                         &req.path,
                         Some(effective_texture_side),
@@ -512,7 +514,8 @@ impl MangaLoader {
 
                 // Determine if this is an animated image. For the first-frame-only loads the
                 // frame count is 1 by construction, so the header check above decides.
-                let manga_media_type = if is_animated_webp || is_gif || img.is_animated() {
+                let manga_media_type = if is_animated_webp || is_gif || is_apng || img.is_animated()
+                {
                     MangaMediaType::AnimatedImage
                 } else {
                     MangaMediaType::StaticImage

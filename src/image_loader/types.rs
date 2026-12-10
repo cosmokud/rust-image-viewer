@@ -140,6 +140,7 @@ pub(crate) enum AnimationStorage {
 pub(crate) enum AnimationFormat {
     Gif,
     Webp,
+    Apng,
 }
 
 pub(crate) struct GifWindowState {

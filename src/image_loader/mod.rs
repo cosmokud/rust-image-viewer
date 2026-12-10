@@ -20,6 +20,7 @@
 //! | GIF decode and disposal | [`gif_decode`] |
 //! | Animated-format stream dispatch | [`anim_stream`] |
 //! | Animated WebP (streamed) | [`webp_stream`], [`webp_frames`] |
+//! | Animated PNG | [`apng`] |
 //! | Camera RAW via Windows WIC | [`wic_raw`] |
 //! | The animation interface both share | [`animation`] |
 
@@ -27,6 +28,7 @@
 
 pub(crate) mod anim_stream;
 pub(crate) mod animation;
+pub(crate) mod apng;
 pub(crate) mod budget;
 pub(crate) mod constants;
 pub(crate) mod constructors;
@@ -65,6 +67,7 @@ pub(crate) mod zune;
 
 pub(crate) use anim_stream::*;
 pub(crate) use animation::*;
+pub(crate) use apng::*;
 pub(crate) use budget::*;
 pub(crate) use constants::*;
 pub(crate) use constructors::*;

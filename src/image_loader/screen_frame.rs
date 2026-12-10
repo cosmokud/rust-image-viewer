@@ -137,6 +137,24 @@ impl LoadedImage {
                 opts,
             );
         }
+        if extension_is(path, "png") && Self::is_animated_png(path) {
+            // Animated PNG first frame (composited), like the WebP fast path below.
+            return match Self::load_apng_first_frame_with_options(
+                path,
+                max_texture_side,
+                gif_filter,
+                opts,
+            ) {
+                Ok(img) => Ok(img),
+                Err(_) => Self::load_static_with_options(
+                    path,
+                    max_texture_side,
+                    downscale_filter,
+                    opts,
+                    prefer_raw_thumbnail_or_scaled,
+                ),
+            };
+        }
         if extension_is(path, "webp") {
             // Try to decode just the first frame of an animated WebP.
             match Self::load_webp_first_frame_with_options(path, max_texture_side, gif_filter, opts)

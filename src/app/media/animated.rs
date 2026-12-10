@@ -12,8 +12,17 @@ impl ImageViewer {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
     }
 
+    pub(crate) fn path_is_png(path: &Path) -> bool {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    }
+
     pub(crate) fn path_uses_animated_fps_override(path: &Path) -> bool {
-        Self::path_is_webp(path) || Self::path_is_gif(path)
+        // Extension-based on purpose: this is consulted per UI frame, and only ever
+        // consulted for images that already decoded as animated (PNG included — a static
+        // PNG never reaches the animated seekbar this gates).
+        Self::path_is_webp(path) || Self::path_is_gif(path) || Self::path_is_png(path)
     }
 
     pub(crate) fn animated_media_default_custom_fps(
@@ -66,6 +75,10 @@ impl ImageViewer {
             return LoadedImage::is_animated_webp(path);
         }
 
+        if Self::path_is_png(path) {
+            return LoadedImage::is_animated_png(path);
+        }
+
         false
     }
 
@@ -74,23 +87,26 @@ impl ImageViewer {
             return true;
         }
 
-        if !Self::path_is_webp(path) {
+        let probe = if Self::path_is_webp(path) {
+            LoadedImage::is_animated_webp as fn(&Path) -> bool
+        } else if Self::path_is_png(path) {
+            LoadedImage::is_animated_png as fn(&Path) -> bool
+        } else {
             return false;
-        }
+        };
 
         let Some(stamp) = file_stamp_for_path(path) else {
             return false;
         };
 
-        if let Some((cached_stamp, cached_is_animated)) = self.webp_animation_probe_cache.get(path)
-        {
+        if let Some((cached_stamp, cached_is_animated)) = self.animation_probe_cache.get(path) {
             if *cached_stamp == stamp {
                 return *cached_is_animated;
             }
         }
 
-        let is_animated = LoadedImage::is_animated_webp(path);
-        self.webp_animation_probe_cache
+        let is_animated = probe(path);
+        self.animation_probe_cache
             .insert(path.to_path_buf(), (stamp, is_animated));
         is_animated
     }
@@ -104,7 +120,10 @@ impl ImageViewer {
         }
 
         if let Some(path) = self.current_media_path() {
-            if Self::path_is_gif(path.as_path()) || Self::path_is_webp(path.as_path()) {
+            if Self::path_is_gif(path.as_path())
+                || Self::path_is_webp(path.as_path())
+                || Self::path_is_png(path.as_path())
+            {
                 return self.is_probably_animated_image_path(path.as_path());
             }
         }

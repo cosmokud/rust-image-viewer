@@ -82,6 +82,19 @@ impl LoadedImage {
                     prefer_raw_thumbnail_or_scaled,
                 ),
             }
+        } else if extension_is(path, "png") && Self::is_animated_png(path) {
+            // Animated PNG: full animation, streamed by callers that probe first;
+            // fall back to the static (poster/first-frame) decode on any failure.
+            match Self::load_apng_with_options(path, max_texture_side, gif_filter, opts) {
+                Ok(img) if img.frame_count() > 1 => Ok(img),
+                _ => Self::load_static_with_options(
+                    path,
+                    max_texture_side,
+                    downscale_filter,
+                    opts,
+                    prefer_raw_thumbnail_or_scaled,
+                ),
+            }
         } else {
             Self::load_static_with_options(
                 path,
