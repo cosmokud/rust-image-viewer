@@ -6,6 +6,10 @@
 
 - **Legacy no-GStreamer installer renamed**: releases from 0.5.7 ship it as `rust-image-viewer_<version>_x64-setup-legacy-no-gstreamer.exe` (was `-setup-no-gstreamer-legacy.exe`), so the legacy installers sort together. Older releases keep the old name; the in-app updater falls back to it for this variant.
 
+### Fixed
+
+- **Volume thumb follows the cursor immediately when dragged**: the volume sliders gated on egui's `dragged()`, which is withheld until the pointer moves ~6 px or is held ~0.8 s, so the thumb sat still then jumped to catch up (clicking the bar was instant because `clicked()` has no such gate). The sliders now apply the pointer position on button-down — like the seekbars already did — before painting, in both Solo and manga video controls.
+
 ## [0.5.6] - 2026-12-10
 
 ### Added

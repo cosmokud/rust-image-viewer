@@ -280,7 +280,6 @@ impl ImageViewer {
                     }
 
                     // Volume slider
-                    let volume = player.volume() as f32;
                     let vol_slider_width = 80.0;
                     let vol_slider_height = 4.0;
                     let (vol_rect, vol_response) = ui.allocate_exact_size(
@@ -296,6 +295,32 @@ impl ImageViewer {
                         egui::Vec2::new(vol_slider_width, vol_slider_height),
                     );
 
+                    // Apply volume before painting so the thumb tracks the cursor
+                    // in the same frame, and gate on button-down rather than
+                    // dragged(): egui withholds dragged() from click_and_drag
+                    // widgets until the pointer moves past max_click_dist (6px)
+                    // or is held 0.8s, so the thumb sat still then jumped.
+                    if (vol_response.is_pointer_button_down_on() && primary_down)
+                        || vol_response.clicked()
+                        || vol_response.drag_stopped()
+                    {
+                        self.manga_video_volume_dragging = true;
+                        if let Some(new_vol) = Self::active_seek_pointer_fraction(ctx, vol_bar) {
+                            player.set_volume(new_vol as f64);
+                            // Persist user's volume choice for all manga videos
+                            self.manga_video_user_volume = Some(new_vol as f64);
+                            if player.is_muted() && new_vol > 0.0 {
+                                player.set_muted(false);
+                                // Also persist unmuted state
+                                self.manga_video_user_muted = Some(false);
+                            }
+                            self.config
+                                .update_video_state(player.is_muted(), player.volume());
+                            self.pending_idle_config_sync = true;
+                        }
+                    }
+
+                    let volume = player.volume() as f32;
                     ui.painter().rect_filled(vol_bar, 2.0, chrome.slider_track);
 
                     let vol_width = vol_bar.width() * volume;
@@ -313,24 +338,6 @@ impl ImageViewer {
                     ui.painter()
                         .circle_filled(vol_handle_center, 5.0, chrome.slider_handle);
 
-                    if vol_response.dragged() || vol_response.clicked() {
-                        self.manga_video_volume_dragging = true;
-                        if let Some(pos) = vol_response.interact_pointer_pos() {
-                            let new_vol =
-                                ((pos.x - vol_bar.min.x) / vol_bar.width()).clamp(0.0, 1.0);
-                            player.set_volume(new_vol as f64);
-                            // Persist user's volume choice for all manga videos
-                            self.manga_video_user_volume = Some(new_vol as f64);
-                            if player.is_muted() && new_vol > 0.0 {
-                                player.set_muted(false);
-                                // Also persist unmuted state
-                                self.manga_video_user_muted = Some(false);
-                            }
-                            self.config
-                                .update_video_state(player.is_muted(), player.volume());
-                            self.pending_idle_config_sync = true;
-                        }
-                    }
                     if vol_response.drag_stopped()
                         || (self.manga_video_volume_dragging && !primary_down)
                     {

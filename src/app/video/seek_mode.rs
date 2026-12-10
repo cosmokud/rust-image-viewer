@@ -335,6 +335,44 @@ impl ImageViewer {
                     }
 
                     // Volume slider
+                    let vol_slider_width = 80.0;
+                    let vol_slider_height = 4.0;
+                    let (vol_rect, vol_response) = ui.allocate_exact_size(
+                        egui::Vec2::new(vol_slider_width, 20.0),
+                        egui::Sense::click_and_drag(),
+                    );
+
+                    let vol_bar = egui::Rect::from_min_size(
+                        egui::pos2(
+                            vol_rect.min.x,
+                            vol_rect.center().y - vol_slider_height / 2.0,
+                        ),
+                        egui::Vec2::new(vol_slider_width, vol_slider_height),
+                    );
+
+                    // Apply volume before painting so the thumb tracks the cursor
+                    // in the same frame, and gate on button-down rather than
+                    // dragged(): egui withholds dragged() from click_and_drag
+                    // widgets until the pointer moves past max_click_dist (6px)
+                    // or is held 0.8s, so the thumb sat still then jumped.
+                    if (vol_response.is_pointer_button_down_on() && primary_down)
+                        || vol_response.clicked()
+                        || vol_response.drag_stopped()
+                    {
+                        self.is_volume_dragging = true;
+                        if let Some(new_vol) = Self::active_seek_pointer_fraction(ctx, vol_bar) {
+                            player.set_volume(new_vol as f64);
+                            // Unmute when adjusting volume
+                            if player.is_muted() && new_vol > 0.0 {
+                                player.set_muted(false);
+                            }
+                            self.config
+                                .update_video_state(player.is_muted(), player.volume());
+                            self.pending_idle_config_sync = true;
+                            self.volume_slider_visual = new_vol;
+                        }
+                    }
+
                     let volume = player.volume() as f32;
                     if !self.volume_slider_visual.is_finite() {
                         self.volume_slider_visual = volume;
@@ -352,20 +390,6 @@ impl ImageViewer {
                         }
                     }
                     let volume_visual = self.volume_slider_visual.clamp(0.0, 1.0);
-                    let vol_slider_width = 80.0;
-                    let vol_slider_height = 4.0;
-                    let (vol_rect, vol_response) = ui.allocate_exact_size(
-                        egui::Vec2::new(vol_slider_width, 20.0),
-                        egui::Sense::click_and_drag(),
-                    );
-
-                    let vol_bar = egui::Rect::from_min_size(
-                        egui::pos2(
-                            vol_rect.min.x,
-                            vol_rect.center().y - vol_slider_height / 2.0,
-                        ),
-                        egui::Vec2::new(vol_slider_width, vol_slider_height),
-                    );
 
                     // Volume background
                     ui.painter().rect_filled(vol_bar, 2.0, chrome.slider_track);
@@ -387,23 +411,6 @@ impl ImageViewer {
                     ui.painter()
                         .circle_filled(vol_handle_center, 5.0, chrome.slider_handle);
 
-                    // Handle volume changes
-                    if vol_response.dragged() || vol_response.clicked() {
-                        self.is_volume_dragging = true;
-                        if let Some(pos) = vol_response.interact_pointer_pos() {
-                            let new_vol =
-                                ((pos.x - vol_bar.min.x) / vol_bar.width()).clamp(0.0, 1.0);
-                            player.set_volume(new_vol as f64);
-                            // Unmute when adjusting volume
-                            if player.is_muted() && new_vol > 0.0 {
-                                player.set_muted(false);
-                            }
-                            self.config
-                                .update_video_state(player.is_muted(), player.volume());
-                            self.pending_idle_config_sync = true;
-                            self.volume_slider_visual = new_vol;
-                        }
-                    }
                     if vol_response.hovered() {
                         const VOLUME_WHEEL_POINTS_PER_STEP: f32 = 50.0;
                         const VOLUME_WHEEL_MAX_STEPS_PER_EVENT: f32 = 3.0;
