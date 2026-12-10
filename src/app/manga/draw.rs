@@ -1089,7 +1089,7 @@ impl ImageViewer {
 
         if gstreamer_available {
             // Update video focus - ensures only one video plays at a time (the focused one)
-            self.manga_update_video_focus();
+            self.manga_update_video_focus(ctx);
 
             // Long-strip playback keeps source-quality decode; this hook is intentionally
             // a no-op there and remains available for masonry-specific policy.

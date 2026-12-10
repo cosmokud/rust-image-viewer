@@ -65,13 +65,20 @@ impl ImageViewer {
 
     /// Update manga video playback based on current scroll position.
     /// Ensures only one video plays at a time (the focused one).
-    pub(crate) fn manga_update_video_focus(&mut self) {
+    ///
+    /// Input policy, shared with animations: mouse scrolling/hovering triggers
+    /// the focused tile's load/play instantly (no navigation-activity guard),
+    /// while a physically held keyboard scroll key defers the trigger — spawn,
+    /// resume seek and play — until the release frame.
+    pub(crate) fn manga_update_video_focus(&mut self, ctx: &egui::Context) {
         self.manga_poll_video_control_errors();
         if self.mode().is_solo() || self.image_list.is_empty() {
             self.manga_video_pending_play_after_paint = None;
             self.clear_pending_manga_video_load_with_reason("solo_or_empty");
             return;
         }
+
+        let keyboard_held = self.manga_keyboard_navigation_held(ctx);
 
         if !gstreamer_runtime_available() {
             if self.manga_focused_video_index.is_some() {
@@ -195,38 +202,45 @@ impl ImageViewer {
 
             let mut play_refused = false;
             if let Some(player) = self.manga_video_players.get_mut(&focused_idx) {
-                if focus_changed {
-                    let seeked =
-                        Self::seek_video_player_to_resume_position(player, resume_position);
-                    if crate::diag::enabled() {
-                        let displayed_pts = player.displayed_position();
-                        crate::diag::trace_lazy("hover-resume", || {
-                            format!(
-                                "idx={focused_idx} resume_pos_ms={} displayed_pts_ms={} seeked={seeked}",
-                                resume_position.map_or_else(
-                                    || "none".to_string(),
-                                    |d| d.as_millis().to_string(),
-                                ),
-                                displayed_pts.map_or_else(
-                                    || "none".to_string(),
-                                    |d| d.as_millis().to_string(),
-                                ),
-                            )
-                        });
+                if keyboard_held && (focus_changed || pending_play_after_paint) {
+                    // Held-key hold: focus keeps churning while the key is down, so
+                    // neither the resume seek nor play fires yet. The trigger is
+                    // deferred through pending_play_after_paint to the release frame
+                    // (focus stays latched below, so the seek/play run then).
+                    self.manga_video_pending_play_after_paint = Some(focused_idx);
+                } else if !keyboard_held {
+                    if focus_changed || pending_play_after_paint {
+                        let seeked =
+                            Self::seek_video_player_to_resume_position(player, resume_position);
+                        if crate::diag::enabled() {
+                            let displayed_pts = player.displayed_position();
+                            crate::diag::trace_lazy("hover-resume", || {
+                                format!(
+                                    "idx={focused_idx} resume_pos_ms={} displayed_pts_ms={} seeked={seeked}",
+                                    resume_position.map_or_else(
+                                        || "none".to_string(),
+                                        |d| d.as_millis().to_string(),
+                                    ),
+                                    displayed_pts.map_or_else(
+                                        || "none".to_string(),
+                                        |d| d.as_millis().to_string(),
+                                    ),
+                                )
+                            });
+                        }
                     }
-                }
 
-                // Enqueues only; a failed state change surfaces via the control-error poll.
-                if (focus_changed || pending_play_after_paint) && !player.is_playing() {
-                    let played_ok = player.play_async();
-                    if pending_play_after_paint && crate::diag::enabled() {
-                        let since_arrived_ms = self
-                            .diag_hover_trace
-                            .filter(|(idx, _, _, _)| *idx == focused_idx)
-                            .map(|(_, arrived_at, _, _)| arrived_at.elapsed().as_millis());
-                        let current_pts = player.displayed_position();
-                        crate::diag::trace_lazy("hover-play", || {
-                            format!(
+                    // Enqueues only; a failed state change surfaces via the control-error poll.
+                    if (focus_changed || pending_play_after_paint) && !player.is_playing() {
+                        let played_ok = player.play_async();
+                        if pending_play_after_paint && crate::diag::enabled() {
+                            let since_arrived_ms = self
+                                .diag_hover_trace
+                                .filter(|(idx, _, _, _)| *idx == focused_idx)
+                                .map(|(_, arrived_at, _, _)| arrived_at.elapsed().as_millis());
+                            let current_pts = player.displayed_position();
+                            crate::diag::trace_lazy("hover-play", || {
+                                format!(
                                 "idx={focused_idx} since_arrived_ms={} played_ok={played_ok} current_pts_ms={}",
                                 since_arrived_ms.map_or_else(
                                     || "none".to_string(),
@@ -237,23 +251,24 @@ impl ImageViewer {
                                     |d| d.as_millis().to_string(),
                                 ),
                             )
-                        });
-                    }
-                    if !played_ok {
-                        if pending_play_after_paint {
-                            self.manga_video_pending_play_after_paint = Some(focused_idx);
+                            });
                         }
-                        // Refused: keep focus unlatched so the next frame retries instead of
-                        // leaving this tile unable to play.
-                        play_refused = true;
-                        if self.last_video_play_refused_log.map_or(true, |at| {
-                            at.elapsed() >= Self::MANGA_VIDEO_PLAY_REFUSED_LOG_INTERVAL
-                        }) {
-                            self.last_video_play_refused_log = Some(Instant::now());
-                            crate::diag::trace(
-                                "video-control",
-                                "manga video control queue refused play; retrying next frame",
-                            );
+                        if !played_ok {
+                            if pending_play_after_paint {
+                                self.manga_video_pending_play_after_paint = Some(focused_idx);
+                            }
+                            // Refused: keep focus unlatched so the next frame retries instead of
+                            // leaving this tile unable to play.
+                            play_refused = true;
+                            if self.last_video_play_refused_log.map_or(true, |at| {
+                                at.elapsed() >= Self::MANGA_VIDEO_PLAY_REFUSED_LOG_INTERVAL
+                            }) {
+                                self.last_video_play_refused_log = Some(Instant::now());
+                                crate::diag::trace(
+                                    "video-control",
+                                    "manga video control queue refused play; retrying next frame",
+                                );
+                            }
                         }
                     }
                 }
@@ -307,7 +322,9 @@ impl ImageViewer {
                 );
             }
 
-            if !self.manga_video_load_pending_for_index(focused_idx) {
+            // Held-key hold applies to the spawn too (see the resident-player
+            // branch above); mouse scrolling spawns instantly on focus.
+            if !keyboard_held && !self.manga_video_load_pending_for_index(focused_idx) {
                 // Ensure GStreamer is initialized before background startup work.
                 self.gstreamer_initialized = true;
                 self.start_async_manga_focused_video_load(

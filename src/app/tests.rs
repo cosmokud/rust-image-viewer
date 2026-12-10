@@ -1459,6 +1459,102 @@ pub(crate) fn anim_prep_holds_while_keyboard_scroll_key_is_held() {
 }
 
 #[test]
+pub(crate) fn video_focus_holds_play_while_keyboard_scroll_key_is_held() {
+    // Video counterpart of the anim held-key hold: a resident player's resume
+    // seek/play must not fire while a scroll key is still held; the trigger is
+    // deferred to the release frame via pending_play_after_paint.
+    let Some(mut player) = VideoPlayer::new_test_stub((320, 180), true, false, None) else {
+        return;
+    };
+    let _wake_rx = player.attach_test_control_queue();
+    player.push_test_frame(320, 180, Some(Duration::ZERO));
+
+    let mut viewer = ImageViewer::default();
+    let path = PathBuf::from("clip_0.mp4");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+    viewer.manga_video_players.insert(0, player);
+    viewer.manga_video_player_paths.insert(0, path);
+    viewer.manga_video_pending_play_after_paint = Some(0);
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        !viewer.manga_video_players[&0].is_playing(),
+        "play must hold while the scroll key is still held"
+    );
+    assert_eq!(viewer.manga_video_pending_play_after_paint, Some(0));
+    assert_eq!(viewer.manga_focused_video_index, Some(0));
+
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        viewer.manga_video_players[&0].is_playing(),
+        "play must fire on the release frame"
+    );
+    assert_eq!(viewer.manga_video_pending_play_after_paint, None);
+}
+
+#[test]
+pub(crate) fn video_focus_holds_spawn_while_keyboard_scroll_key_is_held() {
+    // The load spawn obeys the same hold: no pipeline starts for a tile focused
+    // by a still-held scroll key; releasing the key spawns it on that update.
+    let mut viewer = ImageViewer::default();
+    viewer.set_image_list_raw(vec![PathBuf::from("clip_0.mp4")]);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_hovered_media_index = Some(0);
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        viewer.pending_manga_video_load.is_none(),
+        "spawn must hold while the scroll key is still held"
+    );
+
+    let mut raw = egui::RawInput::default();
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run_ui(raw, |_ui| {});
+    viewer.manga_update_video_focus(&ctx);
+    assert!(
+        viewer.pending_manga_video_load.is_some(),
+        "spawn must fire on the release frame"
+    );
+}
+
+#[test]
 pub(crate) fn anim_stream_drain_applies_the_parked_resume_frame() {
     // Regression: the drain-side resume apply sat in a dead `else if` branch, so a
     // frame parked past the decoded frontier (far jump away and back) never took
@@ -5425,7 +5521,7 @@ pub(crate) fn solo_to_masonry_and_gallery_handoff_installs_surface_and_live_play
         // When cursor is NOT hovering the tile, manga_update_video_focus records resume position,
         // clears focus, and keeps both live player and last-frame surface intact.
         viewer.manga_hovered_media_index = None;
-        viewer.manga_update_video_focus();
+        viewer.manga_update_video_focus(&egui::Context::default());
         assert_eq!(viewer.manga_focused_video_index, None);
         assert!(
             viewer.manga_video_players.contains_key(&0),
@@ -5660,7 +5756,7 @@ pub(crate) fn longstrip_scroll_past_video_to_image_retains_last_frame_until_offs
     viewer.manga_scroll_target = 450.0;
     assert_eq!(viewer.manga_get_focused_media_index(), 1);
 
-    viewer.manga_update_video_focus();
+    viewer.manga_update_video_focus(&egui::Context::default());
 
     assert_eq!(viewer.manga_focused_video_index, None);
     assert!(
@@ -5777,7 +5873,7 @@ pub(crate) fn apply_loaded_manga_focused_video_uploads_prerolled_frame_and_start
         );
 
         // Frame N+1: manga_update_video_focus consumes pending_play_after_paint and calls play_async.
-        viewer.manga_update_video_focus();
+        viewer.manga_update_video_focus(&egui::Context::default());
         assert_eq!(
             viewer.manga_video_pending_play_after_paint, None,
             "pending_play_after_paint must be consumed on Frame N+1 in {:?}",
@@ -5853,7 +5949,7 @@ pub(crate) fn deferred_manga_play_clears_on_unhover_and_resumes_on_solo_handoff(
         assert_eq!(viewer.manga_video_pending_play_after_paint, Some(0));
 
         viewer.manga_hovered_media_index = None;
-        viewer.manga_update_video_focus();
+        viewer.manga_update_video_focus(&egui::Context::default());
         assert_eq!(viewer.manga_video_pending_play_after_paint, None);
         assert!(!viewer
             .manga_video_players

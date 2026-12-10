@@ -937,7 +937,10 @@ frames — focus loss, the ±5-visible eviction, and the runtime-cache clear —
 lands and playback/upload hold still until then, like Solo's pending-resume hold. Animation
 prep has no navigation guard: mouse scrolling/hover spawns it instantly, and only a
 physically held keyboard scroll binding (`manga_keyboard_navigation_held`) delays it until
-release. Videos keep the navigation-activity guard for heavy work; their positions are
+release. Videos share that trigger policy in `manga_update_video_focus` (instant spawn/
+seek/play on mouse focus; held-key hold deferring all three to the release frame via
+`manga_video_pending_play_after_paint`) while keeping the navigation-activity guard for
+heavy work (LOD, mipmaps, demand); their positions are
 recorded at the matching drop points (`clear_manga_video_players`, Solo-internal navigation).
 
 ### 9.5 Image metadata (`src/image_metadata/`)
