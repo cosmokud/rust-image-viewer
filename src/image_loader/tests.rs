@@ -557,6 +557,32 @@ pub(crate) fn gif_under_full_decode_budget_seeks_without_redecoding() {
 }
 
 #[test]
+pub(crate) fn gif_block_scan_counts_frames_and_delays_without_decoding() {
+    let root = unique_temp_dir("image_loader_gif_block_scan");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("scan.gif");
+    write_gif(&path, 200);
+
+    let scan = LoadedImage::scan_gif_info(&path, Some(32)).expect("scan must succeed");
+    assert_eq!(scan.total_frames, 200);
+    assert!(!scan.truncated);
+    assert_eq!((scan.source_width, scan.source_height), (32, 32));
+    // write_gif sets frame i's delay to max(i, 1) * 4 centiseconds.
+    for (i, delay) in scan.frame_delays_ms.iter().enumerate() {
+        assert_eq!(*delay, LoadedImage::gif_delay_ms((i.max(1) * 4) as u16));
+    }
+
+    // A cut tail counts only the frames completed before the cut and flags truncation.
+    truncate_tail(&path, 60);
+    let cut = LoadedImage::scan_gif_info(&path, Some(32)).expect("truncated scan must succeed");
+    assert!(cut.truncated);
+    assert!(cut.total_frames < 200 && cut.total_frames > 0);
+    assert_eq!(cut.frame_delays_ms.len(), cut.total_frames);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 pub(crate) fn gif_with_no_readable_frame_is_an_error() {
     let root = unique_temp_dir("image_loader_unreadable_gif");
     fs::create_dir_all(&root).unwrap();

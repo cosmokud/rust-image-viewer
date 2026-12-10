@@ -163,18 +163,8 @@ impl LoadedImage {
         max_texture_side: Option<u32>,
         opts: &MetadataOptions,
     ) -> Result<GifScanInfo, String> {
-        use gif::DecodeOptions;
-
-        let reader = open_media_reader(path)?;
-        let mut decoder = DecodeOptions::new();
-        decoder.set_color_output(gif::ColorOutput::Indexed);
-
-        let mut decoder = decoder
-            .read_info(reader)
-            .map_err(|e| format!("Failed to read GIF: {}", e))?;
-
-        let width = decoder.width() as u32;
-        let height = decoder.height() as u32;
+        let (width, height, frame_delays_ms, truncated) = Self::scan_gif_blocks(path)?;
+        let (width, height) = (width as u32, height as u32);
         // GIF logical screen size is header data: bound it before any frame is composited.
         if let Some(err) = decode_budget_error(width, height) {
             return Err(err);
@@ -186,27 +176,6 @@ impl LoadedImage {
         let (target_width, target_height) =
             Self::target_dimensions(source_width, source_height, max_texture_side);
 
-        const MAX_FRAMES_SAFETY: usize = 4000;
-        let mut frame_delays_ms = Vec::new();
-        let mut truncated = false;
-        while frame_delays_ms.len() < MAX_FRAMES_SAFETY {
-            match decoder.read_next_frame() {
-                Ok(Some(frame)) => frame_delays_ms.push(Self::gif_delay_ms(frame.delay)),
-                // Clean end of stream: the GIF trailer was reached.
-                Ok(None) => break,
-                Err(err) => {
-                    // A corrupt or truncated stream is not a failed scan as long as frames were
-                    // already counted: this scan runs again on every retry of the tile, and the
-                    // frames before the corruption are what the tile renders.
-                    if frame_delays_ms.is_empty() {
-                        return Err(format!("GIF frame error: {}", err));
-                    }
-                    truncated = true;
-                    break;
-                }
-            }
-        }
-
         Ok(GifScanInfo {
             source_width,
             source_height,
@@ -216,6 +185,139 @@ impl LoadedImage {
             frame_delays_ms,
             truncated,
         })
+    }
+
+    /// Walk the GIF block structure collecting logical-screen dims, per-frame delays and the
+    /// truncated flag — without decoding any pixels. The previous scan ran every frame through
+    /// the LZW decoder just to read its delay, which cost about as much as the real decode and
+    /// delayed the first frame of large GIFs by seconds.
+    ///
+    /// Semantics mirror the old decoder-based scan: a malformed stream with no complete frame
+    /// is an error; one that breaks after some frames reports those frames with
+    /// `truncated = true` so callers can render what exists.
+    fn scan_gif_blocks(path: &Path) -> Result<(u16, u16, Vec<u32>, bool), String> {
+        fn read_exact(reader: &mut dyn BufReadSeek, buf: &mut [u8]) -> bool {
+            reader.read_exact(buf).is_ok()
+        }
+        fn skip(reader: &mut dyn BufReadSeek, n: u64) -> bool {
+            reader.seek(std::io::SeekFrom::Current(n as i64)).is_ok()
+        }
+        fn skip_sub_blocks(reader: &mut dyn BufReadSeek) -> bool {
+            loop {
+                let mut size = [0u8; 1];
+                if !read_exact(reader, &mut size) {
+                    return false;
+                }
+                if size[0] == 0 {
+                    return true;
+                }
+                if !skip(reader, size[0] as u64) {
+                    return false;
+                }
+            }
+        }
+
+        let mut reader = open_media_reader(path)?;
+        let reader: &mut dyn BufReadSeek = &mut *reader;
+
+        let mut header = [0u8; 6];
+        if !read_exact(reader, &mut header) || &header[..4] != b"GIF8" {
+            return Err("Failed to read GIF: invalid signature".to_string());
+        }
+        let mut screen = [0u8; 7];
+        if !read_exact(reader, &mut screen) {
+            return Err("GIF frame error: truncated logical screen descriptor".to_string());
+        }
+        let width = u16::from_le_bytes([screen[0], screen[1]]);
+        let height = u16::from_le_bytes([screen[2], screen[3]]);
+        if screen[4] & 0x80 != 0 {
+            let gct_bytes = 3u64 << ((screen[4] & 0x07) + 1);
+            if !skip(reader, gct_bytes) {
+                return Err("GIF frame error: truncated global color table".to_string());
+            }
+        }
+
+        const MAX_FRAMES_SAFETY: usize = 4000;
+        let mut frame_delays_ms: Vec<u32> = Vec::new();
+        let mut pending_delay_cs: Option<u16> = None;
+        let mut truncated = false;
+
+        'blocks: while frame_delays_ms.len() < MAX_FRAMES_SAFETY {
+            let mut introducer = [0u8; 1];
+            if !read_exact(reader, &mut introducer) {
+                truncated = true;
+                break;
+            }
+            match introducer[0] {
+                0x3B => break,
+                0x21 => {
+                    let mut label = [0u8; 1];
+                    if !read_exact(reader, &mut label) {
+                        truncated = true;
+                        break;
+                    }
+                    if label[0] == 0xF9 {
+                        // Graphic Control Extension: size byte, packed/delay/transparent
+                        // fields, then a zero terminator (read as a sub-block chain).
+                        let mut size = [0u8; 1];
+                        if !read_exact(reader, &mut size) {
+                            truncated = true;
+                            break;
+                        }
+                        let mut data = vec![0u8; size[0] as usize];
+                        if !read_exact(reader, &mut data) {
+                            truncated = true;
+                            break;
+                        }
+                        if data.len() >= 3 {
+                            pending_delay_cs = Some(u16::from_le_bytes([data[1], data[2]]));
+                        }
+                    }
+                    if !skip_sub_blocks(reader) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                0x2C => {
+                    let mut descriptor = [0u8; 9];
+                    if !read_exact(reader, &mut descriptor) {
+                        truncated = true;
+                        break;
+                    }
+                    if descriptor[8] & 0x80 != 0 {
+                        let lct_bytes = 3u64 << ((descriptor[8] & 0x07) + 1);
+                        if !skip(reader, lct_bytes) {
+                            truncated = true;
+                            break 'blocks;
+                        }
+                    }
+                    let mut min_code = [0u8; 1];
+                    if !read_exact(reader, &mut min_code) || !skip_sub_blocks(reader) {
+                        // The frame's pixels never completed: it does not count, exactly as
+                        // a decoder error on that frame would not have counted it.
+                        truncated = true;
+                        break;
+                    }
+                    frame_delays_ms.push(Self::gif_delay_ms(pending_delay_cs.unwrap_or(0)));
+                    pending_delay_cs = None;
+                }
+                _ => {
+                    if frame_delays_ms.is_empty() {
+                        return Err(format!(
+                            "GIF frame error: unknown block introducer 0x{:02X}",
+                            introducer[0]
+                        ));
+                    }
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+
+        if frame_delays_ms.is_empty() {
+            return Err("GIF frame error: no complete frames in GIF".to_string());
+        }
+        Ok((width, height, frame_delays_ms, truncated))
     }
 
     #[allow(dead_code)]
