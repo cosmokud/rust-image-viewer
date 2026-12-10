@@ -344,9 +344,16 @@ impl ImageViewer {
         // A real failure arrives through `take_control_error` and still raises the popup.
         if let Some(player) = self.video_player.as_mut() {
             player.toggle_play_pause_async();
+            return;
         }
 
-        if self.video_player.is_none() && self.is_video_playback_unavailable_active() {
+        // Solo animated images share the transport: no player, pause the frame advance.
+        if self.solo_animated_image_active() {
+            self.gif_paused = !self.gif_paused;
+            return;
+        }
+
+        if self.is_video_playback_unavailable_active() {
             self.queue_video_playback_unavailable_popup();
         }
     }

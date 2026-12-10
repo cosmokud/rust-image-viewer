@@ -15,10 +15,9 @@ impl ImageViewer {
             return true;
         }
 
-        self.image_list
-            .get(self.current_index)
-            .is_some_and(|path| Self::path_is_webp(path.as_path()))
-            && (self.anim_stream_rx.is_some() || !self.anim_stream_done)
+        // First-frame streaming (gif/webp/apng): only frame 1 is resident until the
+        // background streamer delivers more, so `is_animated` is still false.
+        self.anim_stream_rx.is_some() || !self.anim_stream_done
     }
 
     pub(crate) fn navigation_tooltip_previous(&self) -> &'static str {

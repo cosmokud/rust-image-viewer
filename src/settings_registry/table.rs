@@ -774,7 +774,7 @@ pub const SETTINGS: &[Setting] = &[
         tab: SettingsTab::Video,
         label: "Priority play/pause binding",
         group: "Priority bindings",
-        help: "Priority shortcut for toggling play/pause while a solo video is open. Defaults to Space, overriding file-marking while a solo video is active. Set to \"none\" to disable.",
+        help: "Priority shortcut for toggling play/pause while a solo video or animated image is open. Defaults to Space, overriding file-marking while one is active. Set to \"none\" to disable.",
         kind: SettingKind::Binding,
         applies: Applies::Live,
         unused: false,

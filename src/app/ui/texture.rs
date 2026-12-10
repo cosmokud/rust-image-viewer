@@ -106,7 +106,7 @@ impl ImageViewer {
             let media_playing = if self.solo_video_playback_mode_active() {
                 self.solo_video_playing_active()
             } else {
-                self.image.as_ref().is_some_and(|img| img.is_animated()) && !self.gif_paused
+                self.solo_animated_image_active() && !self.gif_paused
             };
             if media_playing
                 && self.config.video_priority_previous_file_binding.as_ref() == Some(&binding)
@@ -120,7 +120,7 @@ impl ImageViewer {
                 self.navigate_next_for_video_mode();
                 return true;
             }
-            if self.solo_video_playback_mode_active()
+            if (self.solo_video_playback_mode_active() || self.solo_animated_image_active())
                 && self.config.video_priority_play_pause_binding.as_ref() == Some(&binding)
             {
                 self.try_toggle_solo_video_play_pause();

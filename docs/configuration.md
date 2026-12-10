@@ -98,7 +98,7 @@ All keys live under **Apply Metadata** in Settings → Image and apply live; tur
 | `videos_only_navigation`         | `true`     | Skip non-video files when navigating in video-like playback mode.                                         |
 | `priority_previous_file_binding` | `pageup`   | Priority shortcut for previous file while a solo video is playing (`none` disables).                      |
 | `priority_next_file_binding`     | `pagedown` | Priority shortcut for next file while a solo video is playing (`none` disables).                          |
-| `priority_play_pause_binding`    | `space`    | Priority shortcut for play/pause while a solo video is open (`none` disables).                            |
+| `priority_play_pause_binding`    | `space`    | Priority shortcut for play/pause while a solo video or animated image is open (`none` disables).                            |
 
 ### Subtitles
 
