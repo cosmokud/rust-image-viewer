@@ -62,9 +62,17 @@ impl ImageViewer {
             self.reset_masonry_metadata_preload();
         }
         self.sync_all_manga_video_positions_to_resume();
+        // Park every resident animation at its current frame (the focused one's resume
+        // entry is what Solo picks up); resume frames themselves survive the suspend.
+        let anim_indices: Vec<usize> = self.manga_animated_images.keys().copied().collect();
+        for idx in anim_indices {
+            self.manga_park_anim(idx);
+        }
         self.clear_manga_runtime_workloads();
         self.manga_animated_images.clear();
         self.manga_anim_failed.clear();
         self.manga_anim_seekbar_total_frames.clear();
+        self.manga_anim_preps.clear();
+        self.manga_anim_placeholder_uploads.clear();
     }
 }

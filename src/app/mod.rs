@@ -1096,6 +1096,16 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_anim_failed: HashSet<usize>,
     /// Stabilized frame count for manga seekbars while streaming.
     pub(crate) manga_anim_seekbar_total_frames: HashMap<usize, usize>,
+    /// Frame each animated image was parked at (by path, like video preview resume): the
+    /// tile keeps showing that frame as its placeholder and playback resumes from it.
+    pub(crate) manga_anim_resume_by_path: HashMap<PathBuf, usize>,
+    /// In-flight asynchronous preparations of focused animated images (first frame or
+    /// windowed load on a worker). Scrolling never waits on these; the tile keeps showing
+    /// its thumbnail until the prep lands.
+    pub(crate) manga_anim_preps: HashMap<usize, crossbeam_channel::Receiver<MangaAnimPrepResult>>,
+    /// Parked animated indices whose current frame still needs uploading into the tile
+    /// texture slot (e.g. frames transferred back from Solo).
+    pub(crate) manga_anim_placeholder_uploads: HashSet<usize>,
 
     // ============ MANGA VIDEO CONTROLS FIELDS ============
     /// Whether seeking is active in manga mode video controls
@@ -1657,6 +1667,9 @@ impl ImageViewer {
             manga_anim_stream_done: HashMap::new(),
             manga_anim_failed: HashSet::new(),
             manga_anim_seekbar_total_frames: HashMap::new(),
+            manga_anim_resume_by_path: HashMap::new(),
+            manga_anim_preps: HashMap::new(),
+            manga_anim_placeholder_uploads: HashSet::new(),
 
             // Manga video controls fields
             manga_video_seeking: false,

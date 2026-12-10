@@ -1339,6 +1339,15 @@ pub(crate) struct AsyncImageLoad {
     pub(crate) gif_filter: FilterType,
 }
 
+/// Outcome of preparing a focused manga animated image on a worker thread: either the first
+/// frame of a streamable animation (the rest follows over the stream channel), a complete
+/// animation loaded in one piece (windowed GIF / non-streamable), or a decode failure.
+pub(crate) enum MangaAnimPrepResult {
+    Streamed(LoadedImage),
+    Complete(LoadedImage),
+    Failed,
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingVideoThumbnailPlaceholder {
     pub(crate) path: PathBuf,

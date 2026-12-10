@@ -19,7 +19,11 @@ impl ImageViewer {
         }
 
         if self.mode().is_masonry() && self.masonry_navigation_active_for_heavy_work() {
+            if let Some(prev_idx) = self.manga_focused_anim_index {
+                self.manga_park_anim(prev_idx);
+            }
             self.manga_anim_streams.clear();
+            self.manga_anim_preps.clear();
             self.manga_focused_anim_index = None;
             return false;
         }
@@ -42,8 +46,10 @@ impl ImageViewer {
         let focused_anim_idx = self.manga_get_focused_animated_index();
         self.manga_focused_anim_index = focused_anim_idx;
 
-        // Ensure only one animated WebP stream is active at a time.
-        // Any non-focused streams are dropped and their animations reset to the first frame.
+        // Ensure only one animated-image stream is active at a time.
+        // Any non-focused stream is dropped and its animation parked at the current
+        // frame (the tile texture already shows it); a later refocus restarts the
+        // stream past the frames already resident.
         let focused = focused_anim_idx;
         let streams_to_drop: Vec<usize> = self
             .manga_anim_streams
@@ -60,7 +66,7 @@ impl ImageViewer {
 
             self.manga_anim_streams.remove(idx);
             self.manga_anim_seekbar_total_frames.remove(idx);
-            self.manga_reset_anim_to_first_frame(ctx, *idx, stream_done);
+            self.manga_park_anim(*idx);
             if !stream_done {
                 self.manga_anim_stream_done.insert(*idx, false);
             }
@@ -68,23 +74,13 @@ impl ImageViewer {
 
         if prev_focused != focused_anim_idx {
             if let Some(new_idx) = focused_anim_idx {
-                let stream_done = self
-                    .manga_anim_stream_done
-                    .get(&new_idx)
-                    .copied()
-                    .unwrap_or(true);
-                self.manga_reset_anim_to_first_frame(ctx, new_idx, stream_done);
+                self.manga_apply_anim_resume(new_idx);
                 needs_repaint = true;
             }
 
             if let Some(prev_idx) = prev_focused {
                 if !streams_to_drop.contains(&prev_idx) {
-                    let stream_done = self
-                        .manga_anim_stream_done
-                        .get(&prev_idx)
-                        .copied()
-                        .unwrap_or(true);
-                    self.manga_reset_anim_to_first_frame(ctx, prev_idx, stream_done);
+                    self.manga_park_anim(prev_idx);
                 }
             }
         }
@@ -95,129 +91,74 @@ impl ImageViewer {
         let viewport_bottom = viewport_top + viewport_h;
         let vis_start = self.manga_index_at_y(viewport_top);
         let vis_end = self.manga_index_at_y(viewport_bottom);
-        // ── Start/prepare animation source for the focused animated item only ──
+        // Land background preparations and parked placeholder uploads first: neither ever
+        // blocks scrolling, and both must settle before the focused item updates below.
+        if self.manga_drain_anim_preps() {
+            needs_repaint = true;
+        }
+        if self.manga_drain_anim_placeholder_uploads(ctx) {
+            needs_repaint = true;
+        }
+
+        // \u2500\u2500 Start/prepare animation source for the focused animated item only \u2500\u2500
+        // Preparation runs on a worker thread (like video players start in the background):
+        // while it is in flight the tile keeps showing its decoded thumbnail texture.
         if let Some(idx) = focused_anim_idx.filter(|&idx| !self.manga_media_is_unloadable(idx)) {
             // Already have the full animation?
-            if !(self.manga_animated_images.contains_key(&idx)
+            let already_complete = self.manga_animated_images.contains_key(&idx)
                 && self
                     .manga_anim_stream_done
                     .get(&idx)
                     .copied()
-                    .unwrap_or(true))
-                // Already streaming?
-                && !self.manga_anim_streams.contains_key(&idx)
-                // Already tried and failed?
-                && !self.manga_anim_failed.contains(&idx)
-            {
+                    .unwrap_or(true);
+            // Already streaming or preparing?
+            let busy = self.manga_anim_streams.contains_key(&idx)
+                || self.manga_anim_preps.contains_key(&idx);
+            // Already tried and failed?
+            let failed = self.manga_anim_failed.contains(&idx);
+            if !already_complete && !busy && !failed {
                 if let Some(path) = self.image_list.get(idx).cloned() {
-                    let cached_side_floor = self
-                        .manga_texture_cache
-                        .peek_texture_dimensions_for_path(idx, path.as_path())
-                        .map(|(w, h)| w.max(h).max(1))
-                        .unwrap_or(1)
-                        .min(self.max_texture_side.max(1));
-                    let target_side = self
-                        .manga_target_texture_side_for_dynamic_media(
-                            idx,
-                            MangaMediaType::AnimatedImage,
+                    // Breadcrumb before the animated decode, as for static/video decodes.
+                    let target_side = self.manga_anim_target_side(idx);
+                    crate::diag::note_file(idx, "anim-start", || {
+                        format!(
+                            "idx={idx} file={} bytes={} side={target_side}",
+                            Self::diag_file_label(&path),
+                            std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0)
                         )
-                        .max(cached_side_floor);
-
-                    let stream_kind = LoadedImage::animation_stream_kind(
-                        &path,
-                        Some(target_side),
-                        &self.metadata_options(),
-                    );
-                    if stream_kind.is_some() {
-                        // Streamable animation (WebP, or GIF under the full-decode budget):
-                        // frame 1 now, the rest from the background worker.
-                        // Breadcrumb before the animated decode, as for static/video decodes.
-                        crate::diag::note_file(idx, "anim-start", || {
-                            format!(
-                                "idx={idx} file={} bytes={} side={target_side}",
-                                Self::diag_file_label(&path),
-                                std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0)
-                            )
-                        });
-                        if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
+                    });
+                    if let Some(held_frames) = self
+                        .manga_animated_images
+                        .get(&idx)
+                        .map(|img| img.frame_count())
+                    {
+                        // Parked mid-stream entry: resume the stream past resident frames.
+                        match LoadedImage::start_streaming_animation_with_options(
                             &path,
                             Some(target_side),
                             active_gif_filter,
                             &self.metadata_options(),
-                            1,
+                            held_frames,
                         ) {
-                            self.manga_anim_streams.insert(idx, rx);
-                            self.manga_anim_stream_done.insert(idx, false);
-
-                            // Ensure there's a LoadedImage entry with at least the first frame.
-                            if !self.manga_animated_images.contains_key(&idx) {
-                                match LoadedImage::load_first_frame_only_with_options(
-                                    &path,
-                                    Some(target_side),
-                                    active_downscale_filter,
-                                    active_gif_filter,
-                                    &self.metadata_options(),
-                                    true,
-                                ) {
-                                    Ok(img) => {
-                                        self.manga_animated_images.insert(idx, img);
-                                    }
-                                    Err(_) => {
-                                        anim_render_failed.push(idx);
-                                    }
-                                }
+                            Some(rx) => {
+                                self.manga_anim_streams.insert(idx, rx);
+                                self.manga_anim_stream_done.insert(idx, false);
+                                self.manga_anim_seekbar_total_frames
+                                    .entry(idx)
+                                    .or_insert(held_frames);
                             }
-                            let base_frames = self
-                                .manga_animated_images
-                                .get(&idx)
-                                .map(|img| img.frame_count())
-                                .unwrap_or(1);
-                            self.manga_anim_seekbar_total_frames
-                                .entry(idx)
-                                .or_insert(base_frames);
-                        } else {
-                            self.manga_anim_failed.insert(idx);
+                            None => {
+                                self.manga_anim_stream_done.insert(idx, true);
+                            }
                         }
                     } else {
-                        // Over-budget GIFs (windowed storage) and anything else animated:
-                        // load the animation directly.
-                        match LoadedImage::load_with_max_texture_side_and_options(
-                            &path,
-                            Some(target_side),
+                        self.manga_spawn_anim_prep(
+                            idx,
+                            path,
+                            target_side,
                             active_downscale_filter,
                             active_gif_filter,
-                            &self.metadata_options(),
-                            true,
-                        ) {
-                            Ok(img) if img.is_animated() => {
-                                let total_frames = img.frame_count();
-                                self.manga_animated_images.insert(idx, img);
-                                self.manga_anim_stream_done.insert(idx, true);
-                                self.manga_anim_seekbar_total_frames
-                                    .insert(idx, total_frames.max(1));
-                            }
-                            Ok(img) => {
-                                // Decoded, but not as animation: a single usable frame is all
-                                // this file has. Show it as a still instead of retrying.
-                                self.manga_animated_images.insert(idx, img);
-                                self.manga_anim_stream_done.insert(idx, true);
-                                self.manga_anim_seekbar_total_frames.remove(&idx);
-                                self.manga_anim_failed.insert(idx);
-                            }
-                            Err(_) => {
-                                let has_thumbnail = self.image_list.get(idx).is_some_and(|path| {
-                                    self.manga_texture_cache.contains_for_path(idx, path)
-                                });
-                                if has_thumbnail {
-                                    // The tile already shows a frame; only the animation is
-                                    // unavailable, so it stays a still image.
-                                    self.manga_anim_failed.insert(idx);
-                                } else {
-                                    // Nothing drawable at all: X card, and no further decodes.
-                                    self.manga_mark_media_unloadable(idx);
-                                }
-                            }
-                        }
+                        );
                     }
                 }
             }
@@ -250,16 +191,20 @@ impl ImageViewer {
                         }
                     }
                 }
+            } else if drained_this_tick > 0 {
+                // A parked resume frame may have just become resident.
+                self.manga_apply_anim_resume(idx);
             }
             if disconnected {
+                self.manga_clamp_anim_resume(idx);
                 self.manga_anim_streams.remove(&idx);
                 self.manga_anim_stream_done.insert(idx, true);
                 self.manga_anim_seekbar_total_frames.remove(&idx);
             }
         }
 
-        // Request repaint while any stream is active.
-        if !self.manga_anim_streams.is_empty() {
+        // Request repaint while any stream or preparation is active.
+        if !self.manga_anim_streams.is_empty() || !self.manga_anim_preps.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -411,6 +356,8 @@ impl ImageViewer {
 
         for idx in indices_to_remove {
             self.manga_animated_images.remove(&idx);
+            self.manga_anim_preps.remove(&idx);
+            self.manga_anim_placeholder_uploads.remove(&idx);
             self.manga_anim_streams.remove(&idx);
             self.manga_anim_stream_done.remove(&idx);
             self.manga_anim_seekbar_total_frames.remove(&idx);

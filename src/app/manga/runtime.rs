@@ -150,8 +150,11 @@ impl ImageViewer {
         if let Some(keep_path) = keep_path {
             self.manga_video_preview_resume_by_path
                 .retain(|path, _| path.as_path() == keep_path);
+            self.manga_anim_resume_by_path
+                .retain(|path, _| path.as_path() == keep_path);
         } else {
             self.manga_video_preview_resume_by_path.clear();
+            self.manga_anim_resume_by_path.clear();
         }
     }
 

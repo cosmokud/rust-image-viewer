@@ -580,6 +580,7 @@ impl ImageViewer {
                     self.clear_manga_video_textures();
                     self.manga_video_preview_resume_secs.clear();
                     self.manga_video_preview_resume_by_path.clear();
+                    self.manga_anim_resume_by_path.clear();
                 }
             }
         }

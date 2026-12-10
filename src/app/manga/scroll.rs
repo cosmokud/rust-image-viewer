@@ -362,6 +362,9 @@ impl ImageViewer {
         self.manga_animated_images.clear();
         self.manga_anim_failed.clear();
         self.manga_anim_seekbar_total_frames.clear();
+        self.manga_anim_resume_by_path.clear();
+        self.manga_anim_preps.clear();
+        self.manga_anim_placeholder_uploads.clear();
 
         self.reset_masonry_metadata_preload();
     }
