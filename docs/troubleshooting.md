@@ -22,12 +22,12 @@
 1. `Image is too large to decode` — the file exceeds `max_decode_megapixels` (default 256 MP). Raise it in Settings -> Performance -> Decode limits, or in `config.ini`. The slider stops at 1024 MP, but the number box beside it (and the key itself in `config.ini`) accepts more, so `10000` is a valid entry.
 2. `Not enough free memory to decode` — the file is above `large_decode_threshold_megapixels` and needs more than half of the currently available RAM. Close something, or raise the threshold so the check stops applying to files that size.
 3. Large images load slowly one at a time — that is `parallel_large_decodes = 1`. The setting accepts 1 or 2; 2 is the ceiling, because past that the limit that binds is memory bandwidth rather than the slot count. Raise `large_decode_threshold_megapixels` instead if ordinary photos are being treated as large (the default threshold is 16 MP).
-4. An animated GIF or WebP inside Long Strip / Masonry shows a spinner longer than expected — tiles only decode as far as the screen reaches and sharpen once motion settles for 600 ms; stop scrolling and the visible tiles refine.
+4. An animated GIF, WebP, or APNG inside Long Strip / Masonry shows a spinner longer than expected — tiles only decode as far as the screen reaches and sharpen once motion settles for 600 ms; stop scrolling and the visible tiles refine. If `anim_hover_delay_ms` is raised above `0`, preparation also waits for focus to settle that long first (the spinner covers the wait).
 5. A camera RAW file fails to decode at full size (or only its preview shows) — no WIC codec for that format is installed. Install the [**Microsoft Raw Image Extension**](https://apps.microsoft.com/detail/9nctdw2w1bh8?hl=en-US&gl=ID) from the Microsoft Store (or your camera maker's codec) and restart the viewer.
 
 ## Cache
 
-1. If metadata seems stale, delete `%LOCALAPPDATA%\rust-image-viewer\metadata_cache.redb`. The app also resets the cache automatically on schema changes or corruption.
+1. If metadata seems stale, delete `%LOCALAPPDATA%\rust-image-viewer\metadata_cache.redb`. Older cache record shapes migrate in place on open; the app rebuilds the file automatically only for a pre-split database or corruption.
 2. To cap disk usage, lower `metadata_cache_max_size_mb`.
 3. Gallery and Long Strip tiles stay resident until `texture_cache_vram_limit_mb` is exceeded — this is deliberate, and a tile you scroll back to is a redraw rather than a reload. Lower the budget (it applies live) if VRAM is tight; raising it releases nothing until the next eviction.
 

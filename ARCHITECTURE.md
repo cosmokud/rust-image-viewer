@@ -10,8 +10,7 @@ code for a given behaviour actually lives, in the order a question is normally a
 where is it, why is it built that way). Read §2 for the map, §3–§5 for the request lifetime, and
 jump to the chapter whose subject matches the change you were asked to make.
 
-Documented against **0.5.5** (image metadata, camera RAW, the subtitle overhaul with exact ASS
-rendering, and the default-app re-registration are new since 0.5.4; the `wgpu`/DX12 renderer and
+Documented against **0.5.6** (APNG playback, GIF streaming with a 1 GiB full-decode budget, worker-prepared strip animations with parked-frame resume and a live Solo handoff, and byte-budget metadata-cache eviction are new since 0.5.5; image metadata, camera RAW and the subtitle overhaul came with 0.5.5; the `wgpu`/DX12 renderer and
 GPU shaders came with 0.5.0. The previous revision of this file covered 0.4.8, and 0.4.1-rc.5
 before it).
 
@@ -53,7 +52,7 @@ src/
                           `use crate::prelude::*;` instead of repeating the list)
   app/                    the application itself — see §2.3
   config/                 configuration: INI alias table, Config struct, defaults, presets
-  image_loader/           static image + GIF + animated WebP decode, directory enumeration
+  image_loader/           static image + GIF + animated WebP + APNG decode, directory enumeration
   image_metadata/         image metadata probing and visual application (EXIF/IPTC/XMP/C2PA/ICC/MakerNotes)
   manga_loader/           Long Strip / Masonry background pipeline
   metadata_cache/         persistent redb dimension cache + its writer thread
@@ -151,7 +150,7 @@ src/app/
 | `input/` | 5 | `draw_controls` (the whole top/bottom chrome), `handle_input`, action dispatch, binding evaluation, priority shortcuts |
 | `folder/` | 6 | media list mutation, folder placeholder cards, breadcrumbs, back/forward history, scan polling |
 | `files/` | 9 | mark selection, file action menu, rename, clipboard/cut/copy/paste/delete, context menu, file-size probes, global file shortcuts |
-| `media/` | 8 | `load_media_internal`, async solo image/video loads, media swap placeholders, displayed-size maths, animated (GIF/WebP) controls |
+| `media/` | 8 | `load_media_internal`, async solo image/video loads, media swap placeholders, displayed-size maths, animated (GIF/WebP/APNG) controls |
 | `solo/` | 4 | solo texture cache, LOD target sides, neighbour probing, neighbour preloading |
 | `video/` | 10 | playback availability state, track popups, video navigation, vector icons, resume positions, seek gesture, seekbar, first-frame extraction |
 | `manga/` | 41 | everything Long Strip and Masonry: layouts, uploads, demand accounting, preload, drawing, video tiles, scroll physics, playback safety gate |
@@ -561,7 +560,11 @@ recorded in `fallback_dimension_indices`, which is what keeps a guess from becom
 decode never writes `1920x1080` at all, and `activate_masonry_authoritative_dimension_lock()`
 refuses to lock while `has_fallback_dimensions()` is still true — so the folder metadata snapshot
 is never persisted from invented geometry, and the layout cannot freeze on a guess. Warm-up
-pauses when leaving masonry, resumes when the list signature is unchanged.
+pauses when leaving masonry, resumes when the list signature is unchanged. The warmup modal's
+minimize keeps the batch tick advancing while minimized, so background probing continues
+instead of stalling until restore; its close pauses into Gallery with the probed dimensions
+persisted to the folder snapshot, so re-entering Masonry resumes the warmup where it left off
+(`cancel_masonry_metadata_preload_to_gallery` in `preload_meta.rs`).
 
 Code: `src/manga_loader/dim_base.rs`, `src/app/masonry/dim_cache.rs`,
 `src/app/manga/preload_meta.rs`.
@@ -942,7 +945,10 @@ frames — focus loss, the ±5-visible eviction, and the runtime-cache clear —
 lands and playback/upload hold still until then, like Solo's pending-resume hold. Animation
 prep has no navigation guard: mouse scrolling/hover spawns it instantly, and only a
 physically held keyboard scroll binding (`manga_keyboard_navigation_held`) delays it until
-release. Videos share that trigger policy in `manga_update_video_focus` (instant spawn/
+release. `anim_hover_delay_ms` (default 0) additionally gates prep/stream start on focus
+stability: any focused-index change resets the timer, so every scroll source — wheel,
+scrollbar, PageUp/PageDown, Home/End, arrows, autoscroll, programmatic jumps — is covered
+without per-input tracking, and the tile shows the loading spinner during the wait. Videos share that trigger policy in `manga_update_video_focus` (instant spawn/
 seek/play on mouse focus; held-key hold deferring all three to the release frame via
 `manga_video_pending_play_after_paint`) while keeping the navigation-activity guard for
 heavy work (LOD, mipmaps, demand); their positions are
@@ -1334,11 +1340,11 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 ### 12.3 Settings (`src/settings_registry/`)
 
-- `table.rs`: `SETTINGS` — 156 entries (including 51 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
+- `table.rs`: `SETTINGS` — 157 entries (including 51 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
   applies, unused, action }`. This is the single declaration of every editable value; `id` equals the
   table index (a new entry renumbers the tail, so `api.rs` ids must move with it) and `group` is the
   card the row is drawn under (e.g. Performance holds `Hardware`, `Decode limits`, `Image scaling`,
-  `Caches`; Appearance holds `Theme` and `Masonry`). Deprecated `gallery_*` shortcut keys are
+  `Caches`, `Animation`; Appearance holds `Theme` and `Masonry`). Deprecated `gallery_*` shortcut keys are
   accepted as read/rewrite aliases for canonical `masonry_*` entries.
 - `SettingKind::Int { min, max, slider_only, hard_min }`: `slider_only` is the distinction that
   matters for the decode limits — the slider stops at the documented range, while the box beside it
@@ -1348,6 +1354,10 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 - `accessors.rs`: generic `value_of` / `set_bool` / `set_num_field` / `set_text` over `Config`.
 - The eight `metadata_*` rows (Image tab, left of Video) are plain live toggles building
   `MetadataOptions`; toggling one invalidates the metadata/texture/layout caches (§9.5).
+- Off toggles read against their cards in both themes: the off track (`toggle_off_track` /
+  `toggle_off_track_hover` in `theme.rs`) is a distinct fill from the card surface with its own
+  hover fill — in dark mode it was previously the exact card colour, so an off toggle merged
+  into the Settings background. Contrast-ratio tests pin the separation.
 - `api.rs`: `get`, `get_num`, `set`, `set_num`, `capture`, `apply_values`,
   `setting_index_for_key`, `settings_search_results`, `app_consequence`.
 - `AppConsequence` (`types.rs`) is the live-apply hook: `apply_values` reports which settings need
@@ -1453,6 +1463,19 @@ bindings.
   spot. Video loads do not open the seekbar either — only hover and interaction do.
 - Audio/subtitle popups are in `src/app/video/tracks.rs`; external subtitle discovery matches the
   video stem (`external_subtitle_options_for_video`).
+- Pointer menus are constrained above the bottom seekbar while it is visible
+  (`bottom_seekbar_occupancy` / `menu_available_rect` in `src/app/ui/menu.rs`, keyed on the
+  `show_video_controls` latch in both Solo and strip), so a menu clicked near the bottom edge
+  moves up instead of sliding under the bar.
+- A committed video seek is served by `position()` (`src/video_player/player_seek.rs`) until a
+  real query lands near the target (or 2.5 s pass): while the pipeline flushes and prerolls,
+  raw queries answer 0/nothing, which flashed the Solo and strip seekbar thumbs to the left
+  edge for a few frames after every release/click. Animated-image seekbars seek synchronously
+  and are unaffected.
+- Loading spinners take priority over tile play glyphs, including while an async animation
+  prep is in flight (`manga_anim_preps` counts as loading in `src/app/manga/draw_item.rs`).
+  The animated-image play/pause transport reuses the video transport icon
+  (`video_control_icon_button`), Solo and strip alike.
 - Solo Fullscreen / Floating Solo failure view (`src/app/ui/draw_image.rs::draw_solo_media_error`):
   the centered `X` plus the real decode/playback text, verbose and selectable, with a Copy button
   — the missing-GStreamer notice is reserved for when GStreamer genuinely is not installed. The
@@ -1800,7 +1823,11 @@ There is no `gstreamer-audio` dependency: audio is wired through `playbin`'s own
 | `winres` (build-dep) | Icon embedding, build-commit stamping, and the `riv_legacy_build` cfg for the legacy installer variant |
 
 `fs_extra` and `directories` are no longer build dependencies: `build.rs` no longer copies
-`assets/config.ini` beside the exe or syncs AppData config at build time.
+`assets/config.ini` beside the exe or syncs AppData config at build time. Stopping a running
+copy so the link can replace its exe also no longer lives in `build.rs`: a build script cannot
+tell `cargo test --release` from a final binary build (both arrive as `PROFILE=release`), so
+killing there murdered a running app during tests. `Stop-RunningApp` now lives in the
+final-build scripts (`scripts/build-release.ps1`, `build-installers.ps1`) only.
 
 ---
 

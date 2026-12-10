@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Free &amp; portable Windows 10/11 photo, GIF, WebP, PSD, and video viewer featuring<br/>
+  Free &amp; portable Windows 10/11 photo, GIF, WebP, APNG, PSD, and video viewer featuring<br/>
   zero-flicker scroll zoom, hardware-accelerated video playback (D3D12, D3D11), animated media support, and a dedicated Stash organizer.
 </p>
 
@@ -71,9 +71,9 @@ It is not a bloated photo editor, cloud-synced cataloger, or heavy DAM. It focus
 - **Zero-Flicker Scroll Zoom:** A native layered overlay resizes and repaints above a cloaked window while zooming, handing every queued click, drag, right-click, middle-click, and keyboard shortcut back cleanly without flicker. Zoom, rotation, and filtering run on the GPU through a WGSL shader.
 - **GPU Renderer with Zero-Copy Video:** The viewer draws through `wgpu` on DX12, and decoded video frames are imported as shared D3D12/D3D11 textures instead of being copied through the CPU, so 4K playback and dense grids cost far less memory bandwidth.
 - **Light and Dark Themes:** Follow the Windows light/dark setting or pin either theme, applied instantly to the viewer chrome, Settings, Stash, dialogs, and native title bars.
-- **Long Strip & Masonry Fullscreen Layouts:** Switch seamlessly between **Long Strip** (continuous vertical scrolling ideal for sequential frames, reference sheets, and multi-page image sets) and **Masonry** (dense multi-column grid for browsing large photo and media directories). Both use directional prefetching, LOD buckets, and self-healing visible tiles to stay smooth across thousands of items.
+- **Long Strip & Masonry Fullscreen Layouts:** Switch seamlessly between **Long Strip** (continuous vertical scrolling ideal for sequential frames, reference sheets, and multi-page image sets) and **Masonry** (dense multi-column grid for browsing large photo and media directories). Both use directional prefetching, LOD buckets, and self-healing visible tiles to stay smooth across thousands of items. The Masonry layout warmup modal can be minimized (warmup keeps running in the background) or closed to continue in Gallery, with probed progress kept.
 - **Instant Large-Folder Navigation:** Natural filename sorting, single-instance window reuse, drag-and-drop loading, and a persistent metadata cache that makes reopening large directories noticeably faster.
-- **Unified Animated GIF, Animated WebP & Video Playback:** Play animated GIFs, animated WebP files, and videos directly alongside static photos in the same viewer—including inside Long Strip and Masonry grids, where frames decode only for visible tiles. A playing tile keeps playing when it opens in Solo and upgrades to full resolution in the background without a pause, instead of restarting.
+- **Unified Animated GIF, Animated WebP, Animated PNG & Video Playback:** Play animated GIFs, animated WebP files, animated PNGs, and videos directly alongside static photos in the same viewer—including inside Long Strip and Masonry grids, where frames decode only for visible tiles and scrolling never waits on the UI thread. A playing video or animated-image tile keeps playing when it opens in Solo and upgrades to full resolution in the background without a pause, instead of restarting.
 - **Hardware-Accelerated Video Player (GStreamer):** GPU-accelerated decoding via **D3D12** and **D3D11** with automatic fallback to software decode if a hardware decoder stalls, plus embedded and external subtitle and audio track selection.
 - **Dedicated Stash Window for Asset Curation:** Mark, collect, filter, preview, and organize files across multiple folders in a standalone gallery window with drag-and-drop, badges, and a file details inspector.
 - **Safe File Management with Full Undo & Redo:** Use `Ctrl+Z` / `Ctrl+Y` to undo or redo Recycle Bin deletions, file renames, and Stash changes behind detached confirmation dialogs that verify the file is still restorable.
@@ -95,7 +95,7 @@ File types are detected directly by extension, and every supported image and vid
 | Format | File Extensions | Notes |
 | ------ | --------------- | ----- |
 | **JPEG** | `.jpg`, `.jpeg` | Standard & high-resolution photos |
-| **PNG** | `.png` | Lossless & transparent graphics |
+| **PNG** | `.png` | Lossless & transparent graphics; animated PNG (APNG) playback |
 | **WebP** | `.webp` | Static and animated WebP playback |
 | **GIF** | `.gif` | Static and animated GIF playback |
 | **PSD** | `.psd` | Adobe Photoshop document viewing |
@@ -104,7 +104,7 @@ File types are detected directly by extension, and every supported image and vid
 | **ICO** | `.ico` | Windows icon files |
 | **Camera RAW** | `.3fr`, `.ari`, `.arq`, `.arw`, `.bay`, `.cap`, `.cr2`, `.cr3`, `.crw`, `.dcr`, `.dcs`, `.dng`, `.drf`, `.eip`, `.erf`, `.fff`, `.iiq`, `.k25`, `.kdc`, `.mdc`, `.mef`, `.mos`, `.mrw`, `.nef`, `.nrw`, `.obm`, `.orf`, `.pef`, `.ptx`, `.pxn`, `.r3d`, `.raf`, `.raw`, `.rw2`, `.rwl`, `.rwz`, `.sr2`, `.srf`, `.srw`, `.x3f` | Full-frame decode through Windows WIC — requires a system RAW codec (see note below) |
 
-Animated GIF and animated WebP play natively in floating, solo fullscreen, Long Strip, and Masonry modes without launching an external player.
+Animated GIF, animated WebP, and animated PNG (APNG) play natively in floating, solo fullscreen, Long Strip, and Masonry modes without launching an external player.
 
 **RAW prerequisite:** RAW pixels come from Windows system codecs, not a bundled decoder, so install the free [**Microsoft Raw Image Extension**](https://apps.microsoft.com/detail/9nctdw2w1bh8?hl=en-US&gl=ID) from the Microsoft Store (or your camera maker's WIC codec) for the formats you shoot. Without a codec for a format, its embedded JPEG preview may still show in grids, but the full-resolution image cannot be decoded.
 
@@ -158,7 +158,7 @@ To unblock the downloaded file:
 
 ### Video Playback Prerequisites (GStreamer)
 
-Image viewing (including animated GIF, WebP, and PSD) works immediately with zero external dependencies. Video playback uses GStreamer:
+Image viewing (including animated GIF, WebP, APNG, and PSD) works immediately with zero external dependencies. Video playback uses GStreamer:
 
 1. If you use the **bundled installer**, GStreamer is configured automatically.
 2. If you use the **portable executable** or `-no-gstreamer` installer, download and install the **64-bit MSVC runtime** from [gstreamer.freedesktop.org/download](https://gstreamer.freedesktop.org/download/).
@@ -193,7 +193,7 @@ Switch between **Long Strip** and **Masonry** using the mode buttons in the bott
 - **Left-click drag:** Pan the current image or view.
 - **Right-click on side zone or black bar:** Jump to the previous or next file.
 - **Middle-click:** Start smooth freehand autoscroll.
-- **Space / `Ctrl+Left-click`:** Mark or unmark the hovered item for your Stash.
+- **Space:** In Solo, pause/resume a video or animated image; otherwise mark the hovered item for your Stash. **Ctrl+Left-click:** mark/unmark the hovered item.
 - **Right-click an item (Long Strip / Masonry):** Open that item directly in solo fullscreen.
 - **Context & Stash menus:** Reveal file in Windows Explorer, open in default app, or launch the Windows **Open with** picker.
 - **`Ctrl+Z` / `Ctrl+Y`:** Undo and redo Recycle Bin deletes, renames, and Stash changes with safety confirmation dialogs.
@@ -238,8 +238,8 @@ Yes. If you want a faster, lighter, offline-first alternative to Windows 10/11 P
 ### How does it handle folders with thousands of images and videos?
 Rust Image Viewer uses a background directory indexer, persistent metadata caching, an off-thread decode pool, and a unified demand planner for Long Strip and Masonry views. Only visible tiles and a bounded directional prefetch margin are decoded and uploaded, keeping memory usage and frame rates stable across large folders.
 
-### Does it support viewing Photoshop `.psd`, animated `.gif`, and animated `.webp` files?
-Yes. Static images (`.jpg`, `.png`, `.bmp`, `.ico`, `.tiff`, `.psd`) as well as animated `.gif` and animated `.webp` files render natively without plugins or external codecs. Camera RAW also opens, but full decoding needs the Microsoft Raw Image Extension installed (see Formats above).
+### Does it support viewing Photoshop `.psd`, animated `.gif`, animated `.webp`, and animated `.png` (APNG) files?
+Yes. Static images (`.jpg`, `.png`, `.bmp`, `.ico`, `.tiff`, `.psd`) as well as animated `.gif`, `.webp`, and `.png` files render natively without plugins or external codecs. Camera RAW also opens, but full decoding needs the Microsoft Raw Image Extension installed (see Formats above).
 
 ### Is there a portable version that doesn't require installation?
 Yes. Every GitHub release includes standalone portable executables (`rust-image-viewer.exe` for AVX2 CPUs and `rust-image-viewer-legacy.exe` for older SSE4.2 CPUs).

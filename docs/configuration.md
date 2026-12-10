@@ -19,7 +19,7 @@ The settings live in the preset file `%APPDATA%\rust-image-viewer\presets\<name>
 | `window_title_show_full_path`                   | `auto`     | `auto` = filename in floating, full path in fullscreen. `true` = always full path. `false` = filename only. |
 | `copy_path_separator`                           | `forward_slash` | Separator the `Copy Path` rows on the title bar and breadcrumb bar write: `forward_slash` (`Photos/Trips/Harbor.jpg`) or `native` (as Windows prints it). |
 | `vsync`                                         | `true`     | Enable vsync to reduce tearing.                                                                    |
-| `metadata_cache_max_size_mb`                    | `1024`     | Max on-disk size of the metadata cache in MiB. `0` disables the cap.                              |
+| `metadata_cache_max_size_mb`                    | `1024`     | Max on-disk size of the metadata cache in MiB, enforced by evicting oldest-written records first (no entry-count cap); older record shapes migrate in place on open instead of wiping the cache. `0` disables the cap. |
 | `masonry_metadata_ram_cache_limit_mb`           | `2048`     | Maximum RAM budget in MiB for per-folder Masonry metadata preload snapshots.                       |
 | `theme`                                         | `system`   | UI color theme: `system` (follow Windows), `light`, or `dark`.                                     |
 | `background_rgb`                                | `0, 0, 0`  | Background color as an RGB triplet.                                                                |
@@ -146,9 +146,9 @@ key in the preset file, is not limited to that range, and the value is used exac
 | Key                             | Default    | Meaning                                                                           |
 | ------------------------------- | ---------- | --------------------------------------------------------------------------------- |
 | `downscale_filter`              | `lanczos3` | Downscale filter for the CPU decode path (solo stills, thumbnails, strip/page decodes before upload). The GPU scaling shader picks its own kernel from the texture filter and the actual scale ratio. |
-| `gif_resize_filter`             | `triangle` | CPU resize filter for GIF frames.                                                 |
+| `gif_resize_filter`             | `triangle` | CPU resize filter for animated-image (GIF/WebP/APNG) frames.                                     |
 | `texture_filter_static`         | `linear`   | GPU texture filtering for static images.                                          |
-| `texture_filter_animated`       | `linear`   | GPU texture filtering for GIF / animated WebP.                                    |
+| `texture_filter_animated`       | `linear`   | GPU texture filtering for GIF / animated WebP / APNG.                                             |
 | `texture_filter_video`          | `linear`   | GPU texture filtering for video.                                                  |
 | `manga_mipmap_static`           | `true`     | Enable mipmaps for static textures in Long Strip / Masonry.                       |
 | `manga_mipmap_video_thumbnails` | `true`     | Enable mipmaps for video thumbnails in Long Strip / Masonry.                      |
