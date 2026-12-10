@@ -2,6 +2,10 @@
 
 ## [0.5.6] - Unreleased
 
+### Fixed
+
+- **Large GIFs no longer stutter every few seconds**: GIFs too big to hold fully decoded play through a sliding 72-frame window, and crossing into the next window re-decoded the stream from frame 0 on the UI thread — a freeze of several hundred milliseconds every couple of seconds, growing toward the end of the file and again at every loop. The next window now decodes on a background worker while the current one plays and is swapped in on the crossing; an unanticipated seek still decodes synchronously as before.
+
 ## [0.5.5] - 2026-12-10
 
 ### Added

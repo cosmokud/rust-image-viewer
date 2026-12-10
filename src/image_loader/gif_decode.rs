@@ -140,6 +140,9 @@ impl LoadedImage {
                 window_size,
                 global_frame: 0,
                 truncated: scan.truncated,
+                prefetch_rx: None,
+                prefetch_start: None,
+                prefetched: None,
             }),
         })
     }

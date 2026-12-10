@@ -451,6 +451,70 @@ pub(crate) fn truncated_gif_window_reseek_does_not_turn_into_an_error() {
 }
 
 #[test]
+pub(crate) fn gif_window_crossing_uses_background_prefetch() {
+    let root = unique_temp_dir("image_loader_gif_window_prefetch");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("prefetch.gif");
+    // More frames than the window keeps, so `load_gif` picks windowed storage.
+    write_gif(&path, 200);
+
+    let mut loaded = LoadedImage::load_with_max_texture_side(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        FilterType::Nearest,
+    )
+    .expect("a long GIF must load");
+    assert!(
+        matches!(loaded.animation_storage, AnimationStorage::GifWindow(_)),
+        "200 frames must use windowed storage"
+    );
+
+    // Stepping into the second half of the first window starts the background decode of
+    // the next window; playback crosses into it at frame `GIF_FRAME_WINDOW_SIZE`.
+    loaded.set_frame(GIF_FRAME_WINDOW_SIZE / 2);
+    let crossing = GIF_FRAME_WINDOW_SIZE;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        loaded.set_frame(GIF_FRAME_WINDOW_SIZE / 2 + 1);
+        let prefetched = match &loaded.animation_storage {
+            AnimationStorage::GifWindow(state) => match &state.prefetched {
+                Some((start, frames)) => {
+                    *start <= crossing && crossing < start.saturating_add(frames.len())
+                }
+                None => false,
+            },
+            AnimationStorage::FullyDecoded => false,
+        };
+        if prefetched {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the next GIF window was never prefetched in the background"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // The crossing consumes the prefetched window (no synchronous re-decode from frame 0)
+    // and immediately starts prefetching the window after it.
+    loaded.set_frame(crossing);
+    assert_eq!(loaded.current_frame_index(), crossing);
+    match &loaded.animation_storage {
+        AnimationStorage::GifWindow(state) => {
+            assert_eq!(state.window_start, crossing - GIF_FRAME_WINDOW_SIZE / 2);
+            assert!(
+                state.prefetch_rx.is_some() || state.prefetched.is_some(),
+                "adopting a prefetched window must kick off the next prefetch"
+            );
+        }
+        AnimationStorage::FullyDecoded => panic!("windowed storage must be kept"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 pub(crate) fn gif_with_no_readable_frame_is_an_error() {
     let root = unique_temp_dir("image_loader_unreadable_gif");
     fs::create_dir_all(&root).unwrap();

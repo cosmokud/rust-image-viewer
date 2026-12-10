@@ -149,6 +149,12 @@ pub(crate) struct GifWindowState {
     /// The stream ran out while frames were still coming (a truncated GIF). Window re-seeks
     /// must not turn that into a hard error after the first window already rendered.
     pub(crate) truncated: bool,
+    /// Background decode of the next window, started while the current window plays so a
+    /// window crossing never re-decodes on the caller's thread. `prefetch_start` is the
+    /// global frame that window begins at; `prefetched` holds it once the worker finishes.
+    pub(crate) prefetch_rx: Option<crossbeam_channel::Receiver<(usize, Vec<ImageFrame>)>>,
+    pub(crate) prefetch_start: Option<usize>,
+    pub(crate) prefetched: Option<(usize, Vec<ImageFrame>)>,
 }
 
 pub(crate) struct GifScanInfo {
