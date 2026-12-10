@@ -486,7 +486,7 @@ jobs:
             "rust-image-viewer_${version}_x64-setup.exe",
             "rust-image-viewer_${version}_x64-setup-no-gstreamer.exe",
             "rust-image-viewer_${version}_x64-setup-legacy.exe",
-            "rust-image-viewer_${version}_x64-setup-no-gstreamer-legacy.exe",
+            "rust-image-viewer_${version}_x64-setup-legacy-no-gstreamer.exe",
             'rust-image-viewer.exe',
             'rust-image-viewer-legacy.exe'
           )
@@ -509,7 +509,7 @@ jobs:
             target/packager/*-setup.exe
             target/packager/*-setup-no-gstreamer.exe
             target/packager/*-setup-legacy.exe
-            target/packager/*-setup-no-gstreamer-legacy.exe
+            target/packager/*-setup-legacy-no-gstreamer.exe
             target/packager/rust-image-viewer.exe
             target/packager/rust-image-viewer-legacy.exe
           if-no-files-found: error

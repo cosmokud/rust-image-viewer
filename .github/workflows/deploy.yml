@@ -113,7 +113,7 @@ jobs:
             target/packager/*-setup.exe
             target/packager/*-setup-no-gstreamer.exe
             target/packager/*-setup-legacy.exe
-            target/packager/*-setup-no-gstreamer-legacy.exe
+            target/packager/*-setup-legacy-no-gstreamer.exe
             target/packager/rust-image-viewer.exe
             target/packager/rust-image-viewer-legacy.exe
             target/packager/version.txt
@@ -152,7 +152,7 @@ jobs:
             target/packager/*-setup.exe
             target/packager/*-setup-no-gstreamer.exe
             target/packager/*-setup-legacy.exe
-            target/packager/*-setup-no-gstreamer-legacy.exe
+            target/packager/*-setup-legacy-no-gstreamer.exe
             target/packager/rust-image-viewer.exe
             target/packager/rust-image-viewer-legacy.exe
             target/packager/version.txt

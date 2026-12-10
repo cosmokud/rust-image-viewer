@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.7] - Unreleased
+
+### Changed
+
+- **Legacy no-GStreamer installer renamed**: releases from 0.5.7 ship it as `rust-image-viewer_<version>_x64-setup-legacy-no-gstreamer.exe` (was `-setup-no-gstreamer-legacy.exe`), so the legacy installers sort together. Older releases keep the old name; the in-app updater falls back to it for this variant.
+
 ## [0.5.6] - 2026-12-10
 
 ### Added

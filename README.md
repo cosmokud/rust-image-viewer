@@ -136,7 +136,7 @@ Download the latest Windows installer or portable `.exe` from the [GitHub Releas
 | Build Variant | CPU Instruction Set | Compatible Processors | Available Downloads |
 | ------------- | ------------------- | --------------------- | ------------------- |
 | **Standard** | AVX2 (`x86-64-v3`) | Intel 4th Gen+ (2013+), AMD Ryzen+ (all Windows 11 PCs) | `*-setup.exe` (bundled GStreamer)<br/>`*-setup-no-gstreamer.exe`<br/>`rust-image-viewer.exe` (portable) |
-| **Legacy** | SSE4.2 (`x86-64-v2`) | Older CPUs without AVX2 (Intel 1st–3rd Gen, AMD FX) | `*-setup-legacy.exe` (bundled GStreamer)<br/>`*-setup-no-gstreamer-legacy.exe`<br/>`rust-image-viewer-legacy.exe` (portable) |
+| **Legacy** | SSE4.2 (`x86-64-v2`) | Older CPUs without AVX2 (Intel 1st–3rd Gen, AMD FX) | `*-setup-legacy.exe` (bundled GStreamer)<br/>`*-setup-legacy-no-gstreamer.exe`<br/>`rust-image-viewer-legacy.exe` (portable) |
 
 * **Want video out of the box?** Download the bundled `*-setup.exe` installer (includes GStreamer).
 * **Already have GStreamer or want a portable image viewer?** Use `*-setup-no-gstreamer.exe` or the standalone portable `rust-image-viewer.exe`.

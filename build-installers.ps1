@@ -533,7 +533,7 @@ Get-ChildItem -LiteralPath $outputDir -File -ErrorAction SilentlyContinue |
 $configDir = Join-Path $outputDir ".packager-configs"
 $noGstreamerConfig = Join-Path $configDir "packager-no-gstreamer.toml"
 $withGstreamerConfig = Join-Path $configDir "packager-with-gstreamer.toml"
-$legacyNoGstreamerConfig = Join-Path $configDir "packager-no-gstreamer-legacy.toml"
+$legacyNoGstreamerConfig = Join-Path $configDir "packager-legacy-no-gstreamer.toml"
 $legacyWithGstreamerConfig = Join-Path $configDir "packager-with-gstreamer-legacy.toml"
 $bundleRoot = Join-Path $outputDir ".with-gstreamer"
 $releaseBinariesDir = Join-Path $repoRoot "target\release"
@@ -549,9 +549,9 @@ Invoke-Packager -ConfigPath $noGstreamerConfig -OutputDir $outputDir
 Rename-PackagedInstaller -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -Suffix "-no-gstreamer"
 
 Write-PackagerConfig -ConfigPath $legacyNoGstreamerConfig -RepoRoot $repoRoot -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -BinariesDir $legacyBinariesDir -IncludeGStreamer $false
-Write-Host "Building no-GStreamer legacy installer (NSIS)..."
+Write-Host "Building legacy no-GStreamer installer (NSIS)..."
 Invoke-Packager -ConfigPath $legacyNoGstreamerConfig -OutputDir $outputDir
-Rename-PackagedInstaller -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -Suffix "-no-gstreamer-legacy"
+Rename-PackagedInstaller -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -Suffix "-legacy-no-gstreamer"
 
 Write-PackagerConfig -ConfigPath $legacyWithGstreamerConfig -RepoRoot $repoRoot -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -BinariesDir $legacyBinariesDir -IncludeGStreamer $true
 Write-Host "Building bundled-GStreamer legacy installer (NSIS)..."

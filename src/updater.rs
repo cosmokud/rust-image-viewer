@@ -116,7 +116,7 @@ impl InstallVariant {
             Self::ModernBundled => "",
             Self::ModernSeparate => "-no-gstreamer",
             Self::LegacyBundled => "-legacy",
-            Self::LegacySeparate => "-no-gstreamer-legacy",
+            Self::LegacySeparate => "-legacy-no-gstreamer",
         }
     }
 
@@ -322,6 +322,15 @@ fn installer_path(version: &str, variant: InstallVariant) -> String {
     )
 }
 
+/// Releases before 0.5.7 named the legacy-separate installer
+/// `-setup-no-gstreamer-legacy.exe`; copies of those releases still ask for
+/// that name, so their download falls back to it.
+fn pre_rename_legacy_separate_path(version: &str) -> String {
+    format!(
+        "{RELEASE_PATH}/v{version}/rust-image-viewer_{version}_x64-setup-no-gstreamer-legacy.exe"
+    )
+}
+
 /// Fetch the installer for a release, answering with the file it is in, ready to
 /// be run.
 fn fetch_installer(version: &str) -> Option<PathBuf> {
@@ -342,7 +351,11 @@ fn fetch_installer(version: &str) -> Option<PathBuf> {
 /// has, and the two bytes a Windows executable opens with.
 fn fetch_installer_body(path: &Path, version: &str) -> Option<u64> {
     let variant = current_install_variant();
-    let reply = http::request(RELEASE_HOST, &installer_path(version, variant))?;
+    let mut reply = http::request(RELEASE_HOST, &installer_path(version, variant));
+    if reply.is_none() && variant == InstallVariant::LegacySeparate {
+        reply = http::request(RELEASE_HOST, &pre_rename_legacy_separate_path(version));
+    }
+    let reply = reply?;
 
     let total = reply.length.unwrap_or(0);
     DOWNLOAD_TOTAL.store(total, Ordering::Relaxed);
@@ -720,7 +733,12 @@ mod tests {
         );
         assert_eq!(
             installer_name("0.5.0", InstallVariant::LegacySeparate),
-            "rust-image-viewer_0.5.0_x64-setup-no-gstreamer-legacy.exe"
+            "rust-image-viewer_0.5.0_x64-setup-legacy-no-gstreamer.exe"
+        );
+        assert_eq!(
+            pre_rename_legacy_separate_path("0.5.0"),
+            "/cosmokud/rust-image-viewer/releases/download/v0.5.0/\
+             rust-image-viewer_0.5.0_x64-setup-no-gstreamer-legacy.exe"
         );
     }
 
