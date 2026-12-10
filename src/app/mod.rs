@@ -1087,6 +1087,13 @@ pub(crate) struct ImageViewer {
     /// Solo frame to jump to once the stream reaches it (the frame the manga placeholder
     /// was parked at), mirroring video preview resume into Solo.
     pub(crate) anim_resume_pending: Option<usize>,
+    /// Focused strip animation captured for Solo entry (see PendingAnimHandoff).
+    pub(crate) pending_solo_anim_handoff: Option<PendingAnimHandoff>,
+    /// Background Solo-resolution re-stream after a handoff: frames collect here until
+    /// the buffer covers the playhead, then swap into `self.image` wholesale.
+    pub(crate) anim_upgrade_rx: Option<crossbeam_channel::Receiver<ImageFrame>>,
+    pub(crate) anim_upgrade_frames: Vec<ImageFrame>,
+    pub(crate) anim_upgrade_ended: bool,
 
     /// Per-index streaming receivers for manga mode animated WebPs.
     /// Multiple animations can stream in parallel (one per visible animated item).
@@ -1667,6 +1674,10 @@ impl ImageViewer {
             anim_stream_done: true,
             anim_seekbar_total_frames: None,
             anim_resume_pending: None,
+            pending_solo_anim_handoff: None,
+            anim_upgrade_rx: None,
+            anim_upgrade_frames: Vec::new(),
+            anim_upgrade_ended: false,
             manga_anim_streams: HashMap::new(),
             manga_anim_stream_done: HashMap::new(),
             manga_anim_failed: HashSet::new(),

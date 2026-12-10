@@ -83,6 +83,68 @@ impl ImageViewer {
             if !self.anim_stream_done {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
+
+            // Drain a Solo-resolution upgrade above a handed-off strip animation. Frames
+            // collect until they cover the playhead (or the upgrade stream ends), then
+            // swap in wholesale and keep streaming into the swapped frames — playback
+            // never pauses for the re-decode, mirroring the video HQ hot-swap.
+            if self.anim_upgrade_rx.is_some() {
+                const MAX_UPGRADE_FRAMES_PER_TICK: usize = 8;
+                let mut drained_this_tick = 0usize;
+                let mut upgrade_disconnected = false;
+                loop {
+                    if drained_this_tick >= MAX_UPGRADE_FRAMES_PER_TICK {
+                        break;
+                    }
+                    let Some(rx) = self.anim_upgrade_rx.as_ref() else {
+                        break;
+                    };
+                    match rx.try_recv() {
+                        Ok(frame) => {
+                            self.anim_upgrade_frames.push(frame);
+                            drained_this_tick += 1;
+                            needs_repaint = true;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            upgrade_disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if upgrade_disconnected {
+                    self.anim_upgrade_ended = true;
+                    self.anim_upgrade_rx = None;
+                }
+                let playhead = self
+                    .image
+                    .as_ref()
+                    .map(|img| img.current_frame_index())
+                    .unwrap_or(0);
+                if !self.anim_upgrade_frames.is_empty()
+                    && (self.anim_upgrade_frames.len() > playhead || self.anim_upgrade_ended)
+                {
+                    if let Some(img) = self.image.as_mut() {
+                        let current = img.current_frame_index();
+                        img.frames = std::mem::take(&mut self.anim_upgrade_frames);
+                        if !img.frames.is_empty() {
+                            img.set_frame(current);
+                        }
+                    }
+                    if self.anim_upgrade_ended {
+                        self.anim_stream_rx = None;
+                        self.anim_stream_done = true;
+                    } else {
+                        self.anim_stream_rx = self.anim_upgrade_rx.take();
+                        self.anim_stream_done = false;
+                    }
+                    self.anim_upgrade_ended = false;
+                    needs_repaint = true;
+                }
+                if self.anim_upgrade_rx.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+            }
         }
 
         if matches!(self.current_media_type, Some(MediaType::Video))

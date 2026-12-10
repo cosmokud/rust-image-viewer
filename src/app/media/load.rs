@@ -372,6 +372,18 @@ impl ImageViewer {
                 let max_tex =
                     Self::solo_image_load_texture_side(target_lod_side, self.max_texture_side);
 
+                // Strip->Solo animation handoff first: the focused strip animation (frames
+                // + live stream) moves over untouched, so Solo continues at the parked
+                // frame with no re-decode pause, like the video player handoff.
+                if self.try_install_solo_anim_handoff(path, max_tex, false) {
+                    if !defer_directory_work_for_fast_startup {
+                        self.schedule_solo_probe_window(path, media_type);
+                    }
+                    self.perf_metrics
+                        .record(Metric::LoadMediaPrepareMs, load_media_start.elapsed());
+                    return;
+                }
+
                 if self.try_load_image_from_decoded_cache(path, max_tex, gif_filter, false) {
                     if !defer_directory_work_for_fast_startup {
                         self.schedule_solo_probe_window(path, media_type);

@@ -240,6 +240,73 @@ impl ImageViewer {
         true
     }
 
+    /// Install a strip animation captured for Solo entry: its decoded frames and live
+    /// stream move over untouched, so playback continues at the parked frame with no
+    /// re-decode pause — the animated-image counterpart of the video player handoff.
+    /// A Solo-resolution upgrade stream starts in the background when the transferred
+    /// frames are below Solo target size and swaps in once it covers the playhead.
+    pub(crate) fn try_install_solo_anim_handoff(
+        &mut self,
+        path: &PathBuf,
+        max_texture_side: u32,
+        preserve_view_on_complete: bool,
+    ) -> bool {
+        let Some(stash) = self.pending_solo_anim_handoff.take() else {
+            return false;
+        };
+        if stash.img.path != *path {
+            return false;
+        }
+        if !preserve_view_on_complete {
+            self.consume_deferred_media_view_reset();
+        }
+        self.image = Some(stash.img);
+        self.retained_media_placeholder_visible = false;
+        self.clear_current_image_texture_upload();
+        self.image_changed =
+            Self::solo_image_load_completion_should_apply_layout(preserve_view_on_complete);
+        if !preserve_view_on_complete {
+            self.pending_media_layout = false;
+        }
+        self.error_message = None;
+        self.anim_stream_rx = stash.rx;
+        self.anim_stream_path = Some(path.clone());
+        self.anim_stream_done = stash.done;
+        self.anim_resume_pending = None;
+        self.anim_seekbar_total_frames =
+            Some(self.image.as_ref().map(|i| i.frame_count()).unwrap_or(1));
+        self.start_anim_upgrade_if_needed(path, max_texture_side);
+        true
+    }
+
+    fn start_anim_upgrade_if_needed(&mut self, path: &PathBuf, max_texture_side: u32) {
+        self.anim_upgrade_rx = None;
+        self.anim_upgrade_frames.clear();
+        self.anim_upgrade_ended = false;
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        let Some(frame) = img.frames.first() else {
+            return;
+        };
+        let (display_w, display_h) = img.display_dimensions();
+        let (target_w, target_h) =
+            LoadedImage::target_dimensions(display_w, display_h, Some(max_texture_side));
+        if frame.width >= target_w && frame.height >= target_h {
+            return;
+        }
+        let gif_filter = self.config.gif_resize_filter.to_image_filter();
+        if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
+            path,
+            Some(max_texture_side),
+            gif_filter,
+            &self.metadata_options(),
+            0,
+        ) {
+            self.anim_upgrade_rx = Some(rx);
+        }
+    }
+
     pub(crate) fn has_valid_decoded_image_cache_entry(
         &mut self,
         path: &PathBuf,

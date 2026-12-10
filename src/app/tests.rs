@@ -1309,6 +1309,86 @@ pub(crate) fn the_solo_view_keeps_the_grid_it_left_behind() {
 }
 
 #[test]
+pub(crate) fn suspend_captures_focused_anim_for_solo_handoff() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.manga_focused_anim_index = Some(0);
+    viewer.manga_animated_images.insert(
+        0,
+        crate::image_loader::LoadedImage {
+            path: path.clone(),
+            frames: (0..3)
+                .map(|_| ImageFrame {
+                    pixels: vec![255, 0, 0, 255],
+                    width: 8,
+                    height: 8,
+                    delay_ms: 100,
+                    color_image: None,
+                })
+                .collect(),
+            current_frame: 1,
+            last_frame_time: std::time::Instant::now(),
+            original_width: 8,
+            original_height: 8,
+            animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+        },
+    );
+
+    viewer.manga_suspend_runtime_for_solo_fullscreen();
+
+    // The focused entry moved into the handoff stash instead of being dropped with the rest.
+    assert!(viewer.manga_animated_images.is_empty());
+    let stash = viewer
+        .pending_solo_anim_handoff
+        .as_ref()
+        .expect("focused animation must be captured for Solo handoff");
+    assert_eq!(stash.img.frame_count(), 3);
+    assert_eq!(stash.img.current_frame_index(), 1);
+    assert!(stash.done);
+    assert!(stash.rx.is_none());
+    assert_eq!(viewer.manga_anim_resume_by_path.get(&path), Some(&1));
+}
+
+#[test]
+pub(crate) fn solo_anim_handoff_installs_frames_and_starts_upgrade() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.pending_solo_anim_handoff = Some(crate::app::state::PendingAnimHandoff {
+        img: crate::image_loader::LoadedImage {
+            path: path.clone(),
+            frames: (0..3)
+                .map(|_| ImageFrame {
+                    pixels: vec![255, 0, 0, 255],
+                    width: 8,
+                    height: 8,
+                    delay_ms: 100,
+                    color_image: None,
+                })
+                .collect(),
+            current_frame: 2,
+            last_frame_time: std::time::Instant::now(),
+            original_width: 800,
+            original_height: 450,
+            animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+        },
+        rx: None,
+        done: true,
+    });
+
+    assert!(viewer.try_install_solo_anim_handoff(&path, 1024, false));
+    let img = viewer.image.as_ref().expect("handoff image installed");
+    assert_eq!(img.frame_count(), 3);
+    assert_eq!(img.current_frame_index(), 2);
+    assert!(viewer.anim_stream_done);
+    // Tile-size frames below Solo target: the upgrade stream must be running.
+    assert!(viewer.anim_upgrade_rx.is_some());
+    // A second install attempt finds no stash.
+    assert!(!viewer.try_install_solo_anim_handoff(&path, 1024, false));
+}
+
+#[test]
 pub(crate) fn solo_anim_frame_transfers_to_manga_placeholder_on_resume_sync() {
     let mut viewer = ImageViewer::default();
     let path = std::path::PathBuf::from("anim.gif");

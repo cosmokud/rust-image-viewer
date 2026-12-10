@@ -68,6 +68,28 @@ impl ImageViewer {
         for idx in anim_indices {
             self.manga_park_anim(idx);
         }
+        // Capture the focused animation for Solo handoff (like extracting the strip video
+        // player): frames + live stream move over untouched instead of being dropped and
+        // re-decoded from frame 0 at Solo size. Windowed GIFs keep the cold-load path.
+        self.pending_solo_anim_handoff = None;
+        if let Some(idx) = self.manga_focused_anim_index {
+            if let Some(img) = self.manga_animated_images.remove(&idx) {
+                if matches!(
+                    img.animation_storage,
+                    crate::image_loader::AnimationStorage::FullyDecoded
+                ) {
+                    let rx = self.manga_anim_streams.remove(&idx);
+                    let done = self
+                        .manga_anim_stream_done
+                        .get(&idx)
+                        .copied()
+                        .unwrap_or(true);
+                    self.pending_solo_anim_handoff = Some(PendingAnimHandoff { img, rx, done });
+                } else {
+                    self.manga_animated_images.insert(idx, img);
+                }
+            }
+        }
         self.clear_manga_runtime_workloads();
         self.manga_animated_images.clear();
         self.manga_anim_failed.clear();

@@ -1348,6 +1348,15 @@ pub(crate) enum MangaAnimPrepResult {
     Failed,
 }
 
+/// A focused strip animation captured at Solo entry, mirroring the video player handoff:
+/// decoded frames and the live stream receiver move to Solo untouched (no re-decode, no
+/// restart from frame 0), and a Solo-resolution upgrade stream swaps in behind playback.
+pub(crate) struct PendingAnimHandoff {
+    pub(crate) img: LoadedImage,
+    pub(crate) rx: Option<crossbeam_channel::Receiver<ImageFrame>>,
+    pub(crate) done: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingVideoThumbnailPlaceholder {
     pub(crate) path: PathBuf,
