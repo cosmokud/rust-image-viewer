@@ -12,10 +12,37 @@ impl ImageViewer {
         self.file_action_menu.is_some() || self.chrome_text_menu.is_some()
     }
 
-    /// The tallest menu content that fits on `screen`: the window less the menu frame and a
+    /// Height the bottom seekbar currently takes from the window's usable height: the bar
+    /// itself, only while it is on screen. A video, an unplayable-video preview and an
+    /// animated image all draw it in floating solo, and the manga strip draws its own twin
+    /// fullscreen-only, so both modes read the same `show_video_controls` latch. With no
+    /// controllable media the flag is never set, so the menu keeps the whole window.
+    pub(crate) fn bottom_seekbar_occupancy(&self) -> f32 {
+        if self.show_video_controls {
+            Self::VIDEO_CONTROLS_BAR_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
+    /// The rect a viewer menu may occupy: the window less the seekbar strip at the bottom.
+    /// Constraining an `Area` to it (rather than to the whole window) is what keeps a menu
+    /// from sliding under the bar when it is clicked near the bottom edge, in floating and
+    /// fullscreen alike.
+    pub(crate) fn menu_available_rect(screen: egui::Rect, seekbar_height: f32) -> egui::Rect {
+        egui::Rect::from_min_max(
+            screen.min,
+            egui::pos2(
+                screen.max.x,
+                (screen.max.y - seekbar_height).max(screen.min.y),
+            ),
+        )
+    }
+
+    /// The tallest menu content that fits on `available`: the rect less the menu frame and a
     /// margin on each edge.
-    pub(crate) fn menu_max_height(screen: egui::Rect, frame_height: f32) -> f32 {
-        (screen.height() - frame_height - 16.0).max(0.0)
+    pub(crate) fn menu_max_height(available: egui::Rect, frame_height: f32) -> f32 {
+        (available.height() - frame_height - 16.0).max(0.0)
     }
 
     /// A vertical scroll area for menu rows. The caller caps the height with
@@ -37,22 +64,26 @@ impl ImageViewer {
 
     /// One pointer-anchored menu: the frame, the width clamp and the click-outside rules the
     /// file-action menu and the chrome text menu both obey. `content` returns `true` to close.
+    ///
+    /// Takes the seekbar height as a parameter rather than reading it off `self`: the callers'
+    /// content closures borrow `self` themselves, so a `&mut self` receiver would not compile.
     pub(crate) fn pointer_menu(
         ctx: &egui::Context,
         id: &str,
         screen_pos: egui::Pos2,
         content_width: f32,
+        seekbar_height: f32,
         content: impl FnOnce(&mut egui::Ui) -> bool,
     ) -> bool {
-        let screen_rect = ctx.content_rect();
-        // The menu may use the whole window: the area is constrained to the screen, so a click
-        // near an edge moves the menu instead of shrinking it. The scroll bar then appears only
-        // when the rows cannot fit anywhere.
-        let max_height = Self::menu_max_height(screen_rect, 20.0);
+        let available_rect = Self::menu_available_rect(ctx.content_rect(), seekbar_height);
+        // The menu may use everything above the seekbar: the area is constrained to that rect,
+        // so a click near an edge moves the menu instead of shrinking it. The scroll bar then
+        // appears only when the rows cannot fit anywhere above the bar.
+        let max_height = Self::menu_max_height(available_rect, 20.0);
 
         let menu_response = egui::Area::new(egui::Id::unique(id))
             .fixed_pos(screen_pos)
-            .constrain_to(screen_rect.shrink(8.0))
+            .constrain_to(available_rect.shrink(8.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let palette = ui_palette_for_ui(ui);

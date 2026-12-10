@@ -3824,6 +3824,41 @@ pub(crate) fn menus_scroll_only_when_the_window_has_no_room() {
         rect.height() > 300.0,
         "the stash menu must not scroll when the window has room: {rect:?}"
     );
+
+    // A visible seekbar takes the bottom strip out of the menus' room, in floating solo and
+    // in fullscreen solo alike: the menu must end at the top of the bar and scroll there
+    // instead of sliding underneath it.
+    for mode in [
+        Mode::FloatingSolo(MangaLayoutMode::LongStrip),
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    ] {
+        let ctx = egui::Context::default();
+        let mut viewer = file_menu_viewer(egui::pos2(310.0, 800.0));
+        set_test_mode(&mut viewer, mode);
+        viewer.show_video_controls = true;
+        let capped = tall.max.y - ImageViewer::VIDEO_CONTROLS_BAR_HEIGHT;
+        run_frames(&ctx, tall, |ctx| viewer.draw_file_action_context_menu(ctx));
+        let rect = area_rect(&ctx, "file_action_menu");
+        assert!(
+            rect.max.y <= capped + 1.0,
+            "the file action menu must stay above the seekbar in {mode:?}, catching {rect:?} in {capped}"
+        );
+        assert!(
+            rect.height() > 300.0,
+            "the file action menu must not scroll when the room above the seekbar fits it: {rect:?}"
+        );
+    }
+
+    // The same menu with the seekbar down keeps the whole window.
+    let ctx = egui::Context::default();
+    let mut viewer = file_menu_viewer(egui::pos2(310.0, 890.0));
+    viewer.show_video_controls = false;
+    run_frames(&ctx, tall, |ctx| viewer.draw_file_action_context_menu(ctx));
+    let rect = area_rect(&ctx, "file_action_menu");
+    assert!(
+        rect.max.y <= tall.max.y,
+        "with no seekbar the menu must keep the whole window: {rect:?}"
+    );
 }
 
 #[test]

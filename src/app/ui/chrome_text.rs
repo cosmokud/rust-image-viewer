@@ -433,6 +433,7 @@ impl ImageViewer {
             "chrome_text_menu",
             menu_pos,
             Self::menu_labels_content_width(ctx, &labels).clamp(128.0, 240.0),
+            self.bottom_seekbar_occupancy(),
             |ui| {
                 for action in menu.target.actions() {
                     let row = self.menu_action_row(ui, action.label(), action.icon());

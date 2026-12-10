@@ -190,6 +190,7 @@ impl ImageViewer {
             "file_action_menu",
             menu_state.screen_pos,
             menu_content_width,
+            self.bottom_seekbar_occupancy(),
             |ui| self.render_file_menu_rows(ui, &rows, Some(menu_state.target_index)),
         );
 
