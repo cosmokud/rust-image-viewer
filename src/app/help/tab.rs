@@ -179,6 +179,16 @@ impl ImageViewer {
                 "Start Long Strip autoscroll anchored to pointer direction.",
             ),
             (
+                Action::MangaScrollUp,
+                "Wheel scroll up",
+                "Scroll Long Strip content upward.",
+            ),
+            (
+                Action::MangaScrollDown,
+                "Wheel scroll down",
+                "Scroll Long Strip content downward.",
+            ),
+            (
                 Action::MangaPanUp,
                 "Pan up",
                 "Move Long Strip viewport upward.",
@@ -219,16 +229,6 @@ impl ImageViewer {
                 "Jump to the next file in Long Strip mode.",
             ),
             (
-                Action::MangaScrollUp,
-                "Wheel scroll up",
-                "Scroll Long Strip content upward.",
-            ),
-            (
-                Action::MangaScrollDown,
-                "Wheel scroll down",
-                "Scroll Long Strip content downward.",
-            ),
-            (
                 Action::MangaZoomIn,
                 "Long Strip zoom in",
                 "Zoom Long Strip layout in.",
@@ -255,6 +255,16 @@ impl ImageViewer {
                 Action::MasonryFreehandAutoscroll,
                 "Masonry freehand autoscroll",
                 "Start Masonry autoscroll anchored to pointer direction.",
+            ),
+            (
+                Action::MasonryScrollUp,
+                "Masonry wheel up",
+                "Scroll Masonry layout upward.",
+            ),
+            (
+                Action::MasonryScrollDown,
+                "Masonry wheel down",
+                "Scroll Masonry layout downward.",
             ),
             (
                 Action::MasonryPanUp,
@@ -295,16 +305,6 @@ impl ImageViewer {
                 Action::MasonryPanDown3,
                 "Masonry pan down (faster)",
                 "Move Masonry viewport downward at 2.0x speed.",
-            ),
-            (
-                Action::MasonryScrollUp,
-                "Masonry wheel up",
-                "Scroll Masonry layout upward.",
-            ),
-            (
-                Action::MasonryScrollDown,
-                "Masonry wheel down",
-                "Scroll Masonry layout downward.",
             ),
             (
                 Action::MasonryZoomIn,

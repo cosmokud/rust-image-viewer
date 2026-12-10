@@ -44,11 +44,11 @@ Bindings are context-aware — the same key can do different things in different
 | Freehand autoscroll                  | `mouse_middle`                                      |
 | Mark hovered item                    | `space`                                             |
 | Toggle mark                          | `ctrl+mouse_left`                                   |
+| Scroll up / down                     | `scroll_up`, `scroll_down`                          |
 | Pan up / down                        | `up`, `down`                                        |
 | Pan left / right                     | `shift+scroll_down`, `shift+scroll_up`              |
 | Fit-aware next / previous page       | `right`, `left`                                     |
 | Jump to next / previous item         | `pagedown`, `mouse5` / `pageup`, `mouse4`           |
-| Scroll up / down                     | `scroll_up`, `scroll_down`                          |
 | Zoom in / out                        | `ctrl+scroll_up`, `ctrl+scroll_down`                |
 | Jump to start / end                  | `home`, `end`                                       |
 
@@ -61,11 +61,11 @@ Bindings are context-aware — the same key can do different things in different
 | Freehand autoscroll                  | `mouse_middle`                                      |
 | Mark hovered item                    | `space`                                             |
 | Toggle mark                          | `ctrl+mouse_left`                                   |
+| Scroll up / down                     | `scroll_up`, `scroll_down`                          |
 | Pan up / down                        | `up`, `down`                                        |
 | Pan left / right                     | `shift+scroll_down`, `shift+scroll_up`              |
 | Faster pan                           | `left`, `right`                                     |
 | Jump pan                             | `pageup`, `pagedown`, `mouse4`, `mouse5`            |
-| Scroll                               | `scroll_up`, `scroll_down`                          |
 | Zoom in / out                        | `ctrl+scroll_up`, `ctrl+scroll_down`                |
 
 ## Video
