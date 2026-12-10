@@ -163,10 +163,10 @@ impl Config {
 
         // Floating + fullscreen shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::Pan);
-        self.add_binding(InputBinding::CtrlScrollUp, Action::Pan);
-        self.add_binding(InputBinding::CtrlScrollDown, Action::Pan);
-        self.add_binding(InputBinding::ShiftScrollUp, Action::Pan);
-        self.add_binding(InputBinding::ShiftScrollDown, Action::Pan);
+        self.add_binding(InputBinding::CtrlScrollUp, Action::PanUp);
+        self.add_binding(InputBinding::CtrlScrollDown, Action::PanDown);
+        self.add_binding(InputBinding::ShiftScrollDown, Action::PanLeft);
+        self.add_binding(InputBinding::ShiftScrollUp, Action::PanRight);
         self.add_binding(InputBinding::MouseRight, Action::SelectArea);
         self.add_binding(InputBinding::MouseRight, Action::GotoFile);
         self.add_binding(InputBinding::MouseMiddle, Action::FreehandAutoscroll);
@@ -216,8 +216,8 @@ impl Config {
 
         // Long strip shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::MangaPan);
-        self.add_binding(InputBinding::ShiftScrollUp, Action::MangaPan);
-        self.add_binding(InputBinding::ShiftScrollDown, Action::MangaPan);
+        self.add_binding(InputBinding::ShiftScrollDown, Action::MangaPanLeft);
+        self.add_binding(InputBinding::ShiftScrollUp, Action::MangaPanRight);
         self.add_binding(InputBinding::MouseRight, Action::MangaGotoFile);
         self.add_binding(InputBinding::MouseMiddle, Action::MangaFreehandAutoscroll);
         self.add_binding(InputBinding::Key(egui::Key::ArrowUp), Action::MangaPanUp);
@@ -250,8 +250,8 @@ impl Config {
 
         // Masonry shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::MasonryPan);
-        self.add_binding(InputBinding::ShiftScrollUp, Action::MasonryPan);
-        self.add_binding(InputBinding::ShiftScrollDown, Action::MasonryPan);
+        self.add_binding(InputBinding::ShiftScrollDown, Action::MasonryPanLeft);
+        self.add_binding(InputBinding::ShiftScrollUp, Action::MasonryPanRight);
         self.add_binding(InputBinding::MouseRight, Action::MasonryGotoFile);
         self.add_binding(InputBinding::MouseMiddle, Action::MasonryFreehandAutoscroll);
         self.add_binding(InputBinding::Key(egui::Key::ArrowUp), Action::MasonryPanUp);
@@ -419,6 +419,122 @@ impl Config {
             );
             self.replace_action_bindings(Action::MasonryZoomIn, &[InputBinding::CtrlScrollUp]);
             self.replace_action_bindings(Action::MasonryZoomOut, &[InputBinding::CtrlScrollDown]);
+        }
+    }
+
+    /// Split a legacy single-list pan binding (`pan = mouse_left, ctrl+scroll_up, ...`) into
+    /// the drag row plus one row per direction. Wheel bindings move to their direction by
+    /// viewport naming (Ctrl+scroll_up pans up, Shift+scroll_down pans left); mouse buttons
+    /// stay on the drag row; any other legacy binding (keys) is copied onto all four
+    /// directional rows and kept on the drag row. A directional action the preset already
+    /// customized (it differs from the shipped default) is left alone: the new keys win.
+    pub(crate) fn migrate_legacy_pan_bindings(&mut self) {
+        fn is_wheel(binding: &InputBinding) -> bool {
+            matches!(
+                binding,
+                InputBinding::ScrollUp
+                    | InputBinding::ScrollDown
+                    | InputBinding::CtrlScrollUp
+                    | InputBinding::CtrlScrollDown
+                    | InputBinding::ShiftScrollUp
+                    | InputBinding::ShiftScrollDown
+            )
+        }
+        let defaults = Config::default();
+        let groups: [(Action, [Action; 4], [InputBinding; 4]); 3] = [
+            (
+                Action::Pan,
+                [
+                    Action::PanUp,
+                    Action::PanDown,
+                    Action::PanLeft,
+                    Action::PanRight,
+                ],
+                [
+                    InputBinding::CtrlScrollUp,
+                    InputBinding::CtrlScrollDown,
+                    InputBinding::ShiftScrollDown,
+                    InputBinding::ShiftScrollUp,
+                ],
+            ),
+            (
+                Action::MangaPan,
+                [
+                    Action::MangaPanUp,
+                    Action::MangaPanDown,
+                    Action::MangaPanLeft,
+                    Action::MangaPanRight,
+                ],
+                [
+                    InputBinding::CtrlScrollUp,
+                    InputBinding::CtrlScrollDown,
+                    InputBinding::ShiftScrollDown,
+                    InputBinding::ShiftScrollUp,
+                ],
+            ),
+            (
+                Action::MasonryPan,
+                [
+                    Action::MasonryPanUp,
+                    Action::MasonryPanDown,
+                    Action::MasonryPanLeft,
+                    Action::MasonryPanRight,
+                ],
+                [
+                    InputBinding::CtrlScrollUp,
+                    InputBinding::CtrlScrollDown,
+                    InputBinding::ShiftScrollDown,
+                    InputBinding::ShiftScrollUp,
+                ],
+            ),
+        ];
+        for (drag, directions, wheels) in groups {
+            let legacy = self.get_bindings(drag);
+            if !legacy.iter().any(is_wheel) {
+                continue;
+            }
+            let extra: Vec<InputBinding> = legacy
+                .iter()
+                .filter(|binding| !is_wheel(binding))
+                .filter(|binding| {
+                    !matches!(
+                        binding,
+                        InputBinding::MouseLeft
+                            | InputBinding::MouseRight
+                            | InputBinding::MouseMiddle
+                            | InputBinding::Mouse4
+                            | InputBinding::Mouse5
+                    )
+                })
+                .cloned()
+                .collect();
+            for (direction, wheel) in directions.iter().zip(wheels.iter()) {
+                let default_bindings = defaults.get_bindings(*direction);
+                if self.get_bindings(*direction) != default_bindings {
+                    continue;
+                }
+                let mut next: Vec<InputBinding> = Vec::new();
+                if legacy.contains(wheel) {
+                    next.push(wheel.clone());
+                }
+                for binding in default_bindings.iter().filter(|b| !is_wheel(b)) {
+                    if !next.contains(binding) {
+                        next.push(binding.clone());
+                    }
+                }
+                for binding in &extra {
+                    if !next.contains(binding) {
+                        next.push(binding.clone());
+                    }
+                }
+                self.replace_action_bindings(*direction, &next);
+            }
+            let retained: Vec<InputBinding> = legacy
+                .iter()
+                .filter(|binding| !is_wheel(binding))
+                .cloned()
+                .collect();
+            self.replace_action_bindings(drag, &retained);
         }
     }
 }

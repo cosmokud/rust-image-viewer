@@ -62,8 +62,28 @@ impl ImageViewer {
             ),
             (
                 Action::Pan,
-                "Pan image/video",
+                "Pan image/video (drag)",
                 "Drag the media while in floating/fullscreen view.",
+            ),
+            (
+                Action::PanUp,
+                "Pan up",
+                "Pan the floating/fullscreen viewport upward.",
+            ),
+            (
+                Action::PanDown,
+                "Pan down",
+                "Pan the floating/fullscreen viewport downward.",
+            ),
+            (
+                Action::PanLeft,
+                "Pan left",
+                "Pan the floating/fullscreen viewport leftward.",
+            ),
+            (
+                Action::PanRight,
+                "Pan right",
+                "Pan the floating/fullscreen viewport rightward.",
             ),
             (
                 Action::SelectArea,
@@ -169,6 +189,16 @@ impl ImageViewer {
                 "Move Long Strip viewport downward.",
             ),
             (
+                Action::MangaPanLeft,
+                "Pan left",
+                "Pan the Long Strip viewport leftward.",
+            ),
+            (
+                Action::MangaPanRight,
+                "Pan right",
+                "Pan the Long Strip viewport rightward.",
+            ),
+            (
                 Action::MangaPreviousImageFit,
                 "Previous fit page",
                 "Smoothly move to the previous fitted Long Strip page.",
@@ -235,6 +265,16 @@ impl ImageViewer {
                 Action::MasonryPanDown,
                 "Masonry pan down",
                 "Move Masonry viewport downward.",
+            ),
+            (
+                Action::MasonryPanLeft,
+                "Masonry pan left",
+                "Pan the Masonry viewport leftward.",
+            ),
+            (
+                Action::MasonryPanRight,
+                "Masonry pan right",
+                "Pan the Masonry viewport rightward.",
             ),
             (
                 Action::MasonryPanUp2,

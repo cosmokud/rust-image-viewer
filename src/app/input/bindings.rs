@@ -144,6 +144,8 @@ impl ImageViewer {
             &[
                 Action::MasonryPanUp,
                 Action::MasonryPanDown,
+                Action::MasonryPanLeft,
+                Action::MasonryPanRight,
                 Action::MasonryPanUp2,
                 Action::MasonryPanDown2,
                 Action::MasonryPanUp3,
@@ -153,6 +155,8 @@ impl ImageViewer {
             &[
                 Action::MangaPanUp,
                 Action::MangaPanDown,
+                Action::MangaPanLeft,
+                Action::MangaPanRight,
                 Action::MangaPreviousImageFit,
                 Action::MangaNextImageFit,
                 Action::MangaPreviousImage,

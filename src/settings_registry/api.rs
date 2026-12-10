@@ -146,6 +146,7 @@ pub fn apply_values(config: &mut Config, values: &[(usize, SettingValue)]) -> Ve
     for key in applied_keys {
         enforce_cross_guards(config, key);
     }
+    config.migrate_legacy_pan_bindings();
     warnings
 }
 
@@ -160,11 +161,11 @@ pub fn app_consequence(id: usize) -> Option<AppConsequence> {
         67 => Some(AppConsequence::LargeDecodeThreshold),
         68 => Some(AppConsequence::ParallelLargeDecodes),
         69 => Some(AppConsequence::DecodeMemoryGuard),
-        128 => Some(AppConsequence::AlphaOpaqueFallback),
-        130 => Some(AppConsequence::TextureCacheBudget),
-        132 => Some(AppConsequence::Theme),
-        136 => Some(AppConsequence::SubtitleFont),
-        148..=155 => Some(AppConsequence::InvalidateMetadata),
+        136 => Some(AppConsequence::AlphaOpaqueFallback),
+        138 => Some(AppConsequence::TextureCacheBudget),
+        140 => Some(AppConsequence::Theme),
+        144 => Some(AppConsequence::SubtitleFont),
+        156..=163 => Some(AppConsequence::InvalidateMetadata),
         _ => None,
     }
 }

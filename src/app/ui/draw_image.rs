@@ -132,12 +132,14 @@ impl ImageViewer {
             let (ctrl_held, shift_held, alt_held) =
                 ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
             let zoom_delta = ctx.input(|i| i.zoom_delta());
-            let regular_ctrl_scroll_pan_bound = self
-                .action_uses_binding(Action::Pan, InputBinding::CtrlScrollUp)
-                || self.action_uses_binding(Action::Pan, InputBinding::CtrlScrollDown);
-            let regular_shift_scroll_pan_bound = self
-                .action_uses_binding(Action::Pan, InputBinding::ShiftScrollUp)
-                || self.action_uses_binding(Action::Pan, InputBinding::ShiftScrollDown);
+            let ctrl_pan_up_bound =
+                self.action_uses_binding(Action::PanUp, InputBinding::CtrlScrollUp);
+            let ctrl_pan_down_bound =
+                self.action_uses_binding(Action::PanDown, InputBinding::CtrlScrollDown);
+            let shift_pan_right_bound =
+                self.action_uses_binding(Action::PanRight, InputBinding::ShiftScrollUp);
+            let shift_pan_left_bound =
+                self.action_uses_binding(Action::PanLeft, InputBinding::ShiftScrollDown);
             let regular_ctrl_scroll_zoom_bound = self
                 .action_uses_binding(Action::ZoomIn, InputBinding::CtrlScrollUp)
                 || self.action_uses_binding(Action::ZoomOut, InputBinding::CtrlScrollDown);
@@ -207,7 +209,9 @@ impl ImageViewer {
                 && !pointer_over_shortcut_ui_for_wheel
                 && !slider_wheel_guard_active
             {
-                if regular_ctrl_scroll_pan_bound && wheel_steps_ctrl_effective != 0.0 {
+                if (wheel_steps_ctrl_effective > 0.0 && ctrl_pan_up_bound)
+                    || (wheel_steps_ctrl_effective < 0.0 && ctrl_pan_down_bound)
+                {
                     let pan_step = self.modifier_wheel_pan_step(
                         wheel_steps_ctrl_effective,
                         false,
@@ -219,7 +223,9 @@ impl ImageViewer {
                     }
                     self.zoom_velocity = 0.0;
                     handled_modifier_wheel = true;
-                } else if regular_shift_scroll_pan_bound && wheel_steps_shift != 0.0 {
+                } else if (wheel_steps_shift > 0.0 && shift_pan_right_bound)
+                    || (wheel_steps_shift < 0.0 && shift_pan_left_bound)
+                {
                     let pan_step =
                         self.modifier_wheel_pan_step(wheel_steps_shift, true, screen_rect.width());
                     let impulse = pan_step * self.config.manga_wheel_decay_rate.max(0.5);

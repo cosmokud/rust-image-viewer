@@ -361,6 +361,7 @@ impl Config {
 
         config.migrate_legacy_toggle_fullscreen_binding();
         config.migrate_legacy_modifier_wheel_defaults();
+        config.migrate_legacy_pan_bindings();
 
         config
     }

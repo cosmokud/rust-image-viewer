@@ -368,6 +368,8 @@ impl ImageViewer {
                         | Action::MangaFreehandAutoscroll
                         | Action::MangaPanUp
                         | Action::MangaPanDown
+                        | Action::MangaPanLeft
+                        | Action::MangaPanRight
                         | Action::MangaNextImageFit
                         | Action::MangaPreviousImageFit
                         | Action::MangaScrollUp
@@ -377,6 +379,8 @@ impl ImageViewer {
                         | Action::MasonryFreehandAutoscroll
                         | Action::MasonryPanUp
                         | Action::MasonryPanDown
+                        | Action::MasonryPanLeft
+                        | Action::MasonryPanRight
                         | Action::MasonryPanUp2
                         | Action::MasonryPanDown2
                         | Action::MasonryPanUp3
@@ -397,6 +401,10 @@ impl ImageViewer {
                     | Action::Close => true,
                     Action::NextImage
                     | Action::PreviousImage
+                    | Action::PanUp
+                    | Action::PanDown
+                    | Action::PanLeft
+                    | Action::PanRight
                     | Action::RotateClockwise
                     | Action::RotateCounterClockwise
                     | Action::FlipVertically
@@ -655,50 +663,30 @@ impl ImageViewer {
             if masonry_fullscreen {
                 self.manga_prev_image_mouse_repeat_at = None;
                 self.manga_next_image_mouse_repeat_at = None;
-                let (pan_up, pan_down, pan_up_2, pan_down_2, pan_up_3, pan_down_3) =
-                    ctx.input(|input| {
-                        let ctrl = input.modifiers.ctrl;
-                        let shift = input.modifiers.shift;
-                        let alt = input.modifiers.alt;
-                        (
-                            self.action_binding_down(Action::MasonryPanUp, input, ctrl, shift, alt),
-                            self.action_binding_down(
-                                Action::MasonryPanDown,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanUp2,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanDown2,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanUp3,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanDown3,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                        )
-                    });
+                let (
+                    pan_up,
+                    pan_down,
+                    pan_left,
+                    pan_right,
+                    pan_up_2,
+                    pan_down_2,
+                    pan_up_3,
+                    pan_down_3,
+                ) = ctx.input(|input| {
+                    let ctrl = input.modifiers.ctrl;
+                    let shift = input.modifiers.shift;
+                    let alt = input.modifiers.alt;
+                    (
+                        self.action_binding_down(Action::MasonryPanUp, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanDown, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanLeft, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanRight, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanUp2, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanDown2, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanUp3, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanDown3, input, ctrl, shift, alt),
+                    )
+                });
 
                 self.manga_arrow_left_was_down = false;
                 self.manga_arrow_right_was_down = false;
@@ -708,6 +696,12 @@ impl ImageViewer {
                 }
                 if pan_down {
                     self.apply_manga_pan_step(1.0, 1.0);
+                }
+                if pan_left {
+                    self.apply_manga_horizontal_pan_step(1.0);
+                }
+                if pan_right {
+                    self.apply_manga_horizontal_pan_step(-1.0);
                 }
                 if pan_up_2 {
                     self.apply_manga_pan_step(-1.0, 1.5);
@@ -741,6 +735,8 @@ impl ImageViewer {
                     next_fit_down,
                     pan_up,
                     pan_down,
+                    pan_left,
+                    pan_right,
                 ) = ctx.input(|input| {
                     let ctrl = input.modifiers.ctrl;
                     let shift = input.modifiers.shift;
@@ -776,6 +772,8 @@ impl ImageViewer {
                         ),
                         self.action_binding_down(Action::MangaPanUp, input, ctrl, shift, alt),
                         self.action_binding_down(Action::MangaPanDown, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MangaPanLeft, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MangaPanRight, input, ctrl, shift, alt),
                     )
                 });
 
@@ -804,6 +802,12 @@ impl ImageViewer {
                 }
                 if pan_down {
                     self.apply_manga_pan_step(1.0, 1.0);
+                }
+                if pan_left {
+                    self.apply_manga_horizontal_pan_step(1.0);
+                }
+                if pan_right {
+                    self.apply_manga_horizontal_pan_step(-1.0);
                 }
                 if page_up_pressed || page_up_repeat {
                     self.manga_page_up();

@@ -91,7 +91,16 @@ impl ImageViewer {
         } else {
             Action::MangaPanDown
         };
-        let mode_pan_action = self.manga_layout_pan_action();
+        let mode_pan_left_action = if self.mode().is_masonry() {
+            Action::MasonryPanLeft
+        } else {
+            Action::MangaPanLeft
+        };
+        let mode_pan_right_action = if self.mode().is_masonry() {
+            Action::MasonryPanRight
+        } else {
+            Action::MangaPanRight
+        };
 
         // Get input states
         let (ctrl_held, shift_held, alt_held) =
@@ -549,12 +558,15 @@ impl ImageViewer {
         }
 
         // Determine how modifier-wheel bindings are mapped for the current fullscreen strip layout.
-        let manga_ctrl_scroll_pan_bound = self
-            .action_uses_binding(mode_pan_up_action, InputBinding::CtrlScrollUp)
-            || self.action_uses_binding(mode_pan_down_action, InputBinding::CtrlScrollDown);
-        let manga_shift_scroll_pan_bound = self
-            .action_uses_binding(mode_pan_action, InputBinding::ShiftScrollUp)
-            || self.action_uses_binding(mode_pan_action, InputBinding::ShiftScrollDown);
+        let manga_ctrl_pan_up_bound =
+            self.action_uses_binding(mode_pan_up_action, InputBinding::CtrlScrollUp);
+        let manga_ctrl_pan_down_bound =
+            self.action_uses_binding(mode_pan_down_action, InputBinding::CtrlScrollDown);
+        let manga_ctrl_scroll_pan_bound = manga_ctrl_pan_up_bound || manga_ctrl_pan_down_bound;
+        let manga_shift_pan_right_bound =
+            self.action_uses_binding(mode_pan_right_action, InputBinding::ShiftScrollUp);
+        let manga_shift_pan_left_bound =
+            self.action_uses_binding(mode_pan_left_action, InputBinding::ShiftScrollDown);
         let manga_ctrl_scroll_zoom_bound = self
             .action_uses_binding(mode_zoom_in_action, InputBinding::CtrlScrollUp)
             || self.action_uses_binding(mode_zoom_out_action, InputBinding::CtrlScrollDown);
@@ -576,8 +588,10 @@ impl ImageViewer {
                 0.0
             };
 
-            let wants_ctrl_pan = manga_ctrl_scroll_pan_bound && wheel_steps_ctrl_effective != 0.0;
-            let wants_shift_pan = manga_shift_scroll_pan_bound && wheel_steps_shift != 0.0;
+            let wants_ctrl_pan = (wheel_steps_ctrl_effective > 0.0 && manga_ctrl_pan_up_bound)
+                || (wheel_steps_ctrl_effective < 0.0 && manga_ctrl_pan_down_bound);
+            let wants_shift_pan = (wheel_steps_shift > 0.0 && manga_shift_pan_right_bound)
+                || (wheel_steps_shift < 0.0 && manga_shift_pan_left_bound);
             let wants_ctrl_zoom = !wants_ctrl_pan
                 && manga_ctrl_scroll_zoom_bound
                 && wheel_steps_ctrl_effective != 0.0;

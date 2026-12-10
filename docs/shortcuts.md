@@ -15,7 +15,8 @@ Bindings are context-aware — the same key can do different things in different
 
 | Action                             | Default                                                                             |
 | ---------------------------------- | ----------------------------------------------------------------------------------- |
-| Pan                                | `mouse_left`, `ctrl+scroll_up`, `ctrl+scroll_down`, `shift+scroll_up`, `shift+scroll_down` |
+| Pan (drag)                         | `mouse_left`                                                                          |
+| Pan up / down / left / right       | `ctrl+scroll_up` / `ctrl+scroll_down` / `shift+scroll_down` / `shift+scroll_up`    |
 | Previous / next (side zones)       | `mouse_right`                                                                       |
 | Go to file (toggle fullscreen)     | `mouse_right`                                                                       |
 | Freehand autoscroll                | `mouse_middle`                                                                      |
@@ -38,12 +39,13 @@ Bindings are context-aware — the same key can do different things in different
 
 | Action                               | Default                                             |
 | ------------------------------------ | --------------------------------------------------- |
-| Drag-pan                             | `mouse_left`, `shift+scroll_up`, `shift+scroll_down` |
+| Drag-pan                             | `mouse_left`                                        |
 | Open item in solo fullscreen         | `mouse_right`                                       |
 | Freehand autoscroll                  | `mouse_middle`                                      |
 | Mark hovered item                    | `space`                                             |
 | Toggle mark                          | `ctrl+mouse_left`                                   |
 | Pan up / down                        | `up`, `down`                                        |
+| Pan left / right                     | `shift+scroll_down`, `shift+scroll_up`              |
 | Fit-aware next / previous page       | `right`, `left`                                     |
 | Jump to next / previous item         | `pagedown`, `mouse5` / `pageup`, `mouse4`           |
 | Scroll up / down                     | `scroll_up`, `scroll_down`                          |
@@ -54,12 +56,13 @@ Bindings are context-aware — the same key can do different things in different
 
 | Action                               | Default                                             |
 | ------------------------------------ | --------------------------------------------------- |
-| Drag-pan                             | `mouse_left`, `shift+scroll_up`, `shift+scroll_down` |
+| Drag-pan                             | `mouse_left`                                        |
 | Open item in solo fullscreen         | `mouse_right`                                       |
 | Freehand autoscroll                  | `mouse_middle`                                      |
 | Mark hovered item                    | `space`                                             |
 | Toggle mark                          | `ctrl+mouse_left`                                   |
 | Pan up / down                        | `up`, `down`                                        |
+| Pan left / right                     | `shift+scroll_down`, `shift+scroll_up`              |
 | Faster pan                           | `left`, `right`                                     |
 | Jump pan                             | `pageup`, `pagedown`, `mouse4`, `mouse5`            |
 | Scroll                               | `scroll_up`, `scroll_down`                          |
@@ -84,7 +87,7 @@ Bindings are context-aware — the same key can do different things in different
 
 ## Custom shortcuts
 
-Shortcuts live in your active preset file (`presets/<name>.ini`, default `presets/user.ini`) under `[Shortcuts]` and can also be edited in Settings → Shortcuts. Leave a value empty to disable the default binding. Legacy `gallery_*` shortcut keys are accepted as deprecated aliases for the canonical `masonry_*` keys.
+Shortcuts live in your active preset file (`presets/<name>.ini`, default `presets/user.ini`) under `[Shortcuts]` and can also be edited in Settings → Shortcuts. Leave a value empty to disable the default binding. Legacy `gallery_*` shortcut keys are accepted as deprecated aliases for the canonical `masonry_*` keys. Legacy single-list `pan` / `manga_pan` / `masonry_pan` values (mouse drag plus wheel bindings in one list) are migrated on load into the drag row and the per-direction pan rows, unless the new per-direction keys are already customized.
 
 ```ini
 [Shortcuts]

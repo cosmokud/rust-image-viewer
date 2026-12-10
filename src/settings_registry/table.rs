@@ -1037,7 +1037,7 @@ pub const SETTINGS: &[Setting] = &[
         id: 80,
         key: "pan",
         tab: SettingsTab::Shortcuts,
-        label: "Pan",
+        label: "Pan (drag)",
         group: "Floating + Fullscreen",
         help: "Drag-pan the current view or floating window.",
         kind: SettingKind::BindingList,
@@ -1047,6 +1047,54 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         id: 81,
+        key: "pan_up",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan up",
+        group: "Floating + Fullscreen",
+        help: "Pan the viewport upward in floating/fullscreen mode (default: Ctrl + scroll up).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::PanUp),
+    },
+    Setting {
+        id: 82,
+        key: "pan_down",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan down",
+        group: "Floating + Fullscreen",
+        help: "Pan the viewport downward in floating/fullscreen mode (default: Ctrl + scroll down).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::PanDown),
+    },
+    Setting {
+        id: 83,
+        key: "pan_left",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan left",
+        group: "Floating + Fullscreen",
+        help: "Pan the viewport leftward in floating/fullscreen mode (default: Shift + scroll down).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::PanLeft),
+    },
+    Setting {
+        id: 84,
+        key: "pan_right",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan right",
+        group: "Floating + Fullscreen",
+        help: "Pan the viewport rightward in floating/fullscreen mode (default: Shift + scroll up).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::PanRight),
+    },
+    Setting {
+        id: 85,
         key: "select_area",
         tab: SettingsTab::Shortcuts,
         label: "Edge navigation",
@@ -1058,7 +1106,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::SelectArea),
     },
     Setting {
-        id: 82,
+        id: 86,
         key: "goto_file",
         tab: SettingsTab::Shortcuts,
         label: "Go to file",
@@ -1070,7 +1118,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::GotoFile),
     },
     Setting {
-        id: 83,
+        id: 87,
         key: "freehand_autoscroll",
         tab: SettingsTab::Shortcuts,
         label: "Freehand autoscroll",
@@ -1082,7 +1130,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::FreehandAutoscroll),
     },
     Setting {
-        id: 84,
+        id: 88,
         key: "mark_file",
         tab: SettingsTab::Shortcuts,
         label: "Mark file",
@@ -1094,7 +1142,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 85,
+        id: 89,
         key: "toggle_mark_file",
         tab: SettingsTab::Shortcuts,
         label: "Toggle mark file modifier",
@@ -1106,7 +1154,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 86,
+        id: 90,
         key: "next_image",
         tab: SettingsTab::Shortcuts,
         label: "Next file",
@@ -1118,7 +1166,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::NextImage),
     },
     Setting {
-        id: 87,
+        id: 91,
         key: "previous_image",
         tab: SettingsTab::Shortcuts,
         label: "Previous file",
@@ -1130,7 +1178,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::PreviousImage),
     },
     Setting {
-        id: 88,
+        id: 92,
         key: "rotate_clockwise",
         tab: SettingsTab::Shortcuts,
         label: "Rotate clockwise",
@@ -1142,7 +1190,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::RotateClockwise),
     },
     Setting {
-        id: 89,
+        id: 93,
         key: "rotate_counterclockwise",
         tab: SettingsTab::Shortcuts,
         label: "Rotate counterclockwise",
@@ -1154,7 +1202,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::RotateCounterClockwise),
     },
     Setting {
-        id: 90,
+        id: 94,
         key: "precise_rotation_clockwise",
         tab: SettingsTab::Shortcuts,
         label: "Precise rotate clockwise",
@@ -1166,7 +1214,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::PreciseRotationClockwise),
     },
     Setting {
-        id: 91,
+        id: 95,
         key: "precise_rotation_counterclockwise",
         tab: SettingsTab::Shortcuts,
         label: "Precise rotate counterclockwise",
@@ -1178,7 +1226,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::PreciseRotationCounterClockwise),
     },
     Setting {
-        id: 92,
+        id: 96,
         key: "flip_vertically",
         tab: SettingsTab::Shortcuts,
         label: "Flip vertically",
@@ -1190,7 +1238,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::FlipVertically),
     },
     Setting {
-        id: 93,
+        id: 97,
         key: "flip_horizontally",
         tab: SettingsTab::Shortcuts,
         label: "Flip horizontally",
@@ -1202,7 +1250,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::FlipHorizontally),
     },
     Setting {
-        id: 94,
+        id: 98,
         key: "zoom_in",
         tab: SettingsTab::Shortcuts,
         label: "Zoom in",
@@ -1214,7 +1262,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::ZoomIn),
     },
     Setting {
-        id: 95,
+        id: 99,
         key: "zoom_out",
         tab: SettingsTab::Shortcuts,
         label: "Zoom out",
@@ -1226,10 +1274,10 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::ZoomOut),
     },
     Setting {
-        id: 96,
+        id: 100,
         key: "manga_pan",
         tab: SettingsTab::Shortcuts,
-        label: "Pan",
+        label: "Pan (drag)",
         group: "Long Strip",
         help: "Drag-pan the Long Strip view.",
         kind: SettingKind::BindingList,
@@ -1238,7 +1286,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaPan),
     },
     Setting {
-        id: 97,
+        id: 101,
         key: "manga_goto_file",
         tab: SettingsTab::Shortcuts,
         label: "Go to file",
@@ -1250,7 +1298,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaGotoFile),
     },
     Setting {
-        id: 98,
+        id: 102,
         key: "manga_freehand_autoscroll",
         tab: SettingsTab::Shortcuts,
         label: "Freehand autoscroll",
@@ -1262,7 +1310,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaFreehandAutoscroll),
     },
     Setting {
-        id: 99,
+        id: 103,
         key: "manga_mark_file",
         tab: SettingsTab::Shortcuts,
         label: "Mark file",
@@ -1274,7 +1322,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 100,
+        id: 104,
         key: "manga_toggle_mark_file",
         tab: SettingsTab::Shortcuts,
         label: "Toggle mark file modifier",
@@ -1286,7 +1334,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 101,
+        id: 105,
         key: "manga_pan_up",
         tab: SettingsTab::Shortcuts,
         label: "Pan up",
@@ -1298,7 +1346,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaPanUp),
     },
     Setting {
-        id: 102,
+        id: 106,
         key: "manga_pan_down",
         tab: SettingsTab::Shortcuts,
         label: "Pan down",
@@ -1310,7 +1358,31 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaPanDown),
     },
     Setting {
-        id: 103,
+        id: 107,
+        key: "manga_pan_left",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan left",
+        group: "Long Strip",
+        help: "Pan the Long Strip viewport leftward (default: Shift + scroll down).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::MangaPanLeft),
+    },
+    Setting {
+        id: 108,
+        key: "manga_pan_right",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan right",
+        group: "Long Strip",
+        help: "Pan the Long Strip viewport rightward (default: Shift + scroll up).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::MangaPanRight),
+    },
+    Setting {
+        id: 109,
         key: "manga_next_image_fit",
         tab: SettingsTab::Shortcuts,
         label: "Next fit page",
@@ -1322,7 +1394,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaNextImageFit),
     },
     Setting {
-        id: 104,
+        id: 110,
         key: "manga_previous_image_fit",
         tab: SettingsTab::Shortcuts,
         label: "Previous fit page",
@@ -1334,7 +1406,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaPreviousImageFit),
     },
     Setting {
-        id: 105,
+        id: 111,
         key: "manga_next_image",
         tab: SettingsTab::Shortcuts,
         label: "Next file",
@@ -1346,7 +1418,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaNextImage),
     },
     Setting {
-        id: 106,
+        id: 112,
         key: "manga_previous_image",
         tab: SettingsTab::Shortcuts,
         label: "Previous file",
@@ -1358,7 +1430,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaPreviousImage),
     },
     Setting {
-        id: 107,
+        id: 113,
         key: "manga_scroll_up",
         tab: SettingsTab::Shortcuts,
         label: "Scroll up",
@@ -1370,7 +1442,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaScrollUp),
     },
     Setting {
-        id: 108,
+        id: 114,
         key: "manga_scroll_down",
         tab: SettingsTab::Shortcuts,
         label: "Scroll down",
@@ -1382,7 +1454,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaScrollDown),
     },
     Setting {
-        id: 109,
+        id: 115,
         key: "manga_zoom_in",
         tab: SettingsTab::Shortcuts,
         label: "Zoom in",
@@ -1394,7 +1466,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaZoomIn),
     },
     Setting {
-        id: 110,
+        id: 116,
         key: "manga_zoom_out",
         tab: SettingsTab::Shortcuts,
         label: "Zoom out",
@@ -1406,10 +1478,10 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MangaZoomOut),
     },
     Setting {
-        id: 111,
+        id: 117,
         key: "masonry_pan",
         tab: SettingsTab::Shortcuts,
-        label: "Pan",
+        label: "Pan (drag)",
         group: "Masonry",
         help: "Drag-pan the Masonry view.",
         kind: SettingKind::BindingList,
@@ -1418,7 +1490,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryPan),
     },
     Setting {
-        id: 112,
+        id: 118,
         key: "masonry_goto_file",
         tab: SettingsTab::Shortcuts,
         label: "Go to file",
@@ -1430,7 +1502,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryGotoFile),
     },
     Setting {
-        id: 113,
+        id: 119,
         key: "masonry_freehand_autoscroll",
         tab: SettingsTab::Shortcuts,
         label: "Freehand autoscroll",
@@ -1442,7 +1514,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryFreehandAutoscroll),
     },
     Setting {
-        id: 114,
+        id: 120,
         key: "masonry_mark_file",
         tab: SettingsTab::Shortcuts,
         label: "Mark file",
@@ -1454,7 +1526,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 115,
+        id: 121,
         key: "masonry_toggle_mark_file",
         tab: SettingsTab::Shortcuts,
         label: "Toggle mark file modifier",
@@ -1466,7 +1538,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 116,
+        id: 122,
         key: "masonry_pan_up",
         tab: SettingsTab::Shortcuts,
         label: "Pan up",
@@ -1478,7 +1550,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryPanUp),
     },
     Setting {
-        id: 117,
+        id: 123,
         key: "masonry_pan_down",
         tab: SettingsTab::Shortcuts,
         label: "Pan down",
@@ -1490,7 +1562,31 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryPanDown),
     },
     Setting {
-        id: 118,
+        id: 124,
+        key: "masonry_pan_left",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan left",
+        group: "Masonry",
+        help: "Pan the Masonry viewport leftward (default: Shift + scroll down).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::MasonryPanLeft),
+    },
+    Setting {
+        id: 125,
+        key: "masonry_pan_right",
+        tab: SettingsTab::Shortcuts,
+        label: "Pan right",
+        group: "Masonry",
+        help: "Pan the Masonry viewport rightward (default: Shift + scroll up).",
+        kind: SettingKind::BindingList,
+        applies: Applies::Live,
+        unused: false,
+        action: Some(Action::MasonryPanRight),
+    },
+    Setting {
+        id: 126,
         key: "masonry_pan_up_2",
         tab: SettingsTab::Shortcuts,
         label: "Fast pan up",
@@ -1502,7 +1598,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryPanUp2),
     },
     Setting {
-        id: 119,
+        id: 127,
         key: "masonry_pan_down_2",
         tab: SettingsTab::Shortcuts,
         label: "Fast pan down",
@@ -1514,7 +1610,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryPanDown2),
     },
     Setting {
-        id: 120,
+        id: 128,
         key: "masonry_pan_up_3",
         tab: SettingsTab::Shortcuts,
         label: "Faster pan up",
@@ -1526,7 +1622,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryPanUp3),
     },
     Setting {
-        id: 121,
+        id: 129,
         key: "masonry_pan_down_3",
         tab: SettingsTab::Shortcuts,
         label: "Faster pan down",
@@ -1538,7 +1634,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryPanDown3),
     },
     Setting {
-        id: 122,
+        id: 130,
         key: "masonry_scroll_up",
         tab: SettingsTab::Shortcuts,
         label: "Scroll up",
@@ -1550,7 +1646,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryScrollUp),
     },
     Setting {
-        id: 123,
+        id: 131,
         key: "masonry_scroll_down",
         tab: SettingsTab::Shortcuts,
         label: "Scroll down",
@@ -1562,7 +1658,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryScrollDown),
     },
     Setting {
-        id: 124,
+        id: 132,
         key: "masonry_zoom_in",
         tab: SettingsTab::Shortcuts,
         label: "Zoom in",
@@ -1574,7 +1670,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryZoomIn),
     },
     Setting {
-        id: 125,
+        id: 133,
         key: "masonry_zoom_out",
         tab: SettingsTab::Shortcuts,
         label: "Zoom out",
@@ -1586,7 +1682,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::MasonryZoomOut),
     },
     Setting {
-        id: 126,
+        id: 134,
         key: "video_play_pause",
         tab: SettingsTab::Shortcuts,
         label: "Video play/pause",
@@ -1598,7 +1694,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::VideoPlayPause),
     },
     Setting {
-        id: 127,
+        id: 135,
         key: "video_mute",
         tab: SettingsTab::Shortcuts,
         label: "Video mute",
@@ -1610,7 +1706,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::VideoMute),
     },
     Setting {
-        id: 128,
+        id: 136,
         key: "video_alpha_opaque_fallback",
         tab: SettingsTab::Video,
         label: "Opaque fallback for alpha video",
@@ -1622,7 +1718,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 129,
+        id: 137,
         key: "floating_mode_remember_position",
         tab: SettingsTab::Window,
         label: "Remember floating window position",
@@ -1634,7 +1730,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 130,
+        id: 138,
         key: "texture_cache_vram_limit_mb",
         tab: SettingsTab::Performance,
         label: "Texture cache VRAM limit (MiB)",
@@ -1651,7 +1747,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 131,
+        id: 139,
         key: "check_for_updates",
         tab: SettingsTab::General,
         label: "Check for updates automatically",
@@ -1663,7 +1759,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 132,
+        id: 140,
         key: "theme",
         tab: SettingsTab::Appearance,
         label: "Theme",
@@ -1675,7 +1771,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 133,
+        id: 141,
         key: "update_check_interval_hours",
         tab: SettingsTab::General,
         label: "Update check interval (hours)",
@@ -1692,7 +1788,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 134,
+        id: 142,
         key: "copy_path_separator",
         tab: SettingsTab::Files,
         label: "Copy Path separator",
@@ -1704,7 +1800,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 135,
+        id: 143,
         key: "reset_zoom",
         tab: SettingsTab::Shortcuts,
         label: "Reset zoom",
@@ -1716,7 +1812,7 @@ pub const SETTINGS: &[Setting] = &[
         action: Some(Action::ResetZoom),
     },
     Setting {
-        id: 136,
+        id: 144,
         key: "subtitle_font_family",
         tab: SettingsTab::Video,
         label: "Font family",
@@ -1728,7 +1824,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 137,
+        id: 145,
         key: "subtitle_font_size_percent",
         tab: SettingsTab::Video,
         label: "Font size",
@@ -1745,7 +1841,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 138,
+        id: 146,
         key: "subtitle_text_color",
         tab: SettingsTab::Video,
         label: "Text color",
@@ -1757,7 +1853,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 139,
+        id: 147,
         key: "subtitle_text_opacity",
         tab: SettingsTab::Video,
         label: "Text opacity",
@@ -1774,7 +1870,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 140,
+        id: 148,
         key: "subtitle_bold",
         tab: SettingsTab::Video,
         label: "Bold",
@@ -1786,7 +1882,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 141,
+        id: 149,
         key: "subtitle_italic",
         tab: SettingsTab::Video,
         label: "Italic",
@@ -1798,7 +1894,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 142,
+        id: 150,
         key: "subtitle_underline",
         tab: SettingsTab::Video,
         label: "Underline",
@@ -1810,7 +1906,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 143,
+        id: 151,
         key: "subtitle_text_edge",
         tab: SettingsTab::Video,
         label: "Text edge",
@@ -1822,7 +1918,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 144,
+        id: 152,
         key: "subtitle_bg_color",
         tab: SettingsTab::Video,
         label: "Background color",
@@ -1834,7 +1930,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 145,
+        id: 153,
         key: "subtitle_bg_opacity",
         tab: SettingsTab::Video,
         label: "Background opacity",
@@ -1851,7 +1947,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 146,
+        id: 154,
         key: "subtitle_bottom_margin_percent",
         tab: SettingsTab::Video,
         label: "Bottom margin",
@@ -1868,7 +1964,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 147,
+        id: 155,
         key: "subtitle_exact_ass",
         tab: SettingsTab::Video,
         label: "Exact .ASS rendering",
@@ -1880,7 +1976,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 148,
+        id: 156,
         key: "metadata_exif",
         tab: SettingsTab::Image,
         label: "EXIF",
@@ -1892,7 +1988,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 149,
+        id: 157,
         key: "metadata_iptc",
         tab: SettingsTab::Image,
         label: "IPTC",
@@ -1904,7 +2000,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 150,
+        id: 158,
         key: "metadata_xmp",
         tab: SettingsTab::Image,
         label: "XMP",
@@ -1916,7 +2012,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 151,
+        id: 159,
         key: "metadata_xmp_orientation",
         tab: SettingsTab::Image,
         label: "Orientation",
@@ -1928,7 +2024,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 152,
+        id: 160,
         key: "metadata_xmp_adjustments",
         tab: SettingsTab::Image,
         label: "Adjustments",
@@ -1940,7 +2036,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 153,
+        id: 161,
         key: "metadata_c2pa",
         tab: SettingsTab::Image,
         label: "C2PA",
@@ -1952,7 +2048,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 154,
+        id: 162,
         key: "metadata_icc",
         tab: SettingsTab::Image,
         label: "ICC Color Profiles",
@@ -1964,7 +2060,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 155,
+        id: 163,
         key: "metadata_makernotes",
         tab: SettingsTab::Image,
         label: "MakerNotes",
@@ -1976,7 +2072,7 @@ pub const SETTINGS: &[Setting] = &[
         action: None,
     },
     Setting {
-        id: 156,
+        id: 164,
         key: "anim_hover_delay_ms",
         tab: SettingsTab::Performance,
         label: "Animated hover delay (ms)",

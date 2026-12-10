@@ -841,6 +841,14 @@ impl ImageViewer {
                 if self.mode().is_masonry() {
                     self.action_binding_down(Action::MasonryPanUp, input, ctrl, shift, alt)
                         || self.action_binding_down(Action::MasonryPanDown, input, ctrl, shift, alt)
+                        || self.action_binding_down(Action::MasonryPanLeft, input, ctrl, shift, alt)
+                        || self.action_binding_down(
+                            Action::MasonryPanRight,
+                            input,
+                            ctrl,
+                            shift,
+                            alt,
+                        )
                         || self.action_binding_down(Action::MasonryPanUp2, input, ctrl, shift, alt)
                         || self.action_binding_down(
                             Action::MasonryPanDown2,
@@ -876,6 +884,8 @@ impl ImageViewer {
                         || self.action_binding_down(Action::MangaNextImage, input, ctrl, shift, alt)
                         || self.action_binding_down(Action::MangaPanUp, input, ctrl, shift, alt)
                         || self.action_binding_down(Action::MangaPanDown, input, ctrl, shift, alt)
+                        || self.action_binding_down(Action::MangaPanLeft, input, ctrl, shift, alt)
+                        || self.action_binding_down(Action::MangaPanRight, input, ctrl, shift, alt)
                 }
             });
 

@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **Pan shortcuts split by direction**: Settings → Shortcuts now has separate Pan up/down/left/right rows in Floating+Fullscreen, Long Strip, and Masonry (plus new `pan_left`/`pan_right`, `manga_pan_left`/`manga_pan_right`, and `masonry_pan_left`/`masonry_pan_right` preset keys), while the existing Pan rows keep only mouse-drag panning. Defaults preserve the old wheel feel (Ctrl+wheel vertical, Shift+wheel horizontal, named by viewport direction). Legacy single-list `pan`/`manga_pan`/`masonry_pan` preset values migrate on load into the drag and directional rows unless the new keys are already customized.
 - **Legacy no-GStreamer installer renamed**: releases from 0.5.7 ship it as `rust-image-viewer_<version>_x64-setup-legacy-no-gstreamer.exe` (was `-setup-no-gstreamer-legacy.exe`), so the legacy installers sort together. Older releases keep the old name; the in-app updater falls back to it for this variant.
 
 ## [0.5.6] - 2026-12-10

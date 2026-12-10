@@ -506,9 +506,8 @@ pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
     );
 
     // Default masonry_pan yields to customized gallery_pan.
-    let edited_gallery = Config::parse_ini(
-        "[Shortcuts]\nmasonry_pan = mouse_left, shift+scroll_up, shift+scroll_down\ngallery_pan = mouse_middle\n",
-    );
+    let edited_gallery =
+        Config::parse_ini("[Shortcuts]\nmasonry_pan = mouse_left\ngallery_pan = mouse_middle\n");
     assert_eq!(
         edited_gallery.get_bindings(Action::MasonryPan),
         vec![InputBinding::MouseMiddle]
