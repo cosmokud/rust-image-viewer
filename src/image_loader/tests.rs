@@ -608,9 +608,14 @@ pub(crate) fn gif_stream_sends_every_frame_but_the_first() {
     assert_eq!(first.frame_count(), 1);
 
     // …and the background stream delivers frames 2..=200 in order.
-    let rx =
-        LoadedImage::start_streaming_gif_with_options(&path, Some(32), FilterType::Triangle, &opts)
-            .expect("stream must start");
+    let rx = LoadedImage::start_streaming_gif_with_options(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        &opts,
+        1,
+    )
+    .expect("stream must start");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut streamed = Vec::new();
     loop {
@@ -626,6 +631,30 @@ pub(crate) fn gif_stream_sends_every_frame_but_the_first() {
     // Frame 2 (index 1) carries its own delay: max(1, 1) * 4 cs.
     assert_eq!(streamed[0].delay_ms, LoadedImage::gif_delay_ms(4));
     assert_eq!(streamed[198].delay_ms, LoadedImage::gif_delay_ms(199 * 4));
+
+    // Resuming from a parked prefix: skipping the 150 frames already held sends only the rest.
+    let rx = LoadedImage::start_streaming_gif_with_options(
+        &path,
+        Some(32),
+        FilterType::Triangle,
+        &opts,
+        150,
+    )
+    .expect("resume stream must start");
+    let mut resumed = 0usize;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(_) => resumed += 1,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "GIF resume stream stalled"
+                );
+            }
+        }
+    }
+    assert_eq!(resumed, 50);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1297,9 +1326,14 @@ pub(crate) fn apng_poster_is_skipped_and_stream_delivers_rest() {
     assert_eq!(first.frame_count(), 1);
     assert_eq!(apng_px(&first.frames[0], 0, 0), [255, 0, 0, 255]);
 
-    let rx =
-        LoadedImage::start_streaming_apng_with_options(&path, Some(8), FilterType::Triangle, &opts)
-            .expect("APNG stream must start");
+    let rx = LoadedImage::start_streaming_apng_with_options(
+        &path,
+        Some(8),
+        FilterType::Triangle,
+        &opts,
+        1,
+    )
+    .expect("APNG stream must start");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut streamed = Vec::new();
     loop {

@@ -494,6 +494,7 @@ impl LoadedImage {
             max_texture_side,
             filter,
             &MetadataOptions::default(),
+            1,
         )
     }
 
@@ -502,6 +503,7 @@ impl LoadedImage {
         max_texture_side: Option<u32>,
         filter: FilterType,
         opts: &MetadataOptions,
+        skip_frames: usize,
     ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
         if !Self::is_animated_png(path) {
             return None;
@@ -510,7 +512,7 @@ impl LoadedImage {
         let path = path.to_path_buf();
         let opts = *opts;
         crate::async_runtime::spawn_blocking_or_thread("apng-stream", move || {
-            Self::stream_apng_frames(&path, max_texture_side, filter, &tx, &opts);
+            Self::stream_apng_frames(&path, max_texture_side, filter, &tx, &opts, skip_frames);
         });
         Some(rx)
     }
@@ -521,6 +523,7 @@ impl LoadedImage {
         filter: FilterType,
         tx: &crossbeam_channel::Sender<ImageFrame>,
         opts: &MetadataOptions,
+        skip_frames: usize,
     ) {
         let mut iter = match ApngFrameIter::new(path) {
             Ok(iter) => iter,
@@ -538,8 +541,9 @@ impl LoadedImage {
         for (frame_index, (canvas_rgba, delay_ms)) in
             iter.by_ref().take(MAX_FRAMES_SAFETY).enumerate()
         {
-            // Skip sending frame 0: the caller already displays it.
-            if frame_index == 0 {
+            // Skip sending frames the caller already holds (frame 1, or a parked decoded
+            // prefix when resuming); they are still composited to keep canvas state correct.
+            if frame_index < skip_frames {
                 continue;
             }
             let frame = match Self::apng_canvas_frame(

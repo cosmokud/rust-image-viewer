@@ -212,6 +212,7 @@ impl ImageViewer {
                 Some(max_texture_side),
                 gif_filter,
                 &self.metadata_options(),
+                1,
             ) {
                 self.anim_stream_rx = Some(rx);
                 self.anim_stream_path = Some(path.clone());

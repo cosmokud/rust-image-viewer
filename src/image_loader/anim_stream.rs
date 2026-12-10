@@ -92,6 +92,7 @@ impl LoadedImage {
             max_texture_side,
             filter,
             &MetadataOptions::default(),
+            1,
         )
     }
 
@@ -100,13 +101,32 @@ impl LoadedImage {
         max_texture_side: Option<u32>,
         filter: FilterType,
         opts: &MetadataOptions,
+        skip_frames: usize,
     ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
         if extension_is(path, "gif") {
-            Self::start_streaming_gif_with_options(path, max_texture_side, filter, opts)
+            Self::start_streaming_gif_with_options(
+                path,
+                max_texture_side,
+                filter,
+                opts,
+                skip_frames,
+            )
         } else if extension_is(path, "webp") {
-            Self::start_streaming_webp_with_options(path, max_texture_side, filter, opts)
+            Self::start_streaming_webp_with_options(
+                path,
+                max_texture_side,
+                filter,
+                opts,
+                skip_frames,
+            )
         } else if extension_is(path, "png") {
-            Self::start_streaming_apng_with_options(path, max_texture_side, filter, opts)
+            Self::start_streaming_apng_with_options(
+                path,
+                max_texture_side,
+                filter,
+                opts,
+                skip_frames,
+            )
         } else {
             None
         }

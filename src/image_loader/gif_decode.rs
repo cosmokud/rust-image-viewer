@@ -166,6 +166,7 @@ impl LoadedImage {
             max_texture_side,
             filter,
             &MetadataOptions::default(),
+            1,
         )
     }
 
@@ -174,6 +175,7 @@ impl LoadedImage {
         max_texture_side: Option<u32>,
         filter: FilterType,
         opts: &MetadataOptions,
+        skip_frames: usize,
     ) -> Option<crossbeam_channel::Receiver<ImageFrame>> {
         if !extension_is(path, "gif") {
             return None;
@@ -182,7 +184,7 @@ impl LoadedImage {
         let path = path.to_path_buf();
         let opts = *opts;
         crate::async_runtime::spawn_blocking_or_thread("gif-stream", move || {
-            Self::stream_gif_frames(&path, max_texture_side, filter, &tx, &opts);
+            Self::stream_gif_frames(&path, max_texture_side, filter, &tx, &opts, skip_frames);
         });
         Some(rx)
     }
@@ -193,6 +195,7 @@ impl LoadedImage {
         filter: FilterType,
         tx: &crossbeam_channel::Sender<ImageFrame>,
         opts: &MetadataOptions,
+        skip_frames: usize,
     ) {
         use gif::DecodeOptions;
         use gif_dispose::Screen;
@@ -233,9 +236,10 @@ impl LoadedImage {
             if screen.blit_frame(raw_frame).is_err() {
                 return;
             }
-            // Skip sending frame 0: the caller already displays it. It still had to be
-            // composited here, since disposal state builds up from the first frame.
-            if frame_index > 0 {
+            // Skip sending frames the caller already holds (frame 1, or a parked decoded
+            // prefix when resuming); they still had to be composited here, since disposal
+            // state builds up from the first frame.
+            if frame_index >= skip_frames {
                 let frame = match Self::screen_frame_with_visual(
                     &mut screen,
                     target_width,

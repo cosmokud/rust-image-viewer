@@ -339,6 +339,7 @@ impl ImageViewer {
                                 Some(loaded.max_texture_side),
                                 loaded.gif_filter,
                                 &self.metadata_options(),
+                                1,
                             ) {
                                 self.anim_stream_rx = Some(rx);
                                 self.anim_stream_path = Some(path);

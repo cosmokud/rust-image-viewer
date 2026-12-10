@@ -144,6 +144,7 @@ impl ImageViewer {
                             Some(target_side),
                             active_gif_filter,
                             &self.metadata_options(),
+                            1,
                         ) {
                             self.manga_anim_streams.insert(idx, rx);
                             self.manga_anim_stream_done.insert(idx, false);
