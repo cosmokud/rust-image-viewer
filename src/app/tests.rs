@@ -1309,6 +1309,48 @@ pub(crate) fn the_solo_view_keeps_the_grid_it_left_behind() {
 }
 
 #[test]
+pub(crate) fn solo_anim_frame_transfers_to_manga_placeholder_on_resume_sync() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    let frames: Vec<ImageFrame> = (0..3)
+        .map(|_| ImageFrame {
+            pixels: vec![255, 0, 0, 255],
+            width: 1,
+            height: 1,
+            delay_ms: 100,
+            color_image: None,
+        })
+        .collect();
+    viewer.image = Some(crate::image_loader::LoadedImage {
+        path: path.clone(),
+        frames,
+        current_frame: 2,
+        last_frame_time: std::time::Instant::now(),
+        original_width: 1,
+        original_height: 1,
+        animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+    });
+
+    viewer.sync_solo_anim_position_to_manga_resume();
+
+    assert_eq!(viewer.manga_anim_resume_by_path.get(&path), Some(&2));
+    let parked = viewer
+        .manga_animated_images
+        .get(&0)
+        .expect("solo frames must transfer to the manga entry");
+    assert_eq!(parked.frame_count(), 3);
+    assert_eq!(parked.current_frame_index(), 2);
+    assert!(viewer.manga_anim_placeholder_uploads.contains(&0));
+    // A one-frame stub stays behind for mode-switch placeholder/dimension logic.
+    assert_eq!(viewer.image.as_ref().map(|img| img.frame_count()), Some(1));
+    assert_eq!(
+        viewer.image.as_ref().map(|img| img.display_dimensions()),
+        Some((1, 1))
+    );
+}
+
+#[test]
 pub(crate) fn returning_to_masonry_restores_the_grid_and_the_camera() {
     let mut viewer = masonry_test_viewer(1920.0, 8);
     viewer.zoom = 1.0;

@@ -302,21 +302,6 @@ impl LoadedImage {
         self.set_frame(0);
     }
 
-    pub fn trim_streamed_frames_to_first(&mut self) {
-        if self.frames.len() > 1 {
-            self.frames.truncate(1);
-            self.current_frame = 0;
-        }
-
-        if let AnimationStorage::GifWindow(state) = &mut self.animation_storage {
-            state.window_start = 0;
-            state.global_frame = 0;
-            state.prefetched = None;
-            state.prefetch_rx = None;
-            state.prefetch_start = None;
-        }
-    }
-
     /// Update animation frame if needed, returns true if frame changed
     pub fn update_animation(&mut self) -> bool {
         if !self.is_animated() {

@@ -320,6 +320,10 @@ impl ImageViewer {
                             loaded.image.display_dimensions(),
                         );
                         self.clear_current_image_texture_upload();
+                        // Resume where the manga placeholder was parked, like video preview
+                        // handoff: streamed animations apply it when the stream reaches the
+                        // frame; complete/windowed loads apply it immediately.
+                        let resume_frame = self.manga_anim_resume_by_path.get(&path).copied();
                         self.image = Some(loaded.image);
                         self.image_changed = Self::solo_image_load_completion_should_apply_layout(
                             pending.preserve_view_on_complete,
@@ -334,6 +338,7 @@ impl ImageViewer {
                         }
 
                         if loaded.stream_kind.is_some() {
+                            self.anim_resume_pending = resume_frame;
                             if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
                                 &path,
                                 Some(loaded.max_texture_side),
@@ -351,6 +356,9 @@ impl ImageViewer {
                                         .unwrap_or(1),
                                 );
                             }
+                        } else if let (Some(frame), Some(img)) = (resume_frame, self.image.as_mut())
+                        {
+                            img.set_frame(frame);
                         }
                     }
                     Err(err) => {

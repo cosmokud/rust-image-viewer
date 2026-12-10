@@ -11,6 +11,7 @@ impl ImageViewer {
         self.anim_stream_path = None;
         self.anim_stream_done = true;
         self.anim_seekbar_total_frames = None;
+        self.anim_resume_pending = None;
     }
 
     pub(crate) fn reset_gif_seek_interaction_state(&mut self) {

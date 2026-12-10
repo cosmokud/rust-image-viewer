@@ -28,6 +28,40 @@ impl ImageViewer {
         }
     }
 
+    /// Animated-image counterpart of the video position sync: remember the Solo frame and
+    /// transfer the decoded frames to the manga entry, so the tile placeholder resumes at
+    /// exactly that frame (and refocusing continues the stream past them). A one-frame stub
+    /// stays in `self.image` so mode-switch placeholder/dimension logic keeps working.
+    pub(crate) fn sync_solo_anim_position_to_manga_resume(&mut self) {
+        let Some(img) = self.image.as_ref() else {
+            return;
+        };
+        if img.frames.is_empty() || (!img.is_animated() && self.anim_stream_rx.is_none()) {
+            return;
+        }
+        let path = img.path.clone();
+        let Some(idx) = self
+            .image_list
+            .iter()
+            .position(|candidate| candidate == &path)
+        else {
+            return;
+        };
+        self.manga_anim_resume_by_path
+            .insert(path.clone(), img.current_frame_index());
+
+        let Some(solo_img) = self.image.take() else {
+            return;
+        };
+        let stub_frame = solo_img.current_frame_data().clone();
+        let (ow, oh) = (solo_img.original_width, solo_img.original_height);
+        self.image = Some(crate::image_loader::LoadedImage::from_single_frame(
+            path, stub_frame, ow, oh,
+        ));
+        self.manga_animated_images.insert(idx, solo_img);
+        self.manga_anim_placeholder_uploads.insert(idx);
+    }
+
     pub(crate) fn sync_solo_video_position_to_manga_resume(&mut self) {
         if !matches!(self.current_media_type, Some(MediaType::Video)) {
             return;

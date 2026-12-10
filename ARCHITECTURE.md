@@ -923,6 +923,16 @@ keyed on each format's budget.
 `set_frame`, `position_fraction`, `current_delay_ms`, `update_animation` etc. work for GIF,
 animated WebP and APNG alike, which is what lets one seekbar serve all of them (§12.6).
 
+In strip/masonry the focused animation prepares on a worker thread (`manga_anim_preps`):
+scrolling never decodes on the UI thread, and the tile keeps its thumbnail until the prep
+lands, exactly as video tiles keep their placeholder. Losing focus parks the animation at its
+current frame (`manga_anim_resume_by_path`, keyed by path like video preview resume): the tile
+texture already shows that frame, decoded frames stay resident, and refocusing restarts the
+stream past them (`skip_frames`) and jumps back to the parked frame once resident. Entering
+Solo seeds the same frame as a pending resume applied when the stream reaches it; leaving Solo
+transfers the decoded frames to the manga entry (a one-frame stub stays in the Solo slot), so
+the placeholder resumes where Solo stopped.
+
 ### 9.5 Image metadata (`src/image_metadata/`)
 
 One gated pipeline, driven by `MetadataOptions` (`types.rs`): EXIF on by default; IPTC, XMP,

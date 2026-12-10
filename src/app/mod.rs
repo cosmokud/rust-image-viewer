@@ -1084,6 +1084,9 @@ pub(crate) struct ImageViewer {
     pub(crate) anim_stream_done: bool,
     /// Stabilized frame count for the GIF/WebP seekbar while streaming.
     pub(crate) anim_seekbar_total_frames: Option<usize>,
+    /// Solo frame to jump to once the stream reaches it (the frame the manga placeholder
+    /// was parked at), mirroring video preview resume into Solo.
+    pub(crate) anim_resume_pending: Option<usize>,
 
     /// Per-index streaming receivers for manga mode animated WebPs.
     /// Multiple animations can stream in parallel (one per visible animated item).
@@ -1663,6 +1666,7 @@ impl ImageViewer {
             anim_stream_path: None,
             anim_stream_done: true,
             anim_seekbar_total_frames: None,
+            anim_resume_pending: None,
             manga_anim_streams: HashMap::new(),
             manga_anim_stream_done: HashMap::new(),
             manga_anim_failed: HashSet::new(),

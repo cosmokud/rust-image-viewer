@@ -52,6 +52,13 @@ impl ImageViewer {
                         }
                         Err(crossbeam_channel::TryRecvError::Empty) => break,
                         Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            if let Some(pending) = self.anim_resume_pending.take() {
+                                if let Some(img) = self.image.as_mut() {
+                                    if !img.frames.is_empty() {
+                                        img.set_frame(pending.min(img.frame_count() - 1));
+                                    }
+                                }
+                            }
                             self.reset_fullscreen_anim_stream_state();
                             break;
                         }
@@ -59,6 +66,15 @@ impl ImageViewer {
                 }
                 if got_frames {
                     needs_repaint = true;
+                    // Jump to the placeholder's parked frame once the stream reaches it.
+                    if let Some(pending) = self.anim_resume_pending {
+                        if let Some(img) = self.image.as_mut() {
+                            if pending < img.frame_count() {
+                                img.set_frame(pending);
+                                self.anim_resume_pending = None;
+                            }
+                        }
+                    }
                 }
             }
             // While still streaming, keep polling at a high rate.

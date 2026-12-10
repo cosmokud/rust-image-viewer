@@ -69,6 +69,7 @@ impl ImageViewer {
             self.pending_masonry_solo_reentry = None;
             self.sync_current_index_to_visible_media();
             self.sync_solo_video_position_to_manga_resume();
+            self.sync_solo_anim_position_to_manga_resume();
             let entering_grid = self.mode().is_grid();
             let preferred_masonry_path = if entering_grid {
                 self.current_media_path()
