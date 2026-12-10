@@ -119,6 +119,12 @@ impl ImageViewer {
         let video_load_pending = video_playback_runtime_available
             && is_video
             && self.manga_video_load_pending_for_index(idx);
+        // The focused-video loading spinner below paints over the thumbnail; the play
+        // glyph must yield to it (spinner takes priority over the frozen poster).
+        let video_spinner_here = self.config.show_loading_spinners
+            && video_load_pending
+            && self.manga_focused_video_index == Some(idx)
+            && !self.manga_video_texture_matches(idx);
 
         // Grid tiles autoplay on hover only when the safety gate clears them. A blocked tile
         // keeps its poster and says why on the X card instead of offering a play glyph.
@@ -371,7 +377,7 @@ impl ImageViewer {
                             image_rect,
                             block.label(),
                         );
-                    } else {
+                    } else if !video_spinner_here {
                         // Transparent monochrome play glyph: the tile is a video, not a button.
                         Self::paint_tile_play_glyph(ui.painter(), image_rect);
                     }
@@ -427,11 +433,7 @@ impl ImageViewer {
                 }
             }
 
-            if self.config.show_loading_spinners
-                && video_load_pending
-                && self.manga_focused_video_index == Some(idx)
-                && !self.manga_video_texture_matches(idx)
-            {
+            if video_spinner_here {
                 let time = ui.input(|i| i.time);
                 paint_loading_spinner(ui.painter(), image_rect, time);
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -487,7 +489,9 @@ impl ImageViewer {
                 let has_active_stream = self.manga_anim_streams.contains_key(&idx);
                 let painted_anim_spinner = self.config.show_loading_spinners
                     && is_focused_anim
-                    && (still_streaming || has_active_stream);
+                    && (still_streaming
+                        || has_active_stream
+                        || self.manga_anim_preps.contains_key(&idx));
                 if painted_anim_spinner {
                     let time = ui.input(|i| i.time);
                     paint_loading_spinner(ui.painter(), image_rect, time);
@@ -502,7 +506,7 @@ impl ImageViewer {
                             .get(&idx)
                             .is_some_and(|img| img.is_animated());
 
-                    if !is_actively_animating {
+                    if !is_actively_animating && !painted_anim_spinner {
                         Self::paint_tile_play_glyph(ui.painter(), image_rect);
                     }
                 }
@@ -601,12 +605,13 @@ impl ImageViewer {
                     navigation_active_for_visible_retry,
                 );
             } else {
-                // Image not loaded yet - an empty placeholder plus the loading spinner.
+                // Image not loaded yet - an empty placeholder plus the loading spinner. No
+                // play glyph while the spinner is up (spinner takes priority).
                 ui.painter()
                     .rect_filled(image_rect, 0.0, egui::Color32::from_gray(30));
-                self.manga_paint_placeholder_spinner(ui, idx, image_rect);
+                let painted_spinner = self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
-                if is_animated_image {
+                if is_animated_image && !painted_spinner {
                     Self::paint_tile_play_glyph(ui.painter(), image_rect);
                 }
 
