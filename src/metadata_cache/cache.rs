@@ -235,6 +235,42 @@ impl MetadataCache {
         accepted.len()
     }
 
+    /// Bytes the live records below occupy on disk (keys + values, at the conservative
+    /// per-record btree/page estimate). The byte cap governs eviction, not the raw file
+    /// length: redb free pages from deleted rows are compaction's problem, not eviction's.
+    pub(crate) fn live_entry_bytes(entries: &[(u64, String)]) -> u64 {
+        entries.iter().fold(0_u64, |total, (_, key)| {
+            total
+                .saturating_add(key.len() as u64)
+                .saturating_add(RECORD_DISK_BYTES_ESTIMATE)
+        })
+    }
+
+    /// Over-budget eviction (MB cap only; there is no entry-count cap anymore).
+    /// Drops the oldest-written records until the live entries fit the budget again.
+    /// `entries` is sorted oldest-first by `cached_at_secs`, so eviction is a prefix cut
+    /// plus one trailing partial record when the budget stops mid-entry.
+    pub(crate) fn evict_oldest_until_fits(entries: &[(u64, String)], budget_bytes: u64) -> usize {
+        if budget_bytes == 0 {
+            return 0;
+        }
+        let mut live_bytes = Self::live_entry_bytes(entries);
+        if live_bytes <= budget_bytes {
+            return 0;
+        }
+        let mut evict_count = 0;
+        for (_, key) in entries {
+            if live_bytes <= budget_bytes {
+                break;
+            }
+            live_bytes = live_bytes
+                .saturating_sub(key.len() as u64)
+                .saturating_sub(RECORD_DISK_BYTES_ESTIMATE);
+            evict_count += 1;
+        }
+        evict_count
+    }
+
     /// Idle-only (writer loop). Never inside a batch: `prune_dimension_table` rewrites the whole
     /// table and `compact` rewrites the file, which is what used to stall every reader.
     pub(crate) fn prune_if_due(&self) {
@@ -246,7 +282,6 @@ impl MetadataCache {
         if !prune_due_to_interval && !prune_due_to_size {
             return;
         }
-
         LAST_PRUNE_SECS.store(now_secs, Ordering::Relaxed);
 
         self.prune_dimension_table();
@@ -266,6 +301,7 @@ impl MetadataCache {
     }
 
     pub(crate) fn prune_dimension_table(&self) {
+        let budget_bytes = metadata_cache_max_size_bytes();
         let Ok(write_txn) = self.db_clone().begin_write() else {
             return;
         };
@@ -297,7 +333,7 @@ impl MetadataCache {
                     if record.width == 0 || record.height == 0 {
                         expired.push(key_owned);
                     } else {
-                        retained.push(key_owned);
+                        retained.push((record.cached_at_secs, key_owned));
                     }
                 }
 
@@ -311,13 +347,15 @@ impl MetadataCache {
                 }
             }
 
-            if retained_entries.len() > DIMENSION_CACHE_MAX_ENTRIES {
-                retained_entries.sort_unstable();
-                let remove_count = retained_entries.len() - DIMENSION_CACHE_MAX_ENTRIES;
-                for key in retained_entries.into_iter().take(remove_count) {
+            // Oldest-written first (age 0 = migrated/unknown, always evicted before real
+            // ages). Tie-break on the key so the cut is stable across runs.
+            retained_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let evict_count = Self::evict_oldest_until_fits(&retained_entries, budget_bytes);
+            if evict_count > 0 {
+                for (_, key) in retained_entries.into_iter().take(evict_count) {
                     let _ = table.remove(key.as_str());
                 }
-                DIMENSION_EVICTED.fetch_add(remove_count as u64, Ordering::Relaxed);
+                DIMENSION_EVICTED.fetch_add(evict_count as u64, Ordering::Relaxed);
             }
         }
 
@@ -330,6 +368,8 @@ impl MetadataCache {
             return false;
         }
 
+        // Cheap O(1) trigger only; the prune itself does the live-byte accounting. A file
+        // over budget by length alone (free pages) just compacts, evicting nothing.
         self.file_len.load(Ordering::Relaxed) > max_size_bytes
     }
 

@@ -19,10 +19,8 @@ use std::time::UNIX_EPOCH;
 pub(crate) const METADATA_TABLE: TableDefinition<&str, &str> =
     TableDefinition::new("media_dimensions");
 
-pub(crate) const DIMENSION_CACHE_MAX_ENTRIES: usize = 80_000;
-
-/// RAM mirror cap, a subset of `DIMENSION_CACHE_MAX_ENTRIES`: eviction is free of correctness
-/// concerns because a miss falls back to redb.
+/// RAM mirror cap: a pure memory bound, unrelated to the on-disk byte budget. Eviction is
+/// free of correctness concerns because a miss falls back to redb.
 pub(crate) const DIMENSION_MIRROR_MAX_ENTRIES: usize = 16_384;
 
 pub(crate) const PRUNE_INTERVAL_SECS: u64 = 60;
@@ -31,7 +29,10 @@ pub(crate) const CACHE_WRITE_QUEUE_CAPACITY: usize = 512;
 
 pub(crate) const CACHE_WRITE_BATCH_MAX: usize = 64;
 
-/// Encoded record is `w,h,type,animated,epoch` at ~22 bytes; the rest is redb btree overhead.
+/// Conservative per-record on-disk estimate (key + value + btree/page slack) used by the
+/// byte-budget gate in `apply_batch` and the prune's live-entry accounting. The encoded
+/// record itself is well under 64 bytes; the estimate deliberately overstates so the file
+/// stays comfortably under the configured cap.
 pub(crate) const RECORD_DISK_BYTES_ESTIMATE: u64 = 512;
 
 /// Writer wakeup that doubles as the idle prune tick.

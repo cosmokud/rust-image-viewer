@@ -45,9 +45,11 @@ pub(crate) fn io_other_error(message: &'static str) -> io::Error {
 #[derive(Debug)]
 pub(crate) struct SizeLimitedFileBackend {
     pub(crate) inner: FileBackend,
-    pub(crate) max_size_bytes: u64,
     // Shared with `MetadataCache`: the size gate reads it instead of stat'ing the file.
     pub(crate) current_len: Arc<AtomicU64>,
+    // Atomically shared with the global config so the gate can be tightened live;
+    // currently only read at open/prune time (see `configure_metadata_cache_size_limit`).
+    pub(crate) max_size_bytes: Arc<AtomicU64>,
 }
 
 impl SizeLimitedFileBackend {
@@ -57,6 +59,7 @@ impl SizeLimitedFileBackend {
         current_len: u64,
     ) -> (Self, Arc<AtomicU64>) {
         let current_len = Arc::new(AtomicU64::new(current_len));
+        let max_size_bytes = Arc::new(AtomicU64::new(max_size_bytes));
         (
             Self {
                 inner,
@@ -68,7 +71,8 @@ impl SizeLimitedFileBackend {
     }
 
     pub(crate) fn exceeds_limit(&self, required_len: u64) -> bool {
-        self.max_size_bytes > 0 && required_len > self.max_size_bytes
+        let max_size_bytes = self.max_size_bytes.load(Ordering::Relaxed);
+        max_size_bytes > 0 && required_len > max_size_bytes
     }
 }
 
