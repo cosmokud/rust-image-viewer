@@ -91,6 +91,20 @@ impl ImageViewer {
             && matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() < std::time::Duration::from_millis(delay_ms as u64))
     }
 
+    /// True while a focused animation's prep is held only because scroll input is still
+    /// active (see the input guard in `manga_update_animated_textures`): the tile is
+    /// frozen on its thumbnail and owes the user a spinner.
+    pub(crate) fn manga_anim_input_hold_pending(&self, idx: usize) -> bool {
+        self.manga_focused_anim_index == Some(idx)
+            && self.manga_navigation_active_for_heavy_work()
+            && !self.manga_anim_preps.contains_key(&idx)
+            && !self.manga_anim_streams.contains_key(&idx)
+            && self
+                .manga_animated_images
+                .get(&idx)
+                .is_none_or(|img| img.frame_count() <= 1)
+    }
+
     /// Park a focused animation where it stands: remember its frame (the tile texture already
     /// shows it) so refocusing — or opening Solo — resumes from the same frame, like video
     /// preview resume. Decoded frames stay resident; a later stream restart skips them.

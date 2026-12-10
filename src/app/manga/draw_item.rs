@@ -492,7 +492,8 @@ impl ImageViewer {
                     && (still_streaming
                         || has_active_stream
                         || self.manga_anim_preps.contains_key(&idx)
-                        || self.manga_anim_focus_delay_pending(idx));
+                        || self.manga_anim_focus_delay_pending(idx)
+                        || self.manga_anim_input_hold_pending(idx));
                 if painted_anim_spinner {
                     let time = ui.input(|i| i.time);
                     paint_loading_spinner(ui.painter(), image_rect, time);

@@ -1390,9 +1390,10 @@ pub(crate) fn solo_anim_handoff_installs_frames_and_starts_upgrade() {
 
 #[test]
 pub(crate) fn anim_prep_spawns_for_hovered_tile_during_scroll_navigation() {
-    // Regression: the animated update used to return early while wheel navigation was
-    // active, clearing streams/preps — a tile scrolling under a stationary cursor stayed
-    // frozen until the scroll fully settled, while moving the cursor manually was instant.
+    // Regression history: the animated update used to return early while wheel navigation
+    // was active (clearing streams/preps), so a tile scrolling under a stationary cursor
+    // stayed frozen until scroll fully settled (+ grace) before prep even started. Prep
+    // is now held only *while input is live*, then fires the moment input stops.
     let mut viewer = ImageViewer::default();
     viewer.screen_size = egui::vec2(1920.0, 1080.0);
     viewer.set_image_list_raw(vec![std::path::PathBuf::from("anim.gif")]);
@@ -1403,10 +1404,19 @@ pub(crate) fn anim_prep_spawns_for_hovered_tile_during_scroll_navigation() {
 
     let ctx = egui::Context::default();
     viewer.manga_update_animated_textures(&ctx);
+    assert!(
+        !viewer.manga_anim_preps.contains_key(&0),
+        "prep must hold while scroll input is still active"
+    );
+    assert!(viewer.manga_anim_input_hold_pending(0));
 
+    // Input stops: the very next update spawns the prep (0 ms configured delay).
+    viewer.last_manga_wheel_input_at = None;
+    assert!(!viewer.masonry_navigation_active_for_heavy_work());
+    viewer.manga_update_animated_textures(&ctx);
     assert!(
         viewer.manga_anim_preps.contains_key(&0),
-        "hover prep must spawn immediately even while scroll navigation is active"
+        "prep must spawn immediately once scroll input stops"
     );
 }
 

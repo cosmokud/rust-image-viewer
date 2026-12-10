@@ -62,9 +62,20 @@ impl ImageViewer {
             || focused_anim_idx.is_some_and(|idx| {
                 matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() >= anim_delay)
             });
-        if !focus_settled {
-            if let Some((_, since)) = self.manga_anim_focus_since {
-                ctx.request_repaint_after(anim_delay.saturating_sub(since.elapsed()));
+        // Input guard: while the user is still scrolling by any means (wheel ticks and
+        // their grace, key-scroll glides, scrollbar drags, panning, autoscroll — all
+        // covered by the navigation-activity detector's velocity/target/recent-input
+        // terms), hold prep/restart spawns so passed-over tiles never decode. The
+        // moment input stops, spawns fire on the next tick (scheduled below).
+        let input_active = self.manga_navigation_active_for_heavy_work();
+        let prep_allowed = focus_settled && !input_active;
+        if !prep_allowed && focused_anim_idx.is_some() {
+            if !focus_settled {
+                if let Some((_, since)) = self.manga_anim_focus_since {
+                    ctx.request_repaint_after(anim_delay.saturating_sub(since.elapsed()));
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
 
@@ -138,7 +149,7 @@ impl ImageViewer {
                 || self.manga_anim_preps.contains_key(&idx);
             // Already tried and failed?
             let failed = self.manga_anim_failed.contains(&idx);
-            if !already_complete && !busy && !failed && focus_settled {
+            if !already_complete && !busy && !failed && prep_allowed {
                 if let Some(path) = self.image_list.get(idx).cloned() {
                     // Breadcrumb before the animated decode, as for static/video decodes.
                     let target_side = self.manga_anim_target_side(idx);
