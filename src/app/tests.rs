@@ -842,6 +842,29 @@ pub(crate) fn close_viewport_commands_do_not_hide_window_before_close() {
 }
 
 #[test]
+pub(crate) fn incoming_file_restores_a_minimized_viewer_before_focusing_it() {
+    let mut viewer = ImageViewer::default();
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        viewer.reveal_viewer_for_incoming_file(ui.ctx());
+    });
+    output.textures_delta.clear();
+    let commands = output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|viewport| viewport.commands.as_slice())
+        .unwrap_or(&[]);
+
+    assert!(
+        commands.starts_with(&[
+            egui::ViewportCommand::Minimized(false),
+            egui::ViewportCommand::Focus,
+        ]),
+        "Focus is a no-op on a minimized window, so the restore must be queued first: {commands:?}"
+    );
+}
+
+#[test]
 pub(crate) fn settings_tab_strip_covers_every_registry_tab_once() {
     use crate::settings_registry::SettingsTab;
     use crate::SettingsTabSlot;

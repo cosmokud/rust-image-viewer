@@ -97,14 +97,9 @@ impl ImageViewer {
                 self.load_media(&path);
 
                 // A second launch is a request to see the file: show the viewer again if it
-                // was hidden behind the Settings/Stash windows.
-                self.show_viewer_window_if_hidden(ctx);
-
-                // Bring window to foreground
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-
-                // Request repaint to show the new content
-                ctx.request_repaint();
+                // was hidden behind the Settings/Stash windows, restore it if it was minimized,
+                // and bring it to the foreground.
+                self.reveal_viewer_for_incoming_file(ctx);
             }
         }
 

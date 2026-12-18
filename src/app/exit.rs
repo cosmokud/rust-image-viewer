@@ -157,6 +157,19 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
+    /// Brings the viewer back to the user for an incoming file request: shows it again when it
+    /// was parked behind Settings/Stash, restores it when minimized, then focuses it.
+    ///
+    /// `ViewportCommand::Focus` is a no-op while the window is minimized, so the restore has to
+    /// be queued first. Without it a file sent by a second launch was loaded into a window that
+    /// stayed minimized.
+    pub(crate) fn reveal_viewer_for_incoming_file(&mut self, ctx: &egui::Context) {
+        self.show_viewer_window_if_hidden(ctx);
+        self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Minimized(false));
+        self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
     /// Puts the parked viewer back on the display and rectangle it was closed on, written in
     /// physical pixels before any point-based command.
     ///
