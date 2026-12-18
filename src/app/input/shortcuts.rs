@@ -6,6 +6,30 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Is the main-keyboard `key` pressed without the press coming from its
+    /// numpad counterpart (egui merges both into the same `Key`)?
+    pub(crate) fn main_key_pressed(&self, key: egui::Key, input: &egui::InputState) -> bool {
+        input.key_pressed(key)
+            && !NumpadKey::ALL
+                .iter()
+                .any(|numpad| numpad.matches_egui_key(key) && self.numpad_input.pressed(*numpad))
+    }
+
+    /// Is the main-keyboard `key` held without holding its numpad counterpart?
+    pub(crate) fn main_key_down(&self, key: egui::Key, input: &egui::InputState) -> bool {
+        input.key_down(key)
+            && !NumpadKey::ALL
+                .iter()
+                .any(|numpad| numpad.matches_egui_key(key) && self.numpad_input.down(*numpad))
+    }
+
+    pub(crate) fn shortcut_key_pressed(&self, key: ShortcutKey, input: &egui::InputState) -> bool {
+        match key {
+            ShortcutKey::Main(key) => self.main_key_pressed(key, input),
+            ShortcutKey::Numpad(key) => self.numpad_input.pressed(key),
+        }
+    }
+
     /// Fold one frame's raw wheel steps (1.0 = one physical notch) into whole ticks:
     /// returns `(up_ticks, down_ticks)`, carrying the sub-tick remainder in the
     /// accumulator. Ticks are proportional to actual wheel travel (fast spinning
@@ -35,15 +59,27 @@ impl ImageViewer {
         alt: bool,
     ) -> bool {
         match binding {
-            InputBinding::Key(key) => !ctrl && !shift && !alt && input.key_pressed(*key),
-            InputBinding::KeyWithCtrl(key) => ctrl && !shift && !alt && input.key_pressed(*key),
-            InputBinding::KeyWithShift(key) => !ctrl && shift && !alt && input.key_pressed(*key),
-            InputBinding::KeyWithAlt(key) => !ctrl && !shift && alt && input.key_pressed(*key),
+            InputBinding::Key(key) => !ctrl && !shift && !alt && self.main_key_pressed(*key, input),
+            InputBinding::KeyWithCtrl(key) => {
+                ctrl && !shift && !alt && self.main_key_pressed(*key, input)
+            }
+            InputBinding::KeyWithShift(key) => {
+                !ctrl && shift && !alt && self.main_key_pressed(*key, input)
+            }
+            InputBinding::KeyWithAlt(key) => {
+                !ctrl && !shift && alt && self.main_key_pressed(*key, input)
+            }
             InputBinding::KeyWithModifiers(key, modifiers) => {
                 modifiers.ctrl == ctrl
                     && modifiers.shift == shift
                     && modifiers.alt == alt
-                    && input.key_pressed(*key)
+                    && self.main_key_pressed(*key, input)
+            }
+            InputBinding::NumpadKey(key, modifiers) => {
+                modifiers.ctrl == ctrl
+                    && modifiers.shift == shift
+                    && modifiers.alt == alt
+                    && self.numpad_input.pressed(*key)
             }
             InputBinding::MouseLeft => input.pointer.button_pressed(egui::PointerButton::Primary),
             InputBinding::MouseRight => {
@@ -76,15 +112,27 @@ impl ImageViewer {
         alt: bool,
     ) -> bool {
         match binding {
-            InputBinding::Key(key) => !ctrl && !shift && !alt && input.key_down(*key),
-            InputBinding::KeyWithCtrl(key) => ctrl && !shift && !alt && input.key_down(*key),
-            InputBinding::KeyWithShift(key) => !ctrl && shift && !alt && input.key_down(*key),
-            InputBinding::KeyWithAlt(key) => !ctrl && !shift && alt && input.key_down(*key),
+            InputBinding::Key(key) => !ctrl && !shift && !alt && self.main_key_down(*key, input),
+            InputBinding::KeyWithCtrl(key) => {
+                ctrl && !shift && !alt && self.main_key_down(*key, input)
+            }
+            InputBinding::KeyWithShift(key) => {
+                !ctrl && shift && !alt && self.main_key_down(*key, input)
+            }
+            InputBinding::KeyWithAlt(key) => {
+                !ctrl && !shift && alt && self.main_key_down(*key, input)
+            }
             InputBinding::KeyWithModifiers(key, modifiers) => {
                 modifiers.ctrl == ctrl
                     && modifiers.shift == shift
                     && modifiers.alt == alt
-                    && input.key_down(*key)
+                    && self.main_key_down(*key, input)
+            }
+            InputBinding::NumpadKey(key, modifiers) => {
+                modifiers.ctrl == ctrl
+                    && modifiers.shift == shift
+                    && modifiers.alt == alt
+                    && self.numpad_input.down(*key)
             }
             InputBinding::MouseLeft => input.pointer.button_down(egui::PointerButton::Primary),
             InputBinding::MouseRight => input.pointer.button_down(egui::PointerButton::Secondary),
@@ -170,5 +218,107 @@ impl ImageViewer {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_raw(key: egui::Key) -> egui::RawInput {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn probe(
+        viewer: &ImageViewer,
+        raw: egui::RawInput,
+        f: impl Fn(&ImageViewer, &egui::InputState) -> bool,
+    ) -> bool {
+        let ctx = egui::Context::default();
+        let mut result = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.input(|input| {
+                result = f(viewer, input);
+            });
+        });
+        out.textures_delta.clear();
+        result
+    }
+
+    #[test]
+    fn numpad_bindings_stay_separate_from_main_key_bindings() {
+        let mut viewer = ImageViewer::default();
+        let main_one = InputBinding::Key(egui::Key::Num1);
+        let numpad_one = InputBinding::NumpadKey(NumpadKey::Num1, ShortcutModifier::NONE);
+
+        // Pressing physical numpad 1 reaches egui as `Num1`, but only the numpad
+        // binding may fire; the main-keyboard `1` binding stays out.
+        viewer.numpad_input.pressed = NumpadKey::Num1.bit_mask();
+        let raw = key_raw(egui::Key::Num1);
+        assert!(!probe(&viewer, raw.clone(), |v, input| {
+            v.binding_triggered(&main_one, input, false, false, false)
+        }));
+        assert!(probe(&viewer, raw, |v, input| {
+            v.binding_triggered(&numpad_one, input, false, false, false)
+        }));
+
+        // The same egui key from the main keyboard fires only the main binding.
+        viewer.numpad_input = NumpadInputState::default();
+        let raw = key_raw(egui::Key::Num1);
+        assert!(probe(&viewer, raw.clone(), |v, input| {
+            v.binding_triggered(&main_one, input, false, false, false)
+        }));
+        assert!(!probe(&viewer, raw, |v, input| {
+            v.binding_triggered(&numpad_one, input, false, false, false)
+        }));
+
+        // With NumLock off, numpad 1 produces `End`; it must not fire the main End
+        // binding either, and single-key rows use the same separation.
+        viewer.numpad_input.pressed = NumpadKey::Num1.bit_mask();
+        let main_end = InputBinding::Key(egui::Key::End);
+        let raw = key_raw(egui::Key::End);
+        assert!(!probe(&viewer, raw.clone(), |v, input| {
+            v.binding_triggered(&main_end, input, false, false, false)
+        }));
+        assert!(probe(&viewer, raw, |v, input| {
+            v.shortcut_key_pressed(ShortcutKey::Numpad(NumpadKey::Num1), input)
+        }));
+        assert!(!probe(&viewer, key_raw(egui::Key::Num1), |v, input| {
+            v.shortcut_key_pressed(ShortcutKey::Main(egui::Key::Num1), input)
+        }));
+
+        // Numpad Enter is distinct from main Enter.
+        viewer.numpad_input.pressed = NumpadKey::Enter.bit_mask();
+        let main_enter = InputBinding::Key(egui::Key::Enter);
+        let numpad_enter = InputBinding::NumpadKey(NumpadKey::Enter, ShortcutModifier::NONE);
+        let raw = key_raw(egui::Key::Enter);
+        assert!(!probe(&viewer, raw.clone(), |v, input| {
+            v.binding_triggered(&main_enter, input, false, false, false)
+        }));
+        assert!(probe(&viewer, raw, |v, input| {
+            v.binding_triggered(&numpad_enter, input, false, false, false)
+        }));
+
+        // Held state has the same numpad/main distinction.
+        viewer.numpad_input = NumpadInputState {
+            pressed: 0,
+            released: 0,
+            down: NumpadKey::Num1.bit_mask(),
+        };
+        let raw = key_raw(egui::Key::Num1);
+        assert!(!probe(&viewer, raw.clone(), |v, input| {
+            v.binding_down(&main_one, input, false, false, false)
+        }));
+        assert!(probe(&viewer, raw, |v, input| {
+            v.binding_down(&numpad_one, input, false, false, false)
+        }));
     }
 }

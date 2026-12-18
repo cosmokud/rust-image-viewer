@@ -255,7 +255,7 @@ impl ImageViewer {
             !input.modifiers.ctrl
                 && !input.modifiers.shift
                 && !input.modifiers.alt
-                && mark_file_key.is_some_and(|key| input.key_pressed(key))
+                && mark_file_key.is_some_and(|key| self.shortcut_key_pressed(key, input))
         });
 
         if mark_file_pressed {
@@ -491,25 +491,25 @@ impl ImageViewer {
                 for binding in bindings {
                     match binding {
                         InputBinding::Key(key) => {
-                            if mark_file_pressed && Some(*key) == mark_file_key {
+                            if mark_file_pressed && mark_file_key == Some(ShortcutKey::Main(*key)) {
                                 continue;
                             }
-                            if !ctrl && !shift && !alt && input.key_pressed(*key) {
+                            if !ctrl && !shift && !alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
                         InputBinding::KeyWithCtrl(key) => {
-                            if ctrl && !shift && !alt && input.key_pressed(*key) {
+                            if ctrl && !shift && !alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
                         InputBinding::KeyWithShift(key) => {
-                            if !ctrl && shift && !alt && input.key_pressed(*key) {
+                            if !ctrl && shift && !alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
                         InputBinding::KeyWithAlt(key) => {
-                            if !ctrl && !shift && alt && input.key_pressed(*key) {
+                            if !ctrl && !shift && alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
@@ -517,7 +517,16 @@ impl ImageViewer {
                             if modifiers.ctrl == ctrl
                                 && modifiers.shift == shift
                                 && modifiers.alt == alt
-                                && input.key_pressed(*key)
+                                && self.main_key_pressed(*key, input)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
+                        InputBinding::NumpadKey(key, modifiers) => {
+                            if modifiers.ctrl == ctrl
+                                && modifiers.shift == shift
+                                && modifiers.alt == alt
+                                && self.numpad_input.pressed(*key)
                             {
                                 actions_to_run.push(action);
                             }
@@ -697,7 +706,7 @@ impl ImageViewer {
         }
 
         // Backward-compatible fallback: treat Enter as fullscreen toggle when unbound.
-        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_pressed = ctx.input(|i| self.main_key_pressed(egui::Key::Enter, i));
         let enter_bound = self.config.action_uses_binding(
             Action::ToggleFullscreen,
             &InputBinding::Key(egui::Key::Enter),
@@ -737,8 +746,8 @@ impl ImageViewer {
                         self.action_mouse_binding_down(Action::MangaNextImage, input),
                     )
                 });
-            let home = ctx.input(|i| i.key_pressed(egui::Key::Home));
-            let end = ctx.input(|i| i.key_pressed(egui::Key::End));
+            let home = ctx.input(|i| self.main_key_pressed(egui::Key::Home, i));
+            let end = ctx.input(|i| self.main_key_pressed(egui::Key::End, i));
 
             if masonry_fullscreen {
                 self.manga_prev_image_mouse_repeat_at = None;
@@ -931,10 +940,10 @@ impl ImageViewer {
                 ctx,
             );
 
-            let page_up = ctx.input(|i| i.key_pressed(egui::Key::PageUp));
-            let page_down = ctx.input(|i| i.key_pressed(egui::Key::PageDown));
-            let home = ctx.input(|i| i.key_pressed(egui::Key::Home));
-            let end = ctx.input(|i| i.key_pressed(egui::Key::End));
+            let page_up = ctx.input(|i| self.main_key_pressed(egui::Key::PageUp, i));
+            let page_down = ctx.input(|i| self.main_key_pressed(egui::Key::PageDown, i));
+            let home = ctx.input(|i| self.main_key_pressed(egui::Key::Home, i));
+            let end = ctx.input(|i| self.main_key_pressed(egui::Key::End, i));
 
             let page_up_bound = self
                 .config

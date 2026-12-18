@@ -53,6 +53,13 @@ pub(crate) fn binding_to_string(binding: &InputBinding) -> String {
         InputBinding::KeyWithModifiers(key, modifiers) => {
             format!("{}+{}", modifiers.as_str(), key_to_string(key))
         }
+        InputBinding::NumpadKey(key, modifiers) => {
+            if modifiers.is_empty() {
+                numpad_key_to_string(*key)
+            } else {
+                format!("{}+{}", modifiers.as_str(), numpad_key_to_string(*key))
+            }
+        }
     }
 }
 
@@ -62,8 +69,9 @@ pub(crate) fn optional_binding_to_string(binding: Option<&InputBinding>) -> Stri
         .unwrap_or_else(|| "none".to_string())
 }
 
-pub(crate) fn optional_mark_key_to_string(key: Option<&egui::Key>) -> String {
-    key.map(key_to_string).unwrap_or_else(|| "none".to_string())
+pub(crate) fn optional_mark_key_to_string(key: Option<&ShortcutKey>) -> String {
+    key.map(shortcut_key_to_string)
+        .unwrap_or_else(|| "none".to_string())
 }
 
 pub(crate) fn optional_shortcut_modifier_to_string(modifier: Option<&ShortcutModifier>) -> String {
@@ -74,6 +82,17 @@ pub(crate) fn optional_shortcut_modifier_to_string(modifier: Option<&ShortcutMod
 
 pub(crate) fn key_to_string(key: &egui::Key) -> String {
     format!("{:?}", key).to_lowercase()
+}
+
+pub(crate) fn numpad_key_to_string(key: NumpadKey) -> String {
+    key.as_str().to_string()
+}
+
+pub(crate) fn shortcut_key_to_string(key: &ShortcutKey) -> String {
+    match key {
+        ShortcutKey::Main(key) => key_to_string(key),
+        ShortcutKey::Numpad(key) => numpad_key_to_string(*key),
+    }
 }
 
 pub(crate) fn bool_to_ini(value: bool) -> &'static str {

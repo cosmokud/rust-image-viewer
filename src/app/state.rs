@@ -316,6 +316,17 @@ pub(crate) struct SettingsCapture {
     pub(crate) prev_macro_mask: u32,
 }
 
+impl SettingsCapture {
+    /// Returns to the waiting stage for the Retry button, re-seeding the macro-key
+    /// poll so a key still held from the previous capture does not fire again.
+    pub(crate) fn reset_for_retry(&mut self, macro_mask: u32) {
+        self.captured = None;
+        self.pending = None;
+        self.held_modifiers = None;
+        self.prev_macro_mask = macro_mask;
+    }
+}
+
 /// Preset actions resolved after the modal is drawn (avoids re-borrowing `self` while the
 /// egui closure is alive).
 /// Destructive preset operation awaiting confirmation. Both variants render in the same

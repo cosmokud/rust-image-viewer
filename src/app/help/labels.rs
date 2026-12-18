@@ -31,6 +31,20 @@ impl ImageViewer {
                 }
                 format!("{} + {}", parts.join(" + "), Self::key_to_help_label(*key))
             }
+            InputBinding::NumpadKey(key, modifiers) => {
+                let mut parts: Vec<&str> = Vec::new();
+                if modifiers.ctrl {
+                    parts.push("Ctrl");
+                }
+                if modifiers.shift {
+                    parts.push("Shift");
+                }
+                if modifiers.alt {
+                    parts.push("Alt");
+                }
+                parts.push(key.help_label());
+                parts.join(" + ")
+            }
             InputBinding::MouseLeft => "Left Click".to_string(),
             InputBinding::MouseRight => "Right Click".to_string(),
             InputBinding::MouseMiddle => "Middle Click".to_string(),

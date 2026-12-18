@@ -64,6 +64,9 @@ pub enum InputBinding {
     /// A key with a modifier combination (e.g. Ctrl+Shift+A). Single modifiers keep
     /// the dedicated `KeyWith*` variants so existing configs and presets stay canonical.
     KeyWithModifiers(egui::Key, ShortcutModifier),
+    /// A distinct numpad key (e.g. `numpad1`, `ctrl+numpad_add`) with its modifier
+    /// combination; never merged with the main-keyboard key that shares an egui key.
+    NumpadKey(NumpadKey, ShortcutModifier),
 }
 
 impl InputBinding {
@@ -76,6 +79,14 @@ impl InputBinding {
             (false, true, false) => Self::KeyWithShift(key),
             (false, false, true) => Self::KeyWithAlt(key),
             _ => Self::KeyWithModifiers(key, modifiers),
+        }
+    }
+
+    /// Builds a key binding from either a main-keyboard key or a numpad key.
+    pub fn shortcut_key_with_modifiers(key: ShortcutKey, modifiers: ShortcutModifier) -> Self {
+        match key {
+            ShortcutKey::Main(key) => Self::key_with_modifiers(key, modifiers),
+            ShortcutKey::Numpad(key) => Self::NumpadKey(key, modifiers),
         }
     }
 }
@@ -186,6 +197,11 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
         };
     }
 
+    // Distinct numpad keys use their own physical tokens (`numpad1`, `numpad_enter`, ...).
+    if let Some(numpad) = parse_numpad_key(base) {
+        return Some(InputBinding::NumpadKey(numpad, modifiers));
+    }
+
     // Regular key, optionally with a modifier combination.
     parse_key(base).map(|key| InputBinding::key_with_modifiers(key, modifiers))
 }
@@ -200,6 +216,7 @@ pub(crate) fn is_strip_item_open_binding(binding: &InputBinding) -> bool {
             | InputBinding::KeyWithShift(_)
             | InputBinding::KeyWithAlt(_)
             | InputBinding::KeyWithModifiers(_, _)
+            | InputBinding::NumpadKey(_, _)
     )
 }
 

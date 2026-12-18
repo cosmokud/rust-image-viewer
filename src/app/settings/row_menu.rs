@@ -386,7 +386,16 @@ impl ImageViewer {
     /// (e.g. `ctrl+shift+a` or `ctrl+shift+alt+f3`), single modifiers keeping their
     /// dedicated `KeyWith*` variants and no modifier mapping to a plain key.
     fn capture_binding_for_key(key: egui::Key, modifiers: egui::Modifiers) -> InputBinding {
-        InputBinding::key_with_modifiers(
+        Self::capture_binding_for_shortcut_key(ShortcutKey::Main(key), modifiers)
+    }
+
+    /// Same as `capture_binding_for_key`, but keeps a numpad key distinct from the
+    /// main-keyboard key egui maps it onto.
+    fn capture_binding_for_shortcut_key(
+        key: ShortcutKey,
+        modifiers: egui::Modifiers,
+    ) -> InputBinding {
+        InputBinding::shortcut_key_with_modifiers(
             key,
             ShortcutModifier {
                 ctrl: modifiers.ctrl,
@@ -456,6 +465,16 @@ impl ImageViewer {
         prev_macro_mask: &mut u32,
         card_rect: Option<egui::Rect>,
     ) -> Option<InputBinding> {
+        // Physical numpad presses come first: egui would render the same event as
+        // its main-keyboard counterpart (`numpad1` as `num1`, `numpad_enter` as
+        // `enter`), and this frame's edge mask is what keeps them distinct.
+        if let Some(numpad) = self.numpad_input.newly_pressed().next() {
+            let modifiers = ctx.input(|input| input.modifiers);
+            return Some(Self::capture_binding_for_shortcut_key(
+                ShortcutKey::Numpad(numpad),
+                modifiers,
+            ));
+        }
         let events = ctx.input(|input| input.raw.events.clone());
         for event in &events {
             match event {
@@ -556,7 +575,7 @@ impl ImageViewer {
 
     /// The full-screen dimmed capture modal (same backdrop/card pattern as the
     /// preset confirmation): waits for any input, then stays open showing the
-    /// captured binding with big ✓/✕ buttons. Clicks on the card itself
+    /// captured binding with big ✓/Retry/✕ buttons. Clicks on the card itself
     /// never count as captured mouse input.
     pub(crate) fn draw_settings_capture(&mut self, ctx: &egui::Context) {
         let Some(mut capture) = self.settings.capture.clone() else {
@@ -567,6 +586,12 @@ impl ImageViewer {
         let screen = ctx.content_rect();
         let palette = ui_palette_for_ctx(ctx);
         let setting = &crate::settings_registry::SETTINGS[capture.id];
+        let control = setting.control();
+        let modifiers = ctx.input(|input| ShortcutModifier {
+            ctrl: input.modifiers.ctrl,
+            shift: input.modifiers.shift,
+            alt: input.modifiers.alt,
+        });
         // Backdrop: dims the whole dialog and sinks clicks so rows underneath
         // cannot be edited or misclicked while capture is armed.
         egui::Area::new(egui::Id::unique("settings_capture_backdrop"))
@@ -578,6 +603,7 @@ impl ImageViewer {
             });
 
         let mut confirm = false;
+        let mut retry = false;
         let mut cancel = false;
         let panel_width = 400.0_f32.min((screen.width() - 40.0).max(260.0));
         let response = egui::Area::new(egui::Id::unique("settings_capture_dialog"))
@@ -607,6 +633,15 @@ impl ImageViewer {
                                             .size(12.0)
                                             .color(palette.text_dim),
                                     );
+                                    let capability = capture_capability_note(control);
+                                    if !capability.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(capability)
+                                                .size(11.5)
+                                                .color(palette.text_faint),
+                                        );
+                                    }
                                     ui.add_space(12.0);
                                     match &capture.captured {
                                         Some(captured) => {
@@ -618,31 +653,30 @@ impl ImageViewer {
                                             );
                                         }
                                         None => {
-                                            let hint = if matches!(
-                                                setting.control(),
-                                                crate::settings_registry::RowControl::ModifierText
-                                            ) {
-                                                "Hold the modifier combination, then release it."
-                                            } else {
-                                                "Press any key, mouse button, or scroll — Esc captures Escape."
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(hint)
-                                                    .size(12.5)
-                                                    .color(palette.text_dim),
+                                            let hint = capture_live_hint(
+                                                control,
+                                                capture.pending.as_deref(),
+                                                modifiers,
                                             );
+                                            let live =
+                                                capture.pending.is_some() || !modifiers.is_empty();
+                                            ui.label(egui::RichText::new(hint).size(12.5).color(
+                                                if live { palette.text } else { palette.text_dim },
+                                            ));
                                         }
                                     }
                                     ui.add_space(16.0);
                                     ui.horizontal(|ui| {
                                         let gap = ui.spacing().item_spacing.x;
                                         if capture.captured.is_some() {
-                                            let half =
-                                                egui::vec2((ui.available_width() - gap) * 0.5, 44.0);
+                                            let third = egui::vec2(
+                                                (ui.available_width() - gap * 2.0) / 3.0,
+                                                44.0,
+                                            );
                                             if settings_button(
                                                 ui,
                                                 "✓",
-                                                half,
+                                                third,
                                                 true,
                                                 SettingsButtonKind::Primary,
                                             )
@@ -652,8 +686,19 @@ impl ImageViewer {
                                             }
                                             if settings_button(
                                                 ui,
+                                                "Retry",
+                                                third,
+                                                true,
+                                                SettingsButtonKind::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                retry = true;
+                                            }
+                                            if settings_button(
+                                                ui,
                                                 "✕",
-                                                half,
+                                                third,
                                                 true,
                                                 SettingsButtonKind::Secondary,
                                             )
@@ -688,6 +733,14 @@ impl ImageViewer {
             self.settings.capture = None;
             return;
         }
+        if retry {
+            // Back to the waiting stage with a clean slate; re-seed the macro
+            // poll so a still-held F13–F24 key does not capture immediately.
+            capture.reset_for_retry(Self::capture_macro_key_mask());
+            self.settings.capture = Some(capture);
+            ctx.request_repaint();
+            return;
+        }
         // Captured stage: further input is ignored, except Esc discards (the
         // dialog's own Esc handling stays out of the way while capture is armed).
         if capture.captured.is_some() {
@@ -700,15 +753,7 @@ impl ImageViewer {
         }
         // Modifier rows record on release; other rows record a key chord with its
         // modifiers and wait for every ctrl/shift/alt to be released before locking it in.
-        let modifiers = ctx.input(|input| ShortcutModifier {
-            ctrl: input.modifiers.ctrl,
-            shift: input.modifiers.shift,
-            alt: input.modifiers.alt,
-        });
-        if matches!(
-            setting.control(),
-            crate::settings_registry::RowControl::ModifierText
-        ) {
+        if matches!(control, crate::settings_registry::RowControl::ModifierText) {
             // Modifier rows record on release: track the held combo, and when
             // everything is released the last held combo is the captured value.
             if !modifiers.is_empty() {
@@ -720,7 +765,7 @@ impl ImageViewer {
             if let Some(binding) =
                 self.poll_settings_capture_candidate(ctx, &mut capture.prev_macro_mask, card_rect)
             {
-                let text = match setting.control() {
+                let text = match control {
                     crate::settings_registry::RowControl::KeyText => match binding {
                         InputBinding::Key(key)
                         | InputBinding::KeyWithCtrl(key)
@@ -729,6 +774,7 @@ impl ImageViewer {
                         | InputBinding::KeyWithModifiers(key, _) => {
                             crate::config::key_to_string(&key)
                         }
+                        InputBinding::NumpadKey(key, _) => crate::config::numpad_key_to_string(key),
                         _ => String::new(),
                     },
                     _ => crate::config::binding_to_string(&binding),
@@ -744,6 +790,48 @@ impl ImageViewer {
             }
         }
         self.settings.capture = Some(capture);
+    }
+}
+
+/// Whether a capture row accepts only a single key or full modifier/mouse/wheel combos.
+fn capture_capability_note(control: crate::settings_registry::RowControl) -> &'static str {
+    match control {
+        crate::settings_registry::RowControl::KeyText => {
+            "Single key only — Ctrl/Shift/Alt combos cannot be used (numpad keys are distinct)."
+        }
+        crate::settings_registry::RowControl::ModifierText => {
+            "Modifier combo only — hold Ctrl, Shift and/or Alt, then release (no regular key)."
+        }
+        crate::settings_registry::RowControl::BindingText
+        | crate::settings_registry::RowControl::BindingListText => {
+            "Key combos allowed — Ctrl/Shift/Alt + key, single keys, mouse buttons, or wheel (numpad keys are distinct)."
+        }
+        _ => "",
+    }
+}
+
+/// The placeholder text while armed: reflects held modifiers / a pending chord live.
+fn capture_live_hint(
+    control: crate::settings_registry::RowControl,
+    pending: Option<&str>,
+    modifiers: ShortcutModifier,
+) -> String {
+    if let Some(pending) = pending {
+        return format!("Holding {pending} — release modifiers to lock it in.");
+    }
+    if !modifiers.is_empty() {
+        let held = modifiers.as_str();
+        return if matches!(control, crate::settings_registry::RowControl::ModifierText) {
+            format!("Holding {held} — release to capture it.")
+        } else {
+            format!("Holding {held} — press a key, mouse button, or scroll.")
+        };
+    }
+    match control {
+        crate::settings_registry::RowControl::ModifierText => {
+            "Hold the modifier combination, then release it.".to_string()
+        }
+        _ => "Press any key, mouse button, or scroll — Esc captures Escape.".to_string(),
     }
 }
 
@@ -1030,5 +1118,134 @@ mod tests {
                 alt: false,
             })
         );
+    }
+
+    #[test]
+    fn capture_poll_records_numpad_keys_separately() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+
+        // Physical numpad 1 arrives through egui as Num1; the capture must still
+        // record the numpad token, not the main-keyboard one.
+        viewer.begin_settings_capture(&ctx, id);
+        viewer.numpad_input.pressed = NumpadKey::Num1.bit_mask();
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            key_raw(egui::Key::Num1, egui::Modifiers::default()),
+        );
+        viewer.numpad_input = NumpadInputState::default();
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|c| c.captured.as_deref()),
+            Some("numpad1")
+        );
+
+        // The same egui key without the physical numpad press records the main key.
+        let ctx_main = egui::Context::default();
+        viewer.begin_settings_capture(&ctx_main, id);
+        run_capture_frame(
+            &mut viewer,
+            &ctx_main,
+            key_raw(egui::Key::Num1, egui::Modifiers::default()),
+        );
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|c| c.captured.as_deref()),
+            Some("num1")
+        );
+    }
+
+    #[test]
+    fn capture_numpad_key_with_modifiers_waits_for_release() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        viewer.numpad_input.pressed = NumpadKey::Add.bit_mask();
+        let mut raw = key_raw(egui::Key::Plus, ctrl);
+        raw.events.insert(0, egui::Event::ModifiersChanged(ctrl));
+        run_capture_frame(&mut viewer, &ctx, raw);
+        viewer.numpad_input = NumpadInputState::default();
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None, "Ctrl still held");
+        assert_eq!(armed.pending.as_deref(), Some("ctrl+numpad_add"));
+
+        let mut release = egui::RawInput::default();
+        release
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        run_capture_frame(&mut viewer, &ctx, release);
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("ctrl+numpad_add"));
+    }
+
+    #[test]
+    fn capture_key_row_records_numpad_key() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("mark_file").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        viewer.numpad_input.pressed = NumpadKey::Num7.bit_mask();
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            key_raw(egui::Key::Num7, egui::Modifiers::default()),
+        );
+        viewer.numpad_input = NumpadInputState::default();
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("numpad7"));
+        viewer.apply_settings_capture(&ctx, &capture);
+        assert_eq!(
+            viewer.config.mark_file,
+            Some(ShortcutKey::Numpad(NumpadKey::Num7))
+        );
+    }
+
+    #[test]
+    fn capture_hints_classify_rows_and_show_live_held_state() {
+        use crate::settings_registry::RowControl;
+        let ctrl = ShortcutModifier::CTRL;
+        assert!(capture_capability_note(RowControl::KeyText).contains("Single key only"));
+        assert!(capture_capability_note(RowControl::BindingListText).contains("Key combos allowed"));
+        assert!(capture_capability_note(RowControl::ModifierText).contains("Modifier combo only"));
+
+        assert_eq!(
+            capture_live_hint(RowControl::BindingListText, None, ShortcutModifier::NONE),
+            "Press any key, mouse button, or scroll — Esc captures Escape."
+        );
+        assert!(capture_live_hint(RowControl::BindingListText, None, ctrl).contains("Holding ctrl"));
+        assert!(
+            capture_live_hint(RowControl::BindingListText, Some("ctrl+shift+a"), ctrl)
+                .contains("Holding ctrl+shift+a")
+        );
+        assert!(
+            capture_live_hint(RowControl::ModifierText, None, ctrl).contains("release to capture")
+        );
+    }
+
+    #[test]
+    fn capture_retry_resets_captured_state() {
+        let mut capture = SettingsCapture {
+            id: 0,
+            captured: Some("a".to_string()),
+            pending: Some("ctrl+a".to_string()),
+            held_modifiers: Some(ShortcutModifier::CTRL),
+            prev_macro_mask: 0,
+        };
+        capture.reset_for_retry(0x5);
+        assert_eq!(capture.captured, None);
+        assert_eq!(capture.pending, None);
+        assert_eq!(capture.held_modifiers, None);
+        assert_eq!(capture.prev_macro_mask, 0x5);
     }
 }

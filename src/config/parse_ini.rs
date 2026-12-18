@@ -18,8 +18,8 @@ impl Config {
         let mut applied_registry_keys: Vec<&'static str> = Vec::new();
         let mut masonry_actions_explicit: HashMap<Action, Vec<InputBinding>> = HashMap::new();
         let mut gallery_actions_alias: HashMap<Action, Vec<InputBinding>> = HashMap::new();
-        let mut masonry_mark_explicit: Option<Option<egui::Key>> = None;
-        let mut gallery_mark_alias: Option<Option<egui::Key>> = None;
+        let mut masonry_mark_explicit: Option<Option<ShortcutKey>> = None;
+        let mut gallery_mark_alias: Option<Option<ShortcutKey>> = None;
         let mut masonry_toggle_explicit: Option<Option<ShortcutModifier>> = None;
         let mut gallery_toggle_alias: Option<Option<ShortcutModifier>> = None;
 

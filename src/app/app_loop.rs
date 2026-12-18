@@ -38,6 +38,9 @@ impl ImageViewer {
         let ctx = &ctx_owned;
         // Only read the clock for the trace: a disabled frame must not pay for it.
         let frame_started = crate::diag::enabled().then(Instant::now);
+        // Snapshot physical numpad keys before any input/capture handling this frame
+        // (egui merges numpad keys into their main-keyboard equivalents).
+        self.numpad_input = crate::app::take_system_numpad_state();
         crate::diag::note_frame_start();
         crate::diag::note_stage("update");
 

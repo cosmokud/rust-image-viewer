@@ -541,6 +541,82 @@ pub(crate) fn multi_modifier_key_bindings_roundtrip_canonically() {
 }
 
 #[test]
+pub(crate) fn numpad_keys_roundtrip_distinct_from_main_keys() {
+    use crate::config::{
+        binding_to_string, parse_input_binding, parse_optional_mark_key, InputBinding, NumpadKey,
+        ShortcutKey, ShortcutModifier,
+    };
+
+    let plain_pairs: &[(&str, NumpadKey, Option<&str>)] = &[
+        ("numpad0", NumpadKey::Num0, Some("num0")),
+        ("numpad1", NumpadKey::Num1, Some("num1")),
+        ("numpad2", NumpadKey::Num2, Some("num2")),
+        ("numpad3", NumpadKey::Num3, Some("num3")),
+        ("numpad4", NumpadKey::Num4, Some("num4")),
+        ("numpad5", NumpadKey::Num5, Some("num5")),
+        ("numpad6", NumpadKey::Num6, Some("num6")),
+        ("numpad7", NumpadKey::Num7, Some("num7")),
+        ("numpad8", NumpadKey::Num8, Some("num8")),
+        ("numpad9", NumpadKey::Num9, Some("num9")),
+        ("numpad_add", NumpadKey::Add, None),
+        ("numpad_subtract", NumpadKey::Subtract, Some("minus")),
+        ("numpad_multiply", NumpadKey::Multiply, None),
+        ("numpad_divide", NumpadKey::Divide, None),
+        ("numpad_decimal", NumpadKey::Decimal, None),
+        ("numpad_comma", NumpadKey::Comma, None),
+        ("numpad_equal", NumpadKey::Equal, Some("equals")),
+        ("numpad_enter", NumpadKey::Enter, Some("enter")),
+    ];
+    for (text, key, main_text) in plain_pairs {
+        let binding = parse_input_binding(text).unwrap_or_else(|| panic!("parse {text}"));
+        assert_eq!(
+            binding,
+            InputBinding::NumpadKey(*key, ShortcutModifier::NONE),
+            "{text}"
+        );
+        assert_eq!(binding_to_string(&binding), *text, "{text}");
+        if let Some(main_text) = main_text {
+            let main = parse_input_binding(main_text).expect("main counterpart parses");
+            assert_ne!(main, binding, "{text} must not equal {main_text}");
+        }
+    }
+
+    let combo = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    let combined = parse_input_binding("shift+ctrl+numpad1").unwrap();
+    assert_eq!(combined, InputBinding::NumpadKey(NumpadKey::Num1, combo));
+    assert_eq!(binding_to_string(&combined), "ctrl+shift+numpad1");
+    assert_eq!(
+        parse_input_binding("ctrl+shift+alt+numpad_add"),
+        Some(InputBinding::NumpadKey(
+            NumpadKey::Add,
+            ShortcutModifier {
+                ctrl: true,
+                shift: true,
+                alt: true,
+            }
+        ))
+    );
+
+    // Single-key rows keep the same numpad/main distinction.
+    assert_eq!(
+        parse_optional_mark_key("numpad1"),
+        Some(Some(ShortcutKey::Numpad(NumpadKey::Num1)))
+    );
+    assert_eq!(
+        parse_optional_mark_key("1"),
+        Some(Some(ShortcutKey::Main(egui::Key::Num1)))
+    );
+    assert_eq!(
+        parse_optional_mark_key("num1"),
+        Some(Some(ShortcutKey::Main(egui::Key::Num1)))
+    );
+}
+
+#[test]
 pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
     // Customized masonry_pan beats default gallery_pan.
     let edited_masonry = Config::parse_ini(
@@ -562,10 +638,16 @@ pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
     // Same smart precedence for mark_file.
     let edited_mark =
         Config::parse_ini("[Shortcuts]\nmasonry_mark_file = m\ngallery_mark_file = space\n");
-    assert_eq!(edited_mark.masonry_mark_file, Some(egui::Key::M));
+    assert_eq!(
+        edited_mark.masonry_mark_file,
+        Some(ShortcutKey::Main(egui::Key::M))
+    );
     let edited_gallery_mark =
         Config::parse_ini("[Shortcuts]\nmasonry_mark_file = space\ngallery_mark_file = m\n");
-    assert_eq!(edited_gallery_mark.masonry_mark_file, Some(egui::Key::M));
+    assert_eq!(
+        edited_gallery_mark.masonry_mark_file,
+        Some(ShortcutKey::Main(egui::Key::M))
+    );
 }
 
 #[test]

@@ -275,6 +275,9 @@ pub(crate) struct ImageViewer {
     pub(crate) stash: StashState,
     /// Tracks Ctrl+V hold state so paste triggers once per key press even if key_pressed is swallowed.
     pub(crate) paste_shortcut_ctrl_v_was_down: bool,
+    /// Physical numpad key state for the current frame (egui merges numpad keys
+    /// into their main-keyboard counterparts, so the shortcut layer reads this).
+    pub(crate) numpad_input: NumpadInputState,
     /// Cached thumbnail textures used by delete/rename dialogs.
     pub(crate) modal_thumbnail_cache: HashMap<PathBuf, ModalThumbnailTexture>,
     /// Background folder scan jobs currently in-flight for placeholder media candidate selection.
@@ -1312,6 +1315,7 @@ impl ImageViewer {
             settings: SettingsModal::default(),
             stash: StashState::default(),
             paste_shortcut_ctrl_v_was_down: false,
+            numpad_input: NumpadInputState::default(),
             modal_thumbnail_cache: HashMap::new(),
             folder_placeholder_preview_scan_pending: HashSet::new(),
             folder_placeholder_preview_scan_request_tx,
