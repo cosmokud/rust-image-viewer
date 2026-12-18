@@ -1,6 +1,5 @@
 # TODO
 
-- Support animated PNG (APNG)
 
 ## Known Issues
 
