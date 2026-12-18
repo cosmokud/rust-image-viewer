@@ -157,6 +157,30 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
+    /// Opens the file forwarded by a second launch when one is waiting.
+    ///
+    /// Called from `App::logic`, not the frame: eframe skips `App::ui` (and therefore
+    /// `draw_frame`) while the root viewport is minimized or occluded, so a receiver polled there
+    /// missed requests until the window was restored by hand.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn poll_single_instance_open_request(&mut self, ctx: &egui::Context) -> bool {
+        let Some(path) = self
+            .file_receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv())
+        else {
+            return false;
+        };
+
+        self.prepare_single_instance_media_handoff(ctx);
+        self.load_media(&path);
+        // A second launch is a request to see the file: show the viewer again if it was hidden
+        // behind the Settings/Stash windows, restore it if minimized, and bring it to the
+        // foreground.
+        self.reveal_viewer_for_incoming_file(ctx);
+        true
+    }
+
     /// Brings the viewer back to the user for an incoming file request: shows it again when it
     /// was parked behind Settings/Stash, restores it when minimized, then focuses it.
     ///

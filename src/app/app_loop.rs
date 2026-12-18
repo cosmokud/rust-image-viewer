@@ -11,6 +11,12 @@ use crate::prelude::*;
 
 impl eframe::App for ImageViewer {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe runs `logic` for a minimized or occluded root window while skipping `ui` (and
+        // with it `draw_frame`), so the single-instance receiver must be drained here: polling it
+        // in the frame missed every request that arrived while the viewer was minimized.
+        #[cfg(target_os = "windows")]
+        self.poll_single_instance_open_request(ctx);
+
         if ctx.input(|i| i.raw.viewport().minimized.unwrap_or(false)) {
             self.cancel_floating_zoom_stage_immediately();
             if let Some(ref mut player) = self.video_player {
@@ -85,23 +91,6 @@ impl ImageViewer {
 
         // Uncloak only after the previous post-resize frame has finished presenting.
         self.maybe_uncloak_startup_window();
-
-        // ============ SINGLE INSTANCE: CHECK FOR INCOMING FILES ============
-        // Check if another instance sent us a file path to open
-        #[cfg(target_os = "windows")]
-        if let Some(ref receiver) = self.file_receiver {
-            if let Some(path) = receiver.try_recv() {
-                self.prepare_single_instance_media_handoff(ctx);
-
-                // Load the new file
-                self.load_media(&path);
-
-                // A second launch is a request to see the file: show the viewer again if it
-                // was hidden behind the Settings/Stash windows, restore it if it was minimized,
-                // and bring it to the foreground.
-                self.reveal_viewer_for_incoming_file(ctx);
-            }
-        }
 
         // The frame the app painted last, kept to stand over a resize that covers a display.
         #[cfg(target_os = "windows")]

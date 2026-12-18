@@ -842,19 +842,36 @@ pub(crate) fn close_viewport_commands_do_not_hide_window_before_close() {
 }
 
 #[test]
+#[cfg(target_os = "windows")]
 pub(crate) fn incoming_file_restores_a_minimized_viewer_before_focusing_it() {
+    let (receiver, sender) = FileReceiver::new();
     let mut viewer = ImageViewer::default();
+    viewer.file_receiver = Some(receiver);
+    let path = std::env::temp_dir().join("riv-single-instance-test.png");
+    sender(path.clone());
+
     let ctx = egui::Context::default();
-    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-        viewer.reveal_viewer_for_incoming_file(ui.ctx());
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .minimized = Some(true);
+    // `logic` is what eframe runs for a minimized root viewport, with no `ui` pass behind it.
+    let mut handled = false;
+    let output = ctx.run_logic(&raw, |ctx| {
+        handled = viewer.poll_single_instance_open_request(ctx);
     });
-    output.textures_delta.clear();
     let commands = output
-        .viewport_output
+        .viewport_commands
         .get(&egui::ViewportId::ROOT)
-        .map(|viewport| viewport.commands.as_slice())
+        .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    assert!(
+        handled,
+        "the forwarded file must be picked up while minimized"
+    );
+    assert_eq!(viewer.current_media_path(), Some(path));
     assert!(
         commands.starts_with(&[
             egui::ViewportCommand::Minimized(false),
