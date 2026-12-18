@@ -550,6 +550,54 @@ impl ImageViewer {
                                 actions_to_run.push(action);
                             }
                         }
+                        InputBinding::MouseLeftDouble => {
+                            if input
+                                .pointer
+                                .button_double_clicked(egui::PointerButton::Primary)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
+                        InputBinding::MouseLeftTriple => {
+                            if input
+                                .pointer
+                                .button_triple_clicked(egui::PointerButton::Primary)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
+                        InputBinding::MouseRightDouble => {
+                            if input
+                                .pointer
+                                .button_double_clicked(egui::PointerButton::Secondary)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
+                        InputBinding::MouseRightTriple => {
+                            if input
+                                .pointer
+                                .button_triple_clicked(egui::PointerButton::Secondary)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
+                        InputBinding::MouseMiddleDouble => {
+                            if input
+                                .pointer
+                                .button_double_clicked(egui::PointerButton::Middle)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
+                        InputBinding::MouseMiddleTriple => {
+                            if input
+                                .pointer
+                                .button_triple_clicked(egui::PointerButton::Middle)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
                         InputBinding::Mouse4 => {
                             if input.pointer.button_pressed(egui::PointerButton::Extra1) {
                                 actions_to_run.push(action);

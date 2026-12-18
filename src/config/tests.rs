@@ -541,6 +541,33 @@ pub(crate) fn multi_modifier_key_bindings_roundtrip_canonically() {
 }
 
 #[test]
+pub(crate) fn mouse_multi_click_bindings_roundtrip() {
+    use crate::config::{binding_to_string, parse_input_binding, InputBinding};
+
+    for (text, binding) in [
+        ("mouse_left_double", InputBinding::MouseLeftDouble),
+        ("mouse_left_triple", InputBinding::MouseLeftTriple),
+        ("mouse_right_double", InputBinding::MouseRightDouble),
+        ("mouse_right_triple", InputBinding::MouseRightTriple),
+        ("mouse_middle_double", InputBinding::MouseMiddleDouble),
+        ("mouse_middle_triple", InputBinding::MouseMiddleTriple),
+    ] {
+        assert_eq!(parse_input_binding(text), Some(binding.clone()), "{text}");
+        assert_eq!(binding_to_string(&binding), text, "{text}");
+    }
+    assert_eq!(
+        parse_input_binding("double_click_right"),
+        Some(InputBinding::MouseRightDouble)
+    );
+    assert_eq!(
+        parse_input_binding("triple_click_middle"),
+        Some(InputBinding::MouseMiddleTriple)
+    );
+    // Multi-click bindings, like the other mouse buttons, take no modifier prefix.
+    assert_eq!(parse_input_binding("ctrl+mouse_left_double"), None);
+}
+
+#[test]
 pub(crate) fn numpad_keys_roundtrip_distinct_from_main_keys() {
     use crate::config::{
         binding_to_string, parse_input_binding, parse_optional_mark_key, InputBinding, NumpadKey,

@@ -43,6 +43,13 @@ pub enum InputBinding {
     MouseMiddle,
     Mouse4,
     Mouse5,
+    // Multi-click mouse buttons
+    MouseLeftDouble,
+    MouseLeftTriple,
+    MouseRightDouble,
+    MouseRightTriple,
+    MouseMiddleDouble,
+    MouseMiddleTriple,
     // Scroll wheel
     ScrollUp,
     ScrollDown,
@@ -158,6 +165,22 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
             "mouse_left" | "left_click" | "lmb" => return Some(InputBinding::MouseLeft),
             "mouse_right" | "right_click" | "rmb" => return Some(InputBinding::MouseRight),
             "mouse_middle" | "middle_click" | "mmb" => return Some(InputBinding::MouseMiddle),
+            "mouse_left_double" | "double_mouse_left" | "double_click_left"
+            | "left_double_click" => return Some(InputBinding::MouseLeftDouble),
+            "mouse_left_triple" | "triple_mouse_left" | "triple_click_left"
+            | "left_triple_click" => return Some(InputBinding::MouseLeftTriple),
+            "mouse_right_double" | "double_mouse_right" | "double_click_right"
+            | "right_double_click" => return Some(InputBinding::MouseRightDouble),
+            "mouse_right_triple" | "triple_mouse_right" | "triple_click_right"
+            | "right_triple_click" => return Some(InputBinding::MouseRightTriple),
+            "mouse_middle_double"
+            | "double_mouse_middle"
+            | "double_click_middle"
+            | "middle_double_click" => return Some(InputBinding::MouseMiddleDouble),
+            "mouse_middle_triple"
+            | "triple_mouse_middle"
+            | "triple_click_middle"
+            | "middle_triple_click" => return Some(InputBinding::MouseMiddleTriple),
             "mouse4" | "mouse_4" | "xbutton1" => return Some(InputBinding::Mouse4),
             "mouse5" | "mouse_5" | "xbutton2" => return Some(InputBinding::Mouse5),
             _ => {}
@@ -211,6 +234,10 @@ pub(crate) fn is_strip_item_open_binding(binding: &InputBinding) -> bool {
         binding,
         InputBinding::MouseRight
             | InputBinding::MouseMiddle
+            | InputBinding::MouseRightDouble
+            | InputBinding::MouseRightTriple
+            | InputBinding::MouseMiddleDouble
+            | InputBinding::MouseMiddleTriple
             | InputBinding::Key(_)
             | InputBinding::KeyWithCtrl(_)
             | InputBinding::KeyWithShift(_)

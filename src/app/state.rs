@@ -305,15 +305,48 @@ pub(crate) struct SettingsRowMenu {
 /// ready to apply once the user confirms; `pending` holds a captured chord whose
 /// modifiers are still held down (locked in only once ctrl/shift/alt are released);
 /// `held_modifiers` tracks modifier-combo rows (toggle-mark), which record on
-/// release. `prev_macro_mask` edge-detects polled F13–F24 macro keys (bit i =
-/// VK_F13+i currently down).
+/// release. `pending_click` counts a live mouse-click sequence in the modal's
+/// Mouse Area until the multi-click delay settles single/double/triple.
+/// `prev_macro_mask` edge-detects polled F13–F24 macro keys (bit i = VK_F13+i
+/// currently down); `mouse_area_rect` is the Mouse Area painted last frame.
 #[derive(Clone, Debug)]
 pub(crate) struct SettingsCapture {
     pub(crate) id: usize,
     pub(crate) captured: Option<String>,
     pub(crate) pending: Option<String>,
     pub(crate) held_modifiers: Option<ShortcutModifier>,
+    pub(crate) pending_click: Option<PendingMouseClick>,
+    pub(crate) mouse_area_rect: Option<egui::Rect>,
     pub(crate) prev_macro_mask: u32,
+}
+
+/// Which mouse button a captured click sequence is counting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureMouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl CaptureMouseButton {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+}
+
+/// A mouse click sequence in progress inside the capture modal's Mouse Area.
+/// `count` is 1 or 2 while it waits for the multi-click delay; the third click
+/// locks in a triple click immediately.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingMouseClick {
+    pub(crate) button: CaptureMouseButton,
+    pub(crate) count: u8,
+    pub(crate) last_time: f64,
+    pub(crate) last_pos: egui::Pos2,
 }
 
 impl SettingsCapture {
@@ -323,6 +356,7 @@ impl SettingsCapture {
         self.captured = None;
         self.pending = None;
         self.held_modifiers = None;
+        self.pending_click = None;
         self.prev_macro_mask = macro_mask;
     }
 }

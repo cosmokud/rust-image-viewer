@@ -664,6 +664,74 @@ pub(crate) fn settings_button_width(ui: &egui::Ui, label: &str) -> f32 {
     }) + 30.0
 }
 
+/// Lucide icon used by the capture modal's icon-only buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsButtonIcon {
+    Check,
+    Close,
+    Retry,
+}
+
+/// Icon-only sibling of [`settings_button`]: same fills, hover/pressed steps and
+/// disabled tone, with a Lucide glyph centred on the button.
+pub(crate) fn settings_icon_button(
+    ui: &mut egui::Ui,
+    icon: SettingsButtonIcon,
+    size: egui::Vec2,
+    enabled: bool,
+    kind: SettingsButtonKind,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let palette = ui_palette_for_ui(ui);
+    let (base, hover, pressed) = match kind {
+        SettingsButtonKind::Primary => (palette.accent, palette.text_strong, palette.text),
+        SettingsButtonKind::Secondary => (
+            palette.surface,
+            palette.surface_hover,
+            palette.surface_active,
+        ),
+    };
+    let fill = if !enabled {
+        ui_alpha(palette.surface, 140)
+    } else if response.is_pointer_button_down_on() {
+        pressed
+    } else if response.hovered() {
+        hover
+    } else {
+        base
+    };
+    let icon_color = match (enabled, kind) {
+        (false, _) => palette.text_faint,
+        (true, SettingsButtonKind::Primary) => palette.accent_text,
+        (true, SettingsButtonKind::Secondary) => palette.text_strong,
+    };
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, 8.0, fill);
+        let source = match icon {
+            SettingsButtonIcon::Check => egui::include_image!("../../assets/lucide/check.svg"),
+            SettingsButtonIcon::Close => egui::include_image!("../../assets/lucide/x.svg"),
+            SettingsButtonIcon::Retry => {
+                egui::include_image!("../../assets/lucide/rotate-ccw.svg")
+            }
+        };
+        let side = 19.0_f32
+            .min(rect.width().min(rect.height()) - 8.0)
+            .max(10.0);
+        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+        ImageViewer::paint_lucide_icon(ui, icon_rect, source, icon_color);
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// Paint a smooth, semi-transparent loading spinner in the bottom-right corner
 /// of the given rectangle.  The spinner is a rotating arc that indicates
 /// background frame decoding is in progress.

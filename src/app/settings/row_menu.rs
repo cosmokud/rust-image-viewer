@@ -365,6 +365,8 @@ impl ImageViewer {
             captured: None,
             pending: None,
             held_modifiers: None,
+            pending_click: None,
+            mouse_area_rect: None,
             prev_macro_mask: Self::capture_macro_key_mask(),
         });
     }
@@ -471,15 +473,14 @@ impl ImageViewer {
         )
     }
 
-    /// The first input captured this frame, in event order: key presses and wheel
-    /// events from the raw stream, then mouse-button presses (never presses landing
-    /// on the modal card itself, so its buttons cannot capture themselves), then
-    /// newly pressed macro keys from the polled fallback.
+    /// The first non-mouse input captured this frame, in event order: key presses
+    /// and wheel events from the raw stream, then newly pressed macro keys from the
+    /// polled fallback. Mouse clicks are handled separately by `poll_mouse_area_click`
+    /// because they need the Mouse Area hit test and the multi-click delay.
     fn poll_settings_capture_candidate(
         &self,
         ctx: &egui::Context,
         prev_macro_mask: &mut u32,
-        card_rect: Option<egui::Rect>,
     ) -> Option<InputBinding> {
         // Physical numpad presses come first: egui would render the same event as
         // its main-keyboard counterpart (`numpad1` as `num1`, `numpad_enter` as
@@ -514,22 +515,6 @@ impl ImageViewer {
                     }
                 }
                 _ => {}
-            }
-        }
-        let press_pos = ctx.input(|input| input.pointer.interact_pos());
-        let inside_card =
-            press_pos.is_some_and(|pos| card_rect.is_some_and(|rect| rect.contains(pos)));
-        if !inside_card {
-            for (button, binding) in [
-                (egui::PointerButton::Primary, InputBinding::MouseLeft),
-                (egui::PointerButton::Secondary, InputBinding::MouseRight),
-                (egui::PointerButton::Middle, InputBinding::MouseMiddle),
-                (egui::PointerButton::Extra1, InputBinding::Mouse4),
-                (egui::PointerButton::Extra2, InputBinding::Mouse5),
-            ] {
-                if ctx.input(|input| input.pointer.button_pressed(button)) {
-                    return Some(binding);
-                }
             }
         }
         let mask = Self::capture_macro_key_mask();
@@ -591,8 +576,9 @@ impl ImageViewer {
 
     /// The full-screen dimmed capture modal (same backdrop/card pattern as the
     /// preset confirmation): waits for any input, then stays open showing the
-    /// captured binding with big ✓/Retry/✕ buttons. Clicks on the card itself
-    /// never count as captured mouse input.
+    /// captured binding with icon buttons. Mouse clicks only count inside the big
+    /// Mouse Area, where single/double/triple clicks are told apart by a short
+    /// settling delay. Clicks on the card itself never count as captured input.
     pub(crate) fn draw_settings_capture(&mut self, ctx: &egui::Context) {
         let Some(mut capture) = self.settings.capture.clone() else {
             return;
@@ -621,8 +607,9 @@ impl ImageViewer {
         let mut confirm = false;
         let mut retry = false;
         let mut cancel = false;
+        let mut mouse_area_rect: Option<egui::Rect> = None;
         let panel_width = 400.0_f32.min((screen.width() - 40.0).max(260.0));
-        let response = egui::Area::new(egui::Id::unique("settings_capture_dialog"))
+        egui::Area::new(egui::Id::unique("settings_capture_dialog"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
@@ -673,12 +660,90 @@ impl ImageViewer {
                                                 control,
                                                 capture.pending.as_deref(),
                                                 modifiers,
+                                                capture.pending_click.as_ref(),
                                             );
-                                            let live =
-                                                capture.pending.is_some() || !modifiers.is_empty();
+                                            let live = capture.pending.is_some()
+                                                || !modifiers.is_empty()
+                                                || capture.pending_click.is_some();
                                             ui.label(egui::RichText::new(hint).size(12.5).color(
                                                 if live { palette.text } else { palette.text_dim },
                                             ));
+                                        }
+                                    }
+                                    ui.add_space(12.0);
+                                    // Big click target: clicks inside this area are the
+                                    // shortcut input, so the modal's own controls can never
+                                    // capture themselves.
+                                    let (area, area_response) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 176.0),
+                                        egui::Sense::click(),
+                                    );
+                                    mouse_area_rect = Some(area);
+                                    if ui.is_rect_visible(area) {
+                                        let hovered = area_response.hovered();
+                                        let fill = if hovered {
+                                            palette.surface_hover
+                                        } else {
+                                            palette.surface
+                                        };
+                                        let border_color = if hovered {
+                                            palette.text_dim
+                                        } else {
+                                            palette.border
+                                        };
+                                        let title_color = if hovered {
+                                            palette.text
+                                        } else {
+                                            palette.text_dim
+                                        };
+                                        let painter = ui.painter();
+                                        painter.rect_filled(area, 10.0, fill);
+                                        painter.rect_stroke(
+                                            area,
+                                            10.0,
+                                            egui::Stroke::new(1.0_f32, border_color),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let title = painter.layout_no_wrap(
+                                            "Mouse Area".to_owned(),
+                                            egui::FontId::proportional(15.0),
+                                            title_color,
+                                        );
+                                        if let Some(pending_click) = capture.pending_click.as_ref()
+                                        {
+                                            let progress = painter.layout_no_wrap(
+                                                mouse_click_progress_label(pending_click),
+                                                egui::FontId::proportional(12.0),
+                                                palette.text_strong,
+                                            );
+                                            let gap = 6.0;
+                                            let title_size = title.size();
+                                            let progress_size = progress.size();
+                                            let block = title_size.y + gap + progress_size.y;
+                                            let top = area.center().y - block * 0.5;
+                                            painter.galley(
+                                                egui::pos2(
+                                                    area.center().x - title_size.x * 0.5,
+                                                    top,
+                                                ),
+                                                title,
+                                                title_color,
+                                            );
+                                            painter.galley(
+                                                egui::pos2(
+                                                    area.center().x - progress_size.x * 0.5,
+                                                    top + title_size.y + gap,
+                                                ),
+                                                progress,
+                                                palette.text_strong,
+                                            );
+                                        } else {
+                                            let title_size = title.size();
+                                            painter.galley(
+                                                area.center() - title_size * 0.5,
+                                                title,
+                                                title_color,
+                                            );
                                         }
                                     }
                                     ui.add_space(16.0);
@@ -689,57 +754,67 @@ impl ImageViewer {
                                                 (ui.available_width() - gap * 2.0) / 3.0,
                                                 44.0,
                                             );
-                                            if settings_button(
+                                            if settings_icon_button(
                                                 ui,
-                                                "✓",
+                                                SettingsButtonIcon::Check,
                                                 third,
                                                 true,
                                                 SettingsButtonKind::Primary,
                                             )
+                                            .on_hover_text("Confirm")
                                             .clicked()
                                             {
                                                 confirm = true;
                                             }
-                                            if settings_button(
+                                            if settings_icon_button(
                                                 ui,
-                                                "Retry",
+                                                SettingsButtonIcon::Retry,
                                                 third,
                                                 true,
                                                 SettingsButtonKind::Secondary,
                                             )
+                                            .on_hover_text("Try again")
                                             .clicked()
                                             {
                                                 retry = true;
                                             }
-                                            if settings_button(
+                                            if settings_icon_button(
                                                 ui,
-                                                "✕",
+                                                SettingsButtonIcon::Close,
                                                 third,
                                                 true,
                                                 SettingsButtonKind::Secondary,
                                             )
+                                            .on_hover_text("Cancel")
                                             .clicked()
                                             {
                                                 cancel = true;
                                             }
-                                        } else if settings_button(
-                                            ui,
-                                            "✕",
-                                            egui::vec2(ui.available_width(), 44.0),
-                                            true,
-                                            SettingsButtonKind::Secondary,
-                                        )
-                                        .clicked()
-                                        {
-                                            cancel = true;
+                                        } else {
+                                            let cancel_width = 88.0;
+                                            let spacer =
+                                                (ui.available_width() - cancel_width).max(0.0);
+                                            ui.add_space(spacer);
+                                            if settings_icon_button(
+                                                ui,
+                                                SettingsButtonIcon::Close,
+                                                egui::vec2(cancel_width, 44.0),
+                                                true,
+                                                SettingsButtonKind::Secondary,
+                                            )
+                                            .on_hover_text("Cancel")
+                                            .clicked()
+                                            {
+                                                cancel = true;
+                                            }
                                         }
                                     });
                                 });
                         });
                 });
             });
-        let card_rect = Some(response.response.rect);
 
+        capture.mouse_area_rect = mouse_area_rect;
         if confirm {
             self.settings.capture = None;
             self.apply_settings_capture(ctx, &capture);
@@ -767,34 +842,37 @@ impl ImageViewer {
             self.settings.capture = Some(capture);
             return;
         }
+        let now = ctx.input(|input| input.time);
         // Modifier rows record on release; other rows record a key chord with its
         // modifiers and wait for every ctrl/shift/alt to be released before locking it in.
         if matches!(control, crate::settings_registry::RowControl::ModifierText) {
             // Modifier rows record on release: track the held combo, and when
             // everything is released the last held combo is the captured value.
+            capture.pending_click = None;
             if !modifiers.is_empty() {
                 capture.held_modifiers = Some(modifiers);
             } else if let Some(held) = capture.held_modifiers {
                 capture.captured = Some(held.as_str());
             }
         } else {
-            if let Some(binding) =
-                self.poll_settings_capture_candidate(ctx, &mut capture.prev_macro_mask, card_rect)
+            // A waiting click settles into single/double once its delay lapses;
+            // a new click extends the sequence (a third click locks in triple at once).
+            let mut binding = expire_pending_mouse_click(&mut capture, now);
+            if binding.is_none() {
+                binding = poll_mouse_area_click(ctx, &mut capture, mouse_area_rect, now);
+            }
+            if let Some(binding) = binding {
+                capture.pending_click = None;
+                let text = capture_binding_text(control, binding);
+                if !text.is_empty() {
+                    capture.pending = Some(text);
+                }
+            } else if let Some(binding) =
+                self.poll_settings_capture_candidate(ctx, &mut capture.prev_macro_mask)
             {
-                let text = match control {
-                    crate::settings_registry::RowControl::KeyText => match binding {
-                        InputBinding::Key(key)
-                        | InputBinding::KeyWithCtrl(key)
-                        | InputBinding::KeyWithShift(key)
-                        | InputBinding::KeyWithAlt(key)
-                        | InputBinding::KeyWithModifiers(key, _) => {
-                            crate::config::key_to_string(&key)
-                        }
-                        InputBinding::NumpadKey(key, _) => crate::config::numpad_key_to_string(key),
-                        _ => String::new(),
-                    },
-                    _ => crate::config::binding_to_string(&binding),
-                };
+                // A deliberate key/wheel action overrides a click still settling.
+                capture.pending_click = None;
+                let text = capture_binding_text(control, binding);
                 if !text.is_empty() {
                     capture.pending = Some(text);
                 }
@@ -804,8 +882,146 @@ impl ImageViewer {
                     capture.captured = Some(pending);
                 }
             }
+            if let Some(pending) = capture.pending_click {
+                let remaining = CAPTURE_MULTI_CLICK_DELAY_SECS - (now - pending.last_time);
+                if remaining > 0.0 {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+                } else {
+                    ctx.request_repaint();
+                }
+            }
         }
         self.settings.capture = Some(capture);
+    }
+}
+
+/// Settling window for a click in the Mouse Area to become single/double/triple.
+/// Matches egui's default double-click threshold (300 ms, 6 px) so a captured
+/// multi-click triggers as the same gesture once bound.
+pub(crate) const CAPTURE_MULTI_CLICK_DELAY_SECS: f64 = 0.30;
+const CAPTURE_CLICK_MAX_DIST: f32 = 6.0;
+
+/// The binding text a mouse click sequence records.
+fn capture_mouse_binding(button: CaptureMouseButton, count: u8) -> InputBinding {
+    match (button, count) {
+        (CaptureMouseButton::Left, 1) => InputBinding::MouseLeft,
+        (CaptureMouseButton::Left, 2) => InputBinding::MouseLeftDouble,
+        (CaptureMouseButton::Left, _) => InputBinding::MouseLeftTriple,
+        (CaptureMouseButton::Right, 1) => InputBinding::MouseRight,
+        (CaptureMouseButton::Right, 2) => InputBinding::MouseRightDouble,
+        (CaptureMouseButton::Right, _) => InputBinding::MouseRightTriple,
+        (CaptureMouseButton::Middle, 1) => InputBinding::MouseMiddle,
+        (CaptureMouseButton::Middle, 2) => InputBinding::MouseMiddleDouble,
+        (CaptureMouseButton::Middle, _) => InputBinding::MouseMiddleTriple,
+    }
+}
+
+/// Converts a captured binding to the text a row stores. Key rows accept a single
+/// key only and reject mouse/wheel bindings.
+fn capture_binding_text(
+    control: crate::settings_registry::RowControl,
+    binding: InputBinding,
+) -> String {
+    match control {
+        crate::settings_registry::RowControl::KeyText => match binding {
+            InputBinding::Key(key)
+            | InputBinding::KeyWithCtrl(key)
+            | InputBinding::KeyWithShift(key)
+            | InputBinding::KeyWithAlt(key)
+            | InputBinding::KeyWithModifiers(key, _) => crate::config::key_to_string(&key),
+            InputBinding::NumpadKey(key, _) => crate::config::numpad_key_to_string(key),
+            _ => String::new(),
+        },
+        _ => crate::config::binding_to_string(&binding),
+    }
+}
+
+/// Settles an expired click sequence into its single/double binding.
+fn expire_pending_mouse_click(capture: &mut SettingsCapture, now: f64) -> Option<InputBinding> {
+    let pending = capture.pending_click?;
+    if now - pending.last_time >= CAPTURE_MULTI_CLICK_DELAY_SECS {
+        capture.pending_click = None;
+        Some(capture_mouse_binding(pending.button, pending.count))
+    } else {
+        None
+    }
+}
+
+/// Watches clicks inside the Mouse Area. Left/right/middle clicks feed the
+/// multi-click counter; the third click locks in a triple immediately, while
+/// single/double waits for the delay handled by `expire_pending_mouse_click`.
+/// Extra mouse buttons record as single clicks right away.
+fn poll_mouse_area_click(
+    ctx: &egui::Context,
+    capture: &mut SettingsCapture,
+    mouse_area_rect: Option<egui::Rect>,
+    now: f64,
+) -> Option<InputBinding> {
+    let area = mouse_area_rect?;
+    let pos = ctx.input(|input| input.pointer.interact_pos())?;
+    if !area.contains(pos) {
+        return None;
+    }
+    for (pointer_button, button) in [
+        (egui::PointerButton::Primary, CaptureMouseButton::Left),
+        (egui::PointerButton::Secondary, CaptureMouseButton::Right),
+        (egui::PointerButton::Middle, CaptureMouseButton::Middle),
+    ] {
+        if !ctx.input(|input| input.pointer.button_clicked(pointer_button)) {
+            continue;
+        }
+        if let Some(pending) = capture.pending_click {
+            if pending.button == button
+                && now - pending.last_time <= CAPTURE_MULTI_CLICK_DELAY_SECS
+                && pending.last_pos.distance(pos) <= CAPTURE_CLICK_MAX_DIST
+            {
+                if pending.count >= 2 {
+                    capture.pending_click = None;
+                    return Some(capture_mouse_binding(button, 3));
+                }
+                capture.pending_click = Some(PendingMouseClick {
+                    button,
+                    count: pending.count + 1,
+                    last_time: now,
+                    last_pos: pos,
+                });
+                return None;
+            }
+            // Different button, moved too far or the delay already lapsed:
+            // settle the previous click before this new one can start.
+            capture.pending_click = None;
+            return Some(capture_mouse_binding(pending.button, pending.count));
+        }
+        capture.pending_click = Some(PendingMouseClick {
+            button,
+            count: 1,
+            last_time: now,
+            last_pos: pos,
+        });
+        return None;
+    }
+    if capture.pending_click.is_none() {
+        if ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Extra1)) {
+            return Some(InputBinding::Mouse4);
+        }
+        if ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Extra2)) {
+            return Some(InputBinding::Mouse5);
+        }
+    }
+    None
+}
+
+/// Live progress label inside the Mouse Area while a click sequence settles.
+fn mouse_click_progress_label(click: &PendingMouseClick) -> String {
+    let button = match click.button {
+        CaptureMouseButton::Left => "Left",
+        CaptureMouseButton::Right => "Right",
+        CaptureMouseButton::Middle => "Middle",
+    };
+    if click.count <= 1 {
+        format!("{button} click")
+    } else {
+        format!("Double {button} click")
     }
 }
 
@@ -820,18 +1036,28 @@ fn capture_capability_note(control: crate::settings_registry::RowControl) -> &'s
         }
         crate::settings_registry::RowControl::BindingText
         | crate::settings_registry::RowControl::BindingListText => {
-            "Key combos allowed — Ctrl/Shift/Alt + key, single keys, mouse buttons, or wheel (numpad keys are distinct)."
+            "Key combos allowed — Ctrl/Shift/Alt + key, single keys, mouse clicks (single/double/triple), or wheel (numpad keys are distinct)."
         }
         _ => "",
     }
 }
 
-/// The placeholder text while armed: reflects held modifiers / a pending chord live.
+/// The placeholder text while armed: reflects held modifiers / a pending chord /
+/// a mouse click sequence still waiting to settle live.
 fn capture_live_hint(
     control: crate::settings_registry::RowControl,
     pending: Option<&str>,
     modifiers: ShortcutModifier,
+    pending_click: Option<&PendingMouseClick>,
 ) -> String {
+    if let Some(click) = pending_click {
+        let button = click.button.label();
+        return if click.count <= 1 {
+            format!("{button} click — click again for double, or wait to lock in single.")
+        } else {
+            format!("Double {button} click — click again for triple, or wait to lock in double.")
+        };
+    }
     if let Some(pending) = pending {
         return format!("Holding {pending} — release modifiers to lock it in.");
     }
@@ -840,14 +1066,14 @@ fn capture_live_hint(
         return if matches!(control, crate::settings_registry::RowControl::ModifierText) {
             format!("Holding {held} — release to capture it.")
         } else {
-            format!("Holding {held} — press a key, mouse button, or scroll.")
+            format!("Holding {held} — press a key, click the Mouse Area, or scroll.")
         };
     }
     match control {
         crate::settings_registry::RowControl::ModifierText => {
             "Hold the modifier combination, then release it.".to_string()
         }
-        _ => "Press any key, mouse button, or scroll — Esc captures Escape.".to_string(),
+        _ => "Click, double-click, or triple-click the Mouse Area, press any key, or scroll — Esc captures Escape.".to_string(),
     }
 }
 
@@ -878,6 +1104,179 @@ mod tests {
             modifiers,
         });
         raw
+    }
+
+    fn empty_raw(time: f64) -> egui::RawInput {
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw
+    }
+
+    fn click_raw(pos: egui::Pos2, time: f64, button: egui::PointerButton) -> egui::RawInput {
+        let mut raw = empty_raw(time);
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    fn capture_mouse_area_center(
+        viewer: &mut ImageViewer,
+        ctx: &egui::Context,
+        time: f64,
+    ) -> egui::Pos2 {
+        run_capture_frame(viewer, ctx, empty_raw(time));
+        viewer
+            .settings
+            .capture
+            .as_ref()
+            .expect("capture armed")
+            .mouse_area_rect
+            .expect("mouse area painted")
+            .center()
+    }
+
+    #[test]
+    fn capture_mouse_area_single_click_waits_for_delay() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw(pos, 1.0, egui::PointerButton::Primary),
+        );
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None, "single click waits for the delay");
+        assert_eq!(armed.pending_click.expect("click pending").count, 1);
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            empty_raw(1.0 + CAPTURE_MULTI_CLICK_DELAY_SECS + 0.01),
+        );
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("mouse_left"));
+        assert!(capture.pending_click.is_none());
+    }
+
+    #[test]
+    fn capture_mouse_area_detects_double_and_triple_clicks_for_all_buttons() {
+        let cases = [
+            (
+                egui::PointerButton::Primary,
+                "mouse_left",
+                "mouse_left_double",
+                "mouse_left_triple",
+            ),
+            (
+                egui::PointerButton::Secondary,
+                "mouse_right",
+                "mouse_right_double",
+                "mouse_right_triple",
+            ),
+            (
+                egui::PointerButton::Middle,
+                "mouse_middle",
+                "mouse_middle_double",
+                "mouse_middle_triple",
+            ),
+        ];
+        for (button, single, double, triple) in cases {
+            // Single click locks in only after the settling delay.
+            let ctx = egui::Context::default();
+            let mut viewer = ImageViewer::default();
+            let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+            viewer.begin_settings_capture(&ctx, id);
+            let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+            run_capture_frame(&mut viewer, &ctx, click_raw(pos, 1.0, button));
+            run_capture_frame(
+                &mut viewer,
+                &ctx,
+                empty_raw(1.0 + CAPTURE_MULTI_CLICK_DELAY_SECS + 0.01),
+            );
+            assert_eq!(
+                viewer
+                    .settings
+                    .capture
+                    .as_ref()
+                    .and_then(|c| c.captured.as_deref()),
+                Some(single),
+                "single click for {button:?}"
+            );
+
+            // Two clicks inside the delay become a double click.
+            let ctx = egui::Context::default();
+            let mut viewer = ImageViewer::default();
+            let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+            viewer.begin_settings_capture(&ctx, id);
+            let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+            run_capture_frame(&mut viewer, &ctx, click_raw(pos, 1.0, button));
+            run_capture_frame(&mut viewer, &ctx, click_raw(pos, 1.1, button));
+            let armed = viewer.settings.capture.clone().expect("capture armed");
+            assert_eq!(armed.captured, None, "double click still waits");
+            assert_eq!(armed.pending_click.expect("click pending").count, 2);
+            run_capture_frame(
+                &mut viewer,
+                &ctx,
+                empty_raw(1.1 + CAPTURE_MULTI_CLICK_DELAY_SECS + 0.01),
+            );
+            let capture = viewer.settings.capture.clone().expect("capture armed");
+            assert_eq!(capture.captured.as_deref(), Some(double));
+            viewer.apply_settings_capture(&ctx, &capture);
+            assert!(viewer
+                .config
+                .get_bindings(Action::NextImage)
+                .iter()
+                .any(|binding| crate::config::binding_to_string(binding) == double));
+
+            // A third click inside the delay locks the triple click immediately.
+            let ctx = egui::Context::default();
+            let mut viewer = ImageViewer::default();
+            let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+            viewer.begin_settings_capture(&ctx, id);
+            let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+            run_capture_frame(&mut viewer, &ctx, click_raw(pos, 1.0, button));
+            run_capture_frame(&mut viewer, &ctx, click_raw(pos, 1.05, button));
+            run_capture_frame(&mut viewer, &ctx, click_raw(pos, 1.1, button));
+            let capture = viewer.settings.capture.clone().expect("capture armed");
+            assert_eq!(capture.captured.as_deref(), Some(triple));
+            assert!(capture.pending_click.is_none());
+        }
+    }
+
+    #[test]
+    fn capture_ignores_clicks_outside_mouse_area() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let _pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+        let outside = ctx.content_rect().min + egui::vec2(4.0, 4.0);
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw(outside, 1.0, egui::PointerButton::Primary),
+        );
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            empty_raw(1.0 + CAPTURE_MULTI_CLICK_DELAY_SECS + 0.01),
+        );
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured, None);
+        assert!(capture.pending_click.is_none());
     }
 
     #[test]
@@ -1236,17 +1635,43 @@ mod tests {
         assert!(capture_capability_note(RowControl::ModifierText).contains("Modifier combo only"));
 
         assert_eq!(
-            capture_live_hint(RowControl::BindingListText, None, ShortcutModifier::NONE),
-            "Press any key, mouse button, or scroll — Esc captures Escape."
+            capture_live_hint(
+                RowControl::BindingListText,
+                None,
+                ShortcutModifier::NONE,
+                None
+            ),
+            "Click, double-click, or triple-click the Mouse Area, press any key, or scroll — Esc captures Escape."
         );
-        assert!(capture_live_hint(RowControl::BindingListText, None, ctrl).contains("Holding ctrl"));
         assert!(
-            capture_live_hint(RowControl::BindingListText, Some("ctrl+shift+a"), ctrl)
-                .contains("Holding ctrl+shift+a")
+            capture_live_hint(RowControl::BindingListText, None, ctrl, None)
+                .contains("Holding ctrl")
         );
+        assert!(capture_live_hint(
+            RowControl::BindingListText,
+            Some("ctrl+shift+a"),
+            ctrl,
+            None
+        )
+        .contains("Holding ctrl+shift+a"));
         assert!(
-            capture_live_hint(RowControl::ModifierText, None, ctrl).contains("release to capture")
+            capture_live_hint(RowControl::ModifierText, None, ctrl, None)
+                .contains("release to capture")
         );
+        let pending = PendingMouseClick {
+            button: CaptureMouseButton::Left,
+            count: 2,
+            last_time: 0.0,
+            last_pos: egui::pos2(0.0, 0.0),
+        };
+        assert!(capture_live_hint(
+            RowControl::BindingListText,
+            None,
+            ShortcutModifier::NONE,
+            Some(&pending)
+        )
+        .contains("Double left click"));
+        assert_eq!(mouse_click_progress_label(&pending), "Double Left click");
     }
 
     fn viewport_close_requested(out: &egui::FullOutput) -> bool {
@@ -1412,12 +1837,23 @@ mod tests {
             captured: Some("a".to_string()),
             pending: Some("ctrl+a".to_string()),
             held_modifiers: Some(ShortcutModifier::CTRL),
+            pending_click: Some(PendingMouseClick {
+                button: CaptureMouseButton::Left,
+                count: 1,
+                last_time: 0.0,
+                last_pos: egui::pos2(0.0, 0.0),
+            }),
+            mouse_area_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(10.0, 10.0),
+            )),
             prev_macro_mask: 0,
         };
         capture.reset_for_retry(0x5);
         assert_eq!(capture.captured, None);
         assert_eq!(capture.pending, None);
         assert_eq!(capture.held_modifiers, None);
+        assert!(capture.pending_click.is_none());
         assert_eq!(capture.prev_macro_mask, 0x5);
     }
 }

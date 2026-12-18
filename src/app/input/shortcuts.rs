@@ -105,6 +105,24 @@ impl ImageViewer {
                 input.pointer.button_clicked(egui::PointerButton::Secondary)
             }
             InputBinding::MouseMiddle => input.pointer.button_pressed(egui::PointerButton::Middle),
+            InputBinding::MouseLeftDouble => input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Primary),
+            InputBinding::MouseLeftTriple => input
+                .pointer
+                .button_triple_clicked(egui::PointerButton::Primary),
+            InputBinding::MouseRightDouble => input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Secondary),
+            InputBinding::MouseRightTriple => input
+                .pointer
+                .button_triple_clicked(egui::PointerButton::Secondary),
+            InputBinding::MouseMiddleDouble => input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Middle),
+            InputBinding::MouseMiddleTriple => input
+                .pointer
+                .button_triple_clicked(egui::PointerButton::Middle),
             InputBinding::Mouse4 => input.pointer.button_pressed(egui::PointerButton::Extra1),
             InputBinding::Mouse5 => input.pointer.button_pressed(egui::PointerButton::Extra2),
             InputBinding::ScrollUp => input.smooth_scroll_delta.y > 0.0,
@@ -161,6 +179,12 @@ impl ImageViewer {
             InputBinding::MouseMiddle => input.pointer.button_down(egui::PointerButton::Middle),
             InputBinding::Mouse4 => input.pointer.button_down(egui::PointerButton::Extra1),
             InputBinding::Mouse5 => input.pointer.button_down(egui::PointerButton::Extra2),
+            InputBinding::MouseLeftDouble
+            | InputBinding::MouseLeftTriple
+            | InputBinding::MouseRightDouble
+            | InputBinding::MouseRightTriple
+            | InputBinding::MouseMiddleDouble
+            | InputBinding::MouseMiddleTriple => false,
             InputBinding::ScrollUp
             | InputBinding::ScrollDown
             | InputBinding::ScrollLeft
@@ -197,6 +221,24 @@ impl ImageViewer {
                 input.pointer.button_clicked(egui::PointerButton::Secondary)
             }
             InputBinding::MouseMiddle => input.pointer.button_pressed(egui::PointerButton::Middle),
+            InputBinding::MouseLeftDouble => input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Primary),
+            InputBinding::MouseLeftTriple => input
+                .pointer
+                .button_triple_clicked(egui::PointerButton::Primary),
+            InputBinding::MouseRightDouble => input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Secondary),
+            InputBinding::MouseRightTriple => input
+                .pointer
+                .button_triple_clicked(egui::PointerButton::Secondary),
+            InputBinding::MouseMiddleDouble => input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Middle),
+            InputBinding::MouseMiddleTriple => input
+                .pointer
+                .button_triple_clicked(egui::PointerButton::Middle),
             InputBinding::Mouse4 => input.pointer.button_pressed(egui::PointerButton::Extra1),
             InputBinding::Mouse5 => input.pointer.button_pressed(egui::PointerButton::Extra2),
             _ => false,
@@ -273,6 +315,76 @@ mod tests {
         });
         out.textures_delta.clear();
         result
+    }
+
+    fn click_raw_at(time: f64, button: egui::PointerButton) -> egui::RawInput {
+        let pos = egui::pos2(100.0, 100.0);
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
+    #[test]
+    fn multi_click_bindings_trigger_double_and_triple_clicks_for_all_buttons() {
+        for (button, double, triple) in [
+            (
+                egui::PointerButton::Primary,
+                InputBinding::MouseLeftDouble,
+                InputBinding::MouseLeftTriple,
+            ),
+            (
+                egui::PointerButton::Secondary,
+                InputBinding::MouseRightDouble,
+                InputBinding::MouseRightTriple,
+            ),
+            (
+                egui::PointerButton::Middle,
+                InputBinding::MouseMiddleDouble,
+                InputBinding::MouseMiddleTriple,
+            ),
+        ] {
+            let viewer = ImageViewer::default();
+            let probe_binding = |raw: egui::RawInput, binding: InputBinding| {
+                probe(&viewer, raw, move |v, input| {
+                    v.binding_triggered(&binding, input, false, false, false)
+                })
+            };
+            let ctx = egui::Context::default();
+            let run = |time: f64| {
+                let mut yes_double = false;
+                let mut yes_triple = false;
+                let mut out = ctx.run_ui(click_raw_at(time, button), |ui| {
+                    ui.input(|input| {
+                        yes_double = viewer.binding_triggered(&double, input, false, false, false);
+                        yes_triple = viewer.binding_triggered(&triple, input, false, false, false);
+                    });
+                });
+                out.textures_delta.clear();
+                (yes_double, yes_triple)
+            };
+            assert_eq!(run(1.0), (false, false), "one click is not double");
+            assert_eq!(run(1.1), (true, false), "second click is double");
+            assert_eq!(run(1.16), (false, true), "third click is triple");
+
+            // Single frames far apart never form a multi-click.
+            let double_probe = probe_binding(click_raw_at(2.0, button), double.clone());
+            let triple_probe = probe_binding(click_raw_at(2.0, button), triple);
+            assert!(!double_probe);
+            assert!(!triple_probe);
+        }
     }
 
     #[test]
