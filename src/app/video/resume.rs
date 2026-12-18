@@ -81,7 +81,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn sync_solo_video_position_to_manga_resume(&mut self) {
-        if !matches!(self.current_media_type, Some(MediaType::Video)) {
+        if self.video_player.is_none() {
             return;
         }
 
@@ -113,7 +113,8 @@ impl ImageViewer {
     pub(crate) fn capture_solo_video_texture_for_manga_return(
         &self,
     ) -> Option<(PathBuf, Option<egui::TextureHandle>, u32, u32)> {
-        if !matches!(self.current_media_type, Some(MediaType::Video)) {
+        if self.video_player.is_none() && !matches!(self.current_media_type, Some(MediaType::Video))
+        {
             return None;
         }
 

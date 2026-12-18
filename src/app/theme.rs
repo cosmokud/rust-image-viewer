@@ -714,15 +714,26 @@ fn paint_loading_spinner_arc(painter: &egui::Painter, center: egui::Pos2, radius
         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 100),
     );
 
-    // Faint track ring.
-    painter.circle_stroke(
+    paint_loading_spinner_ring(
+        painter,
         center,
         radius,
-        egui::Stroke::new(
-            2.0_f32,
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 35),
-        ),
+        time,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 35),
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
     );
+}
+
+fn paint_loading_spinner_ring(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    time: f64,
+    track_color: egui::Color32,
+    arc_color: egui::Color32,
+) {
+    // Faint track ring.
+    painter.circle_stroke(center, radius, egui::Stroke::new(2.0_f32, track_color));
 
     // Spinning arc — approximated with a polyline.
     let start_angle = (time * 4.0) as f32; // ~4 rad/s ≈ 0.64 rev/s
@@ -735,11 +746,111 @@ fn paint_loading_spinner_arc(painter: &egui::Painter, center: egui::Pos2, radius
             center + radius * egui::vec2(angle.cos(), angle.sin())
         })
         .collect();
-    let stroke = egui::Stroke::new(
-        2.5_f32,
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200),
-    );
+    let stroke = egui::Stroke::new(2.5_f32, arc_color);
     painter.add(egui::Shape::line(points.to_vec(), stroke));
+}
+
+/// Subtle translucent loading overlay painted over the previous image/video frame while the
+/// next/previous file is still loading in Floating or Solo Fullscreen.
+pub(crate) fn paint_solo_loading_overlay(
+    ui: &egui::Ui,
+    media_rect: egui::Rect,
+    text: &str,
+    show_spinner: bool,
+    time: f64,
+) {
+    let painter = ui.painter();
+    let dark = ui.visuals().dark_mode;
+
+    // Soft scrim only over the visible media, never a hard background replacing it.
+    let visible_media = media_rect.intersect(painter.clip_rect());
+    if visible_media.is_positive() {
+        painter.rect_filled(
+            visible_media,
+            0.0,
+            if dark {
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 58)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(16, 18, 22, 26)
+            },
+        );
+    }
+
+    let text_color = if dark {
+        egui::Color32::from_rgb(245, 246, 248)
+    } else {
+        egui::Color32::from_rgb(24, 27, 34)
+    };
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(15.0),
+        text_color,
+    );
+    let spinner_radius = 8.0_f32;
+    let spinner_slot = if show_spinner {
+        spinner_radius * 2.0
+    } else {
+        0.0
+    };
+    let gap = if show_spinner { 11.0 } else { 0.0 };
+    let content = egui::vec2(
+        spinner_slot + gap + galley.size().x,
+        galley.size().y.max(spinner_slot),
+    );
+    let pad = egui::vec2(18.0, 11.0);
+    let center = ui.max_rect().center();
+    let pill = egui::Rect::from_center_size(center, content + pad * 2.0);
+    let radius = pill.height() * 0.5;
+    let bg = if dark {
+        egui::Color32::from_rgba_unmultiplied(18, 20, 24, 188)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(250, 251, 253, 220)
+    };
+    let border = if dark {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(24, 28, 36, 34)
+    };
+    let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 70 } else { 34 });
+
+    painter.rect_filled(
+        pill.translate(egui::vec2(0.0, 3.0)).expand(1.0),
+        radius + 1.0,
+        shadow,
+    );
+    painter.rect_filled(pill, radius, bg);
+    painter.rect_stroke(
+        pill,
+        radius,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    if show_spinner {
+        let spinner_center = egui::pos2(pill.left() + pad.x + spinner_radius, pill.center().y);
+        paint_loading_spinner_ring(
+            painter,
+            spinner_center,
+            spinner_radius,
+            time,
+            if dark {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(24, 28, 36, 38)
+            },
+            if dark {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(24, 28, 36, 220)
+            },
+        );
+    }
+
+    let text_pos = egui::pos2(
+        pill.left() + pad.x + spinner_slot + gap,
+        pill.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, text_color);
 }
 
 /// The X drawn over a tile whose file cannot be decoded. One shape for every surface (strip

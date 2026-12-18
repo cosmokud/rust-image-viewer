@@ -193,7 +193,12 @@ impl ImageViewer {
         }
 
         let solo_current_display_min_side = self.solo_current_display_min_side();
-        let current_video_path = self.image_list.get(self.current_index).cloned();
+        // While the previous video is retained and still playing during next/previous loading,
+        // it remains the active video identity until the replacement player is installed.
+        let current_video_path = self
+            .current_video_path
+            .clone()
+            .or_else(|| self.image_list.get(self.current_index).cloned());
         let current_video_target_side = current_video_path
             .as_ref()
             .map(|path| self.solo_target_texture_side_for_path(path, MediaType::Video, false))
@@ -371,7 +376,12 @@ impl ImageViewer {
                 self.last_video_frame = Some(frame.clone());
                 // The overlay reads the same stream_time clock as the frame just uploaded.
                 self.solo_video_frame_pts = frame.pts;
-                activate_deferred_video_swap = self.defer_media_view_reset;
+                let player_is_current_target_video =
+                    matches!(self.current_media_type, Some(MediaType::Video))
+                        && self.current_video_path.as_ref()
+                            == self.image_list.get(self.current_index);
+                activate_deferred_video_swap =
+                    self.defer_media_view_reset && player_is_current_target_video;
                 solo_displayed_video_position = frame.pts;
 
                 let max_side = self.max_texture_side.max(1);
@@ -444,7 +454,7 @@ impl ImageViewer {
         }
 
         if let Some(position) = solo_displayed_video_position {
-            if matches!(self.current_media_type, Some(MediaType::Video)) {
+            if self.video_player.is_some() {
                 if let Some(current_path) = self
                     .current_video_path
                     .clone()
@@ -465,6 +475,10 @@ impl ImageViewer {
 
         if activate_deferred_video_swap {
             self.consume_deferred_media_view_reset();
+            // The previous image placeholder is no longer needed once the new video frame is up.
+            if self.image.is_none() && self.texture.is_some() {
+                self.clear_current_image_texture_upload();
+            }
             self.retained_media_placeholder_visible = false;
             self.image_changed = true;
             self.pending_media_layout = true;

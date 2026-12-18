@@ -36,7 +36,16 @@ impl ImageViewer {
         } else {
             self.reset_masonry_metadata_preload();
         }
-        self.clear_pending_media_load();
+        let is_folder_entry = self.is_folder_navigation_entry_path(path.as_path());
+        let retain_solo_media =
+            retain_visible_media_until_ready && self.mode().is_solo() && !is_folder_entry;
+        if retain_solo_media {
+            // Cancel a superseded load without dropping the previous frame/video that is still
+            // standing on screen until the newest target is ready.
+            self.cancel_pending_media_load_keeping_retained_media();
+        } else {
+            self.clear_pending_media_load();
+        }
         self.pending_video_thumbnail_placeholder = None;
         self.clear_video_playback_unavailable_state();
 
@@ -53,27 +62,29 @@ impl ImageViewer {
         // session opened straight into Solo has no strip cache, but navigating away
         // and back must still resume where playback stopped). Its last-frame texture
         // only transfers while a strip/grid cache is resident to receive it.
-        let outgoing_solo_video_texture =
-            if self.mode().is_solo() && matches!(self.current_media_type, Some(MediaType::Video)) {
-                let prev_path = self
-                    .current_video_path
-                    .clone()
-                    .or_else(|| self.current_media_path());
-                if prev_path.as_ref().is_some_and(|prev| prev != path) {
-                    self.sync_solo_video_position_to_manga_resume();
-                    if self.has_resident_masonry_runtime_cache()
-                        || self.mode_state.strip_return_layout().is_some()
-                    {
-                        self.capture_solo_video_texture_for_manga_return()
-                    } else {
-                        None
-                    }
+        let outgoing_solo_video_texture = if self.mode().is_solo()
+            && (self.video_player.is_some()
+                || matches!(self.current_media_type, Some(MediaType::Video)))
+        {
+            let prev_path = self
+                .current_video_path
+                .clone()
+                .or_else(|| self.current_media_path());
+            if prev_path.as_ref().is_some_and(|prev| prev != path) {
+                self.sync_solo_video_position_to_manga_resume();
+                if self.has_resident_masonry_runtime_cache()
+                    || self.mode_state.strip_return_layout().is_some()
+                {
+                    self.capture_solo_video_texture_for_manga_return()
                 } else {
                     None
                 }
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         // Preserve outgoing solo animation's frame + decoded frames the same way, so the
         // tile placeholder resumes where Solo left it even when navigating within Solo.
@@ -82,20 +93,18 @@ impl ImageViewer {
         }
 
         // Determine media type up-front so we can decide whether to keep a placeholder frame.
-        let is_folder_entry = self.is_folder_navigation_entry_path(path.as_path());
         let media_type = if is_folder_entry {
             Some(MediaType::Image)
         } else {
             get_media_type(path)
         };
-        self.current_media_type = media_type;
-        self.current_video_path =
-            matches!(media_type, Some(MediaType::Video)).then(|| path.clone());
 
         let pending_solo_video_handoff = self.pending_solo_video_handoff.take().filter(|handoff| {
             matches!(media_type, Some(MediaType::Video)) && handoff.path == *path
         });
 
+        let outgoing_video_source_path = self.video_texture_source_path.clone();
+        let mut retaining_live_video = false;
         let mut used_mode_switch_placeholder = false;
         let transition_placeholder = self
             .pending_mode_switch_placeholder
@@ -111,19 +120,26 @@ impl ImageViewer {
                 }
             })
             .or_else(|| {
-                if retain_visible_media_until_ready
+                if retain_solo_media
                     && Self::retain_visible_media_placeholder_for_swap(
                         self.mode().is_fullscreen(),
                         media_type,
                     )
                 {
-                    self.capture_current_media_placeholder(media_type)
+                    retaining_live_video = self.video_player.is_some();
+                    self.capture_current_media_placeholder()
                 } else {
                     None
                 }
             });
         let keep_current_view_until_swap =
-            retain_visible_media_until_ready && transition_placeholder.is_some();
+            retain_solo_media && (transition_placeholder.is_some() || retaining_live_video);
+
+        self.current_media_type = media_type;
+        if !retaining_live_video {
+            self.current_video_path =
+                matches!(media_type, Some(MediaType::Video)).then(|| path.clone());
+        }
 
         // Clear previous media state.
         // When a placeholder was captured above we immediately restore it after clearing
@@ -131,79 +147,90 @@ impl ImageViewer {
         // MEMORY OPTIMIZATION: Explicitly drop textures to release GPU memory immediately.
         // Setting to None allows Rust to drop the TextureHandle, which signals egui to
         // free the underlying GPU texture on the next frame.
-        let preserve_solo_gpu = matches!(
-            transition_placeholder.as_ref().map(|p| &p.payload),
-            Some(ModeSwitchPlaceholderPayload::GpuVideoSurface { .. })
-        );
+        let preserve_solo_gpu = retaining_live_video
+            || matches!(
+                transition_placeholder.as_ref().map(|p| &p.payload),
+                Some(ModeSwitchPlaceholderPayload::GpuVideoSurface { .. })
+            );
         if let Some((prev_path, prev_texture, w, h)) = outgoing_solo_video_texture {
             if prev_texture.is_some() || !preserve_solo_gpu {
                 self.install_manga_video_texture_for_path(prev_path, prev_texture, w, h);
             }
         }
-        self.stop_fullscreen_video_playback();
-        if let Some(texture) = self.video_texture.take() {
-            drop(texture);
-        }
-        self.solo_video_gpu_surface = None;
-        self.video_texture_source_path = None;
-        self.video_texture_dims = None;
-        if !preserve_solo_gpu {
-            if let Some(ref rs) = self.wgpu_render_state {
-                crate::wgpu_shaders::remove_gpu_video_surface(
-                    rs,
-                    crate::wgpu_shaders::VideoSurfaceKey::Solo,
-                );
+        let restored_video_source_path = outgoing_video_source_path
+            .or_else(|| self.current_video_path.clone())
+            .or_else(|| self.current_media_path());
+        if retaining_live_video {
+            // Keep the previous video playing on its own player and Solo surface until the
+            // replacement is ready; only the image placeholder state is cleared.
+            if let Some(texture) = self.texture.take() {
+                drop(texture);
             }
-        }
-        if let Some(texture) = self.texture.take() {
-            drop(texture);
-        }
-        self.image_texture_dims = None;
-        self.image = None;
-        self.retained_media_placeholder_visible = transition_placeholder.is_some();
+            self.image_texture_dims = None;
+            self.image = None;
+            self.retained_media_placeholder_visible = true;
+        } else {
+            self.stop_fullscreen_video_playback();
+            if let Some(texture) = self.video_texture.take() {
+                drop(texture);
+            }
+            self.solo_video_gpu_surface = None;
+            self.video_texture_source_path = None;
+            self.video_texture_dims = None;
+            if !preserve_solo_gpu {
+                if let Some(ref rs) = self.wgpu_render_state {
+                    crate::wgpu_shaders::remove_gpu_video_surface(
+                        rs,
+                        crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                    );
+                }
+            }
+            if let Some(texture) = self.texture.take() {
+                drop(texture);
+            }
+            self.image_texture_dims = None;
+            self.image = None;
+            self.retained_media_placeholder_visible = transition_placeholder.is_some();
 
-        if let Some(placeholder) = transition_placeholder {
-            match placeholder.payload {
-                ModeSwitchPlaceholderPayload::Texture(texture) => match placeholder.media_type {
-                    MediaType::Image => {
-                        self.texture = Some(texture);
-                        self.image_texture_dims = Some(placeholder.dims);
+            if let Some(placeholder) = transition_placeholder {
+                match placeholder.payload {
+                    ModeSwitchPlaceholderPayload::Texture(texture) => {
+                        match placeholder.media_type {
+                            MediaType::Image => {
+                                self.texture = Some(texture);
+                                self.image_texture_dims = Some(placeholder.dims);
+                            }
+                            MediaType::Video => {
+                                self.video_texture = Some(texture);
+                                self.video_texture_source_path = restored_video_source_path.clone();
+                                self.video_texture_dims = Some(placeholder.dims);
+                            }
+                        }
                     }
-                    MediaType::Video => {
-                        self.video_texture = Some(texture);
-                        self.video_texture_source_path = self
-                            .current_video_path
-                            .clone()
-                            .or_else(|| self.current_media_path());
-                        self.video_texture_dims = Some(placeholder.dims);
-                    }
-                },
-                ModeSwitchPlaceholderPayload::GpuVideoSurface {
-                    kind: surface_kind,
-                    key: src_key,
-                } => {
-                    let moved = if src_key == crate::wgpu_shaders::VideoSurfaceKey::Solo {
-                        true
-                    } else if let Some(ref rs) = self.wgpu_render_state {
-                        crate::wgpu_shaders::move_gpu_video_surface(
-                            rs,
-                            surface_kind,
-                            src_key,
-                            crate::wgpu_shaders::VideoSurfaceKey::Solo,
-                        )
-                    } else {
-                        true
-                    };
-                    if moved {
-                        self.solo_video_gpu_surface =
-                            Some((surface_kind, placeholder.dims.0, placeholder.dims.1));
-                        self.video_texture_source_path = self
-                            .current_video_path
-                            .clone()
-                            .or_else(|| self.current_media_path());
-                        self.video_texture_dims = Some(placeholder.dims);
-                    } else {
-                        self.retained_media_placeholder_visible = false;
+                    ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                        kind: surface_kind,
+                        key: src_key,
+                    } => {
+                        let moved = if src_key == crate::wgpu_shaders::VideoSurfaceKey::Solo {
+                            true
+                        } else if let Some(ref rs) = self.wgpu_render_state {
+                            crate::wgpu_shaders::move_gpu_video_surface(
+                                rs,
+                                surface_kind,
+                                src_key,
+                                crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                            )
+                        } else {
+                            true
+                        };
+                        if moved {
+                            self.solo_video_gpu_surface =
+                                Some((surface_kind, placeholder.dims.0, placeholder.dims.1));
+                            self.video_texture_source_path = restored_video_source_path.clone();
+                            self.video_texture_dims = Some(placeholder.dims);
+                        } else {
+                            self.retained_media_placeholder_visible = false;
+                        }
                     }
                 }
             }
@@ -287,7 +314,7 @@ impl ImageViewer {
             Some(MediaType::Video) => {
                 if !gstreamer_runtime_available() {
                     self.gstreamer_initialized = false;
-                    self.drop_retained_media_placeholder();
+                    self.discard_retained_solo_media_on_failure();
                     self.set_video_playback_unavailable_for_path(
                         path,
                         Self::gstreamer_missing_video_error_text().to_string(),
@@ -399,13 +426,13 @@ impl ImageViewer {
                     return;
                 }
 
-                if !self.mode().is_fullscreen() {
+                if !self.mode().is_fullscreen() && !keep_current_view_until_swap {
                     self.pending_media_layout = true;
                 }
                 self.start_async_image_load(path.clone(), max_tex, downscale_filter, gif_filter);
             }
             None => {
-                self.drop_retained_media_placeholder();
+                self.discard_retained_solo_media_on_failure();
                 self.error_message = Some(format!("Unsupported file format: {:?}", path));
             }
         }
@@ -461,5 +488,13 @@ impl ImageViewer {
         self.clear_staged_solo_video_upgrade();
         self.retained_media_placeholder_visible = false;
         self.defer_media_view_reset = false;
+    }
+
+    /// Cancels an in-flight media request (and any staged video upgrade) while leaving the
+    /// previous image/video visible so a quick next/previous press keeps it on screen.
+    pub(crate) fn cancel_pending_media_load_keeping_retained_media(&mut self) {
+        self.pending_media_load = None;
+        self.pending_solo_video_upgrade_request_id = None;
+        self.clear_staged_solo_video_upgrade();
     }
 }

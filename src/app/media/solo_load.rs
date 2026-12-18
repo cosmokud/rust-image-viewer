@@ -133,7 +133,7 @@ impl ImageViewer {
             }
             self.pending_media_load = None;
             self.pending_solo_video_upgrade_request_id = None;
-            self.drop_retained_media_placeholder();
+            self.discard_retained_solo_media_on_failure();
             self.set_video_playback_unavailable_for_path(
                 &path,
                 Self::gstreamer_missing_video_error_text().to_string(),
@@ -252,7 +252,7 @@ impl ImageViewer {
                 Ok(result) => result,
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    self.drop_retained_media_placeholder();
+                    self.discard_retained_solo_media_on_failure();
                     self.clear_pending_media_load();
                     break;
                 }
@@ -302,6 +302,7 @@ impl ImageViewer {
                         if !pending.preserve_view_on_complete {
                             self.consume_deferred_media_view_reset();
                         }
+                        self.clear_retained_solo_video_for_image_swap();
                         self.retained_media_placeholder_visible = false;
                         // No dimension store here: these are already-oriented display dims, and
                         // the metadata cache stores the raw frame size plus its orientation.
@@ -375,7 +376,7 @@ impl ImageViewer {
                     Err(err) => {
                         // Remember the failure: zoom/pan ticks must not resubmit this file.
                         self.memoize_solo_decode_failure(&path);
-                        self.drop_retained_media_placeholder();
+                        self.discard_retained_solo_media_on_failure();
                         self.error_message = Some(err);
                     }
                 },
@@ -482,9 +483,7 @@ impl ImageViewer {
                             }
                         }
                         Err(err) => {
-                            if self.retained_media_placeholder_visible {
-                                self.drop_retained_media_placeholder();
-                            }
+                            self.discard_retained_solo_media_on_failure();
                             self.error_message = None;
                             self.set_video_playback_unavailable_for_path(
                                 &path,

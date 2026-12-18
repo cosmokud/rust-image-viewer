@@ -173,6 +173,7 @@ impl ImageViewer {
         if !preserve_view_on_complete {
             self.consume_deferred_media_view_reset();
         }
+        self.clear_retained_solo_video_for_image_swap();
         let cached_texture = if cached.stream_kind.is_some() {
             None
         } else {
@@ -260,6 +261,7 @@ impl ImageViewer {
         if !preserve_view_on_complete {
             self.consume_deferred_media_view_reset();
         }
+        self.clear_retained_solo_video_for_image_swap();
         self.image = Some(stash.img);
         self.retained_media_placeholder_visible = false;
         self.clear_current_image_texture_upload();

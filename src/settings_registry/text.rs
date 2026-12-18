@@ -33,7 +33,7 @@ pub(crate) fn value_text(setting: &Setting, value: &SettingValue) -> String {
 pub(crate) fn section_of(setting: &Setting) -> &'static str {
     // Keep existing INI sections stable when settings move between UI tabs.
     match setting.key {
-        "show_loading_spinners" => return "Performance",
+        "show_loading_spinners" | "solo_navigation_loading_delay_ms" => return "Performance",
         "vsync"
         | "metadata_cache_max_size_mb"
         | "masonry_metadata_ram_cache_limit_mb"

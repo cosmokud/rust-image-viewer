@@ -1217,23 +1217,40 @@ impl ImageViewer {
                         ctx.request_repaint();
                     }
 
-                    let (show_pending_spinner, pending_spinner_repaint) =
-                        Self::solo_pending_load_spinner_state(
+                    let pending_info = self
+                        .pending_media_load
+                        .as_ref()
+                        .filter(|pending| {
+                            self.pending_solo_video_upgrade_request_id != Some(pending.request_id)
+                        })
+                        .map(|pending| (pending.started_at.elapsed(), pending.kind));
+                    let (show_pending_overlay, pending_overlay_wake) =
+                        Self::solo_pending_load_overlay_state(
                             self.config.show_loading_spinners,
-                            self.pending_media_load
-                                .as_ref()
-                                .filter(|pending| {
-                                    self.pending_solo_video_upgrade_request_id
-                                        != Some(pending.request_id)
-                                })
-                                .map(|pending| pending.started_at.elapsed()),
+                            pending_info.map(|(elapsed, _)| elapsed),
+                            self.retained_media_placeholder_visible,
+                            Duration::from_millis(
+                                self.config.solo_navigation_loading_delay_ms as u64,
+                            ),
+                        );
+                    if show_pending_overlay {
+                        let kind = pending_info
+                            .map(|(_, kind)| kind)
+                            .unwrap_or(PendingMediaLoadKind::Image);
+                        let loading_text = Self::solo_loading_overlay_text(
+                            kind,
                             self.retained_media_placeholder_visible,
                         );
-                    if show_pending_spinner {
                         let time = ui.input(|i| i.time);
-                        paint_loading_spinner(ui.painter(), final_rect, time);
+                        paint_solo_loading_overlay(
+                            ui,
+                            final_rect,
+                            loading_text,
+                            self.config.show_loading_spinners,
+                            time,
+                        );
                     }
-                    if let Some(repaint_after) = pending_spinner_repaint {
+                    if let Some(repaint_after) = pending_overlay_wake {
                         ctx.request_repaint_after(repaint_after);
                     }
 
@@ -1284,10 +1301,10 @@ impl ImageViewer {
                             ctx.request_repaint_after(Duration::from_millis(16));
                         }
 
-                        let loading_text = match pending.kind {
-                            PendingMediaLoadKind::Image => "Loading image...",
-                            PendingMediaLoadKind::Video => "Loading video...",
-                        };
+                        let loading_text = Self::solo_loading_overlay_text(
+                            pending.kind,
+                            self.retained_media_placeholder_visible,
+                        );
 
                         ui.painter().text(
                             rect.center() + egui::vec2(0.0, 28.0),
@@ -1388,27 +1405,43 @@ impl ImageViewer {
         true
     }
 
-    /// Decides whether Solo Fullscreen / FloatingSolo should paint the loading spinner over a
-    /// visible texture and when to schedule the next repaint.
+    /// Loading text shown by the solo pending overlay: navigation loads name the next media
+    /// type, while a cold open keeps the generic label.
+    pub(crate) fn solo_loading_overlay_text(
+        kind: PendingMediaLoadKind,
+        retained_previous_visible: bool,
+    ) -> &'static str {
+        match (kind, retained_previous_visible) {
+            (PendingMediaLoadKind::Image, true) => "Loading next image...",
+            (PendingMediaLoadKind::Video, true) => "Loading next video...",
+            (PendingMediaLoadKind::Image, false) => "Loading image...",
+            (PendingMediaLoadKind::Video, false) => "Loading video...",
+        }
+    }
+
+    /// Decides whether Solo Fullscreen / FloatingSolo should paint the pending loading overlay
+    /// and when to schedule the next repaint.
     ///
-    /// When `retained_placeholder_visible` is true (e.g. transitioning from Masonry to Solo), fast
-    /// loads stay flicker-free below `MANGA_PLACEHOLDER_SPINNER_AFTER`, while slower loads wake at
-    /// that threshold and animate the spinner until completion.
-    pub(crate) fn solo_pending_load_spinner_state(
+    /// When a previous image/video is retained on screen, nothing is painted below `threshold`
+    /// (default 500 ms) so fast navigation swaps silently; once the threshold passes the subtle
+    /// spinner + text overlay appears over the still-playing previous frame. Without a retained
+    /// previous frame the centered loading state appears immediately, as before.
+    pub(crate) fn solo_pending_load_overlay_state(
         show_loading_spinners: bool,
         pending_elapsed: Option<Duration>,
         retained_placeholder_visible: bool,
+        threshold: Duration,
     ) -> (bool, Option<Duration>) {
-        if !show_loading_spinners {
-            return (false, None);
-        }
         let Some(elapsed) = pending_elapsed else {
             return (false, None);
         };
-        if !retained_placeholder_visible || elapsed >= Self::MANGA_PLACEHOLDER_SPINNER_AFTER {
-            (true, Some(Self::MANGA_PLACEHOLDER_SPINNER_REPAINT))
+        if !retained_placeholder_visible || elapsed >= threshold {
+            (
+                true,
+                show_loading_spinners.then_some(Self::MANGA_PLACEHOLDER_SPINNER_REPAINT),
+            )
         } else {
-            (false, Some(Self::MANGA_PLACEHOLDER_SPINNER_AFTER - elapsed))
+            (false, Some(threshold - elapsed))
         }
     }
 
