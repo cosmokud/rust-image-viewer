@@ -58,6 +58,9 @@ impl ImageViewer {
     /// `PointerGone` (cursor left the window) clears `hover_pos()` for the rest of the
     /// drag. These two helpers keep the physical button state authoritative instead.
     pub(crate) fn binding_held(&self, binding: &InputBinding, input: &egui::InputState) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         match binding {
             InputBinding::MouseLeft => global_mouse_button_down(GLOBAL_MOUSE_LEFT),
             InputBinding::MouseMiddle => global_mouse_button_down(GLOBAL_MOUSE_MIDDLE),
@@ -114,6 +117,9 @@ impl ImageViewer {
         action: Action,
         input: &egui::InputState,
     ) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         self.config
             .get_bindings(action)
             .iter()
@@ -125,6 +131,9 @@ impl ImageViewer {
         action: Action,
         input: &egui::InputState,
     ) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         self.config
             .get_bindings(action)
             .iter()

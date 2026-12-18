@@ -61,6 +61,9 @@ impl ImageViewer {
         let mut masonry_scroll_animation_moved_this_frame = false;
         let masonry_preload_input_blocked =
             self.mode().is_masonry() && self.masonry_metadata_preload_active;
+        // A Shortcuts capture modal owns the keyboard/mouse app-wide: freeze every pointer,
+        // wheel, drag, and scrollbar interaction in the strip/masonry viewport while it is armed.
+        let input_blocked = masonry_preload_input_blocked || self.input_capture_active();
         let mode_scroll_up_action = if self.mode().is_masonry() {
             Action::MasonryScrollUp
         } else {
@@ -107,43 +110,43 @@ impl ImageViewer {
             ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
         // NOTE: In egui/eframe, Ctrl+mouse-wheel is commonly routed into `zoom_delta` (not `scroll_delta`).
         // We support both so Ctrl+wheel zoom works reliably across platforms/devices.
-        let zoom_delta = if masonry_preload_input_blocked {
+        let zoom_delta = if input_blocked {
             1.0
         } else {
             ctx.input(|i| i.zoom_delta())
         };
-        let pointer_pos = if masonry_preload_input_blocked {
+        let pointer_pos = if input_blocked {
             None
         } else {
             ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
         };
-        let primary_clicked = !masonry_preload_input_blocked
-            && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
-        let primary_down = !masonry_preload_input_blocked
-            && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
-        let primary_pressed = !masonry_preload_input_blocked
-            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
-        let primary_released = !masonry_preload_input_blocked
+        let primary_clicked =
+            !input_blocked && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
+        let primary_down =
+            !input_blocked && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        let primary_pressed =
+            !input_blocked && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        let primary_released = !input_blocked
             && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
-        let primary_double_clicked = !masonry_preload_input_blocked
+        let primary_double_clicked = !input_blocked
             && ctx.input(|i| {
                 i.pointer
                     .button_double_clicked(egui::PointerButton::Primary)
             });
-        let pointer_delta = if masonry_preload_input_blocked {
+        let pointer_delta = if input_blocked {
             egui::Vec2::ZERO
         } else {
             ctx.input(|i| i.pointer.delta())
         };
-        let secondary_clicked = !masonry_preload_input_blocked
+        let secondary_clicked = !input_blocked
             && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
-        let middle_pressed = !masonry_preload_input_blocked
-            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
-        let middle_down = !masonry_preload_input_blocked
-            && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
-        let middle_released = !masonry_preload_input_blocked
-            && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Middle));
-        let freehand_autoscroll_triggered = !masonry_preload_input_blocked
+        let middle_pressed =
+            !input_blocked && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
+        let middle_down =
+            !input_blocked && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+        let middle_released =
+            !input_blocked && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Middle));
+        let freehand_autoscroll_triggered = !input_blocked
             && ctx.input(|input| {
                 let ctrl = input.modifiers.ctrl;
                 let shift = input.modifiers.shift;
@@ -156,7 +159,7 @@ impl ImageViewer {
                     alt,
                 )
             });
-        let pan_down_action = !masonry_preload_input_blocked
+        let pan_down_action = !input_blocked
             && ctx.input(|input| {
                 let ctrl = input.modifiers.ctrl;
                 let shift = input.modifiers.shift;
@@ -232,7 +235,7 @@ impl ImageViewer {
         });
         let slider_wheel_guard_active = self.media_slider_wheel_guard_active();
         let (wheel_steps, wheel_steps_ctrl, wheel_steps_shift) =
-            if masonry_preload_input_blocked || slider_wheel_guard_active {
+            if input_blocked || slider_wheel_guard_active {
                 (0.0, 0.0, 0.0)
             } else {
                 (raw_wheel_steps, raw_wheel_steps_ctrl, raw_wheel_steps_shift)
@@ -255,6 +258,11 @@ impl ImageViewer {
         let mut primary_consumed_for_autoscroll = false;
         let mut secondary_consumed_for_autoscroll = false;
         let mut secondary_consumed_for_file_menu = false;
+
+        if input_blocked {
+            self.stop_manga_wheel_scroll();
+            self.manga_shift_wheel_pan_velocity_x = 0.0;
+        }
 
         if freehand_autoscroll_triggered
             && !over_controls

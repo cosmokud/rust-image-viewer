@@ -71,6 +71,7 @@ impl ImageViewer {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
         let screen_rect = ctx.content_rect();
+        let capture_armed = self.input_capture_active();
         let mut animation_active = false;
         let title_bar_height = self.top_controls_visible_height();
         let title_ui_blocking = self.title_bar_ui_blocking();
@@ -123,9 +124,15 @@ impl ImageViewer {
 
         // Filled from the pointer state inside the input block below.
         let pointer_pos;
-        // The settings window is detached, so viewer input is never frozen. The block keeps the
-        // pointer-input scope of the old modal branch without its reset arm.
+        // The settings window is detached, so viewer input is never frozen — except while a
+        // Shortcuts capture modal owns the keyboard/mouse: then wheel zoom/pan, drag-panning,
+        // resizing and double-click reset are all held off so the captured chord cannot move
+        // or alter the viewer.
         {
+            if capture_armed {
+                self.stop_manga_autoscroll();
+                self.manga_shift_wheel_pan_velocity_x = 0.0;
+            }
             // Handle modifier-wheel pan/zoom input (not in manga mode - that's handled in draw_manga_mode).
             // Ctrl+wheel may be routed to `zoom_delta` on some platforms, so we support both raw wheel and
             // zoom-delta fallback for direction when Ctrl is held.
@@ -205,7 +212,8 @@ impl ImageViewer {
             };
 
             let mut handled_modifier_wheel = false;
-            if !title_ui_blocking
+            if !capture_armed
+                && !title_ui_blocking
                 && !pointer_over_shortcut_ui_for_wheel
                 && !slider_wheel_guard_active
             {
@@ -284,7 +292,8 @@ impl ImageViewer {
             }
 
             // Regular unmodified wheel zoom.
-            if !handled_modifier_wheel
+            if !capture_armed
+                && !handled_modifier_wheel
                 && regular_scroll_zoom_bound
                 && !ctrl_held
                 && !shift_held
@@ -566,7 +575,8 @@ impl ImageViewer {
                     ));
                     let now = Instant::now();
                     let title_buttons_zone = self.title_bar_buttons_pointer_zone(ctx, screen_rect);
-                    let static_ui_blocked = title_ui_blocking
+                    let static_ui_blocked = capture_armed
+                        || title_ui_blocking
                         || current_item_is_folder_card
                         || self.any_modal_dialog_open()
                         || self.viewer_menu_open()
@@ -680,6 +690,7 @@ impl ImageViewer {
             // title-bar button cluster: a resize moves/resizes the window under the cursor and
             // swallows the button click, which made Close unreachable in floating mode).
             if primary_pressed
+                && !capture_armed
                 && !split_double_click_triggered
                 && !self.any_modal_dialog_open()
                 && hover_resize_direction != ResizeDirection::None
@@ -698,7 +709,7 @@ impl ImageViewer {
             }
 
             // Handle resizing
-            if self.is_resizing && primary_down {
+            if self.is_resizing && primary_down && !capture_armed {
                 self.resize_floating_keep_aspect(ctx, self.resize_direction);
                 ctx.set_cursor_icon(self.get_resize_cursor(self.resize_direction));
             } else if self.is_resizing {
@@ -722,7 +733,8 @@ impl ImageViewer {
                 // the window lags behind the cursor and the cursor leaves it: re-evaluating those
                 // mid-drag is exactly what used to drop the drag.
                 let cursor_delta = ctx.input(|i| i.pointer.delta());
-                let drag_continues = self.is_panning
+                let drag_continues = !capture_armed
+                    && self.is_panning
                     && self.pan_drag_button.is_some()
                     && self.pan_drag_button_held(ctx);
                 // A new drag still needs the cursor inside the window: pressing something and
@@ -917,10 +929,12 @@ impl ImageViewer {
             // Handle double-click to fit media to screen (fullscreen) or reset zoom (floating).
             // Suppress egui's matching release double-click when the native Win32/split tracker
             // already fired on click 2 press so a single double-click never double-fires.
-            let egui_double_clicked = ctx.input(|i| {
-                i.pointer
-                    .button_double_clicked(egui::PointerButton::Primary)
-            }) && !title_ui_blocking
+            let egui_double_clicked = !capture_armed
+                && ctx.input(|i| {
+                    i.pointer
+                        .button_double_clicked(egui::PointerButton::Primary)
+                })
+                && !title_ui_blocking
                 && !pointer_over_shortcut_ui
                 && !over_title_bar_buttons
                 && !over_video_controls

@@ -15,7 +15,8 @@ impl ImageViewer {
 
         let entries = self.stash_menu_entries();
         let mut chosen: Option<StashAction> = None;
-        let close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let close =
+            !self.input_capture_active() && ctx.input(|input| input.key_pressed(egui::Key::Escape));
 
         let screen_rect = ctx.content_rect();
         // The menu may use the whole window: the area is constrained to the screen, so a

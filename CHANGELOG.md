@@ -11,6 +11,8 @@
 
 ### Fixed
 
+- **No stray shortcuts while capturing a binding**: with the Settings → Shortcuts **Capture Input** modal armed, every other app shortcut is disabled — viewer key/mouse/wheel bindings, drag-pan/zoom gestures, Stash navigation, dialog/update Esc/Enter, and the Settings dialog's own Escape/`Ctrl+F` — and the dialog behind the modal ignores input, so the chord being recorded cannot also trigger an action.
+- **`Ctrl+Q` no longer closes the app**: egui's undocumented built-in quit shortcut (`Cmd/Ctrl+Q`) and its `Ctrl+Plus`/`Ctrl+Minus`/`Ctrl+0` UI-zoom shortcuts are turned off. They were egui defaults, not Windows shortcuts; Exit remains the configurable `exit` action binding (`ctrl+w`, `escape` by default), and `ctrl+q` can now be captured and bound like any other shortcut.
 - **Wheel navigation no longer skips files**: discrete actions bound to the scroll wheel in solo/floating use (such as next/previous file) fired once per frame for egui's whole ~13-frame smooth-scroll tail, so one notch could jump 5–10+ files. They now accumulate raw wheel steps and fire exactly once per physical notch — one detent click moves exactly one file, while fast spinning still navigates proportionally fast.
 
 ## [0.5.6] - 2026-12-10

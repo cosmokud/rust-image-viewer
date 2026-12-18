@@ -37,7 +37,7 @@ impl ImageViewer {
     /// Ctrl+Z / Ctrl+Y, handled before the ordinary bindings so no mode can claim them.
     /// Returns true when the key press was consumed.
     pub(crate) fn try_handle_history_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        if self.history_confirm.is_some() {
+        if self.history_confirm.is_some() || self.input_capture_active() {
             return false;
         }
 

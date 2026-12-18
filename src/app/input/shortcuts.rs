@@ -6,9 +6,19 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// True while the Settings → Shortcuts "Capture Input" modal is armed. All other
+    /// app shortcuts (viewer, Stash, Settings dialog) are disabled until it closes so
+    /// the keys pressed for a binding cannot fire anything else.
+    pub(crate) fn input_capture_active(&self) -> bool {
+        self.settings.capture.is_some()
+    }
+
     /// Is the main-keyboard `key` pressed without the press coming from its
     /// numpad counterpart (egui merges both into the same `Key`)?
     pub(crate) fn main_key_pressed(&self, key: egui::Key, input: &egui::InputState) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         input.key_pressed(key)
             && !NumpadKey::ALL
                 .iter()
@@ -17,6 +27,9 @@ impl ImageViewer {
 
     /// Is the main-keyboard `key` held without holding its numpad counterpart?
     pub(crate) fn main_key_down(&self, key: egui::Key, input: &egui::InputState) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         input.key_down(key)
             && !NumpadKey::ALL
                 .iter()
@@ -24,6 +37,9 @@ impl ImageViewer {
     }
 
     pub(crate) fn shortcut_key_pressed(&self, key: ShortcutKey, input: &egui::InputState) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         match key {
             ShortcutKey::Main(key) => self.main_key_pressed(key, input),
             ShortcutKey::Numpad(key) => self.numpad_input.pressed(key),
@@ -58,6 +74,9 @@ impl ImageViewer {
         shift: bool,
         alt: bool,
     ) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         match binding {
             InputBinding::Key(key) => !ctrl && !shift && !alt && self.main_key_pressed(*key, input),
             InputBinding::KeyWithCtrl(key) => {
@@ -111,6 +130,9 @@ impl ImageViewer {
         shift: bool,
         alt: bool,
     ) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         match binding {
             InputBinding::Key(key) => !ctrl && !shift && !alt && self.main_key_down(*key, input),
             InputBinding::KeyWithCtrl(key) => {

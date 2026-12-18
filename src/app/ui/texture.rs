@@ -98,7 +98,11 @@ impl ImageViewer {
         &mut self,
         binding: InputBinding,
     ) -> bool {
-        if !self.mode().is_solo() || self.any_modal_dialog_open() || self.viewer_menu_open() {
+        if self.input_capture_active()
+            || !self.mode().is_solo()
+            || self.any_modal_dialog_open()
+            || self.viewer_menu_open()
+        {
             return false;
         }
 
@@ -206,6 +210,16 @@ impl ImageViewer {
 
     /// Handle keyboard and mouse input
     pub(crate) fn handle_input(&mut self, ctx: &egui::Context) {
+        // A Settings → Shortcuts capture modal owns the keyboard/mouse: no viewer
+        // shortcut, mark toggle, history step, or wheel navigation may fire while the
+        // user is recording a binding.
+        if self.input_capture_active() {
+            self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
+            self.solo_scroll_tick_accumulator = 0.0;
+            self.solo_scroll_tick_accumulator_x = 0.0;
+            return;
+        }
+
         if !self.window_allows_keyboard_shortcuts(ctx) {
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
             return;

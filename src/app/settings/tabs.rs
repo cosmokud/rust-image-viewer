@@ -101,6 +101,7 @@ impl ImageViewer {
 
         let mut close_modal = false;
         let mut action: Option<SettingsPresetAction> = None;
+        let capture_armed = self.settings.capture.is_some();
         let preset_path_label = self
             .config
             .active_preset_path()
@@ -112,7 +113,7 @@ impl ImageViewer {
             });
         // The built-in Default preset is a read-only reference: every control is disabled.
         let read_only = self.settings.pending_confirm.is_some()
-            || self.settings.capture.is_some()
+            || capture_armed
             || !self
                 .settings
                 .selected
@@ -211,7 +212,7 @@ impl ImageViewer {
                 // handled in draw_settings_capture); it never drives the dialog here.
                 if self.settings.pending_confirm.is_some() {
                     self.settings.pending_confirm = None;
-                } else if self.settings.capture.is_some() {
+                } else if capture_armed {
                     // Handled by the capture modal below.
                 } else if self.settings.search.is_empty() {
                     close_modal = true;
@@ -219,7 +220,7 @@ impl ImageViewer {
                     self.settings.search.clear();
                 }
             }
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            if !capture_armed && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
                 self.settings.focus_search = true;
             }
 
@@ -227,6 +228,12 @@ impl ImageViewer {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(palette.content))
                 .show(root_ui, |ui| {
+                    // The capture modal disables the whole dialog behind its backdrop: no
+                    // search box, tab, preset button, or other row control may react to the
+                    // keyboard/mouse while a binding is being recorded.
+                    if capture_armed {
+                        ui.disable();
+                    }
                     egui::Frame::NONE
                         .inner_margin(egui::vec2(SETTINGS_CONTENT_MARGIN_X, 16.0))
                         .show(ui, |ui| {

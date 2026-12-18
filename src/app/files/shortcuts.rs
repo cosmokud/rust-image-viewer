@@ -7,6 +7,10 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn try_handle_global_marked_file_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        if self.input_capture_active() {
+            self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
+            return false;
+        }
         if !self.window_allows_keyboard_shortcuts(ctx) {
             // Keep edge detection aligned while unfocused/minimized to avoid paste on refocus.
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();

@@ -14,8 +14,9 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn handle_stash_keyboard(&mut self, ctx: &egui::Context) {
-        // Its own confirmation window owns the keyboard while it is up.
-        if self.history_confirm.is_some() {
+        // A Settings → Shortcuts capture owns the keyboard, and its own confirmation
+        // window owns the keyboard while it is up.
+        if self.input_capture_active() || self.history_confirm.is_some() {
             return;
         }
 

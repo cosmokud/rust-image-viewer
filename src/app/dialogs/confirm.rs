@@ -41,6 +41,7 @@ impl ImageViewer {
         let window_size = rename_dialog_window_size(item_count);
         let viewport_id = rename_dialog_viewport_id();
         let mut choice = None;
+        let capture_active = self.input_capture_active();
 
         // The frame reports the native title-bar close button; the body reports its buttons
         // and Esc. Discarding the frame's answer left that close button doing nothing.
@@ -51,15 +52,17 @@ impl ImageViewer {
             window_size,
             &mut place_frames,
             |ctx, ui| {
-                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                if !capture_active && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                     choice = Some(DialogChoice::Cancel);
                 }
-                if ctx.input(|input| {
-                    input.key_pressed(egui::Key::Enter)
-                        && !input.modifiers.ctrl
-                        && !input.modifiers.shift
-                        && !input.modifiers.alt
-                }) {
+                if !capture_active
+                    && ctx.input(|input| {
+                        input.key_pressed(egui::Key::Enter)
+                            && !input.modifiers.ctrl
+                            && !input.modifiers.shift
+                            && !input.modifiers.alt
+                    })
+                {
                     choice = Some(DialogChoice::Confirm);
                 }
 

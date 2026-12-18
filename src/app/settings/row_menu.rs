@@ -344,6 +344,22 @@ impl ImageViewer {
     /// into a row while capture is armed.
     pub(crate) fn begin_settings_capture(&mut self, ctx: &egui::Context, id: usize) {
         ctx.memory_mut(|memory| memory.stop_text_input());
+        // Drop any in-progress viewer gesture (pan, resize, autoscroll, scrollbar drag,
+        // mark selection, wheel inertia) so nothing keeps moving behind the capture modal.
+        self.is_panning = false;
+        self.pan_drag_button = None;
+        self.pan_drag_moves_window = false;
+        self.last_mouse_pos = None;
+        self.pan_last_cursor_phys = None;
+        self.is_resizing = false;
+        self.resize_direction = ResizeDirection::None;
+        self.stop_manga_autoscroll();
+        self.manga_scrollbar_dragging = false;
+        self.mark_selection_box = None;
+        self.stop_manga_wheel_scroll();
+        self.manga_shift_wheel_pan_velocity_x = 0.0;
+        self.solo_scroll_tick_accumulator = 0.0;
+        self.solo_scroll_tick_accumulator_x = 0.0;
         self.settings.capture = Some(SettingsCapture {
             id,
             captured: None,
@@ -1230,6 +1246,162 @@ mod tests {
         );
         assert!(
             capture_live_hint(RowControl::ModifierText, None, ctrl).contains("release to capture")
+        );
+    }
+
+    fn viewport_close_requested(out: &egui::FullOutput) -> bool {
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|viewport| {
+                viewport
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::Close))
+            })
+    }
+
+    #[test]
+    fn capture_disables_other_viewer_shortcuts_while_armed() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+
+        // Esc is the default Exit binding: it must be captured, not exit the app.
+        let mut out = ctx.run_ui(key_raw(egui::Key::Escape, egui::Modifiers::NONE), |ui| {
+            viewer.handle_input(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(
+            !viewer.pending_viewer_close,
+            "Escape must not run the Exit binding while capture is armed"
+        );
+
+        // Bound actions used by the draw paths are suppressed too.
+        let mut triggered = true;
+        let mut out = ctx.run_ui(
+            key_raw(egui::Key::ArrowRight, egui::Modifiers::NONE),
+            |ui| {
+                triggered = ui.input(|input| {
+                    viewer.action_binding_triggered(Action::NextImage, input, false, false, false)
+                });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!triggered, "bound actions must not fire during capture");
+
+        // Once capture closes, the same key runs the shortcut again.
+        viewer.settings.capture = None;
+        let mut out = ctx.run_ui(key_raw(egui::Key::Escape, egui::Modifiers::NONE), |ui| {
+            viewer.handle_input(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(
+            viewer.pending_viewer_close,
+            "Escape exits again once capture is no longer armed"
+        );
+    }
+
+    #[test]
+    fn capture_disables_settings_dialog_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        viewer.settings.open = true;
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::ModifiersChanged(ctrl));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        });
+        let mut out = ctx.run_ui(raw, |ui| viewer.draw_settings_modal(ui.ctx()));
+        out.textures_delta.clear();
+        assert!(
+            !viewer.settings.focus_search,
+            "Ctrl+F must not focus the search box while capture is armed"
+        );
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|capture| capture.pending.as_deref()),
+            Some("ctrl+f")
+        );
+    }
+
+    #[test]
+    fn egui_ctrl_q_quit_shortcut_is_disabled_and_capturable() {
+        let ctx = egui::Context::default();
+        disable_egui_default_shortcuts(&ctx);
+
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        let mut ctrl_q = egui::RawInput::default();
+        ctrl_q.events.push(egui::Event::ModifiersChanged(ctrl));
+        ctrl_q.events.push(egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        });
+        let mut out = ctx.run_ui(ctrl_q, |_ui| {});
+        out.textures_delta.clear();
+        assert!(
+            !viewport_close_requested(&out),
+            "Ctrl+Q must not send ViewportCommand::Close after disabling egui's quit shortcut"
+        );
+
+        let capture_ctx = egui::Context::default();
+        disable_egui_default_shortcuts(&capture_ctx);
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&capture_ctx, id);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::ModifiersChanged(ctrl));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        });
+        let mut out = capture_ctx.run_ui(raw, |ui| viewer.draw_settings_capture(ui.ctx()));
+        out.textures_delta.clear();
+        assert!(!viewport_close_requested(&out));
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|capture| capture.pending.as_deref()),
+            Some("ctrl+q")
+        );
+
+        let mut release = egui::RawInput::default();
+        release
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        let mut out = capture_ctx.run_ui(release, |ui| {
+            viewer.draw_settings_capture(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(!viewport_close_requested(&out));
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|capture| capture.captured.as_deref()),
+            Some("ctrl+q")
         );
     }
 
