@@ -175,6 +175,7 @@ impl ImageViewer {
                             | InputBinding::KeyWithCtrl(_)
                             | InputBinding::KeyWithShift(_)
                             | InputBinding::KeyWithAlt(_)
+                            | InputBinding::KeyWithModifiers(_, _)
                     ) && self.binding_down(binding, input, ctrl, shift, alt)
                 })
             })

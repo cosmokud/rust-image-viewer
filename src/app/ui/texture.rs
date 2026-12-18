@@ -513,6 +513,15 @@ impl ImageViewer {
                                 actions_to_run.push(action);
                             }
                         }
+                        InputBinding::KeyWithModifiers(key, modifiers) => {
+                            if modifiers.ctrl == ctrl
+                                && modifiers.shift == shift
+                                && modifiers.alt == alt
+                                && input.key_pressed(*key)
+                            {
+                                actions_to_run.push(action);
+                            }
+                        }
                         InputBinding::MouseMiddle => {
                             if middle_pressed {
                                 actions_to_run.push(action);

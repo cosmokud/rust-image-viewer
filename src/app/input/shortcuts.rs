@@ -39,6 +39,12 @@ impl ImageViewer {
             InputBinding::KeyWithCtrl(key) => ctrl && !shift && !alt && input.key_pressed(*key),
             InputBinding::KeyWithShift(key) => !ctrl && shift && !alt && input.key_pressed(*key),
             InputBinding::KeyWithAlt(key) => !ctrl && !shift && alt && input.key_pressed(*key),
+            InputBinding::KeyWithModifiers(key, modifiers) => {
+                modifiers.ctrl == ctrl
+                    && modifiers.shift == shift
+                    && modifiers.alt == alt
+                    && input.key_pressed(*key)
+            }
             InputBinding::MouseLeft => input.pointer.button_pressed(egui::PointerButton::Primary),
             InputBinding::MouseRight => {
                 input.pointer.button_clicked(egui::PointerButton::Secondary)
@@ -74,6 +80,12 @@ impl ImageViewer {
             InputBinding::KeyWithCtrl(key) => ctrl && !shift && !alt && input.key_down(*key),
             InputBinding::KeyWithShift(key) => !ctrl && shift && !alt && input.key_down(*key),
             InputBinding::KeyWithAlt(key) => !ctrl && !shift && alt && input.key_down(*key),
+            InputBinding::KeyWithModifiers(key, modifiers) => {
+                modifiers.ctrl == ctrl
+                    && modifiers.shift == shift
+                    && modifiers.alt == alt
+                    && input.key_down(*key)
+            }
             InputBinding::MouseLeft => input.pointer.button_down(egui::PointerButton::Primary),
             InputBinding::MouseRight => input.pointer.button_down(egui::PointerButton::Secondary),
             InputBinding::MouseMiddle => input.pointer.button_down(egui::PointerButton::Middle),

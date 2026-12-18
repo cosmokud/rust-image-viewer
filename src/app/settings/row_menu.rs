@@ -1,4 +1,5 @@
-//! Right-click menu for a settings row: one "Reset to Default" entry.
+//! Right-click menu for a settings row: "Reset to Default" (with the value it restores) plus
+//! "Capture Input" on rows that hold a binding, key, or modifier.
 
 #![allow(unused_imports)]
 
@@ -90,7 +91,7 @@ impl ImageViewer {
 
         let screen = ctx.content_rect();
         let width = ROW_MENU_WIDTH.min(screen.width());
-        // Capture input only applies to rows holding a binding, a key, or a modifier.
+        // Capture Input only applies to rows holding a binding, a key, or a modifier.
         let show_capture = matches!(
             setting.control(),
             crate::settings_registry::RowControl::BindingListText
@@ -135,7 +136,7 @@ impl ImageViewer {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                                 if settings_row_menu_item(
                                     ui,
-                                    "Reset to default",
+                                    "Reset to Default",
                                     &default_text,
                                     width - 14.0,
                                     editable,
@@ -147,8 +148,8 @@ impl ImageViewer {
                                 if show_capture
                                     && settings_row_menu_item(
                                         ui,
-                                        "Capture input",
-                                        &Self::settings_text_value(&self.config, menu.id),
+                                        "Capture Input",
+                                        "",
                                         width - 14.0,
                                         editable,
                                     )
@@ -213,12 +214,11 @@ impl ImageViewer {
     }
 }
 
-/// One menu entry: "Reset to Default" on the left with the value it restores beside it.
-///
-/// A short value (`30`, `true`, `Alpha`) sits right-aligned on the same line; a long one (a
-/// binding list) wraps under the label and the entry grows taller, both lines centred against
-/// each other. A plain `egui::Button` would bring its own outline stroke, the aliasing source the
-/// dialog avoids everywhere, so the entry is a filled rect with explicitly painted text.
+/// One menu entry: a left-aligned label with an optional detail value beside it. A short detail
+/// (`30`, `true`, `Alpha`) sits right-aligned on the same line; a long one (a binding list) wraps
+/// under the label and the entry grows taller, both lines centred against each other. A plain
+/// `egui::Button` would bring its own outline stroke, the aliasing source the dialog avoids
+/// everywhere, so the entry is a filled rect with explicitly painted text.
 pub(crate) fn settings_row_menu_item(
     ui: &mut egui::Ui,
     label: &str,
@@ -339,7 +339,7 @@ pub(crate) fn settings_row_menu_item(
 }
 
 impl ImageViewer {
-    /// Starts awaiting input for one row (row menu → Capture input). Any text field
+    /// Starts awaiting input for one row (row menu → Capture Input). Any text field
     /// holding focus behind the coming modal gives it up, so keystrokes cannot leak
     /// into a row while capture is armed.
     pub(crate) fn begin_settings_capture(&mut self, ctx: &egui::Context, id: usize) {
@@ -347,6 +347,7 @@ impl ImageViewer {
         self.settings.capture = Some(SettingsCapture {
             id,
             captured: None,
+            pending: None,
             held_modifiers: None,
             prev_macro_mask: Self::capture_macro_key_mask(),
         });
@@ -381,23 +382,39 @@ impl ImageViewer {
         }
     }
 
-    /// The binding a key press records: exactly one held modifier becomes the
-    /// matching `KeyWith*` variant; several held modifiers collapse to
-    /// ctrl, then shift, then alt (binding rows only carry one modifier).
+    /// The binding a key press records: the full held modifier combination
+    /// (e.g. `ctrl+shift+a` or `ctrl+shift+alt+f3`), single modifiers keeping their
+    /// dedicated `KeyWith*` variants and no modifier mapping to a plain key.
     fn capture_binding_for_key(key: egui::Key, modifiers: egui::Modifiers) -> InputBinding {
-        if modifiers.ctrl {
-            InputBinding::KeyWithCtrl(key)
-        } else if modifiers.shift {
-            InputBinding::KeyWithShift(key)
-        } else if modifiers.alt {
-            InputBinding::KeyWithAlt(key)
-        } else {
-            InputBinding::Key(key)
-        }
+        InputBinding::key_with_modifiers(
+            key,
+            ShortcutModifier {
+                ctrl: modifiers.ctrl,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+            },
+        )
+    }
+
+    /// Physical modifier keys are emitted as `Event::Key` presses by egui; they drive
+    /// the modifier flags but never become a captured binding on their own.
+    fn is_capture_modifier_key(key: egui::Key) -> bool {
+        matches!(
+            key,
+            egui::Key::ShiftLeft
+                | egui::Key::ShiftRight
+                | egui::Key::ControlLeft
+                | egui::Key::ControlRight
+                | egui::Key::AltLeft
+                | egui::Key::AltRight
+                | egui::Key::SuperLeft
+                | egui::Key::SuperRight
+                | egui::Key::Fn
+        )
     }
 
     /// The binding a wheel event records, on its dominant axis, with the
-    /// held modifier folded in the same way as for keys.
+    /// held ctrl/shift modifier folded in.
     fn capture_binding_for_wheel(
         delta: egui::Vec2,
         modifiers: egui::Modifiers,
@@ -448,7 +465,12 @@ impl ImageViewer {
                     repeat: false,
                     modifiers,
                     ..
-                } => return Some(Self::capture_binding_for_key(*key, *modifiers)),
+                } => {
+                    if Self::is_capture_modifier_key(*key) {
+                        continue;
+                    }
+                    return Some(Self::capture_binding_for_key(*key, *modifiers));
+                }
                 egui::Event::MouseWheel {
                     delta, modifiers, ..
                 } => {
@@ -575,7 +597,7 @@ impl ImageViewer {
                                 .show(ui, |ui| {
                                     ui.set_min_width(panel_width - 42.0);
                                     ui.label(
-                                        egui::RichText::new("Capture input")
+                                        egui::RichText::new("Capture Input")
                                             .size(15.0)
                                             .color(palette.text_strong),
                                     );
@@ -676,36 +698,50 @@ impl ImageViewer {
             self.settings.capture = Some(capture);
             return;
         }
+        // Modifier rows record on release; other rows record a key chord with its
+        // modifiers and wait for every ctrl/shift/alt to be released before locking it in.
+        let modifiers = ctx.input(|input| ShortcutModifier {
+            ctrl: input.modifiers.ctrl,
+            shift: input.modifiers.shift,
+            alt: input.modifiers.alt,
+        });
         if matches!(
             setting.control(),
             crate::settings_registry::RowControl::ModifierText
         ) {
             // Modifier rows record on release: track the held combo, and when
             // everything is released the last held combo is the captured value.
-            let modifiers = ctx.input(|input| ShortcutModifier {
-                ctrl: input.modifiers.ctrl,
-                shift: input.modifiers.shift,
-                alt: input.modifiers.alt,
-            });
             if !modifiers.is_empty() {
                 capture.held_modifiers = Some(modifiers);
             } else if let Some(held) = capture.held_modifiers {
                 capture.captured = Some(held.as_str());
             }
-        } else if let Some(binding) =
-            self.poll_settings_capture_candidate(ctx, &mut capture.prev_macro_mask, card_rect)
-        {
-            capture.captured = Some(match setting.control() {
-                crate::settings_registry::RowControl::KeyText => match binding {
-                    InputBinding::Key(key)
-                    | InputBinding::KeyWithCtrl(key)
-                    | InputBinding::KeyWithShift(key)
-                    | InputBinding::KeyWithAlt(key) => crate::config::key_to_string(&key),
-                    _ => String::new(),
-                },
-                _ => crate::config::binding_to_string(&binding),
-            })
-            .filter(|text| !text.is_empty());
+        } else {
+            if let Some(binding) =
+                self.poll_settings_capture_candidate(ctx, &mut capture.prev_macro_mask, card_rect)
+            {
+                let text = match setting.control() {
+                    crate::settings_registry::RowControl::KeyText => match binding {
+                        InputBinding::Key(key)
+                        | InputBinding::KeyWithCtrl(key)
+                        | InputBinding::KeyWithShift(key)
+                        | InputBinding::KeyWithAlt(key)
+                        | InputBinding::KeyWithModifiers(key, _) => {
+                            crate::config::key_to_string(&key)
+                        }
+                        _ => String::new(),
+                    },
+                    _ => crate::config::binding_to_string(&binding),
+                };
+                if !text.is_empty() {
+                    capture.pending = Some(text);
+                }
+            }
+            if modifiers.is_empty() {
+                if let Some(pending) = capture.pending.take() {
+                    capture.captured = Some(pending);
+                }
+            }
         }
         self.settings.capture = Some(capture);
     }
@@ -757,9 +793,29 @@ mod tests {
         );
         let mut ctrl_shift = ctrl;
         ctrl_shift.shift = true;
+        let mut ctrl_alt_shift = ctrl_shift;
+        ctrl_alt_shift.alt = true;
         assert_eq!(
             ImageViewer::capture_binding_for_key(egui::Key::K, ctrl_shift),
-            InputBinding::KeyWithCtrl(egui::Key::K)
+            InputBinding::KeyWithModifiers(
+                egui::Key::K,
+                ShortcutModifier {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                }
+            )
+        );
+        assert_eq!(
+            ImageViewer::capture_binding_for_key(egui::Key::F3, ctrl_alt_shift),
+            InputBinding::KeyWithModifiers(
+                egui::Key::F3,
+                ShortcutModifier {
+                    ctrl: true,
+                    shift: true,
+                    alt: true,
+                }
+            )
         );
         assert_eq!(
             ImageViewer::capture_binding_for_wheel(egui::vec2(0.0, -1.0), plain),
@@ -827,6 +883,114 @@ mod tests {
                 .and_then(|c| c.captured.as_deref()),
             Some("scroll_right")
         );
+    }
+
+    #[test]
+    fn capture_chord_waits_until_every_modifier_is_released() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::ModifiersChanged(ctrl));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::ControlLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        });
+        run_capture_frame(&mut viewer, &ctx, raw);
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|c| c.captured.as_deref()),
+            None,
+            "holding Ctrl alone must not lock in a binding"
+        );
+
+        let mut ctrl_shift = ctrl;
+        ctrl_shift.shift = true;
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::ModifiersChanged(ctrl_shift));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::ShiftLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_shift,
+        });
+        run_capture_frame(&mut viewer, &ctx, raw);
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|c| c.captured.as_deref()),
+            None,
+            "holding Shift on top of Ctrl must keep recording"
+        );
+
+        run_capture_frame(&mut viewer, &ctx, key_raw(egui::Key::A, ctrl_shift));
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None, "modifiers still held");
+        assert_eq!(armed.pending.as_deref(), Some("ctrl+shift+a"));
+
+        // Releasing the key and Shift while Ctrl is still held keeps the chord pending.
+        let mut release_shift = egui::RawInput::default();
+        release_shift.events.push(egui::Event::Key {
+            key: egui::Key::ShiftLeft,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl,
+        });
+        release_shift
+            .events
+            .push(egui::Event::ModifiersChanged(ctrl));
+        run_capture_frame(&mut viewer, &ctx, release_shift);
+        assert_eq!(
+            viewer
+                .settings
+                .capture
+                .as_ref()
+                .and_then(|c| c.captured.as_ref()),
+            None,
+            "Ctrl is still held"
+        );
+
+        let mut release_all = egui::RawInput::default();
+        release_all.events.push(egui::Event::Key {
+            key: egui::Key::ControlLeft,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        release_all
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        run_capture_frame(&mut viewer, &ctx, release_all);
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("ctrl+shift+a"));
+        assert_eq!(capture.pending, None);
+
+        viewer.apply_settings_capture(&ctx, &capture);
+        assert!(viewer.config.get_bindings(Action::NextImage).contains(
+            &InputBinding::KeyWithModifiers(
+                egui::Key::A,
+                ShortcutModifier {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                }
+            )
+        ));
     }
 
     #[test]

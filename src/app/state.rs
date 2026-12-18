@@ -286,7 +286,7 @@ pub(crate) struct SettingsModal {
     pub(crate) row_rects: Vec<(usize, egui::Rect)>,
     /// Open row context menu: the setting it acts on and where it was opened.
     pub(crate) row_menu: Option<SettingsRowMenu>,
-    /// Input capture in progress for one row (row menu → Capture input): the modal
+    /// Input capture in progress for one row (row menu → Capture Input): the modal
     /// waits for any key/mouse/wheel input, then holds the captured binding text
     /// until the user confirms with the ✓ button.
     pub(crate) capture: Option<SettingsCapture>,
@@ -302,13 +302,16 @@ pub(crate) struct SettingsRowMenu {
 }
 
 /// Pending input capture for a settings row. `captured` holds the binding text
-/// ready to apply once the user confirms; `held_modifiers` tracks modifier-combo
-/// rows (toggle-mark), which record on release. `prev_macro_mask` edge-detects
-/// polled F13–F24 macro keys (bit i = VK_F13+i currently down).
+/// ready to apply once the user confirms; `pending` holds a captured chord whose
+/// modifiers are still held down (locked in only once ctrl/shift/alt are released);
+/// `held_modifiers` tracks modifier-combo rows (toggle-mark), which record on
+/// release. `prev_macro_mask` edge-detects polled F13–F24 macro keys (bit i =
+/// VK_F13+i currently down).
 #[derive(Clone, Debug)]
 pub(crate) struct SettingsCapture {
     pub(crate) id: usize,
     pub(crate) captured: Option<String>,
+    pub(crate) pending: Option<String>,
     pub(crate) held_modifiers: Option<ShortcutModifier>,
     pub(crate) prev_macro_mask: u32,
 }

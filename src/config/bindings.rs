@@ -61,6 +61,23 @@ pub enum InputBinding {
     KeyWithCtrl(egui::Key),
     KeyWithShift(egui::Key),
     KeyWithAlt(egui::Key),
+    /// A key with a modifier combination (e.g. Ctrl+Shift+A). Single modifiers keep
+    /// the dedicated `KeyWith*` variants so existing configs and presets stay canonical.
+    KeyWithModifiers(egui::Key, ShortcutModifier),
+}
+
+impl InputBinding {
+    /// Builds a key binding from a modifier combination, folding single modifiers
+    /// into their dedicated variants and an empty set into plain `Key`.
+    pub fn key_with_modifiers(key: egui::Key, modifiers: ShortcutModifier) -> Self {
+        match (modifiers.ctrl, modifiers.shift, modifiers.alt) {
+            (false, false, false) => Self::Key(key),
+            (true, false, false) => Self::KeyWithCtrl(key),
+            (false, true, false) => Self::KeyWithShift(key),
+            (false, false, true) => Self::KeyWithAlt(key),
+            _ => Self::KeyWithModifiers(key, modifiers),
+        }
+    }
 }
 
 /// A modifier combination held for a shortcut (e.g. Ctrl alone, or Ctrl+Shift).
@@ -73,6 +90,12 @@ pub struct ShortcutModifier {
 }
 
 impl ShortcutModifier {
+    pub const NONE: Self = Self {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+
     pub const CTRL: Self = Self {
         ctrl: true,
         shift: false,
@@ -102,45 +125,69 @@ impl ShortcutModifier {
 pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
     let s = s.trim().to_lowercase();
 
-    // Check for modifiers with scroll wheel first (special case)
-    if let Some(scroll_str) = s.strip_prefix("ctrl+") {
-        match scroll_str {
-            "scroll_up" | "wheel_up" => return Some(InputBinding::CtrlScrollUp),
-            "scroll_down" | "wheel_down" => return Some(InputBinding::CtrlScrollDown),
-            "scroll_left" | "wheel_left" => return Some(InputBinding::CtrlScrollLeft),
-            "scroll_right" | "wheel_right" => return Some(InputBinding::CtrlScrollRight),
-            _ => return parse_key(scroll_str).map(InputBinding::KeyWithCtrl),
+    // Split the `+`-joined modifier prefix from the input token. Any order is accepted;
+    // the canonical text form always emits ctrl, shift, alt in that order.
+    let mut modifiers = ShortcutModifier::NONE;
+    let mut base_tokens: Vec<&str> = Vec::new();
+    for token in s.split('+').map(str::trim) {
+        match token {
+            "ctrl" => modifiers.ctrl = true,
+            "shift" => modifiers.shift = true,
+            "alt" => modifiers.alt = true,
+            other => base_tokens.push(other),
         }
     }
-    if let Some(key_str) = s.strip_prefix("shift+") {
-        match key_str {
-            "scroll_up" | "wheel_up" => return Some(InputBinding::ShiftScrollUp),
-            "scroll_down" | "wheel_down" => return Some(InputBinding::ShiftScrollDown),
-            "scroll_left" | "wheel_left" => return Some(InputBinding::ShiftScrollLeft),
-            "scroll_right" | "wheel_right" => return Some(InputBinding::ShiftScrollRight),
-            _ => return parse_key(key_str).map(InputBinding::KeyWithShift),
+    let [base] = base_tokens.as_slice() else {
+        return None;
+    };
+
+    // Mouse buttons have no modifier variants.
+    if modifiers.is_empty() {
+        match *base {
+            "mouse_left" | "left_click" | "lmb" => return Some(InputBinding::MouseLeft),
+            "mouse_right" | "right_click" | "rmb" => return Some(InputBinding::MouseRight),
+            "mouse_middle" | "middle_click" | "mmb" => return Some(InputBinding::MouseMiddle),
+            "mouse4" | "mouse_4" | "xbutton1" => return Some(InputBinding::Mouse4),
+            "mouse5" | "mouse_5" | "xbutton2" => return Some(InputBinding::Mouse5),
+            _ => {}
         }
     }
-    if let Some(key_str) = s.strip_prefix("alt+") {
-        return parse_key(key_str).map(InputBinding::KeyWithAlt);
+
+    // Scroll wheel bindings accept no modifier, ctrl, or shift.
+    let scroll = match *base {
+        "scroll_up" | "wheel_up" => Some((
+            InputBinding::ScrollUp,
+            InputBinding::CtrlScrollUp,
+            InputBinding::ShiftScrollUp,
+        )),
+        "scroll_down" | "wheel_down" => Some((
+            InputBinding::ScrollDown,
+            InputBinding::CtrlScrollDown,
+            InputBinding::ShiftScrollDown,
+        )),
+        "scroll_left" | "wheel_left" => Some((
+            InputBinding::ScrollLeft,
+            InputBinding::CtrlScrollLeft,
+            InputBinding::ShiftScrollLeft,
+        )),
+        "scroll_right" | "wheel_right" => Some((
+            InputBinding::ScrollRight,
+            InputBinding::CtrlScrollRight,
+            InputBinding::ShiftScrollRight,
+        )),
+        _ => None,
+    };
+    if let Some((plain, ctrl, shift)) = scroll {
+        return match (modifiers.ctrl, modifiers.shift, modifiers.alt) {
+            (false, false, false) => Some(plain),
+            (true, false, false) => Some(ctrl),
+            (false, true, false) => Some(shift),
+            _ => None,
+        };
     }
 
-    // Mouse buttons
-    match s.as_str() {
-        "mouse_left" | "left_click" | "lmb" => return Some(InputBinding::MouseLeft),
-        "mouse_right" | "right_click" | "rmb" => return Some(InputBinding::MouseRight),
-        "mouse_middle" | "middle_click" | "mmb" => return Some(InputBinding::MouseMiddle),
-        "mouse4" | "mouse_4" | "xbutton1" => return Some(InputBinding::Mouse4),
-        "mouse5" | "mouse_5" | "xbutton2" => return Some(InputBinding::Mouse5),
-        "scroll_up" | "wheel_up" => return Some(InputBinding::ScrollUp),
-        "scroll_down" | "wheel_down" => return Some(InputBinding::ScrollDown),
-        "scroll_left" | "wheel_left" => return Some(InputBinding::ScrollLeft),
-        "scroll_right" | "wheel_right" => return Some(InputBinding::ScrollRight),
-        _ => {}
-    }
-
-    // Regular key
-    parse_key(&s).map(InputBinding::Key)
+    // Regular key, optionally with a modifier combination.
+    parse_key(base).map(|key| InputBinding::key_with_modifiers(key, modifiers))
 }
 
 pub(crate) fn is_strip_item_open_binding(binding: &InputBinding) -> bool {
@@ -152,6 +199,7 @@ pub(crate) fn is_strip_item_open_binding(binding: &InputBinding) -> bool {
             | InputBinding::KeyWithCtrl(_)
             | InputBinding::KeyWithShift(_)
             | InputBinding::KeyWithAlt(_)
+            | InputBinding::KeyWithModifiers(_, _)
     )
 }
 

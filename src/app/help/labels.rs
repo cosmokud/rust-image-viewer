@@ -18,6 +18,19 @@ impl ImageViewer {
             InputBinding::KeyWithAlt(key) => {
                 format!("Alt + {}", Self::key_to_help_label(*key))
             }
+            InputBinding::KeyWithModifiers(key, modifiers) => {
+                let mut parts: Vec<&str> = Vec::new();
+                if modifiers.ctrl {
+                    parts.push("Ctrl");
+                }
+                if modifiers.shift {
+                    parts.push("Shift");
+                }
+                if modifiers.alt {
+                    parts.push("Alt");
+                }
+                format!("{} + {}", parts.join(" + "), Self::key_to_help_label(*key))
+            }
             InputBinding::MouseLeft => "Left Click".to_string(),
             InputBinding::MouseRight => "Right Click".to_string(),
             InputBinding::MouseMiddle => "Middle Click".to_string(),

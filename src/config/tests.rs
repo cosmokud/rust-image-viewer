@@ -495,6 +495,52 @@ pub(crate) fn parse_ini_defers_masonry_max_clamp_and_preserves_background_rgb() 
 }
 
 #[test]
+pub(crate) fn multi_modifier_key_bindings_roundtrip_canonically() {
+    use crate::config::{binding_to_string, parse_input_binding, InputBinding, ShortcutModifier};
+
+    let ctrl_shift = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    let all = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: true,
+    };
+    let shift_alt = ShortcutModifier {
+        ctrl: false,
+        shift: true,
+        alt: true,
+    };
+    for (text, key, modifiers) in [
+        ("ctrl+w", egui::Key::W, ShortcutModifier::CTRL),
+        ("ctrl+shift+a", egui::Key::A, ctrl_shift),
+        ("ctrl+shift+alt+f3", egui::Key::F3, all),
+        ("shift+alt+arrowleft", egui::Key::ArrowLeft, shift_alt),
+    ] {
+        let binding = parse_input_binding(text).unwrap_or_else(|| panic!("parse {text}"));
+        assert_eq!(
+            binding,
+            InputBinding::key_with_modifiers(key, modifiers),
+            "{text}"
+        );
+        assert_eq!(binding_to_string(&binding), text, "{text}");
+    }
+
+    // Any modifier order parses to the canonical ctrl/shift/alt order.
+    assert_eq!(
+        binding_to_string(&parse_input_binding("alt+shift+ctrl+k").unwrap()),
+        "ctrl+shift+alt+k"
+    );
+    // Single modifiers keep their dedicated variants.
+    assert_eq!(
+        parse_input_binding("ctrl+k"),
+        Some(InputBinding::KeyWithCtrl(egui::Key::K))
+    );
+}
+
+#[test]
 pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
     // Customized masonry_pan beats default gallery_pan.
     let edited_masonry = Config::parse_ini(

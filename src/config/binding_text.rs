@@ -50,6 +50,9 @@ pub(crate) fn binding_to_string(binding: &InputBinding) -> String {
         InputBinding::KeyWithCtrl(key) => format!("ctrl+{}", key_to_string(key)),
         InputBinding::KeyWithShift(key) => format!("shift+{}", key_to_string(key)),
         InputBinding::KeyWithAlt(key) => format!("alt+{}", key_to_string(key)),
+        InputBinding::KeyWithModifiers(key, modifiers) => {
+            format!("{}+{}", modifiers.as_str(), key_to_string(key))
+        }
     }
 }
 
