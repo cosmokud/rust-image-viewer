@@ -679,11 +679,10 @@ impl ImageViewer {
         }
 
         if let Some(pending) = self.pending_floating_layout {
-            let viewport = ctx.content_rect().size();
-            let size_matches = (viewport.x - pending.target_inner_size.x).abs()
-                <= FLOATING_LAYOUT_SIZE_TOLERANCE_PT
-                && (viewport.y - pending.target_inner_size.y).abs()
-                    <= FLOATING_LAYOUT_SIZE_TOLERANCE_PT;
+            let size_matches = Self::floating_layout_size_matches_target(
+                ctx.content_rect().size(),
+                pending.target_inner_size,
+            );
             let timed_out = pending.armed_at.elapsed() >= PENDING_FLOATING_LAYOUT_TIMEOUT;
             if size_matches || timed_out {
                 if pending.reset_fit {

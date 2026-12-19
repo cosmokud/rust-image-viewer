@@ -232,6 +232,17 @@ impl ImageViewer {
         Some((fit_zoom * cap_zoom, size))
     }
 
+    /// Whether a viewport inner size is within the deferred floating-layout tolerance of its
+    /// target inner size.
+    pub(crate) fn floating_layout_size_matches_target(
+        current_inner_size: egui::Vec2,
+        target_inner_size: egui::Vec2,
+    ) -> bool {
+        (current_inner_size.x - target_inner_size.x).abs() <= FLOATING_LAYOUT_SIZE_TOLERANCE_PT
+            && (current_inner_size.y - target_inner_size.y).abs()
+                <= FLOATING_LAYOUT_SIZE_TOLERANCE_PT
+    }
+
     pub(crate) fn prepare_single_instance_media_handoff(&mut self, ctx: &egui::Context) {
         if self.mode().is_manga() {
             self.stop_manga_wheel_scroll();

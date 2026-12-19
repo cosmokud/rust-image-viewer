@@ -14,7 +14,6 @@ impl ImageViewer {
         screen_rect: egui::Rect,
     ) {
         self.reset_current_view_rotation(ctx);
-        self.offset = egui::Vec2::ZERO;
         self.manga_shift_wheel_pan_velocity_x = 0.0;
         self.zoom_velocity = 0.0;
         self.floating_zoom_settled_zoom = None;
@@ -33,6 +32,8 @@ impl ImageViewer {
             let img_h = img_h_u as f32;
 
             if self.mode().is_fullscreen() {
+                // Fullscreen never resizes the window on reset: clear the offset immediately.
+                self.offset = egui::Vec2::ZERO;
                 // Fit to whichever fullscreen axis is exhausted first.
                 if img_w > 0.0 && img_h > 0.0 {
                     let fit_zoom = self
@@ -47,12 +48,51 @@ impl ImageViewer {
                 if let Some((fit_zoom, desired)) =
                     self.floating_layout_size_for_media(img_w, img_h, monitor)
                 {
-                    self.zoom = fit_zoom;
-                    self.zoom_target = fit_zoom;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired));
-                    self.center_window_on_monitor(ctx, desired);
+                    if Self::floating_layout_size_matches_target(ctx.content_rect().size(), desired)
+                    {
+                        // The window already has the target size: apply the fit now. Only
+                        // the position changes, so there is no resize for the old frame to
+                        // mis-paint the small reset image on the background.
+                        self.pending_floating_layout = None;
+                        #[cfg(target_os = "windows")]
+                        {
+                            self.pending_viewer_rect = None;
+                            self.cover_next_placement = false;
+                        }
+                        self.offset = egui::Vec2::ZERO;
+                        self.zoom = fit_zoom;
+                        self.zoom_target = fit_zoom;
+                        self.zoom_velocity = 0.0;
+                        self.center_window_on_monitor(ctx, desired);
+                    } else {
+                        // The window still has to resize. Keep the current zoom and pan
+                        // frozen so the old window keeps painting the current view instead
+                        // of a small reset image on the background; the deferred layout
+                        // applies the fit once the content rectangle reaches the target
+                        // size (or the bounded fallback expires).
+                        self.zoom_target = self.zoom;
+                        self.zoom_velocity = 0.0;
+                        let position = self.floating_centred_position(ctx, desired);
+                        #[cfg(target_os = "windows")]
+                        let previous_pending_rect = self.pending_viewer_rect;
+                        self.place_viewer_window(ctx, desired, position);
+                        #[cfg(target_os = "windows")]
+                        if self.pending_viewer_rect != previous_pending_rect {
+                            self.cover_next_placement = true;
+                        }
+                        self.pending_floating_layout = Some(PendingFloatingLayout {
+                            target_inner_size: desired,
+                            armed_at: Instant::now(),
+                            reset_fit: true,
+                            target_zoom: fit_zoom,
+                        });
+                    }
+                } else {
+                    self.offset = egui::Vec2::ZERO;
                 }
             }
+        } else {
+            self.offset = egui::Vec2::ZERO;
         }
     }
 
@@ -2016,5 +2056,112 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(painted_by_texture_size);
+    }
+
+    fn floating_reset_viewer() -> ImageViewer {
+        let mut viewer = ImageViewer::default();
+        crate::app::tests::set_test_mode(
+            &mut viewer,
+            Mode::FloatingSolo(MangaLayoutMode::LongStrip),
+        );
+        viewer.current_media_type = Some(MediaType::Image);
+        viewer.retained_media_placeholder_visible = true;
+        viewer.image_texture_dims = Some((1000, 800));
+        viewer.zoom = 2.0;
+        viewer.zoom_target = 2.0;
+        viewer.offset = egui::vec2(24.0, -16.0);
+        viewer
+    }
+
+    fn floating_reset_targets(viewer: &ImageViewer) -> (egui::Context, f32, egui::Vec2) {
+        let ctx = egui::Context::default();
+        let mut monitor = egui::Vec2::ZERO;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            monitor = viewer.monitor_size_points(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let (fit_zoom, desired) = viewer
+            .floating_layout_size_for_media(1000.0, 800.0, monitor)
+            .expect("floating media layout");
+        (ctx, fit_zoom, desired)
+    }
+
+    fn reset_floating_view_at_content_size(
+        viewer: &mut ImageViewer,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ui_ctx = ui.ctx().clone();
+            let content_rect = ui_ctx.content_rect();
+            viewer.reset_view_on_double_click(&ui_ctx, content_rect);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn floating_zoom_reset_defers_fit_until_target_size_matches() {
+        let mut viewer = floating_reset_viewer();
+        let (ctx, fit_zoom, desired) = floating_reset_targets(&viewer);
+        reset_floating_view_at_content_size(&mut viewer, &ctx, desired + egui::vec2(500.0, 400.0));
+
+        // The old large window keeps its frozen zoom and pan while the resize is deferred.
+        assert_eq!(viewer.zoom, 2.0);
+        assert_eq!(viewer.zoom_target, 2.0);
+        assert_eq!(viewer.zoom_velocity, 0.0);
+        assert_eq!(viewer.offset, egui::vec2(24.0, -16.0));
+
+        let pending = viewer
+            .pending_floating_layout
+            .expect("deferred floating layout");
+        assert!(pending.reset_fit);
+        assert_eq!(pending.target_zoom, fit_zoom);
+        assert_eq!(pending.target_inner_size, desired);
+        #[cfg(target_os = "windows")]
+        assert!(viewer.cover_next_placement);
+    }
+
+    #[test]
+    fn floating_zoom_reset_applies_fit_immediately_when_size_matches() {
+        let mut viewer = floating_reset_viewer();
+        let (ctx, fit_zoom, desired) = floating_reset_targets(&viewer);
+        viewer.pending_floating_layout = Some(PendingFloatingLayout {
+            target_inner_size: egui::vec2(1.0, 1.0),
+            armed_at: Instant::now(),
+            reset_fit: true,
+            target_zoom: 9.0,
+        });
+        reset_floating_view_at_content_size(&mut viewer, &ctx, desired);
+
+        assert_eq!(viewer.zoom, fit_zoom);
+        assert_eq!(viewer.zoom_target, fit_zoom);
+        assert_eq!(viewer.zoom_velocity, 0.0);
+        assert_eq!(viewer.offset, egui::Vec2::ZERO);
+        assert!(viewer.pending_floating_layout.is_none());
+        #[cfg(target_os = "windows")]
+        assert!(!viewer.cover_next_placement);
+    }
+
+    #[test]
+    fn floating_zoom_layout_size_match_uses_two_point_tolerance() {
+        let target = egui::vec2(1000.0, 800.0);
+        assert!(ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(1002.0, 798.0),
+            target
+        ));
+        assert!(ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(998.0, 802.0),
+            target
+        ));
+        assert!(!ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(1002.1, 800.0),
+            target
+        ));
+        assert!(!ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(1000.0, 797.9),
+            target
+        ));
     }
 }
