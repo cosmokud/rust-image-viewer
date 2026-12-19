@@ -221,6 +221,17 @@ impl ShortcutModifier {
         !self.ctrl && !self.shift && !self.alt
     }
 
+    /// Combines two modifier snapshots (logical OR). While capturing a modifier-row
+    /// combo, releasing keys one at a time must not shrink the recorded combination,
+    /// so each frame's held set is unioned into the peak set seen during the hold.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            ctrl: self.ctrl || other.ctrl,
+            shift: self.shift || other.shift,
+            alt: self.alt || other.alt,
+        }
+    }
+
     pub fn as_str(&self) -> String {
         let mut parts: Vec<&str> = Vec::new();
         if self.ctrl {

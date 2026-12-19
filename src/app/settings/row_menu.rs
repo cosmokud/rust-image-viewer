@@ -864,12 +864,16 @@ impl ImageViewer {
         // Modifier rows record on release; other rows record a key chord with its
         // modifiers and wait for every ctrl/shift/alt to be released before locking it in.
         if matches!(control, crate::settings_registry::RowControl::ModifierText) {
-            // Modifier rows record on release: track the held combo, and when
-            // everything is released the last held combo is the captured value.
+            // Modifier rows record on release: track the full combo seen while the
+            // keys are held (releasing Ctrl before Shift must not drop Ctrl from the
+            // recorded chord), and capture it once every modifier is up.
             capture.pending_click = None;
             if !modifiers.is_empty() {
-                capture.held_modifiers = Some(modifiers);
-            } else if let Some(held) = capture.held_modifiers {
+                capture.held_modifiers = Some(match capture.held_modifiers {
+                    Some(prev) => prev.union(modifiers),
+                    None => modifiers,
+                });
+            } else if let Some(held) = capture.held_modifiers.take() {
                 capture.captured = Some(held.as_str());
             }
         } else {
@@ -1771,6 +1775,53 @@ mod tests {
                 ctrl: true,
                 shift: true,
                 alt: false,
+            })
+        );
+    }
+
+    #[test]
+    fn capture_modifier_row_keeps_full_combo_when_keys_release_one_by_one() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("toggle_mark_file").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        let mut ctrl_shift = ctrl;
+        ctrl_shift.shift = true;
+        let mut shift_only = egui::Modifiers::NONE;
+        shift_only.shift = true;
+
+        // Press Ctrl, add Shift, release Ctrl first (leaving Shift held), then
+        // release Shift: the recorded combo must stay Ctrl+Shift, not collapse to Shift.
+        for modifiers in [ctrl, ctrl_shift, shift_only, egui::Modifiers::NONE] {
+            run_capture_frame(&mut viewer, &ctx, modifiers_raw(1.0, modifiers));
+        }
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("ctrl+shift"));
+
+        // Alt+Ctrl in either press order records the canonical ctrl+alt text.
+        let ctx = egui::Context::default();
+        viewer.begin_settings_capture(&ctx, id);
+        let mut alt = egui::Modifiers::NONE;
+        alt.alt = true;
+        let mut alt_ctrl = alt;
+        alt_ctrl.ctrl = true;
+        let mut ctrl_only = egui::Modifiers::NONE;
+        ctrl_only.ctrl = true;
+        for modifiers in [alt, alt_ctrl, ctrl_only, egui::Modifiers::NONE] {
+            run_capture_frame(&mut viewer, &ctx, modifiers_raw(2.0, modifiers));
+        }
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("ctrl+alt"));
+        viewer.apply_settings_capture(&ctx, &capture);
+        assert_eq!(
+            viewer.config.toggle_mark_file,
+            Some(ShortcutModifier {
+                ctrl: true,
+                shift: false,
+                alt: true,
             })
         );
     }
