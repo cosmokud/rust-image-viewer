@@ -257,6 +257,7 @@ impl ImageViewer {
         let label_slot = label_column.min((row_width - controls_min).max(90.0));
         let mut changed = false;
         let mut write_now = false;
+        let mut capture_requested = false;
 
         let palette = ui_palette_for_ui(ui);
         // A sub-toggle is indented one tab stop (28 pt) under its parent. The label keeps its
@@ -527,8 +528,18 @@ impl ImageViewer {
                             } else {
                                 "none"
                             };
-                            // Full control width: in the shortcuts tab the binding is the payload,
-                            // so the field reaches the card edge instead of leaving a gap.
+                            // Right-to-left layout: add the capture button first so it sits at
+                            // the right edge and the field takes the remaining width beside it.
+                            let capture_button = settings_icon_button(
+                                ui,
+                                SettingsButtonIcon::ScanSquare,
+                                egui::vec2(SETTINGS_INPUT_HEIGHT, SETTINGS_INPUT_HEIGHT),
+                                row_enabled,
+                                SettingsButtonKind::Secondary,
+                            )
+                            .on_hover_text("Capture Input");
+                            let gap = ui.spacing().item_spacing.x;
+                            let field_width = (controls - SETTINGS_INPUT_HEIGHT - gap).max(80.0);
                             let mut layouter = text_field_layouter(
                                 egui::FontId::monospace(11.5),
                                 SETTINGS_INPUT_HEIGHT,
@@ -540,9 +551,12 @@ impl ImageViewer {
                                     .font(egui::FontId::monospace(11.5))
                                     .margin(egui::vec2(TEXT_FIELD_PADDING_X, 0.0))
                                     .min_size(egui::vec2(0.0, SETTINGS_INPUT_HEIGHT))
-                                    .desired_width(controls)
+                                    .desired_width(field_width)
                                     .layouter(&mut layouter)
                                     .show(ui);
+                            if capture_button.clicked() {
+                                capture_requested = true;
+                            }
                             tame_triple_click(ui, &mut output);
                             let response = output.response;
                             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -570,6 +584,10 @@ impl ImageViewer {
             });
             label_response
         });
+        if capture_requested {
+            self.close_settings_row_menu();
+            self.begin_settings_capture(ui.ctx(), id);
+        }
         // The row is registered by rect for the right-click menu (`open_settings_row_menu`):
         // its controls allocate their own hit areas and sink the pointer, so widget hover only
         // ever covers the label and the empty body, never the slider, box or toggle.

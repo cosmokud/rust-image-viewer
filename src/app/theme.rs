@@ -664,12 +664,13 @@ pub(crate) fn settings_button_width(ui: &egui::Ui, label: &str) -> f32 {
     }) + 30.0
 }
 
-/// Lucide icon used by the capture modal's icon-only buttons.
+/// Lucide icon used by the capture modal's and shortcut rows' icon-only buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsButtonIcon {
     Check,
     Close,
     Retry,
+    ScanSquare,
 }
 
 /// Icon-only sibling of [`settings_button`]: same fills, hover/pressed steps and
@@ -717,6 +718,9 @@ pub(crate) fn settings_icon_button(
             SettingsButtonIcon::Close => egui::include_image!("../../assets/lucide/x.svg"),
             SettingsButtonIcon::Retry => {
                 egui::include_image!("../../assets/lucide/rotate-ccw.svg")
+            }
+            SettingsButtonIcon::ScanSquare => {
+                egui::include_image!("../../assets/lucide/scan-square.svg")
             }
         };
         let side = 19.0_f32
