@@ -49,7 +49,14 @@ impl ImageViewer {
 
         match self.current_media_type {
             None => true,
-            Some(MediaType::Image) => self.image.is_some(),
+            Some(MediaType::Image) => {
+                // Images must have decoded content, an uploaded texture and settled layout
+                // before the cloaked window is shown; 2s fallback keeps slow/corrupt images
+                // from staying hidden forever.
+                let ready =
+                    self.image.is_some() && self.texture.is_some() && !self.pending_media_layout;
+                ready || self.startup_hide_started_at.elapsed() > Duration::from_secs(2)
+            }
             Some(MediaType::Video) => {
                 // For videos, we need ALL of these conditions to show the window:
                 // 1. Video dimensions are known (first frame decoded)

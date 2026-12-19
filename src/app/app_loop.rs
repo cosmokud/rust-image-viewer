@@ -650,19 +650,32 @@ impl ImageViewer {
             self.request_minimize = false;
         }
 
-        // For videos during startup: skip ALL drawing until we have dimensions and layout is applied.
-        // This prevents the flash of an empty window with controls before the video frame appears.
-        // Like MPV, we want the window to appear only when it has the first frame ready.
-        let skip_startup_video_draw = !self.startup_window_shown
-            && matches!(self.current_media_type, Some(MediaType::Video))
-            && !self.startup_ready_to_show();
+        // For images and videos during startup: skip ALL drawing until the first frame is
+        // decoded, its texture is uploaded and layout is applied. This prevents the flash of
+        // an empty window with background/controls before the media appears. Like MPV, we want
+        // the window to appear only when it has the first frame ready.
+        let startup_media_hidden = !self.startup_window_shown
+            && matches!(
+                self.current_media_type,
+                Some(MediaType::Image) | Some(MediaType::Video)
+            );
+        if startup_media_hidden
+            && matches!(self.current_media_type, Some(MediaType::Image))
+            && self.image.is_some()
+        {
+            // `draw_image` is skipped while the startup media is not ready, so upload the
+            // decoded image's texture here or `startup_ready_to_show` would wait for a
+            // texture that only the skipped draw path uploads (until the 2s fallback).
+            self.ensure_current_solo_image_texture_uploaded(ctx);
+        }
+        let skip_startup_media_draw = startup_media_hidden && !self.startup_ready_to_show();
         // While the Win32 layered floating zoom stage is `Travelling`, `main_hwnd` is DWM-cloaked
         // and invisible: skip expensive egui chrome/controls/input layout work. Instead of leaving
         // the frame clear-only, paint the frozen solo media below so both `FLIP_DISCARD` swapchain
         // backbuffers retain the media frame if DWM exposes `main_hwnd` during a cloak/MPO/G-Sync
         // transition (detached Settings/Stash viewports stay alive).
         let skip_cloaked_zoom_travelling = self.floating_zoom_stage_is_travelling();
-        let skip_drawing = skip_startup_video_draw || skip_cloaked_zoom_travelling;
+        let skip_drawing = skip_startup_media_draw || skip_cloaked_zoom_travelling;
 
         // Run detached `show_viewport_immediate` windows BEFORE the main window lays out or
         // paints any text. Each immediate child viewport runs its own full pass and GPU upload
@@ -671,7 +684,7 @@ impl ImageViewer {
         // the main window's titlebar/breadcrumb glyphs sample stale UVs from the resized atlas.
         // Keep Settings and Stash alive even while `main_hwnd` is cloaked during `Travelling`
         // (skipping a frame would close an open immediate viewport).
-        if !skip_startup_video_draw {
+        if !skip_startup_media_draw {
             self.draw_settings_modal(ctx);
             self.draw_stash_modal(ctx);
         }
@@ -709,7 +722,7 @@ impl ImageViewer {
             } else {
                 self.draw_controls(ctx);
             }
-        } else if skip_startup_video_draw {
+        } else if skip_startup_media_draw {
             self.mouse_over_window_buttons = false;
             self.mouse_over_title_text = false;
             self.mouse_over_title_bar_drag_handle = false;
@@ -719,7 +732,7 @@ impl ImageViewer {
 
         // Draw image/video and check if draw animations need repaint
         let draw_animation_active = if skip_drawing {
-            if skip_cloaked_zoom_travelling && !skip_startup_video_draw {
+            if skip_cloaked_zoom_travelling && !skip_startup_media_draw {
                 self.paint_solo_media_only(ui);
             }
             false

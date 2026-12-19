@@ -126,8 +126,7 @@ pub(crate) fn main() -> eframe::Result<()> {
     // title-bar window buttons (including Close) off screen.
     let screen_size = get_primary_monitor_size_points();
 
-    // For images, we can get dimensions immediately from the file header.
-    // For videos, we start hidden and show once GStreamer decodes the first frame.
+    // For images and videos, start hidden and show once the first frame is ready.
     let (initial_size, initial_pos, start_visible) = if let Some(file_path) = startup_path.as_ref()
     {
         match get_media_type(file_path) {
@@ -155,7 +154,9 @@ pub(crate) fn main() -> eframe::Result<()> {
                     ((screen_size.x - size.x) * 0.5).max(0.0),
                     ((screen_size.y - size.y) * 0.5).max(0.0),
                 );
-                (size, pos, true) // Images: show window immediately with correct size
+                // Start hidden: the async decode has not produced a frame at frame 1, and
+                // showing before the image texture exists paints the clear color + loading text.
+                (size, pos, false) // Images: cloaked until decoded and laid out
             }
             Some(MediaType::Video) => {
                 startup_window_for_video(screen_size, gstreamer_runtime_available())
@@ -289,7 +290,7 @@ pub(crate) fn main() -> eframe::Result<()> {
             .with_decorations(false) // No title bar
             .with_transparent(false) // Avoid compositing issues
             .with_icon(build_app_icon())
-            .with_visible(start_visible) // Images: visible immediately; Videos: hidden until first frame
+            .with_visible(start_visible) // Startup media: hidden until first frame ready; no-file: visible
             .with_min_inner_size([48.0, 48.0])
             .with_inner_size(initial_size) // Pre-calculated size based on media dimensions
             .with_position(initial_pos) // Pre-calculated centered position

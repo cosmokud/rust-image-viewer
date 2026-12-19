@@ -61,12 +61,16 @@ impl ImageViewer {
         }
 
         let mut target_inner_size = None;
-        if !self.mode().is_fullscreen() && matches!(self.current_media_type, Some(MediaType::Video))
+        if !self.mode().is_fullscreen()
+            && matches!(
+                self.current_media_type,
+                Some(MediaType::Image) | Some(MediaType::Video)
+            )
         {
-            let size = if let Some((vid_w, vid_h)) = self.media_display_dimensions() {
+            let size = if let Some((media_w, media_h)) = self.media_display_dimensions() {
                 self.floating_layout_size_for_media(
-                    vid_w as f32,
-                    vid_h as f32,
+                    media_w as f32,
+                    media_h as f32,
                     self.monitor_size_points(ctx),
                 )
                 .map(|(_, size)| size)

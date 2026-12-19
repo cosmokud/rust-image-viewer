@@ -184,6 +184,46 @@ pub(crate) fn startup_window_for_video_stays_centered_on_screen() {
 }
 
 #[test]
+pub(crate) fn startup_image_waits_for_decoded_texture_then_falls_back() {
+    let ctx = egui::Context::default();
+    let path = std::path::PathBuf::from("startup-sample.png");
+    let mut viewer = ImageViewer::default();
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.startup_window_shown = false;
+    viewer.pending_media_layout = false;
+
+    // Nothing decoded yet: stay hidden.
+    assert!(!viewer.startup_ready_to_show());
+
+    // Decoded image without an uploaded texture is not ready yet.
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path.clone(),
+        ImageFrame::from_rgba(vec![255, 255, 255, 255], 2, 2, 0),
+        2,
+        2,
+    ));
+    assert!(!viewer.startup_ready_to_show());
+
+    viewer.texture = Some(ctx.load_texture(
+        "startup_image_texture",
+        egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
+        egui::TextureOptions::default(),
+    ));
+    assert!(viewer.startup_ready_to_show());
+
+    // Pending layout still holds the window until the image has its final size.
+    viewer.pending_media_layout = true;
+    assert!(!viewer.startup_ready_to_show());
+    viewer.pending_media_layout = false;
+
+    // A slow or corrupt decode still reveals after the safety timeout.
+    viewer.image = None;
+    viewer.texture = None;
+    viewer.startup_hide_started_at = Instant::now() - Duration::from_secs(3);
+    assert!(viewer.startup_ready_to_show());
+}
+
+#[test]
 pub(crate) fn startup_reveal_waits_for_target_size_frame_then_uncloaks() {
     let t0 = Instant::now();
     let target = egui::Vec2::new(1280.0, 720.0);

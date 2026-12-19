@@ -324,10 +324,28 @@ impl ImageViewer {
             self.config.save();
         }
 
+        // Hide the viewer at the DWM compositor before its media/textures are dropped:
+        // eframe still clears and presents (1-2 frames) before the close command destroys
+        // the window, which would show solid background frames. Only the main window is
+        // cloaked; parking behind Settings/Stash does not go through this path.
+        #[cfg(target_os = "windows")]
+        self.cloak_viewer_window_for_exit();
+
         self.discard_runtime_work_for_exit();
         #[cfg(not(test))]
         crate::metadata_cache::request_metadata_cache_shutdown();
         self.should_exit = true;
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn cloak_viewer_window_for_exit(&self) {
+        if self.main_hwnd == 0 {
+            return;
+        }
+        crate::windows_env::set_window_cloaked(
+            self.main_hwnd as winapi::shared::windef::HWND,
+            true,
+        );
     }
 
     pub(crate) fn discard_runtime_work_for_exit(&mut self) {
