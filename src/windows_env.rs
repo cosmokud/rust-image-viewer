@@ -499,6 +499,25 @@ pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> bool {
     }
 }
 
+/// Cloaks and hides a window for exit, then waits for DWM to commit the change.
+///
+/// `ShowWindow(SW_HIDE)` clears `WS_VISIBLE` synchronously and `DwmFlush` blocks at most
+/// one vblank for the compositor to pick up hide + cloak, so no frame presented during
+/// teardown reaches the screen.
+pub fn hide_window_for_exit(hwnd: HWND) {
+    use winapi::um::dwmapi::DwmFlush;
+    use winapi::um::winuser::{ShowWindow, SW_HIDE};
+
+    if hwnd.is_null() {
+        return;
+    }
+    set_window_cloaked(hwnd, true);
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        DwmFlush();
+    }
+}
+
 /// `SetWindowTheme` from `uxtheme.dll` (the winapi `uxtheme` feature is not enabled).
 type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
 

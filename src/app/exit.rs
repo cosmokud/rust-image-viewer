@@ -342,10 +342,7 @@ impl ImageViewer {
         if self.main_hwnd == 0 {
             return;
         }
-        crate::windows_env::set_window_cloaked(
-            self.main_hwnd as winapi::shared::windef::HWND,
-            true,
-        );
+        crate::windows_env::hide_window_for_exit(self.main_hwnd as winapi::shared::windef::HWND);
     }
 
     pub(crate) fn discard_runtime_work_for_exit(&mut self) {
