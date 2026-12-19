@@ -202,7 +202,7 @@ Switch between **Long Strip** and **Masonry** using the mode buttons in the bott
 
 ## Keyboard Shortcuts
 
-Keybindings are context-aware across Floating, Solo Fullscreen, Long Strip, and Masonry modes, and every binding can be customized in the configuration file. See the complete default keymap in **[Shortcuts Documentation](docs/shortcuts.md)**.
+Keybindings are context-aware across Floating, Solo Fullscreen, Long Strip, and Masonry modes, and every binding can be customized in Settings → Shortcuts (including capture-by-pressing) or in the configuration file. See the complete default keymap in **[Shortcuts Documentation](docs/shortcuts.md)**.
 
 ---
 

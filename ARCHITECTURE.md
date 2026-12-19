@@ -147,7 +147,7 @@ src/app/
 | Sub-module | Files | Owns |
 | --- | --- | --- |
 | `ui/` | 19 | palette-driven widgets, overlays, icons, title bar, pointer/autohide, the solo draw, zoom math, floating resize, chrome text selection + Copy menus |
-| `input/` | 5 | `draw_controls` (the whole top/bottom chrome), `handle_input`, action dispatch, binding evaluation, priority shortcuts |
+| `input/` | 6 | `draw_controls` (the whole top/bottom chrome), `handle_input`, action dispatch, binding evaluation, priority shortcuts, physical numpad state |
 | `folder/` | 6 | media list mutation, folder placeholder cards, breadcrumbs, back/forward history, scan polling |
 | `files/` | 9 | mark selection, file action menu, rename, clipboard/cut/copy/paste/delete, context menu, file-size probes, global file shortcuts |
 | `media/` | 8 | `load_media_internal`, async solo image/video loads, media swap placeholders, displayed-size maths, animated (GIF/WebP/APNG) controls |
@@ -317,7 +317,7 @@ background colour in both themes.
 - Display detection uses the window centre, not its top-left, so a straddling window belongs to
   the display holding most of it.
 - Fullscreen targets `rcMonitor`, maximize targets `rcWork` (keeps the taskbar).
-- `clamp_into` keeps windows reachable on displays with negative coordinates.
+- `clamp_into` keeps windows reachable on displays with negative coordinates: a window may overhang any edge of the work area, and it is only pulled back when it lies entirely outside it. Size never changes, so a partially off-screen window stays where the user put it.
 - Dragging across displays with different scale factors latches to the cursor and converts via
   inverse scale ratios (`src/app/window/layout.rs::track_display_scale_change`).
 
@@ -325,7 +325,7 @@ background colour in both themes.
 
 ## 4. The frame loop (`src/app/app_loop.rs`)
 
-`impl eframe::App::ui` (plus `logic` for minimized-state pausing) is the heartbeat. The order is
+`impl eframe::App::ui` (plus `logic`, which also runs for a minimized or occluded root window) is the heartbeat. The order is
 deliberate; it is biased toward "consume async results, upload what matters, then draw the correct
 geometry once".
 
@@ -333,7 +333,7 @@ geometry once".
    if `should_short_circuit_frame_for_exit`, send the close viewport commands and return.
    Before anything else, a lost `wgpu` device is checked first: `device_loss::device_lost()`
    closes the viewer instead of letting the first texture upload panic inside egui-wgpu (§10.8).
-2. **Single-instance handoff** — a path from another launch is loaded here.
+2. **Single-instance handoff** (`logic`, before the frame): a forwarded path is drained from the receiver, loaded, and the viewer is un-minimized and focused before it shows. eframe skips `ui` while the root viewport is minimized or occluded, so polling it in the frame missed every request sent to a minimized window.
 3. **Poll async completions** (`note_stage("update")` region): directory scan,
    solo probe results, solo media load, folder placeholder preview scans and thumbnail loads,
    focused manga-video load (skipped while in strip), audio track switches, `poll_updates`
@@ -433,6 +433,12 @@ Something meaningful stays on screen while the destination warms up. Sources, in
 
 Code: `src/app/media/swap.rs` (capture/drop/freeze), `src/app/ui/texture.rs` (apply).
 
+Next/previous navigation is the case where the frame must not be replaced: the previous image
+stays painted and a playing video keeps playing until the next file is ready, and only after
+`solo_navigation_loading_delay_ms` (default 500 ms) does a translucent spinner +
+`Loading next image/video...` pill appear over it (`solo_navigation_loading_overlay_opacity`,
+default 33%) instead of a black background.
+
 ### 5.4 Solo image path
 
 1. Compute the expected display size, then a texture side through the shared LOD buckets, clamped
@@ -449,7 +455,10 @@ Details that matter:
 - A small LRU of solo textures (`SOLO_IMAGE_TEXTURE_CACHE_MAX_ENTRIES = 8`) makes neighbour
   preloads pay off.
 - Non-animated images can request a higher-LOD refresh when zoom or viewport grows; refresh work
-  that would not visibly improve is skipped, and a refresh may preserve the current view.
+  that would not visibly improve is skipped, and a refresh may preserve the current view. A
+  refresh is a background load (`start_async_image_lod_refresh` marks it silent), so it never
+  flashes the Solo loading overlay; only a foreground open or next/previous navigation can show
+  it, and the silent Solo video upgrade is excluded the same way.
 - Floating-mode LOD considers the live zoom target so animated zooming keeps stable buckets.
 
 Code: `src/app/solo/textures.rs`, `src/app/solo/lod.rs`, `src/app/ui/texture.rs`,
@@ -994,6 +1003,12 @@ hardware decoding is disabled. Borrowed NT handles are extracted and synchronize
 `NV12` frames render via the WGSL compute/fragment conversion path (`src/wgpu_shaders/nv12_video.rs`)
 and CPU consumers/fixed-dimension thumbnails use `RGBA`.
 
+The `deinterlace` element playbin inserts into its video bin is configured from
+`element-setup` (`configure_deinterlace_element`, `player_init.rs`) for both `playbin` and the
+`playbin3` fallback: `mode=auto` keeps progressive streams bit-exact and skips interlaced caps
+the element cannot handle, `method=yadif` matches ffmpeg's `yadif=0:-1:0`, and `fields=top`
+keeps 1:1 output cadence instead of doubling frames.
+
 Before any of that runs, `player_init` calls `container_guard::reject_pathological_container`
 (`src/video_player/container_guard.rs`). `qtdemux` walks nested ISO-BMFF boxes recursively on its
 streaming thread, so a file whose boxes nest a few thousand levels deep overflows that stack and
@@ -1017,6 +1032,11 @@ guards the dimension probe and the thumbnail path as well as playback.
   hardware (1024/512) still wins every autoplug, but a `force-sw-decoders` pipeline — every
   first-frame extraction — can still pick `avdec_h265` instead of walking away from the file.
   That is what returns a real thumbnail for HEVC/H.265 before the chain falls back to the shell.
+- MPEG-2 is the one codec whose hardware decoders are deliberately outranked:
+  `avdec_mpeg2video` is ranked 2048 in every mode (even `disable_hardware_decode`), because the
+  DXVA/NVDEC MPEG-2 decoders output blocky combing on interlaced DVD video and strip the
+  `INTERLACED|TFF` buffer flags `deinterlace` needs. The hardware decoders keep lower positive
+  ranks, so one still takes over when the software decoder is not installed.
 - Hardware tiers demote under pressure — `d3d12 → d3d11 → software` — for the rest of the
   session, with a 60 s cooldown before a demoted factory can be reinstated.
 
@@ -1083,10 +1103,34 @@ detected heuristically and expanded in place (`limited_range.rs`, SIMD over 8 ch
 ### 10.6 Seek, buffering, sizing (`player_seek.rs`, `properties.rs`)
 
 Local files enable playbin buffering with bounded ring buffers (10 s duration, 50 MiB, 96 MiB ring
-max) so short disk stalls do not force a full prefetch. A seek clears queued frames, sets a
-seek-in-progress flag, waits briefly for a pending PAUSED transition, and primes a post-seek
-frame so paused scrubs show the right image. Solo playback passes output bounds so GStreamer
-scales toward the viewport instead of decoding full-size frames.
+max) so short disk stalls do not force a full prefetch. Solo playback passes output bounds so
+GStreamer scales toward the viewport instead of decoding full-size frames.
+
+An accurate video seek is a PAUSED decode-through seek, not a plain flushing seek
+(`plan_control_seek` → `execute_decode_through_seek`, `player_seek.rs` / `gst_threads.rs`):
+pause, arm the downstream `SeekDecodeGate` on the sink-bin ghost pads, flush-seek to the
+preceding keyframe (or let the demuxer snap when the container has no index), drop pre-target
+video/audio buffers, rewrite the first segment so the target starts immediately, prime the
+target frame from the preroll callback, and resume if playback was active. Audio-only files and
+pipelines without the gate keep the plain flushing seek, and a post-seek frame is primed so
+paused scrubs show the right image.
+
+`pending_resume_after_seek` (`state.rs`) is the resume a decode-through seek owes playback: a
+track switch or plain seek that supersedes the seek restores `Playing` while it is set, while an
+explicit pause clears it and wins. A shared seek generation (`seek_generation`) is bumped
+whenever a seek-enqueuing command is queued (Seek, Restart, track switches, Drop), and every
+wait in the gated seek checks it, so an in-flight seek aborts immediately and a rapid drag burst
+coalesces onto its last target. Seeks that run synchronously on a caller thread go through
+`plan_sync_seek` and the same gate whenever the pipeline has video and the probe is attached.
+
+Keyframe targets come from the container's own index when it has one. `load_seek_keyframes_ns`
+(`player_init.rs`) reads Matroska `Cues` (via a `SeekHead` hop, video-track cue times scaled to
+nanoseconds) or MP4 `stss` sync samples (presentation times mapped through track edits) once when
+the player is created, and `new_with_keyframes` lets a decoder-fallback retry reuse that parsed
+index instead of reading the file again. `preceding_keyframe_ns` picks the start point;
+keyframe drag previews seek the indexed keyframe directly (an open-GOP Matroska demuxer's
+`KEY_UNIT` snap could start mid-GOP on a delta frame), while containers without an index fall
+back to the demuxer's snap.
 
 ### 10.7 Focus policy in strip/masonry
 
@@ -1340,7 +1384,7 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 ### 12.3 Settings (`src/settings_registry/`)
 
-- `table.rs`: `SETTINGS` — 198 entries (including 84 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
+- `table.rs`: `SETTINGS` — 200 entries (including 84 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
   applies, unused, action }`. This is the single declaration of every editable value; `id` equals the
   table index (a new entry renumbers the tail, so `api.rs` ids must move with it) and `group` is the
   card the row is drawn under (e.g. Performance holds `Hardware`, `Decode limits`, `Image scaling`,
@@ -1388,6 +1432,15 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 - `presets.rs`: render/parse/rewrite of a preset file and the `default.ini` + user preset
   lifecycle in `<config dir>/presets/`. Built-ins are immutable by regeneration; user presets are
   sanitized (`sanitize_preset_name`, reserved names, rename/delete/reset).
+- Preset loading is one path (`apply_preset_content` in `src/config/defaults.rs`): parse the
+  file, apply its values, then run every legacy binding migration (`migrate_legacy_bindings`).
+  `parse_preset_detailed` records which keys the file actually mentioned, so the `reset_zoom`
+  upgrade runs only when neither `manga_reset_zoom` nor `masonry_reset_zoom` is present, and it
+  appends `mouse_left_double` to a custom binding instead of replacing it. Startup and Settings
+  preset loads go through it, and the legacy `config.ini` import calls the same
+  `migrate_legacy_bindings` from `parse_ini`. A migrated user preset is rewritten in place
+  (never a built-in), so the migrated bindings and new keys persist instead of being re-derived
+  on every launch.
 - The window itself is drawn in `src/app/settings/` (`modal`, `tabs`, `rows`, `widgets`,
   `presets`, `values`, `actions`) as a **separate egui viewport**, searchable, with live apply.
   The Files tab also carries one action that is not a preset value: **Set as default app**
@@ -1425,7 +1478,7 @@ and size ceiling (`floating_mode_remember_position`).
 
 To eliminate desktop flashing and resize tearing during fullscreen toggles and layout switches, a native snapshot cover overlay (`src/windows_env.rs`, `src/app/window/display.rs`) holds a frozen frame over the window until atomic placement and the replacement layout paint. Secondary windows (Stash, Settings) persist positions in physical pixels to prevent DPI scale drift across mixed-DPI displays. Both cover and resize ghost are gated on `startup_window_shown`, `startup_window_cloaked`, `IsWindowVisible` and `DWMWA_CLOAKED`, so neither runs against a window that has not appeared yet.
 
-A next/previous media swap in floating solo that changes the client size arms one pre-distort frame (`apply_floating_layout_for_media_swap`, `arm_floating_resize_pre_distort`, `draw_floating_resize_pre_distort_frame`): the new media fills the old-client surface media-only and the native rectangle is written before Present, so the compositor's non-uniform scale into the new client lands exactly on the media's target aspect and the next frame's resized surface paints the same geometry. This replaces the visible one-frame stretch of the media/old surface without an extra frame or any CPU rescale, and chrome returns on the next frame at the new size.
+A next/previous media swap in floating solo that changes the client size arms one pre-distort frame (`apply_floating_layout_for_media_swap`, `arm_floating_resize_pre_distort`, `draw_floating_resize_pre_distort_frame`): the new media fills the old-client surface media-only and the native rectangle is written before Present, so the compositor's non-uniform scale into the new client lands exactly on the media's target aspect and the next frame's resized surface paints the same geometry. This replaces the visible one-frame stretch of the media/old surface without an extra frame or any CPU rescale, and chrome returns on the next frame at the new size. `floating_center_stable_outer_pos` places that resize around the window's centre (navigation swaps and zoom-resize alike) instead of anchoring the new inner size at the old top-left corner, so a window that was never dragged stays centred on its display.
 
 File actions that leave the process (`src/app/files/location.rs`) share one path each:
 `reveal_path_in_file_explorer`, `open_path_in_default_app`, and
@@ -1444,6 +1497,31 @@ modal to the viewer HWND). The picker is a shell dialog owned by the viewer, so
 - `src/app/input/shortcuts.rs`: priority layers — video playback, then marked files, then
   page-repeat for manga.
 - `src/app/files/shortcuts.rs`: global file-action shortcuts (mark, rename, delete, copy/paste).
+- `src/config/bindings.rs`: `InputBinding`, the binding token model (held modifiers plus a key,
+  a mouse button with a click count, or a wheel axis), so `ctrl+shift+a`,
+  `shift+mouse_middle_triple` and `ctrl+scroll_left` parse, match and round-trip through the
+  preset file alike. Panning is split on the same rows: the drag actions (`pan`, `manga_pan`,
+  `masonry_pan`) keep only mouse-drag panning, while per-direction actions (`pan_up`/`pan_down`/
+  `pan_left`/`pan_right` and the manga/masonry equivalents) hold their wheel and key bindings.
+- `src/app/input/numpad.rs`: physical numpad state from the Windows keyboard hook. egui maps
+  winit's numpad keys onto their main-keyboard `egui::Key`s, so shortcut matching reads this
+  snapshot to tell `numpad1` from `1` (and the NumLock-off navigation keys apart too).
+- Capture Input (`SettingsCapture` in `src/app/state.rs`, driven by
+  `src/app/settings/row_menu.rs`): armed from a row's scan button or its right-click menu, it
+  owns the dialog while open and suppresses every other app shortcut. It polls in event order
+  (keys, wheel, Mouse Area clicks), folds held modifiers into the captured token, settles
+  single/double/triple clicks over egui's own 300 ms / 6 px threshold, and only completes a key
+  binding after every held modifier is released. Clicks are ignored for
+  `CAPTURE_START_GRACE_SECS = 0.25` after arming so the click that opened the modal cannot bind
+  itself, and the result is committed with check, cleared with rotate-ccw, or dropped with x.
+  egui's built-in `Ctrl+Q` quit and `Ctrl+Plus`/`Ctrl+Minus`/`Ctrl+0` zoom shortcuts are disabled
+  app-wide, so they cannot shadow a captured chord.
+- `wheel_steps_from_input` (`src/app/input/shortcuts.rs`): both wheel axes share one
+  normalization and one set of action bindings. Each axis has a power multiplier, a per-event
+  step cap and trackpad points per tick (`scroll_*` settings), `invert_*_scroll` flips the
+  interpretation only, and `scroll_left`/`scroll_right` (plus ctrl/shift variants) are bound and
+  handled exactly like `scroll_up`/`scroll_down`. Discrete actions fire once per physical detent,
+  not once per frame of egui's smooth-scroll tail.
 
 Priority order in `handle_input`: skip everything when the window is not focusable or a modal /
 file menu is open → global marked-file shortcuts → Ctrl-primary mark → video priority → normal
