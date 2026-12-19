@@ -28,6 +28,14 @@ mod tests {
     use super::*;
 
     #[test]
+    pub(crate) fn load_seek_keyframes_ns_is_empty_for_unsupported_or_missing_sources() {
+        // Unsupported container extensions and a missing file fall back to an empty index
+        // rather than an error; a shared load is what keeps retries from re-parsing it.
+        assert!(load_seek_keyframes_ns(Path::new("sample.avi")).is_empty());
+        assert!(load_seek_keyframes_ns(Path::new("sample.mp4")).is_empty());
+    }
+
+    #[test]
     pub(crate) fn software_fallback_comes_from_installed_decoders_only() {
         let nothing = |_: &str| false;
         // Hardware-only bundle: the demotion has no fallback and must be refused.

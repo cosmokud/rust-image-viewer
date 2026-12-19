@@ -214,13 +214,14 @@ pub(crate) fn alpha_attempt<F>(
     source_dimensions: Option<(u32, u32)>,
     output_dimensions: Option<(u32, u32)>,
     initial_suburi: Option<&Path>,
+    seek_keyframes_ns: Arc<Vec<u64>>,
     start: F,
     alpha_error: &mut Option<String>,
 ) -> Result<VideoPlayer, String>
 where
     F: Fn(&mut VideoPlayer) -> Result<(), String>,
 {
-    let mut player = VideoPlayer::new(
+    let mut player = VideoPlayer::new_with_keyframes(
         path,
         muted,
         initial_volume,
@@ -231,6 +232,7 @@ where
         source_dimensions,
         output_dimensions,
         initial_suburi,
+        seek_keyframes_ns,
     )?;
     match start(&mut player) {
         Ok(()) => {
