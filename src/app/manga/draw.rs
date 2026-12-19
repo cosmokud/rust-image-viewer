@@ -197,65 +197,31 @@ impl ImageViewer {
         // Wheel normalization (mouse vs trackpad):
         // - Mouse wheels are usually "line" deltas (1.0 per notch)
         // - Trackpads are usually "point" deltas (many small pixel-ish deltas)
-        // We normalize both into "wheel steps" so wheel momentum tuning stays consistent.
+        // Vertical and horizontal axes share the same normalization, modifier split and
+        // per-event clamp so scroll_left/scroll_right behave exactly like scroll_up/scroll_down.
         const MANGA_WHEEL_POINTS_PER_LINE: f32 = 50.0;
         const MANGA_WHEEL_MAX_STEPS_PER_EVENT: f32 = 6.0;
-        let (raw_wheel_steps, raw_wheel_steps_ctrl, raw_wheel_steps_shift) = ctx.input(|i| {
-            let mut normal = 0.0f32;
-            let mut ctrl = 0.0f32;
-            let mut shift = 0.0f32;
-
-            for e in &i.raw.events {
-                let egui::Event::MouseWheel {
-                    unit,
-                    delta,
-                    modifiers,
-                    ..
-                } = e
-                else {
-                    continue;
-                };
-
-                // egui uses +Y for "scroll up".
-                let dy = delta.y;
-                if !dy.is_finite() || dy == 0.0 {
-                    continue;
-                }
-
-                let mut steps = match unit {
-                    egui::MouseWheelUnit::Line => dy,
+        let raw_wheel = ctx.input(|i| {
+            Self::wheel_steps_from_input(i, MANGA_WHEEL_MAX_STEPS_PER_EVENT, |unit, value| {
+                match unit {
+                    egui::MouseWheelUnit::Line => value,
                     egui::MouseWheelUnit::Page => {
-                        dy * (screen_height / MANGA_WHEEL_POINTS_PER_LINE).max(1.0)
+                        value * (screen_height / MANGA_WHEEL_POINTS_PER_LINE).max(1.0)
                     }
-                    egui::MouseWheelUnit::Point => dy / MANGA_WHEEL_POINTS_PER_LINE,
-                };
-                steps = steps.clamp(
-                    -MANGA_WHEEL_MAX_STEPS_PER_EVENT,
-                    MANGA_WHEEL_MAX_STEPS_PER_EVENT,
-                );
-
-                if modifiers.ctrl {
-                    ctrl += steps;
-                } else if modifiers.shift {
-                    shift += steps;
-                } else {
-                    normal += steps;
+                    egui::MouseWheelUnit::Point => value / MANGA_WHEEL_POINTS_PER_LINE,
                 }
-            }
-
-            (normal, ctrl, shift)
+            })
         });
         let slider_wheel_guard_active = self.media_slider_wheel_guard_active();
-        let (wheel_steps, wheel_steps_ctrl, wheel_steps_shift) =
-            if input_blocked || slider_wheel_guard_active {
-                (0.0, 0.0, 0.0)
-            } else {
-                (raw_wheel_steps, raw_wheel_steps_ctrl, raw_wheel_steps_shift)
-            };
+        let wheel = if input_blocked || slider_wheel_guard_active {
+            WheelSteps::default()
+        } else {
+            raw_wheel
+        };
 
         // In manga fullscreen mode, the wheel is owned by our custom inertial scroller.
         // Remove wheel events so other widgets don't accidentally react to them in the same frame.
-        if raw_wheel_steps != 0.0 || raw_wheel_steps_ctrl != 0.0 || raw_wheel_steps_shift != 0.0 {
+        if raw_wheel.has_raw_input() {
             ctx.input_mut(|i| {
                 i.raw
                     .events
@@ -577,80 +543,75 @@ impl ImageViewer {
             self.masonry_scrollbar_last_motion_at = None;
         }
 
-        // Determine how modifier-wheel bindings are mapped for the current fullscreen strip layout.
-        let manga_ctrl_pan_up_bound =
-            self.action_uses_binding(mode_pan_up_action, InputBinding::CtrlScrollUp);
-        let manga_ctrl_pan_down_bound =
-            self.action_uses_binding(mode_pan_down_action, InputBinding::CtrlScrollDown);
-        let manga_ctrl_scroll_pan_bound = manga_ctrl_pan_up_bound || manga_ctrl_pan_down_bound;
-        let manga_shift_pan_right_bound =
-            self.action_uses_binding(mode_pan_right_action, InputBinding::ShiftScrollUp);
-        let manga_shift_pan_left_bound =
-            self.action_uses_binding(mode_pan_left_action, InputBinding::ShiftScrollDown);
-        let manga_ctrl_scroll_zoom_bound = self
-            .action_uses_binding(mode_zoom_in_action, InputBinding::CtrlScrollUp)
-            || self.action_uses_binding(mode_zoom_out_action, InputBinding::CtrlScrollDown);
-        let manga_scroll_bound = self
-            .action_uses_binding(mode_scroll_up_action, InputBinding::ScrollUp)
-            || self.action_uses_binding(mode_scroll_down_action, InputBinding::ScrollDown);
+        // Determine how wheel bindings are mapped for the current fullscreen strip layout.
+        // Every wheel token (vertical/horizontal, plain/ctrl/shift) is evaluated through
+        // the same action bindings, so scroll_left/scroll_right behave exactly like
+        // scroll_up/scroll_down in Long Strip and Masonry.
+        let wheel_ctrl_action_bound = [
+            mode_pan_up_action,
+            mode_pan_down_action,
+            mode_pan_left_action,
+            mode_pan_right_action,
+            mode_zoom_in_action,
+            mode_zoom_out_action,
+        ]
+        .iter()
+        .any(|&action| self.action_uses_ctrl_wheel(action));
 
         // Handle scroll/pan/zoom unless the user is actively dragging the scrollbar thumb.
         if !title_ui_blocking && !self.manga_scrollbar_dragging {
-            let wheel_steps_ctrl_effective = if wheel_steps_ctrl != 0.0 {
-                wheel_steps_ctrl
-            } else if ctrl_held && !shift_held && !alt_held && zoom_delta != 1.0 {
-                if zoom_delta > 1.0 {
-                    1.0
-                } else {
-                    -1.0
-                }
-            } else {
-                0.0
-            };
+            let mut effective_wheel = wheel;
+            // NOTE: In egui/eframe, Ctrl+mouse-wheel is commonly routed into `zoom_delta`
+            // (not a raw wheel event); synthesize the vertical ctrl token when that happens.
+            let raw_ctrl_wheel = effective_wheel.y_ctrl != 0.0 || effective_wheel.x_ctrl != 0.0;
+            if !raw_ctrl_wheel && ctrl_held && !shift_held && !alt_held && zoom_delta != 1.0 {
+                effective_wheel.y_ctrl = if zoom_delta > 1.0 { 1.0 } else { -1.0 };
+            }
 
-            let wants_ctrl_pan = (wheel_steps_ctrl_effective > 0.0 && manga_ctrl_pan_up_bound)
-                || (wheel_steps_ctrl_effective < 0.0 && manga_ctrl_pan_down_bound);
-            let wants_shift_pan = (wheel_steps_shift > 0.0 && manga_shift_pan_right_bound)
-                || (wheel_steps_shift < 0.0 && manga_shift_pan_left_bound);
-            let wants_ctrl_zoom = !wants_ctrl_pan
-                && manga_ctrl_scroll_zoom_bound
-                && wheel_steps_ctrl_effective != 0.0;
+            let pan_vertical_steps = self.wheel_action_steps(&effective_wheel, mode_pan_up_action)
+                + self.wheel_action_steps(&effective_wheel, mode_pan_down_action);
+            let pan_horizontal_steps = self
+                .wheel_action_steps(&effective_wheel, mode_pan_right_action)
+                + self.wheel_action_steps(&effective_wheel, mode_pan_left_action);
+            let zoom_steps = self.wheel_action_steps(&effective_wheel, mode_zoom_in_action)
+                + self.wheel_action_steps(&effective_wheel, mode_zoom_out_action);
+            let scroll_steps = self.wheel_action_steps(&effective_wheel, mode_scroll_up_action)
+                + self.wheel_action_steps(&effective_wheel, mode_scroll_down_action);
 
-            if wants_ctrl_pan {
+            if pan_vertical_steps != 0.0 {
                 if self.manga_wheel_scroll_active {
                     self.stop_manga_wheel_scroll();
                 }
 
                 let pan_step =
-                    self.modifier_wheel_pan_step(wheel_steps_ctrl_effective, false, screen_height);
-                if self.manga_add_scroll_target_delta(-wheel_steps_ctrl_effective * pan_step) {
+                    self.modifier_wheel_pan_step(pan_vertical_steps, false, screen_height);
+                if self.manga_add_scroll_target_delta(-pan_vertical_steps * pan_step) {
                     self.manga_update_preload_queue();
                     animation_active = true;
                 }
-            } else if wants_shift_pan {
+            } else if pan_horizontal_steps != 0.0 {
                 if self.manga_wheel_scroll_active {
                     self.stop_manga_wheel_scroll();
                 }
 
-                let pan_step = self.modifier_wheel_pan_step(wheel_steps_shift, true, screen_width);
+                let pan_step =
+                    self.modifier_wheel_pan_step(pan_horizontal_steps, true, screen_width);
                 let impulse = pan_step * self.config.manga_wheel_decay_rate.max(0.5);
-                self.manga_shift_wheel_pan_velocity_x += -wheel_steps_shift * impulse;
+                self.manga_shift_wheel_pan_velocity_x += -pan_horizontal_steps * impulse;
                 self.manga_shift_wheel_pan_velocity_x =
                     self.manga_shift_wheel_pan_velocity_x.clamp(
                         -self.config.manga_wheel_max_velocity,
                         self.config.manga_wheel_max_velocity,
                     );
                 animation_active = true;
-            } else if wants_ctrl_zoom {
+            } else if zoom_steps != 0.0 {
                 if self.manga_wheel_scroll_active {
                     self.stop_manga_wheel_scroll();
                 }
 
                 // Use the same step-based algorithm as normal wheel zoom.
-                // `zoom_delta` can be device/platform-dependent and may feel jumpy; only use it
-                // to determine direction when raw Ctrl-wheel steps aren't available.
                 let step = self.config.zoom_step;
-                let zoom_in = wheel_steps_ctrl_effective > 0.0;
+                let zoom_in = zoom_steps > 0.0;
                 let factor = if zoom_in { step } else { 1.0 / step };
 
                 let old_zoom = self.zoom.max(0.0001);
@@ -680,8 +641,8 @@ impl ImageViewer {
 
                     animation_active = true;
                 }
-            } else if manga_scroll_bound && wheel_steps != 0.0 {
-                if self.manga_apply_wheel_scroll_input(wheel_steps) {
+            } else if scroll_steps != 0.0 {
+                if self.manga_apply_wheel_scroll_input(scroll_steps) {
                     self.manga_update_preload_queue();
                     animation_active = true;
                 }
@@ -1001,12 +962,10 @@ impl ImageViewer {
             || masonry_scrollbar_moved_this_frame
             || masonry_autoscroll_moved_this_frame
             || masonry_scroll_animation_moved_this_frame
-            || wheel_steps != 0.0
-            || wheel_steps_ctrl != 0.0
-            || wheel_steps_shift != 0.0
+            || wheel.has_raw_input()
             || (ctrl_held
-                && (manga_ctrl_scroll_pan_bound || manga_ctrl_scroll_zoom_bound)
-                && (zoom_delta != 1.0 || wheel_steps_ctrl != 0.0));
+                && wheel_ctrl_action_bound
+                && (zoom_delta != 1.0 || wheel.y_ctrl != 0.0 || wheel.x_ctrl != 0.0));
         let masonry_navigation_active_for_visible_retry =
             self.mode().is_masonry() && strip_navigation_active_for_visible_retry;
 

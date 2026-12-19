@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- **Horizontal wheel behaves like vertical wheel**: `scroll_left`/`scroll_right` (and their ctrl/shift variants) now use the same normalization, modifier split, one-detent-per-tick handling, and action bindings as `scroll_up`/`scroll_down` across solo zoom/pan and Long Strip/Masonry scroll, pan, and zoom.
+- **Repeated double-click selection in text fields**: double-clicking now cycles word (`shift`) → binding token (`shift+delete`) → whole line without egui's triple-click line flash snapping back to the word; a single click followed by a double-click still selects the word.
 - **Capture Input opening click can no longer bind itself**: mouse clicks are ignored for a short 250 ms grace window after the capture modal opens, so the row-menu click that chose **Capture Input** never counts as a Mouse Area click when the cursor lands over it; the Mouse Area's text also mirrors the live/captured status above it instead of disappearing.
 - **No stray shortcuts while capturing a binding**: with the Settings → Shortcuts **Capture Input** modal armed, every other app shortcut is disabled — viewer key/mouse/wheel bindings, drag-pan/zoom gestures, Stash navigation, dialog/update Esc/Enter, and the Settings dialog's own Escape/`Ctrl+F` — and the dialog behind the modal ignores input, so the chord being recorded cannot also trigger an action.
 - **`Ctrl+Q` no longer closes the app**: egui's undocumented built-in quit shortcut (`Cmd/Ctrl+Q`) and its `Ctrl+Plus`/`Ctrl+Minus`/`Ctrl+0` UI-zoom shortcuts are turned off. They were egui defaults, not Windows shortcuts; Exit remains the configurable `exit` action binding (`ctrl+w`, `escape` by default), and `ctrl+q` can now be captured and bound like any other shortcut.

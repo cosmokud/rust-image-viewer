@@ -5,6 +5,50 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// One frame's raw wheel travel in detents (1.0 = one physical notch), split by axis
+/// and held modifier. Positive is up (vertical) / right (horizontal).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WheelSteps {
+    pub y: f32,
+    pub y_ctrl: f32,
+    pub y_shift: f32,
+    pub x: f32,
+    pub x_ctrl: f32,
+    pub x_shift: f32,
+}
+
+impl WheelSteps {
+    pub(crate) fn has_raw_input(&self) -> bool {
+        self.y != 0.0
+            || self.y_ctrl != 0.0
+            || self.y_shift != 0.0
+            || self.x != 0.0
+            || self.x_ctrl != 0.0
+            || self.x_shift != 0.0
+    }
+
+    /// Signed magnitude of this frame's wheel travel in the positive direction of
+    /// `binding`'s token (`ScrollDown`/`ScrollLeft` match their negative axes), or None
+    /// when the binding is not a wheel token or its direction was not scrolled.
+    pub(crate) fn token_magnitude(&self, binding: &InputBinding) -> Option<f32> {
+        match binding {
+            InputBinding::ScrollUp if self.y > 0.0 => Some(self.y),
+            InputBinding::ScrollDown if self.y < 0.0 => Some(-self.y),
+            InputBinding::ScrollRight if self.x > 0.0 => Some(self.x),
+            InputBinding::ScrollLeft if self.x < 0.0 => Some(-self.x),
+            InputBinding::CtrlScrollUp if self.y_ctrl > 0.0 => Some(self.y_ctrl),
+            InputBinding::CtrlScrollDown if self.y_ctrl < 0.0 => Some(-self.y_ctrl),
+            InputBinding::CtrlScrollRight if self.x_ctrl > 0.0 => Some(self.x_ctrl),
+            InputBinding::CtrlScrollLeft if self.x_ctrl < 0.0 => Some(-self.x_ctrl),
+            InputBinding::ShiftScrollUp if self.y_shift > 0.0 => Some(self.y_shift),
+            InputBinding::ShiftScrollDown if self.y_shift < 0.0 => Some(-self.y_shift),
+            InputBinding::ShiftScrollRight if self.x_shift > 0.0 => Some(self.x_shift),
+            InputBinding::ShiftScrollLeft if self.x_shift < 0.0 => Some(-self.x_shift),
+            _ => None,
+        }
+    }
+}
+
 impl ImageViewer {
     /// True while the Settings → Shortcuts "Capture Input" modal is armed. All other
     /// app shortcuts (viewer, Stash, Settings dialog) are disabled until it closes so
@@ -51,6 +95,105 @@ impl ImageViewer {
     /// accumulator. Ticks are proportional to actual wheel travel (fast spinning
     /// still navigates fast); the backlog is only clamped to ±25 ticks as a sanity
     /// bound against one pathological oversized event.
+    /// Extracts one frame's raw wheel travel into per-axis, per-modifier detent steps.
+    /// Positive values are up (vertical) / right (horizontal), matching the signs of
+    /// `ScrollUp` and `ScrollRight`. Modifier events are split into the ctrl/shift buckets
+    /// so every wheel consumer can evaluate the same bindings; alt/ctrl+shift+alt wheel
+    /// events are ignored because no alt-scroll binding tokens exist.
+    pub(crate) fn wheel_steps_from_input(
+        input: &egui::InputState,
+        max_steps_per_event: f32,
+        normalize: impl Fn(&egui::MouseWheelUnit, f32) -> f32,
+    ) -> WheelSteps {
+        let mut wheel = WheelSteps::default();
+        for event in &input.raw.events {
+            let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if modifiers.alt {
+                continue;
+            }
+            if delta.y.is_finite() && delta.y != 0.0 {
+                let steps =
+                    normalize(unit, delta.y).clamp(-max_steps_per_event, max_steps_per_event);
+                if modifiers.ctrl {
+                    wheel.y_ctrl += steps;
+                } else if modifiers.shift {
+                    wheel.y_shift += steps;
+                } else {
+                    wheel.y += steps;
+                }
+            }
+            if delta.x.is_finite() && delta.x != 0.0 {
+                let steps =
+                    normalize(unit, delta.x).clamp(-max_steps_per_event, max_steps_per_event);
+                if modifiers.ctrl {
+                    wheel.x_ctrl += steps;
+                } else if modifiers.shift {
+                    wheel.x_shift += steps;
+                } else {
+                    wheel.x += steps;
+                }
+            }
+        }
+        wheel
+    }
+
+    /// Signed wheel amount for an action's bound wheel tokens this frame: positive for
+    /// the up/right/in direction (ScrollUp, PanUp, PanRight, ZoomIn, ...) and negative
+    /// for the opposite direction. Actions without a matching wheel binding return 0.
+    /// This is what makes `scroll_left`/`scroll_right` interchangeable with
+    /// `scroll_up`/`scroll_down` on every wheel-driven action.
+    pub(crate) fn wheel_action_steps(&self, wheel: &WheelSteps, action: Action) -> f32 {
+        let magnitude: f32 = self
+            .config
+            .get_bindings(action)
+            .iter()
+            .filter_map(|binding| wheel.token_magnitude(binding))
+            .sum();
+        if magnitude == 0.0 {
+            return 0.0;
+        }
+        let negative = matches!(
+            action,
+            Action::MangaScrollDown
+                | Action::MasonryScrollDown
+                | Action::PanDown
+                | Action::PanLeft
+                | Action::MangaPanDown
+                | Action::MangaPanLeft
+                | Action::MasonryPanDown
+                | Action::MasonryPanLeft
+                | Action::ZoomOut
+                | Action::MangaZoomOut
+                | Action::MasonryZoomOut
+        );
+        if negative {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    /// True when the action has any ctrl+wheel binding (vertical or horizontal).
+    pub(crate) fn action_uses_ctrl_wheel(&self, action: Action) -> bool {
+        self.config.get_bindings(action).iter().any(|binding| {
+            matches!(
+                binding,
+                InputBinding::CtrlScrollUp
+                    | InputBinding::CtrlScrollDown
+                    | InputBinding::CtrlScrollLeft
+                    | InputBinding::CtrlScrollRight
+            )
+        })
+    }
+
     pub(crate) fn discrete_scroll_tick_counts(accumulator: &mut f32, steps: f32) -> (u32, u32) {
         *accumulator = (*accumulator + steps).clamp(-25.0, 25.0);
         let mut up = 0;
@@ -625,5 +768,139 @@ mod tests {
         assert!(probe(&viewer, raw, |v, input| {
             v.binding_down(&numpad_one, input, false, false, false)
         }));
+    }
+    #[test]
+    fn horizontal_wheel_tokens_follow_the_same_actions_as_vertical() {
+        let mut viewer = ImageViewer::default();
+        let wheel_up = WheelSteps {
+            y: 1.0,
+            ..Default::default()
+        };
+        let wheel_down = WheelSteps {
+            y: -1.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            viewer.wheel_action_steps(&wheel_up, Action::MangaScrollUp),
+            1.0
+        );
+        assert_eq!(
+            viewer.wheel_action_steps(&wheel_down, Action::MangaScrollDown),
+            -1.0
+        );
+
+        viewer
+            .config
+            .replace_action_bindings(Action::MangaScrollUp, &[InputBinding::ScrollRight]);
+        viewer
+            .config
+            .replace_action_bindings(Action::MangaScrollDown, &[InputBinding::ScrollLeft]);
+        let wheel_right = WheelSteps {
+            x: 1.0,
+            ..Default::default()
+        };
+        let wheel_left = WheelSteps {
+            x: -1.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            viewer.wheel_action_steps(&wheel_right, Action::MangaScrollUp),
+            1.0
+        );
+        assert_eq!(
+            viewer.wheel_action_steps(&wheel_left, Action::MangaScrollDown),
+            -1.0
+        );
+
+        // Pan and zoom accept horizontal tokens (plain or ctrl) the same way.
+        viewer
+            .config
+            .replace_action_bindings(Action::PanRight, &[InputBinding::ScrollRight]);
+        viewer
+            .config
+            .replace_action_bindings(Action::PanLeft, &[InputBinding::ScrollLeft]);
+        viewer
+            .config
+            .replace_action_bindings(Action::ZoomIn, &[InputBinding::CtrlScrollRight]);
+        viewer
+            .config
+            .replace_action_bindings(Action::ZoomOut, &[InputBinding::CtrlScrollLeft]);
+        assert_eq!(
+            viewer.wheel_action_steps(&wheel_right, Action::PanRight),
+            1.0
+        );
+        assert_eq!(
+            viewer.wheel_action_steps(&wheel_left, Action::PanLeft),
+            -1.0
+        );
+        let ctrl_right = WheelSteps {
+            x_ctrl: 1.0,
+            ..Default::default()
+        };
+        let ctrl_left = WheelSteps {
+            x_ctrl: -1.0,
+            ..Default::default()
+        };
+        assert_eq!(viewer.wheel_action_steps(&ctrl_right, Action::ZoomIn), 1.0);
+        assert_eq!(viewer.wheel_action_steps(&ctrl_left, Action::ZoomOut), -1.0);
+        assert!(viewer.action_uses_ctrl_wheel(Action::ZoomIn));
+    }
+
+    #[test]
+    fn wheel_step_extraction_splits_axes_and_modifiers() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(1.0, -2.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(-1.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: ctrl,
+        });
+        let mut shift = egui::Modifiers::NONE;
+        shift.shift = true;
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(25.0, 50.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: shift,
+        });
+        let mut alt = egui::Modifiers::NONE;
+        alt.alt = true;
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(1.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: alt,
+        });
+        let mut steps = WheelSteps::default();
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.input(|input| {
+                steps = ImageViewer::wheel_steps_from_input(input, 6.0, |unit, value| match unit {
+                    egui::MouseWheelUnit::Line => value,
+                    egui::MouseWheelUnit::Page => value,
+                    egui::MouseWheelUnit::Point => value / 50.0,
+                });
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(steps.y, -2.0);
+        assert_eq!(steps.x, 1.0);
+        assert_eq!(steps.x_ctrl, -1.0);
+        assert_eq!(steps.y_ctrl, 0.0);
+        assert_eq!(steps.y_shift, 1.0);
+        assert_eq!(steps.x_shift, 0.5);
+        assert!(steps.has_raw_input());
     }
 }

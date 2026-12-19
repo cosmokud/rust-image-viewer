@@ -139,20 +139,8 @@ impl ImageViewer {
             let (ctrl_held, shift_held, alt_held) =
                 ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
             let zoom_delta = ctx.input(|i| i.zoom_delta());
-            let ctrl_pan_up_bound =
-                self.action_uses_binding(Action::PanUp, InputBinding::CtrlScrollUp);
-            let ctrl_pan_down_bound =
-                self.action_uses_binding(Action::PanDown, InputBinding::CtrlScrollDown);
-            let shift_pan_right_bound =
-                self.action_uses_binding(Action::PanRight, InputBinding::ShiftScrollUp);
-            let shift_pan_left_bound =
-                self.action_uses_binding(Action::PanLeft, InputBinding::ShiftScrollDown);
-            let regular_ctrl_scroll_zoom_bound = self
-                .action_uses_binding(Action::ZoomIn, InputBinding::CtrlScrollUp)
-                || self.action_uses_binding(Action::ZoomOut, InputBinding::CtrlScrollDown);
-            let regular_scroll_zoom_bound = self
-                .action_uses_binding(Action::ZoomIn, InputBinding::ScrollUp)
-                || self.action_uses_binding(Action::ZoomOut, InputBinding::ScrollDown);
+            let regular_ctrl_scroll_zoom_bound = self.action_uses_ctrl_wheel(Action::ZoomIn)
+                || self.action_uses_ctrl_wheel(Action::ZoomOut);
             let pointer_pos_for_wheel = ctx
                 .input(|i| i.pointer.hover_pos())
                 .or_else(|| self.live_cursor_pos_in_window(ctx, screen_rect));
@@ -162,54 +150,34 @@ impl ImageViewer {
 
             const WHEEL_POINTS_PER_LINE: f32 = 50.0;
             const WHEEL_MAX_STEPS_PER_EVENT: f32 = 6.0;
-            let (wheel_steps_ctrl, wheel_steps_shift) = ctx.input(|i| {
-                let mut ctrl_steps = 0.0f32;
-                let mut shift_steps = 0.0f32;
-
-                for e in &i.raw.events {
-                    let egui::Event::MouseWheel {
-                        unit,
-                        delta,
-                        modifiers,
-                        ..
-                    } = e
-                    else {
-                        continue;
-                    };
-
-                    let dy = delta.y;
-                    if !dy.is_finite() || dy == 0.0 {
-                        continue;
-                    }
-
-                    let mut steps = match unit {
-                        egui::MouseWheelUnit::Line => dy,
-                        egui::MouseWheelUnit::Page => dy,
-                        egui::MouseWheelUnit::Point => dy / WHEEL_POINTS_PER_LINE,
-                    };
-                    steps = steps.clamp(-WHEEL_MAX_STEPS_PER_EVENT, WHEEL_MAX_STEPS_PER_EVENT);
-
-                    if modifiers.ctrl {
-                        ctrl_steps += steps;
-                    } else if modifiers.shift {
-                        shift_steps += steps;
-                    }
-                }
-
-                (ctrl_steps, shift_steps)
+            let raw_wheel = ctx.input(|i| {
+                Self::wheel_steps_from_input(i, WHEEL_MAX_STEPS_PER_EVENT, |unit, value| match unit
+                {
+                    egui::MouseWheelUnit::Line => value,
+                    egui::MouseWheelUnit::Page => value,
+                    egui::MouseWheelUnit::Point => value / WHEEL_POINTS_PER_LINE,
+                })
             });
 
-            let wheel_steps_ctrl_effective = if wheel_steps_ctrl != 0.0 {
-                wheel_steps_ctrl
-            } else if ctrl_held && !shift_held && !alt_held && zoom_delta != 1.0 {
-                if zoom_delta > 1.0 {
-                    1.0
-                } else {
-                    -1.0
-                }
-            } else {
-                0.0
+            // Only modified wheel tokens are handled in this block: plain wheel actions
+            // other than zoom run through the discrete tick path in `handle_input`, and
+            // plain zoom is handled by the regular wheel block below.
+            let mut modifier_wheel = WheelSteps {
+                y: 0.0,
+                x: 0.0,
+                ..raw_wheel
             };
+            let raw_ctrl_wheel = modifier_wheel.y_ctrl != 0.0 || modifier_wheel.x_ctrl != 0.0;
+            if !raw_ctrl_wheel && ctrl_held && !shift_held && !alt_held && zoom_delta != 1.0 {
+                modifier_wheel.y_ctrl = if zoom_delta > 1.0 { 1.0 } else { -1.0 };
+            }
+
+            let pan_vertical_steps = self.wheel_action_steps(&modifier_wheel, Action::PanUp)
+                + self.wheel_action_steps(&modifier_wheel, Action::PanDown);
+            let pan_horizontal_steps = self.wheel_action_steps(&modifier_wheel, Action::PanRight)
+                + self.wheel_action_steps(&modifier_wheel, Action::PanLeft);
+            let modifier_zoom_steps = self.wheel_action_steps(&modifier_wheel, Action::ZoomIn)
+                + self.wheel_action_steps(&modifier_wheel, Action::ZoomOut);
 
             let mut handled_modifier_wheel = false;
             if !capture_armed
@@ -217,27 +185,26 @@ impl ImageViewer {
                 && !pointer_over_shortcut_ui_for_wheel
                 && !slider_wheel_guard_active
             {
-                if (wheel_steps_ctrl_effective > 0.0 && ctrl_pan_up_bound)
-                    || (wheel_steps_ctrl_effective < 0.0 && ctrl_pan_down_bound)
-                {
+                if pan_vertical_steps != 0.0 {
                     let pan_step = self.modifier_wheel_pan_step(
-                        wheel_steps_ctrl_effective,
+                        pan_vertical_steps,
                         false,
                         screen_rect.height(),
                     );
-                    self.offset.y += wheel_steps_ctrl_effective * pan_step;
+                    self.offset.y += pan_vertical_steps * pan_step;
                     if self.mode().is_fullscreen() {
                         self.remember_current_fullscreen_view_state();
                     }
                     self.zoom_velocity = 0.0;
                     handled_modifier_wheel = true;
-                } else if (wheel_steps_shift > 0.0 && shift_pan_right_bound)
-                    || (wheel_steps_shift < 0.0 && shift_pan_left_bound)
-                {
-                    let pan_step =
-                        self.modifier_wheel_pan_step(wheel_steps_shift, true, screen_rect.width());
+                } else if pan_horizontal_steps != 0.0 {
+                    let pan_step = self.modifier_wheel_pan_step(
+                        pan_horizontal_steps,
+                        true,
+                        screen_rect.width(),
+                    );
                     let impulse = pan_step * self.config.manga_wheel_decay_rate.max(0.5);
-                    self.manga_shift_wheel_pan_velocity_x += -wheel_steps_shift * impulse;
+                    self.manga_shift_wheel_pan_velocity_x += -pan_horizontal_steps * impulse;
                     self.manga_shift_wheel_pan_velocity_x =
                         self.manga_shift_wheel_pan_velocity_x.clamp(
                             -self.config.manga_wheel_max_velocity,
@@ -245,11 +212,14 @@ impl ImageViewer {
                         );
                     self.zoom_velocity = 0.0;
                     handled_modifier_wheel = true;
-                } else if regular_ctrl_scroll_zoom_bound && wheel_steps_ctrl_effective != 0.0 {
+                } else if modifier_zoom_steps != 0.0 {
                     if let Some(pos) = pointer_pos_for_wheel {
                         let step = self.config.zoom_step;
-                        let zoom_in = wheel_steps_ctrl_effective > 0.0;
-                        let factor = if zoom_in { step } else { 1.0 / step };
+                        let factor = if modifier_zoom_steps > 0.0 {
+                            step
+                        } else {
+                            1.0 / step
+                        };
 
                         if self.mode().is_fullscreen() {
                             self.zoom_at(pos, factor, screen_rect);
@@ -258,10 +228,10 @@ impl ImageViewer {
                         } else {
                             #[cfg(target_os = "windows")]
                             let handled_by_stage = {
-                                let notches = if wheel_steps_ctrl != 0.0 {
-                                    (wheel_steps_ctrl / 3.0).clamp(-6.0, 6.0)
+                                let notches = if raw_ctrl_wheel {
+                                    (modifier_zoom_steps / 3.0).clamp(-6.0, 6.0)
                                 } else {
-                                    wheel_steps_ctrl_effective.signum()
+                                    modifier_zoom_steps.signum()
                                 };
                                 self.handle_floating_wheel_zoom_stage(ctx, notches, true)
                             };
@@ -291,45 +261,44 @@ impl ImageViewer {
                 }
             }
 
-            // Regular unmodified wheel zoom.
+            // Regular unmodified wheel zoom (vertical and horizontal wheel tokens alike).
             if !capture_armed
                 && !handled_modifier_wheel
-                && regular_scroll_zoom_bound
                 && !ctrl_held
                 && !shift_held
                 && !alt_held
                 && !pointer_over_shortcut_ui_for_wheel
                 && !slider_wheel_guard_active
             {
-                let raw_unmodified_notches: f32 = ctx.input(|i| {
-                    let mut total = 0.0f32;
-                    for e in &i.raw.events {
-                        if let egui::Event::MouseWheel {
-                            unit,
-                            delta,
-                            modifiers,
-                            ..
-                        } = e
-                        {
-                            if modifiers.ctrl || modifiers.shift || modifiers.alt {
-                                continue;
-                            }
-                            let dy = delta.y;
-                            if !dy.is_finite() || dy == 0.0 {
-                                continue;
-                            }
-                            let n = match unit {
-                                egui::MouseWheelUnit::Line => dy / 3.0,
-                                egui::MouseWheelUnit::Page => dy,
-                                egui::MouseWheelUnit::Point => dy / WHEEL_POINTS_PER_LINE,
-                            };
-                            total += n.clamp(-WHEEL_MAX_STEPS_PER_EVENT, WHEEL_MAX_STEPS_PER_EVENT);
+                let raw_unmodified_wheel = ctx.input(|i| {
+                    Self::wheel_steps_from_input(i, WHEEL_MAX_STEPS_PER_EVENT, |unit, value| {
+                        match unit {
+                            // Zoom keeps its existing feel: one line notch counts as three
+                            // lines, Page passes through, Point is normalized per line.
+                            egui::MouseWheelUnit::Line => value / 3.0,
+                            egui::MouseWheelUnit::Page => value,
+                            egui::MouseWheelUnit::Point => value / WHEEL_POINTS_PER_LINE,
                         }
-                    }
-                    total
+                    })
                 });
-                let scroll_delta = ctx.input(|i| i.smooth_scroll_delta.y);
-                if raw_unmodified_notches != 0.0 || scroll_delta != 0.0 {
+                let raw_zoom_notches = self
+                    .wheel_action_steps(&raw_unmodified_wheel, Action::ZoomIn)
+                    + self.wheel_action_steps(&raw_unmodified_wheel, Action::ZoomOut);
+                let (smooth_y, smooth_x) =
+                    ctx.input(|i| (i.smooth_scroll_delta.y, i.smooth_scroll_delta.x));
+                let smooth_wheel = WheelSteps {
+                    y: smooth_y,
+                    x: smooth_x,
+                    ..WheelSteps::default()
+                };
+                let smooth_zoom_notches = self.wheel_action_steps(&smooth_wheel, Action::ZoomIn)
+                    + self.wheel_action_steps(&smooth_wheel, Action::ZoomOut);
+                let dir = if raw_zoom_notches != 0.0 {
+                    raw_zoom_notches
+                } else {
+                    smooth_zoom_notches
+                };
+                if dir != 0.0 {
                     if let Some(pos) = ctx
                         .input(|i| i.pointer.hover_pos())
                         .or_else(|| self.live_cursor_pos_in_window(ctx, screen_rect))
@@ -340,26 +309,19 @@ impl ImageViewer {
                             // Intentionally ignore scroll for zoom while selecting/copying title text.
                         } else {
                             let step = self.config.zoom_step;
-                            let dir = if raw_unmodified_notches != 0.0 {
-                                raw_unmodified_notches
-                            } else {
-                                scroll_delta
-                            };
                             let factor = if dir > 0.0 { step } else { 1.0 / step };
                             if self.mode().is_fullscreen() {
-                                if scroll_delta != 0.0 {
-                                    self.zoom_at(pos, factor, screen_rect);
-                                    self.zoom_target = self.zoom;
-                                    self.zoom_velocity = 0.0;
-                                }
+                                self.zoom_at(pos, factor, screen_rect);
+                                self.zoom_target = self.zoom;
+                                self.zoom_velocity = 0.0;
                             } else {
                                 let mut handled_by_stage = false;
                                 #[cfg(target_os = "windows")]
                                 {
-                                    if raw_unmodified_notches != 0.0 {
+                                    if raw_zoom_notches != 0.0 {
                                         handled_by_stage = self.handle_floating_wheel_zoom_stage(
                                             ctx,
-                                            raw_unmodified_notches,
+                                            raw_zoom_notches,
                                             regular_ctrl_scroll_zoom_bound,
                                         );
                                     } else if self.floating_zoom_stage_active()
@@ -371,7 +333,7 @@ impl ImageViewer {
                                         handled_by_stage = true;
                                     }
                                 }
-                                if !handled_by_stage && scroll_delta != 0.0 {
+                                if !handled_by_stage && smooth_zoom_notches != 0.0 {
                                     let old_zoom = self.zoom;
                                     self.zoom_target = self.clamp_zoom(self.zoom_target * factor);
                                     self.zoom = self.clamp_zoom(self.zoom * factor);
