@@ -270,6 +270,8 @@ impl ImageViewer {
         self.saved_fullscreen_entry_index = None;
         self.fullscreen_view_states.clear();
         self.current_fullscreen_view_has_memory = false;
+        self.floating_transition_snapshot = None;
+        self.floating_zoom_inside_window_locked = false;
         self.strip_open_force_fit_path = None;
         self.fullscreen_transition = 0.0;
         self.fullscreen_transition_target = 0.0;

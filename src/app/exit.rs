@@ -114,7 +114,9 @@ impl ImageViewer {
         // was parked, so laying a floating rectangle over it produced a floating/fullscreen mix.
         if self.mode().is_fullscreen() {
             self.restore_viewer_size_pending = false;
-            if let Some(position) = self.floating_window_position {
+            if let Some(position) =
+                self.remembered_floating_outer_position(ctx, self.parked_viewer_inner_size)
+            {
                 self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::OuterPosition(position));
             }
             self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Visible(true));
@@ -130,7 +132,7 @@ impl ImageViewer {
         }
 
         let size = self.parked_viewer_inner_size;
-        match self.floating_window_position {
+        match self.remembered_floating_outer_position(ctx, size) {
             Some(position) => {
                 self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::OuterPosition(position))
             }

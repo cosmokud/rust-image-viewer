@@ -151,6 +151,24 @@ impl ImageViewer {
         self.zoom *= inverse_scale;
         self.zoom_target *= inverse_scale;
         self.offset *= inverse_scale;
+        if let Some(cap) = self.floating_size_cap.as_mut() {
+            *cap *= inverse_scale;
+        }
+        // A deferred floating placement targets a physical rectangle: a scale change before it
+        // lands must move its logical target with the window's new point size, and the deferred
+        // snapshot view must follow so a cross-monitor exit restores the same physical camera.
+        if let Some(pending) = self.pending_floating_layout.as_mut() {
+            pending.target_inner_size *= inverse_scale;
+            pending.target_zoom *= inverse_scale;
+            if let Some(restore) = pending.restore_view.as_mut() {
+                restore.zoom *= inverse_scale;
+                restore.zoom_target *= inverse_scale;
+                restore.offset *= inverse_scale;
+                if let Some(cap) = restore.floating_size_cap.as_mut() {
+                    *cap *= inverse_scale;
+                }
+            }
+        }
         self.refresh_display_refresh_hz(true);
         crate::diag::trace(
             "rect",

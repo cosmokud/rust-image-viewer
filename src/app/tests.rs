@@ -912,9 +912,10 @@ pub(crate) fn solo_navigation_keeps_previous_image_visible_until_next_ready() {
 }
 
 #[test]
-pub(crate) fn floating_fullscreen_entry_starts_from_fit_without_fullscreen_memory() {
+pub(crate) fn floating_fullscreen_entry_carries_floating_view_without_fullscreen_memory() {
     let mut viewer = ImageViewer::default();
     viewer.config.fullscreen_reset_fit_on_mode_switch = false;
+    assert!(!viewer.current_fullscreen_view_has_memory);
     viewer.zoom = 2.5;
     viewer.zoom_target = 2.75;
     viewer.offset = egui::vec2(120.0, -80.0);
@@ -925,10 +926,10 @@ pub(crate) fn floating_fullscreen_entry_starts_from_fit_without_fullscreen_memor
     viewer.zoom_target = 1.0;
     viewer.offset = egui::Vec2::ZERO;
 
-    assert!(!viewer.apply_pending_floating_fullscreen_view_state());
-    assert_eq!(viewer.zoom, 1.0);
-    assert_eq!(viewer.zoom_target, 1.0);
-    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(viewer.apply_pending_floating_fullscreen_view_state());
+    assert_eq!(viewer.zoom, 2.5);
+    assert_eq!(viewer.zoom_target, 2.75);
+    assert_eq!(viewer.offset, egui::vec2(120.0, -80.0));
 }
 
 #[test]
@@ -989,6 +990,418 @@ pub(crate) fn floating_fullscreen_entry_reset_fit_setting_skips_capture() {
     viewer.capture_floating_fullscreen_view_state(true, false);
 
     assert!(!viewer.apply_pending_floating_fullscreen_view_state());
+}
+
+fn floating_media_viewer(width: u32, height: u32) -> ImageViewer {
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    viewer.startup_window_shown = true;
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.last_known_monitor_size = egui::vec2(1920.0, 1080.0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.retained_media_placeholder_visible = true;
+    viewer.image_texture_dims = Some((width, height));
+    viewer
+}
+
+fn raw_with_viewport_rects(
+    screen: egui::Rect,
+    inner: Option<egui::Rect>,
+    outer: Option<egui::Rect>,
+) -> egui::RawInput {
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(screen);
+    let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+    viewport.inner_rect = inner;
+    viewport.outer_rect = outer;
+    viewport.maximized = Some(false);
+    raw
+}
+
+fn run_with_screen_size(ctx: &egui::Context, size: egui::Vec2, mut f: impl FnMut(&egui::Context)) {
+    let raw = raw_with_viewport_rects(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, size),
+        None,
+        None,
+    );
+    let mut out = ctx.run_ui(raw, |ui| f(ui.ctx()));
+    out.textures_delta.clear();
+}
+
+#[test]
+pub(crate) fn floating_transition_snapshot_reset_fit_keeps_number_one_centre() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.zoom = 2.0;
+    viewer.zoom_target = 2.0;
+    viewer.offset = egui::vec2(24.0, -16.0);
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_zoom_settled_zoom = Some(2.0);
+    viewer.floating_size_cap = Some(egui::vec2(1000.0, 900.0));
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::pos2(108.0, 110.0), egui::vec2(1184.0, 840.0));
+    let outer = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(1200.0, 900.0));
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(outer));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.capture_floating_transition_snapshot(ui.ctx(), false);
+    });
+    out.textures_delta.clear();
+    assert!(viewer.floating_transition_snapshot.is_some());
+
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.zoom = 0.5;
+    viewer.zoom_target = 0.5;
+    viewer.offset = egui::vec2(5.0, 5.0);
+    viewer.mode_transition(ModeEvent::ExitFullscreen);
+    viewer.begin_deferred_floating_layout(&ctx, true);
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("deferred floating layout");
+    assert!(pending.reset_fit);
+    assert_eq!(pending.target_inner_size, egui::vec2(400.0, 300.0));
+    assert!(viewer.floating_transition_snapshot.is_none());
+    #[cfg(target_os = "windows")]
+    {
+        // #1 outer centre was (700, 530); the 400x300 fit plus 16x60 chrome puts the outer
+        // rectangle at (492, 350)..(908, 710).
+        assert_eq!(
+            viewer.pending_viewer_rect,
+            Some(crate::window_geometry::Rect::new(492, 350, 908, 710))
+        );
+    }
+
+    let ctx2 = egui::Context::default();
+    run_with_screen_size(&ctx2, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    assert_eq!(viewer.zoom, 1.0);
+    assert_eq!(viewer.zoom_target, 1.0);
+    assert_eq!(viewer.zoom_velocity, 0.0);
+    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(!viewer.floating_zoom_inside_window_locked);
+    assert!(viewer.floating_zoom_settled_zoom.is_none());
+}
+
+#[test]
+pub(crate) fn floating_transition_snapshot_restore_returns_exact_floating_state() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.config.fullscreen_reset_fit_on_mode_switch = false;
+    viewer.zoom = 2.5;
+    viewer.zoom_target = 2.75;
+    viewer.offset = egui::vec2(120.0, -80.0);
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_size_cap = Some(egui::vec2(600.0, 500.0));
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::pos2(108.0, 110.0), egui::vec2(1184.0, 840.0));
+    let outer = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(1200.0, 900.0));
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(outer));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.capture_floating_transition_snapshot(ui.ctx(), false);
+    });
+    out.textures_delta.clear();
+
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.zoom = 0.5;
+    viewer.zoom_target = 0.5;
+    viewer.offset = egui::vec2(5.0, 5.0);
+    viewer.floating_zoom_inside_window_locked = false;
+    viewer.floating_size_cap = Some(egui::vec2(1.0, 1.0));
+    viewer.mode_transition(ModeEvent::ExitFullscreen);
+    viewer.begin_deferred_floating_layout(&ctx, false);
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("deferred floating layout");
+    assert!(!pending.reset_fit);
+    assert_eq!(pending.target_inner_size, egui::vec2(1184.0, 840.0));
+    assert_eq!(
+        pending.restore_view,
+        Some(FloatingViewRestore {
+            zoom: 2.5,
+            zoom_target: 2.75,
+            offset: egui::vec2(120.0, -80.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(600.0, 500.0)),
+        })
+    );
+    assert!(viewer.cover_next_placement);
+    assert!(viewer.floating_transition_snapshot.is_none());
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        viewer.pending_viewer_rect,
+        Some(crate::window_geometry::Rect::new(100, 80, 1300, 980))
+    );
+
+    let ctx2 = egui::Context::default();
+    run_with_screen_size(&ctx2, egui::vec2(1184.0, 840.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    assert_eq!(viewer.zoom, 2.5);
+    assert_eq!(viewer.zoom_target, 2.75);
+    assert_eq!(viewer.offset, egui::vec2(120.0, -80.0));
+    assert!(viewer.floating_zoom_inside_window_locked);
+    assert_eq!(viewer.floating_size_cap, Some(egui::vec2(600.0, 500.0)));
+}
+
+#[test]
+pub(crate) fn floating_transition_snapshot_restore_rescales_across_dpi_change() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.floating_transition_snapshot = Some(FloatingTransitionSnapshot {
+        outer_rect_physical: crate::window_geometry::Rect::new(200, 100, 1600, 1000),
+        ppp: 1.0,
+        inner_size: egui::vec2(1184.0, 840.0),
+        zoom: 2.0,
+        zoom_target: 2.5,
+        offset: egui::vec2(40.0, -20.0),
+        inside_window_locked: true,
+        floating_size_cap: Some(egui::vec2(800.0, 600.0)),
+    });
+    let ctx = egui::Context::default();
+    let mut raw = raw_with_viewport_rects(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+        None,
+        None,
+    );
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(2.0);
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.begin_deferred_floating_layout(ui.ctx(), false);
+    });
+    out.textures_delta.clear();
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("deferred floating layout");
+    assert_eq!(pending.target_inner_size, egui::vec2(592.0, 420.0));
+    assert_eq!(
+        pending.restore_view,
+        Some(FloatingViewRestore {
+            zoom: 1.0,
+            zoom_target: 1.25,
+            offset: egui::vec2(20.0, -10.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(400.0, 300.0)),
+        })
+    );
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        viewer.pending_viewer_rect,
+        Some(crate::window_geometry::Rect::new(200, 100, 1384, 940))
+    );
+}
+
+#[test]
+pub(crate) fn reset_fit_floating_apply_clears_inside_lock_and_settled_zoom() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_zoom_settled_zoom = Some(3.0);
+    viewer.offset = egui::vec2(12.0, -8.0);
+
+    viewer.apply_floating_zoom_only(0.5);
+
+    assert_eq!(viewer.zoom, 0.5);
+    assert_eq!(viewer.zoom_target, 0.5);
+    assert_eq!(viewer.zoom_velocity, 0.0);
+    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(!viewer.floating_zoom_inside_window_locked);
+    assert!(viewer.floating_zoom_settled_zoom.is_none());
+}
+
+#[test]
+pub(crate) fn media_swap_clears_floating_transition_snapshot_and_lock() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.floating_transition_snapshot = Some(FloatingTransitionSnapshot {
+        outer_rect_physical: crate::window_geometry::Rect::new(100, 80, 1300, 980),
+        ppp: 1.0,
+        inner_size: egui::vec2(1184.0, 840.0),
+        zoom: 2.0,
+        zoom_target: 2.0,
+        offset: egui::Vec2::ZERO,
+        inside_window_locked: true,
+        floating_size_cap: None,
+    });
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_zoom_settled_zoom = Some(2.0);
+    viewer.zoom = 2.0;
+
+    viewer.reset_media_view_for_swap();
+
+    assert!(viewer.floating_transition_snapshot.is_none());
+    assert!(!viewer.floating_zoom_inside_window_locked);
+    assert!(viewer.floating_zoom_settled_zoom.is_none());
+    assert_eq!(viewer.zoom, 1.0);
+}
+
+#[test]
+pub(crate) fn non_floating_fullscreen_entry_clears_stale_transition_snapshot() {
+    let mut viewer = floating_media_viewer(400, 300);
+    let snapshot = FloatingTransitionSnapshot {
+        outer_rect_physical: crate::window_geometry::Rect::new(100, 80, 1300, 980),
+        ppp: 1.0,
+        inner_size: egui::vec2(1184.0, 840.0),
+        zoom: 2.0,
+        zoom_target: 2.0,
+        offset: egui::Vec2::ZERO,
+        inside_window_locked: false,
+        floating_size_cap: None,
+    };
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+        None,
+        None,
+    );
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.floating_transition_snapshot = Some(snapshot);
+        viewer.capture_floating_transition_snapshot(ui.ctx(), true);
+        assert!(viewer.floating_transition_snapshot.is_none());
+
+        viewer.floating_transition_snapshot = Some(snapshot);
+        set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::LongStrip));
+        viewer.capture_floating_transition_snapshot(ui.ctx(), false);
+        assert!(viewer.floating_transition_snapshot.is_none());
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+pub(crate) fn floating_layout_target_after_zoom_anchors_on_outer_centre() {
+    let mut viewer = floating_media_viewer(400, 300);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::pos2(108.0, 110.0), egui::vec2(1184.0, 840.0));
+    let outer = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(1200.0, 900.0));
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(outer));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.remember_floating_window_position(ui.ctx());
+        assert_eq!(
+            viewer.floating_window_centre_physical,
+            Some(egui::pos2(700.0, 530.0))
+        );
+        let (zoom, size, position) = viewer
+            .floating_layout_target_for_current_image(ui.ctx())
+            .expect("floating layout target");
+        assert_eq!(zoom, 1.0);
+        assert_eq!(size, egui::vec2(400.0, 300.0));
+        assert!(
+            (position - egui::pos2(492.0, 350.0)).length() <= 1.0,
+            "expected #1 outer centre anchored position, got {position:?}"
+        );
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+pub(crate) fn scale_change_rescales_floating_size_cap() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.last_ppp = 1.0;
+    viewer.zoom = 2.0;
+    viewer.zoom_target = 2.0;
+    viewer.offset = egui::vec2(40.0, -20.0);
+    viewer.floating_size_cap = Some(egui::vec2(800.0, 600.0));
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(2.0);
+    let mut out = ctx.run_ui(raw, |_| {});
+    out.textures_delta.clear();
+    assert_eq!(ctx.pixels_per_point(), 2.0);
+
+    viewer.track_display_scale_change(&ctx);
+
+    assert_eq!(viewer.zoom, 1.0);
+    assert_eq!(viewer.zoom_target, 1.0);
+    assert_eq!(viewer.offset, egui::vec2(20.0, -10.0));
+    assert_eq!(viewer.floating_size_cap, Some(egui::vec2(400.0, 300.0)));
+}
+
+#[test]
+pub(crate) fn scale_change_rescales_pending_floating_layout_targets() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.last_ppp = 1.0;
+    viewer.pending_floating_layout = Some(PendingFloatingLayout {
+        target_inner_size: egui::vec2(1184.0, 840.0),
+        armed_at: Instant::now(),
+        reset_fit: false,
+        target_zoom: 2.0,
+        restore_view: Some(FloatingViewRestore {
+            zoom: 2.0,
+            zoom_target: 2.5,
+            offset: egui::vec2(40.0, -20.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(800.0, 600.0)),
+        }),
+    });
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(2.0);
+    let mut out = ctx.run_ui(raw, |_| {});
+    out.textures_delta.clear();
+
+    viewer.track_display_scale_change(&ctx);
+
+    let pending = viewer.pending_floating_layout.expect("pending layout");
+    assert_eq!(pending.target_inner_size, egui::vec2(592.0, 420.0));
+    assert_eq!(pending.target_zoom, 1.0);
+    assert_eq!(
+        pending.restore_view,
+        Some(FloatingViewRestore {
+            zoom: 1.0,
+            zoom_target: 1.25,
+            offset: egui::vec2(20.0, -10.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(400.0, 300.0)),
+        })
+    );
+}
+
+#[test]
+pub(crate) fn floating_fullscreen_entry_prefers_fresh_state_over_stale_fullscreen_memory() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.config.fullscreen_reset_fit_on_mode_switch = false;
+    let path = PathBuf::from("sample.png");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.zoom = 2.5;
+    viewer.zoom_target = 2.75;
+    viewer.offset = egui::vec2(120.0, -80.0);
+    viewer.capture_floating_fullscreen_view_state(true, false);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.fullscreen_view_states.insert(
+        path,
+        FullscreenViewState {
+            zoom: 0.5,
+            zoom_target: 0.5,
+            offset: egui::vec2(9.0, 9.0),
+            precise_rotation_degrees: 0.0,
+            precise_rotation_target_degrees: 0.0,
+            rotation_steps: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+        },
+    );
+
+    let ctx = egui::Context::default();
+    viewer.apply_fullscreen_layout_for_current_image(&ctx);
+
+    assert_eq!(viewer.zoom, 2.5);
+    assert_eq!(viewer.zoom_target, 2.75);
+    assert_eq!(viewer.offset, egui::vec2(120.0, -80.0));
 }
 
 #[test]

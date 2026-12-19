@@ -173,6 +173,35 @@ pub(crate) struct PendingFloatingLayout {
     pub(crate) reset_fit: bool,
     /// Floating fit zoom applied when `reset_fit` is true.
     pub(crate) target_zoom: f32,
+    /// Exact floating view restored when a non-reset exit reaches its target size.
+    pub(crate) restore_view: Option<FloatingViewRestore>,
+}
+
+/// The `#1` floating window's view captured when fullscreen is entered, so leaving fullscreen
+/// returns to the live floating state instead of the fullscreen camera or a stale corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatingTransitionSnapshot {
+    /// Physical outer window rectangle at the moment fullscreen was entered.
+    pub(crate) outer_rect_physical: crate::window_geometry::Rect,
+    /// Logical pixels-per-point at capture, used to rescale logical values across DPI changes.
+    pub(crate) ppp: f32,
+    /// Client (inner) size in logical points at capture.
+    pub(crate) inner_size: egui::Vec2,
+    pub(crate) zoom: f32,
+    pub(crate) zoom_target: f32,
+    pub(crate) offset: egui::Vec2,
+    pub(crate) inside_window_locked: bool,
+    pub(crate) floating_size_cap: Option<egui::Vec2>,
+}
+
+/// Logical floating view state restored once the exit placement reaches its target size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatingViewRestore {
+    pub(crate) zoom: f32,
+    pub(crate) zoom_target: f32,
+    pub(crate) offset: egui::Vec2,
+    pub(crate) inside_window_locked: bool,
+    pub(crate) floating_size_cap: Option<egui::Vec2>,
 }
 
 /// One captured frame standing over a pending placement.
@@ -574,6 +603,11 @@ pub(crate) struct ImageViewer {
     /// Where the floating window last stood, so a next/previous layout can keep it there
     /// instead of re-centring it (and so a fullscreen exit comes back to it).
     pub(crate) floating_window_position: Option<egui::Pos2>,
+    /// Outer centre of the floating window in physical pixels: next/previous and fullscreen
+    /// exits anchor the window's centre here instead of its top-left corner.
+    pub(crate) floating_window_centre_physical: Option<egui::Pos2>,
+    /// Exact `#1` floating state captured on entering fullscreen from floating solo.
+    pub(crate) floating_transition_snapshot: Option<FloatingTransitionSnapshot>,
     /// Floating zoom/pan captured for the next fullscreen entry layout.
     pub(crate) pending_floating_fullscreen_view_state: Option<FloatingFullscreenViewState>,
 
@@ -1512,6 +1546,8 @@ impl ImageViewer {
             cover_next_placement: false,
             floating_size_cap: None,
             floating_window_position: None,
+            floating_window_centre_physical: None,
+            floating_transition_snapshot: None,
             pending_floating_fullscreen_view_state: None,
             fullscreen_view_states: HashMap::new(),
             current_fullscreen_view_has_memory: false,

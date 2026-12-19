@@ -238,13 +238,50 @@ impl ImageViewer {
         self.zoom = zoom;
         self.zoom_target = zoom;
         self.zoom_velocity = 0.0;
+        self.floating_zoom_inside_window_locked = false;
+        self.floating_zoom_settled_zoom = None;
+    }
+
+    /// Puts back the exact floating view captured before fullscreen once the window has reached
+    /// the snapshot's rectangle.
+    pub(crate) fn apply_floating_view_restore(&mut self, restore: FloatingViewRestore) {
+        self.zoom = restore.zoom;
+        self.zoom_target = restore.zoom_target;
+        self.zoom_velocity = 0.0;
+        self.offset = restore.offset;
+        self.floating_zoom_inside_window_locked = restore.inside_window_locked;
+        self.floating_size_cap = restore.floating_size_cap;
+        self.floating_zoom_settled_zoom = None;
+    }
+
+    /// Applies a deferred floating view once the content rect reaches its target size (or the
+    /// bounded fallback expires).
+    pub(crate) fn drive_pending_floating_layout(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_floating_layout else {
+            return;
+        };
+        let size_matches = Self::floating_layout_size_matches_target(
+            ctx.content_rect().size(),
+            pending.target_inner_size,
+        );
+        let timed_out = pending.armed_at.elapsed() >= PENDING_FLOATING_LAYOUT_TIMEOUT;
+        if size_matches || timed_out {
+            if pending.reset_fit {
+                self.apply_floating_zoom_only(pending.target_zoom);
+            } else if let Some(restore) = pending.restore_view {
+                self.apply_floating_view_restore(restore);
+            }
+            self.pending_floating_layout = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 
     /// The floating layout the current media wants: `(zoom, inner_size, outer_position)`.
     ///
     /// Does not change the zoom or place the window; the caller decides whether this is applied
     /// now or waits in `pending_floating_layout` for the window to reach its target size.
-    fn floating_layout_target_for_current_image(
+    pub(crate) fn floating_layout_target_for_current_image(
         &mut self,
         ctx: &egui::Context,
     ) -> Option<(f32, egui::Vec2, egui::Pos2)> {
@@ -272,10 +309,7 @@ impl ImageViewer {
             .get_or_insert(egui::vec2(media_w, media_h));
         let (zoom, size) =
             Self::floating_layout_size_for_media_capped(media_w, media_h, monitor, *cap)?;
-        let position = match self.floating_window_position {
-            Some(position) => self.floating_position_for_inner(ctx, position, size),
-            None => self.floating_centred_position(ctx, size),
-        };
+        let position = self.floating_target_position_for_inner(ctx, size);
         Some((zoom, size, position))
     }
 
@@ -286,6 +320,7 @@ impl ImageViewer {
     /// `fullscreen_reset_fit_on_mode_switch = false` behavior). Until the content rectangle
     /// matches the target (or the bounded fallback expires) the current render is kept.
     pub(crate) fn begin_deferred_floating_layout(&mut self, ctx: &egui::Context, reset_fit: bool) {
+        let snapshot = self.floating_transition_snapshot.take();
         if self.viewer_window_hidden {
             return;
         }
@@ -294,9 +329,18 @@ impl ImageViewer {
             return;
         }
         if reset_fit {
-            let Some((zoom, size, position)) = self.floating_layout_target_for_current_image(ctx)
+            let Some((zoom, size, fallback_position)) =
+                self.floating_layout_target_for_current_image(ctx)
             else {
                 return;
+            };
+            let position = match snapshot {
+                Some(snapshot) => self.floating_position_for_outer_centre(
+                    ctx,
+                    snapshot.outer_centre_physical(),
+                    size,
+                ),
+                None => fallback_position,
             };
             #[cfg(target_os = "windows")]
             let previous_pending_rect = self.pending_viewer_rect;
@@ -310,6 +354,32 @@ impl ImageViewer {
                 armed_at: Instant::now(),
                 reset_fit: true,
                 target_zoom: zoom,
+                restore_view: None,
+            });
+        } else if let Some(snapshot) = snapshot {
+            let ppp = ctx.pixels_per_point();
+            let scale = if ppp.is_finite() && ppp > 0.01 {
+                ppp
+            } else {
+                1.0
+            };
+            let inner_size = snapshot.restored_inner_size(ppp);
+            if inner_size.x < 1.0 || inner_size.y < 1.0 {
+                return;
+            }
+            let outer_position = egui::pos2(
+                snapshot.outer_rect_physical.left as f32 / scale,
+                snapshot.outer_rect_physical.top as f32 / scale,
+            );
+            let position = self.floating_position_for_inner(ctx, outer_position, inner_size);
+            self.place_viewer_window(ctx, inner_size, position);
+            self.cover_next_placement = true;
+            self.pending_floating_layout = Some(PendingFloatingLayout {
+                target_inner_size: inner_size,
+                armed_at: Instant::now(),
+                reset_fit: false,
+                target_zoom: self.zoom,
+                restore_view: Some(snapshot.restored_view(ppp)),
             });
         } else {
             #[cfg(target_os = "windows")]
@@ -326,6 +396,7 @@ impl ImageViewer {
                 armed_at: Instant::now(),
                 reset_fit: false,
                 target_zoom: self.zoom,
+                restore_view: None,
             });
         }
     }
@@ -409,6 +480,7 @@ impl ImageViewer {
             armed_at: Instant::now(),
             reset_fit: true,
             target_zoom,
+            restore_view: None,
         });
     }
 

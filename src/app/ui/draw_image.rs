@@ -48,6 +48,7 @@ impl ImageViewer {
                 if let Some((fit_zoom, desired)) =
                     self.floating_layout_size_for_media(img_w, img_h, monitor)
                 {
+                    self.floating_size_cap = Some(desired);
                     if Self::floating_layout_size_matches_target(ctx.content_rect().size(), desired)
                     {
                         // The window already has the target size: apply the fit now. Only
@@ -85,6 +86,7 @@ impl ImageViewer {
                             armed_at: Instant::now(),
                             reset_fit: true,
                             target_zoom: fit_zoom,
+                            restore_view: None,
                         });
                     }
                 } else {
@@ -2107,6 +2109,7 @@ mod tests {
     #[test]
     fn floating_zoom_reset_defers_fit_until_target_size_matches() {
         let mut viewer = floating_reset_viewer();
+        viewer.floating_size_cap = Some(egui::vec2(50.0, 50.0));
         let (ctx, fit_zoom, desired) = floating_reset_targets(&viewer);
         reset_floating_view_at_content_size(&mut viewer, &ctx, desired + egui::vec2(500.0, 400.0));
 
@@ -2115,6 +2118,7 @@ mod tests {
         assert_eq!(viewer.zoom_target, 2.0);
         assert_eq!(viewer.zoom_velocity, 0.0);
         assert_eq!(viewer.offset, egui::vec2(24.0, -16.0));
+        assert_eq!(viewer.floating_size_cap, Some(desired));
 
         let pending = viewer
             .pending_floating_layout
@@ -2129,12 +2133,14 @@ mod tests {
     #[test]
     fn floating_zoom_reset_applies_fit_immediately_when_size_matches() {
         let mut viewer = floating_reset_viewer();
+        viewer.floating_size_cap = Some(egui::vec2(50.0, 50.0));
         let (ctx, fit_zoom, desired) = floating_reset_targets(&viewer);
         viewer.pending_floating_layout = Some(PendingFloatingLayout {
             target_inner_size: egui::vec2(1.0, 1.0),
             armed_at: Instant::now(),
             reset_fit: true,
             target_zoom: 9.0,
+            restore_view: None,
         });
         reset_floating_view_at_content_size(&mut viewer, &ctx, desired);
 
@@ -2142,6 +2148,7 @@ mod tests {
         assert_eq!(viewer.zoom_target, fit_zoom);
         assert_eq!(viewer.zoom_velocity, 0.0);
         assert_eq!(viewer.offset, egui::Vec2::ZERO);
+        assert_eq!(viewer.floating_size_cap, Some(desired));
         assert!(viewer.pending_floating_layout.is_none());
         #[cfg(target_os = "windows")]
         assert!(!viewer.cover_next_placement);

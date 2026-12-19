@@ -86,6 +86,8 @@ impl ImageViewer {
             self.cancel_transition_cover_wait();
             self.cover_next_placement = false;
             self.floating_window_position = None;
+            self.floating_window_centre_physical = None;
+            self.floating_transition_snapshot = None;
 
             let mut placed_synchronously = false;
             #[cfg(target_os = "windows")]

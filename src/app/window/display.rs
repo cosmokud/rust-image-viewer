@@ -172,6 +172,34 @@ impl ImageViewer {
         crate::windows_env::active_window_handle()
     }
 
+    /// Physical outer rectangle of the floating window.
+    ///
+    /// Uses the live native window when the main handle is known and falls back to egui's
+    /// viewport outer rectangle (headless tests, where `main_hwnd == 0`).
+    pub(crate) fn floating_outer_rect_physical(
+        &self,
+        ctx: &egui::Context,
+    ) -> Option<crate::window_geometry::Rect> {
+        #[cfg(target_os = "windows")]
+        if self.main_hwnd != 0 {
+            return self.main_window_rect_physical(ctx);
+        }
+        let outer = ctx.input(|input| input.raw.viewport().outer_rect)?;
+        let ppp = ctx.pixels_per_point();
+        if !ppp.is_finite() || ppp <= 0.01 {
+            return None;
+        }
+        let left = (outer.min.x * ppp).round() as i32;
+        let top = (outer.min.y * ppp).round() as i32;
+
+        Some(crate::window_geometry::Rect::new(
+            left,
+            top,
+            left + (outer.width() * ppp).round() as i32,
+            top + (outer.height() * ppp).round() as i32,
+        ))
+    }
+
     /// Records where the floating window stands, so a next/previous layout can keep it there
     /// and a fullscreen exit can come back to it. Skipped while fullscreen, maximized or in the
     /// middle of a transition, when the rectangle on screen is not the floating one.
@@ -198,8 +226,70 @@ impl ImageViewer {
             return;
         }
 
-        if let Some(outer) = ctx.input(|input| input.raw.viewport().outer_rect) {
-            self.floating_window_position = Some(outer.min);
+        if let Some(rect) = self.floating_outer_rect_physical(ctx) {
+            let ppp = ctx.pixels_per_point();
+            if !ppp.is_finite() || ppp <= 0.01 {
+                return;
+            }
+            self.floating_window_position =
+                Some(egui::pos2(rect.left as f32 / ppp, rect.top as f32 / ppp));
+            self.floating_window_centre_physical = Some(egui::pos2(
+                rect.left as f32 + rect.width() as f32 * 0.5,
+                rect.top as f32 + rect.height() as f32 * 0.5,
+            ));
+        }
+    }
+
+    /// Outer position in points of an inner size whose outer box is centred on
+    /// `outer_centre_physical`, clamped by `floating_position_for_inner`.
+    pub(crate) fn floating_position_for_outer_centre(
+        &self,
+        ctx: &egui::Context,
+        outer_centre_physical: egui::Pos2,
+        inner_size: egui::Vec2,
+    ) -> egui::Pos2 {
+        let ppp = ctx.pixels_per_point();
+        let scale = if ppp.is_finite() && ppp > 0.01 {
+            ppp
+        } else {
+            1.0
+        };
+        let outer = self.outer_size_for_inner(ctx, inner_size);
+        let position = egui::pos2(
+            outer_centre_physical.x / scale - outer.x * 0.5,
+            outer_centre_physical.y / scale - outer.y * 0.5,
+        );
+        self.floating_position_for_inner(ctx, position, inner_size)
+    }
+
+    /// Where a reopened floating window of `inner_size` goes, using the remembered outer centre
+    /// when one is known and the remembered top-left corner otherwise.
+    pub(crate) fn remembered_floating_outer_position(
+        &self,
+        ctx: &egui::Context,
+        inner_size: Option<egui::Vec2>,
+    ) -> Option<egui::Pos2> {
+        match (self.floating_window_centre_physical, inner_size) {
+            (Some(centre), Some(size)) => {
+                Some(self.floating_position_for_outer_centre(ctx, centre, size))
+            }
+            _ => self.floating_window_position,
+        }
+    }
+
+    /// The remembered outer centre (in points) for a wanted inner size, or the remembered
+    /// top-left corner when no centre is known.
+    pub(crate) fn floating_target_position_for_inner(
+        &self,
+        ctx: &egui::Context,
+        inner_size: egui::Vec2,
+    ) -> egui::Pos2 {
+        match self.floating_window_centre_physical {
+            Some(centre) => self.floating_position_for_outer_centre(ctx, centre, inner_size),
+            None => match self.floating_window_position {
+                Some(position) => self.floating_position_for_inner(ctx, position, inner_size),
+                None => self.floating_centred_position(ctx, inner_size),
+            },
         }
     }
 

@@ -140,6 +140,8 @@ impl ImageViewer {
         self.zoom = 1.0;
         self.zoom_target = 1.0;
         self.floating_zoom_settled_zoom = None;
+        self.floating_zoom_inside_window_locked = false;
+        self.floating_transition_snapshot = None;
         self.current_rotation_steps = 0;
         self.reset_precise_rotation();
         self.flip_horizontal = false;

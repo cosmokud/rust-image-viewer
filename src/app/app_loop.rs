@@ -463,15 +463,22 @@ impl ImageViewer {
                     .is_some()
                 && !toggled_from_titlebar
             {
+                self.clear_floating_transition_snapshot();
                 self.return_to_strip_mode_from_fullscreen_toggle();
             } else {
                 let preserve_fullscreen_floating_view_state = !entering_fullscreen
                     && self.mode().preserves_floating_view_on_exit(
                         self.config.fullscreen_reset_fit_on_mode_switch,
                     );
+                // Startup fullscreen is not a floating entry: there is no settled floating view
+                // to carry into fullscreen or return to on its first exit.
+                let skip_floating_entry = entering_titlebar_strip || !self.startup_window_shown;
+                if entering_fullscreen {
+                    self.capture_floating_transition_snapshot(ctx, skip_floating_entry);
+                }
                 self.capture_floating_fullscreen_view_state(
                     entering_fullscreen,
-                    entering_titlebar_strip,
+                    skip_floating_entry,
                 );
                 let mode_before_toggle = self.mode();
                 self.mode_transition(if entering_fullscreen {
@@ -603,6 +610,7 @@ impl ImageViewer {
                         self.mode_state.set_force_floating_layout_once(false);
                         self.pending_media_layout = false;
                     } else {
+                        self.floating_transition_snapshot = None;
                         self.pending_media_layout = reset_floating_fit
                             && matches!(self.current_media_type, Some(MediaType::Video));
                     }
@@ -678,21 +686,7 @@ impl ImageViewer {
             }
         }
 
-        if let Some(pending) = self.pending_floating_layout {
-            let size_matches = Self::floating_layout_size_matches_target(
-                ctx.content_rect().size(),
-                pending.target_inner_size,
-            );
-            let timed_out = pending.armed_at.elapsed() >= PENDING_FLOATING_LAYOUT_TIMEOUT;
-            if size_matches || timed_out {
-                if pending.reset_fit {
-                    self.apply_floating_zoom_only(pending.target_zoom);
-                }
-                self.pending_floating_layout = None;
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            }
-        }
+        self.drive_pending_floating_layout(ctx);
 
         self.apply_pending_titlebar_restore_layout(ctx);
 

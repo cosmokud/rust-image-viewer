@@ -67,16 +67,17 @@ impl ImageViewer {
             }
         }
 
-        // Check if we have a saved view state for this image (fullscreen per-image memory).
-        if let Some(path) = current_path.as_ref() {
-            if self.restore_fullscreen_view_state(path) {
-                // State was restored, don't apply default layout
+        // A freshly carried floating view takes precedence over a stale fullscreen map entry.
+        if !force_fit {
+            if self.apply_pending_floating_fullscreen_view_state() {
                 return;
             }
         }
 
-        if !force_fit {
-            if self.apply_pending_floating_fullscreen_view_state() {
+        // Check if we have a saved view state for this image (fullscreen per-image memory).
+        if let Some(path) = current_path.as_ref() {
+            if self.restore_fullscreen_view_state(path) {
+                // State was restored, don't apply default layout
                 return;
             }
         }
