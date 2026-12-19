@@ -6553,6 +6553,36 @@ pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clob
         "deleting active preset must load fallback preset settings into config"
     );
 
+    // 4. Loading an old preset through Settings migrates its legacy reset_zoom binding
+    //    and persists the rewritten preset (same helper as startup).
+    use crate::config::{Action, InputBinding};
+    let legacy = format!("phase3-legacy-reset-{}", std::process::id());
+    let legacy_path = std::env::temp_dir().join(format!("{legacy}.ini"));
+    std::fs::write(&legacy_path, "[Shortcuts]\nreset_zoom =\n").unwrap();
+    let previous_active = viewer.config.active_preset.clone();
+    let legacy_warnings = viewer
+        .load_preset_into_config(&ctx, &legacy, &legacy_path)
+        .unwrap();
+    assert!(legacy_warnings.is_empty(), "{legacy_warnings:?}");
+    assert_eq!(
+        viewer.config.active_preset.as_deref(),
+        Some(legacy.as_str())
+    );
+    assert!(viewer
+        .config
+        .get_bindings(Action::ResetZoom)
+        .contains(&InputBinding::MouseLeftDouble));
+    let legacy_on_disk = std::fs::read_to_string(&legacy_path).unwrap();
+    assert!(
+        legacy_on_disk.contains("reset_zoom = mouse_left_double"),
+        "{legacy_on_disk}"
+    );
+    let _ = std::fs::remove_file(&legacy_path);
+    if previous_active.is_some() {
+        viewer.config.active_preset = previous_active;
+        viewer.config.save_state();
+    }
+
     let _ = crate::settings_registry::delete_preset(alpha);
 }
 

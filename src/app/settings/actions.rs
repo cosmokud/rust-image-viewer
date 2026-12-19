@@ -144,7 +144,8 @@ impl ImageViewer {
 
     /// Loads a preset file into `self.config` starting from clean defaults (preserving runtime
     /// `state_*` fields), applies live app consequences, updates UI mirrors, and persists only
-    /// `state.ini` (never overwriting the preset file with leaked values from the previous preset).
+    /// `state.ini` plus an in-place rewrite when legacy bindings migrated (from clean defaults,
+    /// never leaked values from the previous preset).
     pub(crate) fn load_preset_into_config(
         &mut self,
         ctx: &egui::Context,
@@ -153,16 +154,24 @@ impl ImageViewer {
     ) -> Result<Vec<String>, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|err| format!("Could not load '{}': {err}", path.display()))?;
-        let (values, mut warnings) = crate::settings_registry::parse_preset(&content);
 
         let mut next = Config::default();
         next.state_muted = self.config.state_muted;
         next.state_volume = self.config.state_volume;
         next.state_show_breadcrumb_bar = self.config.state_show_breadcrumb_bar;
         next.state_last_update_check_unix = self.config.state_last_update_check_unix;
-        warnings.extend(crate::settings_registry::apply_values(&mut next, &values));
+        let (warnings, migrated) = next.apply_preset_content(&content);
         next.active_preset = Some(name.to_string());
         self.config = next;
+        if migrated && !crate::settings_registry::is_builtin(name) {
+            let (repaired, _) = crate::settings_registry::rewrite_preset(
+                &content,
+                &crate::settings_registry::capture(&self.config),
+            );
+            if repaired != content {
+                let _ = std::fs::write(path, repaired);
+            }
+        }
 
         self.apply_app_consequences(
             ctx,
