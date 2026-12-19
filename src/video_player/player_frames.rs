@@ -168,6 +168,7 @@ impl VideoPlayer {
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
+            seek_keyframes_ns: Arc::new(Vec::new()),
         });
         Some(Self {
             pipeline,

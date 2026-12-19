@@ -478,6 +478,23 @@ impl VideoPlayer {
         // codecs) is ready by the first pick. It only reads subtitle payloads, never video.
         let embedded_subtitle_cache = EmbeddedSubtitleCache::start(path);
 
+        // Keyframe index for decode-through seeks: Matroska Cues / MP4 `stss` name every
+        // keyframe and parse in milliseconds. Unsupported containers or unreadable indices
+        // fall back to an empty index instead of failing playback.
+        let seek_keyframes_ns = Arc::new(match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mkv") || ext.eq_ignore_ascii_case("webm") => {
+                matroska_video_keyframe_times_ns(path)
+            }
+            Some(ext)
+                if ext.eq_ignore_ascii_case("mp4")
+                    || ext.eq_ignore_ascii_case("m4v")
+                    || ext.eq_ignore_ascii_case("mov") =>
+            {
+                mp4_video_keyframe_times_ns(path)
+            }
+            _ => Vec::new(),
+        });
+
         // External subtitles are parsed and drawn by the app, never handed to `playbin` as a
         // `suburi`: `subparse`/`streamsynchronizer` shifted them against the video clock and a
         // switch meant rebuilding the pipeline. An unreadable sidecar must not cost the video.
@@ -694,6 +711,7 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
+            seek_keyframes_ns,
         });
 
         // Set up appsink callbacks.

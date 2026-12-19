@@ -445,7 +445,14 @@ const EBML_ID_ATTACHED_FILE: u32 = 0x61A7;
 const EBML_ID_FILE_NAME: u32 = 0x466E;
 const EBML_ID_FILE_MIME_TYPE: u32 = 0x4660;
 const EBML_ID_FILE_DATA: u32 = 0x465C;
+const EBML_ID_CUES: u32 = 0x1C53BB6B;
+const EBML_ID_CUE_POINT: u32 = 0xBB;
+const EBML_ID_CUE_TIME: u32 = 0xB3;
+const EBML_ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
+const EBML_ID_CUE_TRACK: u32 = 0xF7;
 
+/// Matroska track type `video`.
+const MKV_TRACK_TYPE_VIDEO: u64 = 0x01;
 /// Matroska track type `subtitle`.
 const MKV_TRACK_TYPE_SUBTITLE: u64 = 0x11;
 
@@ -517,6 +524,282 @@ fn skip_element<R: Seek>(reader: &mut R, element: &EbmlElement) -> io::Result<()
         None => return Err(invalid_data("cannot skip an element of unknown size")),
     };
     Ok(())
+}
+
+/// Largest `Cues` element trusted for a keyframe index.
+const MAX_MKV_CUES_BYTES: u64 = 64 * 1024 * 1024;
+/// Keyframe timestamps kept from one Cues index.
+const MAX_MKV_KEYFRAMES: usize = 1_000_000;
+/// Segment-header bytes scanned while hunting Info/Tracks/SeekHead before the first cluster.
+const MAX_HEADER_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Video keyframe timestamps (ns, stream time) from a Matroska file's `Cues` index.
+///
+/// Muxers cue the video track at keyframes, so the cue times name every keyframe
+/// without walking a single cluster — the index lives at the SeekHead-listed offset
+/// (usually near EOF) and parses in milliseconds. Empty when the file has no usable
+/// Cues (no SeekHead entry, no video track, truncated/hostile input).
+#[cfg(test)]
+pub(crate) fn matroska_video_keyframe_times_ns_from_reader<R: Read + Seek>(
+    reader: &mut R,
+) -> Vec<u64> {
+    matroska_video_keyframe_times_inner(reader).unwrap_or_default()
+}
+
+pub(crate) fn matroska_video_keyframe_times_ns(path: &Path) -> Vec<u64> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut reader = BufReader::new(file);
+    matroska_video_keyframe_times_inner(&mut reader).unwrap_or_default()
+}
+
+fn matroska_video_keyframe_times_inner<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<u64>> {
+    let header = read_ebml_element(reader)?.ok_or_else(|| invalid_data("empty file"))?;
+    if header.id != EBML_ID_HEADER {
+        return Ok(Vec::new());
+    }
+    skip_element(reader, &header)?;
+    let segment = read_ebml_element(reader)?.ok_or_else(|| invalid_data("no segment"))?;
+    if segment.id != EBML_ID_SEGMENT {
+        return Ok(Vec::new());
+    }
+    // SeekHead positions are relative to the first byte of Segment data.
+    let segment_start = reader.stream_position()?;
+    let segment_end = segment.size.map(|size| segment_start.saturating_add(size));
+
+    let mut timestamp_scale: Option<u64> = None;
+    let mut video_track: Option<u64> = None;
+    let mut cues_position: Option<u64> = None;
+    let mut elements = 0usize;
+    while elements < 4096 {
+        let position = reader.stream_position()?;
+        if position.saturating_sub(segment_start) > MAX_HEADER_SCAN_BYTES
+            || segment_end.is_some_and(|end| position >= end)
+        {
+            break;
+        }
+        let Some(element) = read_ebml_element(reader)? else {
+            break;
+        };
+        elements += 1;
+        let end = reader
+            .stream_position()?
+            .saturating_add(element.size.unwrap_or(u64::MAX));
+        match element.id {
+            EBML_ID_INFO => timestamp_scale = read_info_timestamp_scale(reader, &element, end),
+            EBML_ID_TRACKS => video_track = read_tracks_video_track(reader, &element, end),
+            EBML_ID_SEEK_HEAD => {
+                if let Some((_, position)) = read_seek_head_cues(reader, &element, end) {
+                    cues_position = Some(position);
+                } else {
+                    reader.seek(SeekFrom::Start(end.min(u64::MAX)))?;
+                }
+            }
+            // Header elements sit before the first cluster in every sane mux; past it,
+            // a SeekHead/Cues hunt would walk clusters this index exists to avoid.
+            EBML_ID_CLUSTER => break,
+            _ => skip_element(reader, &element)?,
+        }
+        if timestamp_scale.is_some() && video_track.is_some() && cues_position.is_some() {
+            break;
+        }
+        if reader.stream_position()? < end {
+            reader.seek(SeekFrom::Start(end))?;
+        }
+    }
+    let (Some(scale), Some(track), Some(cues_at)) = (timestamp_scale, video_track, cues_position)
+    else {
+        return Ok(Vec::new());
+    };
+    reader.seek(SeekFrom::Start(segment_start.saturating_add(cues_at)))?;
+    let Some(cues) = read_ebml_element(reader)? else {
+        return Ok(Vec::new());
+    };
+    if cues.id != EBML_ID_CUES {
+        return Ok(Vec::new());
+    }
+    let Some(size) = cues.size else {
+        return Ok(Vec::new());
+    };
+    if size > MAX_MKV_CUES_BYTES {
+        return Ok(Vec::new());
+    }
+    let cues_end = reader.stream_position()? + size;
+    let mut times = Vec::new();
+    while reader.stream_position()? < cues_end && times.len() < MAX_MKV_KEYFRAMES {
+        let Some(point) = read_ebml_element(reader)? else {
+            break;
+        };
+        let point_end = reader
+            .stream_position()?
+            .saturating_add(point.size.unwrap_or(u64::MAX));
+        if point.id == EBML_ID_CUE_POINT {
+            let mut cue_time = None;
+            while reader.stream_position()? < point_end {
+                let Some(field) = read_ebml_element(reader)? else {
+                    break;
+                };
+                let field_end = reader
+                    .stream_position()?
+                    .saturating_add(field.size.unwrap_or(u64::MAX));
+                match field.id {
+                    EBML_ID_CUE_TIME => cue_time = read_uint_data(reader, field.size)?,
+                    EBML_ID_CUE_TRACK_POSITIONS => {
+                        let mut cue_track = None;
+                        while reader.stream_position()? < field_end {
+                            let Some(inner) = read_ebml_element(reader)? else {
+                                break;
+                            };
+                            let inner_end = reader
+                                .stream_position()?
+                                .saturating_add(inner.size.unwrap_or(u64::MAX));
+                            if inner.id == EBML_ID_CUE_TRACK {
+                                cue_track = read_uint_data(reader, inner.size)?;
+                            } else {
+                                skip_element(reader, &inner)?;
+                            }
+                            if reader.stream_position()? < inner_end {
+                                reader.seek(SeekFrom::Start(inner_end))?;
+                            }
+                        }
+                        if cue_track == Some(track) {
+                            if let Some(time) = cue_time {
+                                if let Some(ns) = time.checked_mul(scale) {
+                                    times.push(ns);
+                                }
+                            }
+                        }
+                    }
+                    _ => skip_element(reader, &field)?,
+                }
+                if reader.stream_position()? < field_end {
+                    reader.seek(SeekFrom::Start(field_end))?;
+                }
+            }
+        }
+        if reader.stream_position()? < point_end {
+            reader.seek(SeekFrom::Start(point_end))?;
+        }
+    }
+    times.sort_unstable();
+    times.dedup();
+    Ok(times)
+}
+
+/// `TimestampScale` of one `Info` element, when it carries one.
+fn read_info_timestamp_scale<R: Read + Seek>(
+    reader: &mut R,
+    element: &EbmlElement,
+    end: u64,
+) -> Option<u64> {
+    let _ = element;
+    let mut scale = None;
+    while reader.stream_position().ok()? < end {
+        let child = read_ebml_element(reader).ok()??;
+        if child.id == EBML_ID_TIMESTAMP_SCALE {
+            scale = read_uint_data(reader, child.size)
+                .ok()?
+                .filter(|value| *value > 0);
+        } else {
+            skip_element(reader, &child).ok()?;
+        }
+    }
+    scale
+}
+
+/// Track number of the first video track in one `Tracks` element, when present.
+fn read_tracks_video_track<R: Read + Seek>(
+    reader: &mut R,
+    element: &EbmlElement,
+    end: u64,
+) -> Option<u64> {
+    let _ = element;
+    let mut video = None;
+    let mut entries = 0usize;
+    while reader.stream_position().ok()? < end && entries < MAX_TRACK_ENTRIES {
+        let entry = read_ebml_element(reader).ok()??;
+        let entry_end = reader
+            .stream_position()
+            .ok()?
+            .saturating_add(entry.size.unwrap_or(u64::MAX));
+        if entry.id == EBML_ID_TRACK_ENTRY {
+            entries += 1;
+            let (mut number, mut kind) = (None, None);
+            while reader.stream_position().ok()? < entry_end {
+                let child = read_ebml_element(reader).ok()??;
+                match child.id {
+                    EBML_ID_TRACK_NUMBER => number = read_uint_data(reader, child.size).ok()?,
+                    EBML_ID_TRACK_TYPE => kind = read_uint_data(reader, child.size).ok()?,
+                    _ => skip_element(reader, &child).ok()?,
+                }
+            }
+            if video.is_none() && kind == Some(MKV_TRACK_TYPE_VIDEO) {
+                video = number;
+            }
+        } else {
+            skip_element(reader, &entry).ok()?;
+        }
+        if reader.stream_position().ok()? < entry_end {
+            reader.seek(SeekFrom::Start(entry_end)).ok()?;
+        }
+    }
+    video
+}
+
+/// The Cues position of one `SeekHead` element: the `(id, position)` of its Cues seek.
+fn read_seek_head_cues<R: Read + Seek>(
+    reader: &mut R,
+    element: &EbmlElement,
+    end: u64,
+) -> Option<(u32, u64)> {
+    let _ = element;
+    let mut cues = None;
+    let mut seeks = 0usize;
+    while reader.stream_position().ok()? < end && seeks < 64 {
+        let seek = read_ebml_element(reader).ok()??;
+        let seek_end = reader
+            .stream_position()
+            .ok()?
+            .saturating_add(seek.size.unwrap_or(u64::MAX));
+        if seek.id == EBML_ID_SEEK {
+            seeks += 1;
+            let (mut id, mut position) = (None, None);
+            while reader.stream_position().ok()? < seek_end {
+                let field = read_ebml_element(reader).ok()??;
+                match field.id {
+                    EBML_ID_SEEK_ID => {
+                        id = read_uint_data(reader, field.size)
+                            .ok()?
+                            .map(|value| value as u32);
+                    }
+                    EBML_ID_SEEK_POSITION => {
+                        position = read_uint_data(reader, field.size).ok()?;
+                    }
+                    _ => skip_element(reader, &field).ok()?,
+                }
+            }
+            if id == Some(EBML_ID_CUES) {
+                if let Some(position) = position {
+                    cues = Some((EBML_ID_CUES, position));
+                }
+            }
+        } else {
+            skip_element(reader, &seek).ok()?;
+        }
+        if reader.stream_position().ok()? < seek_end {
+            reader.seek(SeekFrom::Start(seek_end)).ok()?;
+        }
+    }
+    cues
+}
+
+/// Largest keyframe timestamp at or before `target_ns`, from a sorted keyframe index.
+pub(crate) fn preceding_keyframe_ns(keyframes: &[u64], target_ns: u64) -> Option<u64> {
+    keyframes
+        .partition_point(|&time| time <= target_ns)
+        .checked_sub(1)
+        .map(|index| keyframes[index])
 }
 
 /// One `AttachedFile`: its name, MIME type and bytes, kept only when it is a font.
@@ -1884,6 +2167,179 @@ fn map_mp4_time(
     Duration::from_secs_f64((raw.max(0) as f64) / track_timescale as f64)
 }
 
+/// `stss` sync-sample numbers (1-based), capped like the other sample tables.
+fn parse_stss(payload: &[u8]) -> Vec<u32> {
+    let count = be_u32(payload, 4).unwrap_or(0).min(MAX_MP4_SAMPLES as u32) as usize;
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let Some(sample) = be_u32(payload, 8 + index * 4) else {
+            break;
+        };
+        entries.push(sample);
+    }
+    entries
+}
+
+/// Video keyframe timestamps (ns, stream time) from an MP4/MOV file's `stss` sync-sample
+/// table — the MP4 counterpart of the Matroska Cues index. Only the video track's table
+/// is read (the `moov` is capped like the subtitle scan); sample presentation times come
+/// from `stts`/`ctts` mapped through the track edits, exactly as subtitle timing does.
+///
+/// Empty when anything is missing or implausible (no `moov`, no video track, no sync
+/// samples, or the first keyframe not near zero — a correct parse always starts there).
+pub(crate) fn mp4_video_keyframe_times_ns(path: &Path) -> Vec<u64> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    mp4_video_keyframe_times_inner(&mut file).unwrap_or_default()
+}
+
+fn mp4_video_keyframe_times_inner(file: &mut File) -> io::Result<Vec<u64>> {
+    let file_len = file.metadata()?.len();
+    let mut offset = 0u64;
+    let mut moov = None;
+    while offset < file_len {
+        let Some((kind, payload_offset, payload_size)) =
+            read_top_level_box(file, file_len, offset)?
+        else {
+            break;
+        };
+        if &kind == b"moov" {
+            if payload_size > MAX_MOOV_BYTES {
+                return Ok(Vec::new());
+            }
+            let mut data = vec![0u8; payload_size as usize];
+            file.seek(SeekFrom::Start(payload_offset))?;
+            file.read_exact(&mut data)?;
+            moov = Some(data);
+            break;
+        }
+        let next = payload_offset.saturating_add(payload_size);
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+    let Some(moov) = moov else {
+        return Ok(Vec::new());
+    };
+    let mut movie_timescale = 1000u32;
+    let mut times = Vec::new();
+    for_each_box(&moov, |kind, data| match kind {
+        b"mvhd" => movie_timescale = parse_time_header_timescale(data).max(1),
+        b"trak" if times.is_empty() => {
+            if let Some(found) = mp4_video_keyframe_times_from_trak(data, movie_timescale) {
+                times = found;
+            }
+        }
+        _ => {}
+    });
+    Ok(times)
+}
+
+/// Sync-sample stream times (ns) of one `trak`, when it is the video track and its tables
+/// parse cleanly. `None` asks the caller to keep looking at the next track.
+fn mp4_video_keyframe_times_from_trak(trak: &[u8], movie_timescale: u32) -> Option<Vec<u64>> {
+    let mut handler = None;
+    let mut timescale = 0u32;
+    let mut edits = Vec::new();
+    let mut stts: Vec<(u32, u32)> = Vec::new();
+    let mut ctts: Vec<(u32, i32)> = Vec::new();
+    let mut stss: Option<Vec<u32>> = None;
+    for_each_box(trak, |kind, data| match kind {
+        b"edts" => {
+            if let Some(elst) = find_box(data, b"elst") {
+                edits = parse_elst(elst);
+            }
+        }
+        b"mdia" => for_each_box(data, |kind, data| match kind {
+            b"mdhd" => timescale = parse_time_header_timescale(data),
+            b"hdlr" => handler = parse_hdlr_handler(data),
+            b"minf" => for_each_box(data, |kind, data| {
+                if kind == b"stbl" {
+                    for_each_box(data, |kind, data| match kind {
+                        b"stts" => stts = parse_stts(data),
+                        b"ctts" => ctts = parse_ctts(data),
+                        b"stss" => stss = Some(parse_stss(data)),
+                        _ => {}
+                    });
+                }
+            }),
+            _ => {}
+        }),
+        _ => {}
+    });
+    if handler != Some(*b"vide") || timescale == 0 {
+        return None;
+    }
+    // Presentation time (decode time + composition offset, track ticks) per sample, with
+    // the same zip walk `build_mp4_samples` uses — chunk offsets/sizes are not needed.
+    let mut presentation: Vec<i64> = Vec::new();
+    let mut dts: i64 = 0;
+    let mut stts_index = 0usize;
+    let mut stts_left = stts.first().map(|entry| entry.0).unwrap_or(0);
+    let mut ctts_index = 0usize;
+    let mut ctts_left = ctts.first().map(|entry| entry.0).unwrap_or(0);
+    loop {
+        while stts_left == 0 {
+            stts_index += 1;
+            let Some(entry) = stts.get(stts_index) else {
+                break;
+            };
+            stts_left = entry.0;
+        }
+        if stts_left == 0 || presentation.len() >= MAX_MP4_SAMPLES {
+            break;
+        }
+        let delta = stts.get(stts_index).map(|entry| entry.1).unwrap_or(0);
+        let composition = if ctts.is_empty() {
+            0
+        } else {
+            while ctts_left == 0 {
+                ctts_index += 1;
+                let Some(entry) = ctts.get(ctts_index) else {
+                    break;
+                };
+                ctts_left = entry.0;
+            }
+            let offset = ctts.get(ctts_index).map(|entry| entry.1).unwrap_or(0);
+            ctts_left = ctts_left.saturating_sub(1);
+            offset as i64
+        };
+        presentation.push(dts + composition);
+        dts += delta as i64;
+        stts_left -= 1;
+    }
+    if presentation.is_empty() {
+        return None;
+    }
+    // An absent `stss` means every sample is a sync sample (ISO/IEC 14496-12); a present
+    // one is taken literally.
+    let sync_indices: Vec<usize> = match &stss {
+        Some(entries) => entries
+            .iter()
+            .filter_map(|sample| sample.checked_sub(1).map(|idx| idx as usize))
+            .filter(|idx| *idx < presentation.len())
+            .collect(),
+        None => (0..presentation.len()).collect(),
+    };
+    if sync_indices.is_empty() {
+        return None;
+    }
+    let mut times: Vec<u64> = sync_indices
+        .iter()
+        .map(|idx| {
+            let mapped = map_mp4_time(presentation[*idx], &edits, movie_timescale, timescale);
+            mapped.as_nanos().min(u64::MAX as u128) as u64
+        })
+        .collect();
+    times.sort_unstable();
+    times.dedup();
+    // A correct parse starts at the first frame (~0); anything else means the track/table
+    // reading went wrong somewhere and the fixed back-off is safer than wrong starts.
+    (times.first().is_some_and(|first| *first <= 2_000_000_000)).then_some(times)
+}
+
 /// The text of one `tx3g`/`text` sample: a 16-bit big-endian length and then UTF-8.
 fn parse_mp4_text_sample(payload: &[u8]) -> Option<String> {
     let length = be_u16(payload, 0)? as usize;
@@ -2259,6 +2715,157 @@ mod tests {
         assert!(cues[2].is_empty(), "a bitmap track has no text cues");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Matroska Cues name the video keyframes: the index parse must keep only the video
+    /// track's cue times (scaled to ns, sorted, deduped) and ignore audio cues.
+    #[test]
+    fn matroska_cues_give_video_keyframe_times() {
+        fn sized(id: &[u8], payload: &[u8]) -> Vec<u8> {
+            assert!(
+                payload.len() < 127,
+                "test element too large for one-byte size"
+            );
+            let mut out = id.to_vec();
+            out.push(0x80 | payload.len() as u8);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn uint_sized(id: &[u8], value: u64) -> Vec<u8> {
+            let bytes = value.to_be_bytes();
+            let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(7);
+            sized(id, &bytes[first..])
+        }
+        fn uint_fixed(id: &[u8], value: u64, nbytes: usize) -> Vec<u8> {
+            sized(id, &value.to_be_bytes()[8 - nbytes..])
+        }
+        fn cue_point(time: u64, track: u64) -> Vec<u8> {
+            let mut positions = uint_sized(&[0xF7], track);
+            positions.extend(uint_sized(&[0xF1], 4096));
+            let mut payload = uint_sized(&[0xB3], time);
+            payload.extend(sized(&[0xB7], &positions));
+            sized(&[0xBB], &payload)
+        }
+
+        let info = sized(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &uint_sized(&[0x2A, 0xD7, 0xB1], 1_000_000),
+        );
+        // Audio track first, video second: the video track number must come from its type.
+        let mut audio_fields = uint_sized(&[0xD7], 3);
+        audio_fields.extend(uint_sized(&[0x83], 2));
+        let mut video_fields = uint_sized(&[0xD7], 2);
+        video_fields.extend(uint_sized(&[0x83], 1));
+        let mut tracks = sized(&[0xAE], &audio_fields);
+        tracks.extend(sized(&[0xAE], &video_fields));
+        let tracks = sized(&[0x16, 0x54, 0xAE, 0x6B], &tracks);
+
+        let mut cues_payload = cue_point(300_000, 3); // audio cue: ignored
+        cues_payload.extend(cue_point(600_000, 2));
+        cues_payload.extend(cue_point(295_000, 2));
+        cues_payload.extend(cue_point(295_000, 2)); // duplicate: deduped
+        let cues = sized(&[0x1C, 0x53, 0xBB, 0x6B], &cues_payload);
+
+        // SeekHead pointing at Cues, positioned after Info+Tracks+SeekHead itself.
+        // The position field is fixed-width so measuring the SeekHead first is exact.
+        let measure = |position: u64| {
+            let mut seek = sized(&[0x53, 0xAB], &[0x1C, 0x53, 0xBB, 0x6B]);
+            seek.extend(uint_fixed(&[0x53, 0xAC], position, 2));
+            sized(&[0x11, 0x4D, 0x9B, 0x74], &sized(&[0x4D, 0xBB], &seek))
+        };
+        let cues_offset = (info.len() + tracks.len() + measure(0).len()) as u64;
+        let seek_head = measure(cues_offset);
+
+        let mut data = sized(&[0x1A, 0x45, 0xDF, 0xA3], &[0u8; 4]);
+        data.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        data.extend_from_slice(&info);
+        data.extend_from_slice(&tracks);
+        data.extend_from_slice(&seek_head);
+        data.extend_from_slice(&cues);
+
+        let mut reader = std::io::Cursor::new(data);
+        let times = matroska_video_keyframe_times_inner(&mut reader).unwrap();
+        assert_eq!(times, vec![295_000_000_000, 600_000_000_000]);
+    }
+
+    /// MP4 `stss` sync samples of the video track are the keyframe index: an audio track
+    /// ahead of the video one must be skipped, and sample times map through the track
+    /// timescale like subtitle timing does.
+    #[test]
+    fn mp4_stss_gives_video_keyframe_times() {
+        fn mdhd_box(timescale: u32) -> Vec<u8> {
+            let mut body = vec![0u8; 8];
+            body.extend_from_slice(&timescale.to_be_bytes());
+            body.extend_from_slice(&6000u32.to_be_bytes());
+            body.extend_from_slice(&0x15C7u16.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes());
+            full_box(b"mdhd", 0, 0, &body)
+        }
+        fn hdlr_box(handler: &[u8; 4]) -> Vec<u8> {
+            full_box(
+                b"hdlr",
+                0,
+                0,
+                &[[0u8; 4].as_slice(), handler, &[0u8; 12], b"Track\0"].concat(),
+            )
+        }
+        fn stts_box(entries: &[(u32, u32)]) -> Vec<u8> {
+            let mut body = (entries.len() as u32).to_be_bytes().to_vec();
+            for (count, delta) in entries {
+                body.extend_from_slice(&count.to_be_bytes());
+                body.extend_from_slice(&delta.to_be_bytes());
+            }
+            full_box(b"stts", 0, 0, &body)
+        }
+        fn stss_box(samples: &[u32]) -> Vec<u8> {
+            let mut body = (samples.len() as u32).to_be_bytes().to_vec();
+            for sample in samples {
+                body.extend_from_slice(&sample.to_be_bytes());
+            }
+            full_box(b"stss", 0, 0, &body)
+        }
+        fn trak(handler: &[u8; 4], stts: Vec<u8>, stss: Vec<u8>) -> Vec<u8> {
+            let stbl = mp4_box(b"stbl", &[stts, stss].concat());
+            let minf = mp4_box(b"minf", &stbl);
+            let mdia = mp4_box(b"mdia", &[mdhd_box(1000), hdlr_box(handler), minf].concat());
+            mp4_box(b"trak", &mdia)
+        }
+
+        let audio = trak(b"soun", stts_box(&[(6, 1000)]), stss_box(&[2]));
+        let video = trak(
+            b"vide",
+            stts_box(&[(3, 1000), (3, 1000)]),
+            stss_box(&[1, 4]),
+        );
+        let mut mvhd_body = vec![0u8; 8];
+        mvhd_body.extend_from_slice(&1000u32.to_be_bytes());
+        let mvhd = full_box(b"mvhd", 0, 0, &mvhd_body);
+        let moov = mp4_box(b"moov", &[mvhd, audio, video].concat());
+        let file = [mp4_box(b"free", &[0u8; 8]), moov].concat();
+
+        let dir = temp_dir("mp4_stss");
+        let path = dir.join("clip.mp4");
+        std::fs::write(&path, &file).expect("fixture written");
+        assert_eq!(
+            mp4_video_keyframe_times_ns(&path),
+            vec![0, 3_000_000_000],
+            "sync samples 1 and 4 at 1s steps from 0"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preceding_keyframe_picks_largest_at_or_before_target() {
+        assert_eq!(preceding_keyframe_ns(&[], 5), None);
+        let keyframes = [0u64, 10, 20, 35];
+        assert_eq!(preceding_keyframe_ns(&keyframes, 0), Some(0));
+        assert_eq!(preceding_keyframe_ns(&keyframes, 9), Some(0));
+        assert_eq!(preceding_keyframe_ns(&keyframes, 10), Some(10));
+        assert_eq!(preceding_keyframe_ns(&keyframes, 27), Some(20));
+        assert_eq!(preceding_keyframe_ns(&keyframes, 35), Some(35));
+        assert_eq!(preceding_keyframe_ns(&keyframes, 1000), Some(35));
     }
 
     #[test]

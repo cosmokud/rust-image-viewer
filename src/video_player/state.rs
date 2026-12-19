@@ -55,6 +55,10 @@ pub(crate) struct VideoState {
     pub(crate) samples: AtomicU64,
     /// Cached D3D11 fence for flushing/waiting before D3D12 reads a shared NT handle.
     pub(crate) d3d11_sync_fence: Mutex<Option<D3D11SyncFence>>,
+    /// Video keyframe timestamps (ns, stream time) from the container's index (Matroska
+    /// Cues or MP4 `stss`), when the file carries one. Empty for containers without an
+    /// index; those snap to the preceding keyframe in the demuxer instead.
+    pub(crate) seek_keyframes_ns: Arc<Vec<u64>>,
 }
 
 pub(crate) const RANGE_EXPAND_UNKNOWN: i8 = -1;
