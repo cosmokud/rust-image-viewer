@@ -1322,6 +1322,9 @@ pub(crate) struct PendingMediaLoad {
     pub(crate) max_texture_side: Option<u32>,
     pub(crate) preserve_view_on_complete: bool,
     pub(crate) started_at: Instant,
+    /// User-facing open/navigation loads may paint the loading spinner + text overlay.
+    /// Background sharpness refreshes (zoom LOD reloads) keep the current frame and stay silent.
+    pub(crate) show_loading_overlay: bool,
 }
 
 #[derive(Clone, Debug)]

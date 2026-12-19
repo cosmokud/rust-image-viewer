@@ -1226,13 +1226,7 @@ impl ImageViewer {
                         ctx.request_repaint();
                     }
 
-                    let pending_info = self
-                        .pending_media_load
-                        .as_ref()
-                        .filter(|pending| {
-                            self.pending_solo_video_upgrade_request_id != Some(pending.request_id)
-                        })
-                        .map(|pending| (pending.started_at.elapsed(), pending.kind));
+                    let pending_info = self.solo_pending_overlay_info();
                     let (show_pending_overlay, pending_overlay_wake) =
                         Self::solo_pending_load_overlay_state(
                             self.config.show_loading_spinners,
@@ -1299,7 +1293,11 @@ impl ImageViewer {
                     self.draw_solo_media_error(ui, &error_text);
                 } else {
                     self.solo_error_panel_rect = None;
-                    if let Some(pending) = self.pending_media_load.as_ref() {
+                    if let Some(pending) = self
+                        .pending_media_load
+                        .as_ref()
+                        .filter(|pending| pending.show_loading_overlay)
+                    {
                         let rect = ui.max_rect();
                         if self.config.show_loading_spinners {
                             let time = ui.input(|i| i.time);
@@ -1581,6 +1579,18 @@ impl ImageViewer {
             egui::Color32::WHITE,
         );
         true
+    }
+
+    /// Pending load info eligible for the visible loading overlay: foreground open/navigation
+    /// loads only. Silent video upgrades and background zoom LOD refreshes are excluded.
+    pub(crate) fn solo_pending_overlay_info(&self) -> Option<(Duration, PendingMediaLoadKind)> {
+        self.pending_media_load
+            .as_ref()
+            .filter(|pending| {
+                pending.show_loading_overlay
+                    && self.pending_solo_video_upgrade_request_id != Some(pending.request_id)
+            })
+            .map(|pending| (pending.started_at.elapsed(), pending.kind))
     }
 
     /// Loading text shown by the solo pending overlay: navigation loads name the next media

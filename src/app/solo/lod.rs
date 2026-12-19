@@ -330,7 +330,7 @@ impl ImageViewer {
             return;
         }
 
-        self.start_async_image_load_with_view_policy(
+        self.start_async_image_lod_refresh(
             path,
             refresh_side,
             downscale_filter,

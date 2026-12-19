@@ -7141,6 +7141,7 @@ fn pending_solo_upgrade_test_load(path: &std::path::Path, request_id: u64) -> Pe
         max_texture_side: None,
         preserve_view_on_complete: true,
         started_at: Instant::now(),
+        show_loading_overlay: false,
     }
 }
 
@@ -8496,6 +8497,46 @@ fn solo_dim_memo_never_probes_disk_on_frame_paths() {
     // A metadata change drops the memo.
     viewer.invalidate_for_metadata_change();
     assert!(viewer.solo_dim_memo_get(&path, mask).is_none());
+}
+
+#[test]
+fn zoom_lod_refresh_never_paints_the_navigation_loading_overlay() {
+    let mut viewer = ImageViewer::default();
+    let path = std::path::PathBuf::from("huge-sample.tif");
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 0, 255], 1, 1, 0),
+        12000,
+        9000,
+    ));
+    viewer.image_texture_dims = Some((1024, 768));
+
+    viewer.maybe_refresh_current_solo_image_lod();
+    let pending = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("zoom on a high-resolution image must request a sharper LOD");
+    assert!(
+        !pending.show_loading_overlay,
+        "a zoom LOD refresh must not paint the navigation loading overlay"
+    );
+    assert!(
+        viewer.solo_pending_overlay_info().is_none(),
+        "the loading spinner/text overlay must stay hidden while zooming"
+    );
+
+    // A real open/next/previous image load still qualifies for the overlay (after its delay).
+    viewer.pending_media_load = None;
+    let filter = viewer.config.downscale_filter.to_image_filter();
+    viewer.start_async_image_load_with_view_policy(path, 1024, filter, filter, true);
+    assert!(
+        viewer.solo_pending_overlay_info().is_some(),
+        "a user image load must still be eligible for the loading overlay"
+    );
+    viewer.pending_media_load = None;
 }
 
 #[test]

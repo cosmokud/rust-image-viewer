@@ -48,6 +48,45 @@ impl ImageViewer {
         gif_filter: FilterType,
         preserve_view_on_complete: bool,
     ) {
+        self.start_async_image_load_internal(
+            path,
+            max_texture_side,
+            downscale_filter,
+            gif_filter,
+            preserve_view_on_complete,
+            true,
+        );
+    }
+
+    /// Background sharpness refresh of the already-displayed image (zoom LOD reload): it keeps
+    /// the current frame on screen and must never paint the navigation loading overlay.
+    pub(crate) fn start_async_image_lod_refresh(
+        &mut self,
+        path: PathBuf,
+        max_texture_side: u32,
+        downscale_filter: FilterType,
+        gif_filter: FilterType,
+        preserve_view_on_complete: bool,
+    ) {
+        self.start_async_image_load_internal(
+            path,
+            max_texture_side,
+            downscale_filter,
+            gif_filter,
+            preserve_view_on_complete,
+            false,
+        );
+    }
+
+    fn start_async_image_load_internal(
+        &mut self,
+        path: PathBuf,
+        max_texture_side: u32,
+        downscale_filter: FilterType,
+        gif_filter: FilterType,
+        preserve_view_on_complete: bool,
+        show_loading_overlay: bool,
+    ) {
         let request_id = self.next_media_load_request_id;
         self.next_media_load_request_id = self.next_media_load_request_id.saturating_add(1).max(1);
 
@@ -58,6 +97,7 @@ impl ImageViewer {
             max_texture_side: Some(max_texture_side),
             preserve_view_on_complete,
             started_at: Instant::now(),
+            show_loading_overlay,
         });
 
         self.media_load_coordinator.submit(MediaLoadRequest::Image {
@@ -196,6 +236,7 @@ impl ImageViewer {
             max_texture_side: output_bounds.map(|(width, height)| width.max(height)),
             preserve_view_on_complete: is_upgrade,
             started_at: Instant::now(),
+            show_loading_overlay: !is_upgrade,
         });
 
         let saved_position = self.manga_video_preview_resume_by_path.get(&path).copied();
