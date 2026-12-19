@@ -27,9 +27,18 @@ impl ImageViewer {
             .unwrap_or(false)
     }
 
-    /// Window outer position (egui points, as `ViewportCommand::OuterPosition` wants it) for a
-    /// floating-window drag, computed entirely in physical screen pixels so a mid-drag
-    /// `pixels_per_point` change (monitor with a different DPI scale) cannot leak into the delta.
+    /// Window outer position in physical screen pixels for a floating-window drag, so a
+    /// mid-drag `pixels_per_point` change (monitor with a different DPI scale) cannot leak into
+    /// the delta.
+    pub(crate) fn floating_drag_target_outer_phys(
+        start_outer_physical: egui::Pos2,
+        start_cursor_physical: egui::Pos2,
+        current_cursor_physical: egui::Pos2,
+    ) -> egui::Pos2 {
+        start_outer_physical + (current_cursor_physical - start_cursor_physical)
+    }
+
+    /// The same target in egui points, as `ViewportCommand::OuterPosition` wants it.
     pub(crate) fn floating_drag_target_outer_pos(
         start_outer_physical: egui::Pos2,
         start_cursor_physical: egui::Pos2,
@@ -37,7 +46,11 @@ impl ImageViewer {
         pixels_per_point: f32,
     ) -> egui::Pos2 {
         let ppp = pixels_per_point.max(0.01);
-        (start_outer_physical + (current_cursor_physical - start_cursor_physical)) / ppp
+        Self::floating_drag_target_outer_phys(
+            start_outer_physical,
+            start_cursor_physical,
+            current_cursor_physical,
+        ) / ppp
     }
 
     pub(crate) fn drag_floating_window_without_native_snap(&mut self, ctx: &egui::Context) {
@@ -66,6 +79,17 @@ impl ImageViewer {
             (Some(outer), Some(cursor)) => (outer, cursor),
             _ => {
                 let ppp = ctx.pixels_per_point().max(0.01);
+                // Prefer the live window rectangle over egui's cached one so the anchor is the
+                // place the window actually stands in physical pixels.
+                #[cfg(target_os = "windows")]
+                let outer_pos = crate::windows_env::window_rect(self.resolved_main_hwnd())
+                    .map(|rect| egui::pos2(rect.left as f32, rect.top as f32))
+                    .unwrap_or_else(|| {
+                        ctx.input(|i| i.raw.viewport().outer_rect)
+                            .map(|r| r.min * ppp)
+                            .unwrap_or(egui::Pos2::ZERO)
+                    });
+                #[cfg(not(target_os = "windows"))]
                 let outer_pos = ctx
                     .input(|i| i.raw.viewport().outer_rect)
                     .map(|r| r.min * ppp)
@@ -90,12 +114,27 @@ impl ImageViewer {
             self.floating_drag_threshold_crossed = true;
         }
 
-        let new_pos = Self::floating_drag_target_outer_pos(
+        let target_phys = Self::floating_drag_target_outer_phys(
             start_outer_physical,
             start_cursor_physical,
             current_cursor_physical,
-            ppp,
         );
+        // Write the move synchronously, inside this frame, instead of handing it to the
+        // viewport command queue: that path posts an async SetWindowPos and invalidates the
+        // window after Present, which costs a second CPU/GPU frame per move and drops the drag
+        // to a fraction of the display's refresh rate. A direct physical move lands before
+        // Present, keeps the loop paced by vsync, and stays in physical pixels across a DPI
+        // change.
+        #[cfg(target_os = "windows")]
+        if crate::windows_env::move_window(
+            self.resolved_main_hwnd(),
+            target_phys.x.round() as i32,
+            target_phys.y.round() as i32,
+        ) {
+            ctx.request_repaint();
+            return;
+        }
+        let new_pos = target_phys / ppp;
         self.send_outer_position(ctx, new_pos);
         // A drag that outruns the window can lose pointer events (capture changes, and
         // cursor moves that no longer arrive once the cursor sits outside the window),

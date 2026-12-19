@@ -1631,6 +1631,31 @@ pub fn set_window_rect(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
     }
 }
 
+/// Moves the window without resizing it, synchronously and without invalidating it.
+///
+/// This is what a per-frame floating-window drag writes: unlike winit's `set_outer_position`
+/// (which posts `SWP_ASYNCWINDOWPOS` and calls `InvalidateRgn` on every move), it lands in the
+/// frame that computed the position and does not schedule an extra WM_PAINT / present behind
+/// the vsync-paced frame, so the drag keeps the display's refresh cadence.
+pub fn move_window(hwnd: HWND, x: i32, y: i32) -> bool {
+    use winapi::um::winuser::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
 /// The display nearest the physical point `(x, y)`.
 ///
 /// Asks the display, never the window: a window carries the scale its process was told about,

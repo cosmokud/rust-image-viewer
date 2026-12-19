@@ -1446,6 +1446,27 @@ pub(crate) fn a_held_pan_button_keeps_the_anchor_it_latched_at_press() {
 }
 
 #[test]
+pub(crate) fn floating_drag_physical_target_is_the_cursor_delta_in_screen_pixels() {
+    let start_outer = egui::pos2(100.0, 200.0);
+    let start_cursor = egui::pos2(400.0, 300.0);
+    let target = ImageViewer::floating_drag_target_outer_phys(
+        start_outer,
+        start_cursor,
+        egui::pos2(520.0, 360.0),
+    );
+    assert_eq!(target, egui::pos2(220.0, 260.0));
+
+    // Holding the cursor still keeps the window exactly where it was dragged to, no matter
+    // what the point scale is: a direct move never rounds through points.
+    let held = ImageViewer::floating_drag_target_outer_phys(
+        start_outer,
+        start_cursor,
+        egui::pos2(401.0, 300.0),
+    );
+    assert_eq!(held, egui::pos2(101.0, 200.0));
+}
+
+#[test]
 pub(crate) fn floating_drag_tracks_the_cursor_one_to_one_at_ppp_1() {
     let start_outer_physical = egui::pos2(100.0, 200.0);
     let start_cursor_physical = egui::pos2(400.0, 300.0);
