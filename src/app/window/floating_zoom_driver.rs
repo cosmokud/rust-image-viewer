@@ -5,6 +5,79 @@
 use crate::app::*;
 use crate::prelude::*;
 
+// ── Floating zoom trace (`RIV_ZOOM_TRACE=1`) ────────────────────────────────
+//
+// State transitions of the layered zoom stage are appended to
+// `<exe dir>/.tmp/zoom-trace/state.log` only when the switch is set. The log
+// carries numeric rects/counters and phase names: never paths or names.
+
+#[cfg(target_os = "windows")]
+fn zoom_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RIV_ZOOM_TRACE")
+            .map(|value| {
+                let value = value.trim();
+                !value.is_empty() && value != "0"
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn zoom_trace_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(target_os = "windows")]
+fn zoom_trace(tag: &str, message: impl FnOnce() -> String) {
+    use std::io::Write;
+
+    if !zoom_trace_enabled() {
+        return;
+    }
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(".tmp").join("zoom-trace")))
+    else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("state.log"))
+    {
+        let _ = writeln!(
+            file,
+            "[{:>6} ms] {tag}: {}",
+            zoom_trace_clock_ms(),
+            message()
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn zoom_trace_rect(rect: PhysicalRect) -> (i32, i32, i32, i32) {
+    (rect.left, rect.top, rect.width(), rect.height())
+}
+
+#[cfg(target_os = "windows")]
+fn zoom_trace_prefix(
+    main_hwnd: winapi::shared::windef::HWND,
+    stage_visible: bool,
+    is_video: bool,
+    skip_travelling_paint: bool,
+) -> String {
+    let main_cloaked = crate::windows_env::is_window_cloaked(main_hwnd);
+    let window_rect = crate::windows_env::window_rect(main_hwnd)
+        .map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
+    format!(
+        "main_cloaked={main_cloaked} stage_visible={stage_visible} window_rect={window_rect:?} is_video={is_video} skip_travelling_paint={skip_travelling_paint}"
+    )
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) enum FloatingZoomPhase {
     Travelling {
@@ -40,6 +113,8 @@ pub(crate) struct FloatingZoomSession {
     /// arrived, so `drive_floating_zoom_stage` never overwrites keyboard actions (`ResetZoom`,
     /// `ZoomIn`, `ZoomOut`, etc.).
     pub(crate) key_interrupt_synced_view: Option<(f32, egui::Vec2)>,
+    /// Whether the once-per-session `first_travelling_media_paint` trace was logged.
+    pub(crate) travelling_media_paint_logged: bool,
 }
 
 impl ImageViewer {
@@ -118,6 +193,72 @@ impl ImageViewer {
         self.texture.is_some()
             || self.solo_video_gpu_surface.is_some()
             || self.video_texture.is_some()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn zoom_trace_stage_visible(&self) -> bool {
+        self.zoom_stage_window
+            .as_ref()
+            .is_some_and(|stage| stage.is_visible())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn zoom_trace_is_video(&self) -> bool {
+        matches!(self.current_media_type, Some(MediaType::Video))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn zoom_trace_entry_fail(&self, reason: &str) {
+        if !zoom_trace_enabled() {
+            return;
+        }
+        let main_hwnd = self.resolved_main_hwnd();
+        let stage_visible = self.zoom_trace_stage_visible();
+        let is_video = self.zoom_trace_is_video();
+        zoom_trace("entry", || {
+            format!(
+                "result=fail reason={reason} {}",
+                zoom_trace_prefix(main_hwnd, stage_visible, is_video, false)
+            )
+        });
+    }
+
+    /// Logs the one-shot `first_travelling_media_paint` trace for the active session.
+    pub(crate) fn note_floating_zoom_travelling_media_paint(&mut self, _painted_media: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            if !zoom_trace_enabled() {
+                return;
+            }
+            if self
+                .floating_zoom_session
+                .as_ref()
+                .is_none_or(|session| session.travelling_media_paint_logged)
+            {
+                return;
+            }
+            let main_hwnd = self.resolved_main_hwnd();
+            let stage_visible = self.zoom_trace_stage_visible();
+            let is_video = self.zoom_trace_is_video();
+            let Some(session) = self.floating_zoom_session.as_mut() else {
+                return;
+            };
+            session.travelling_media_paint_logged = true;
+            let target_rect = session.state.last_window_rect;
+            let painted_media = _painted_media;
+            zoom_trace("first_travelling_media_paint", || {
+                format!(
+                    "painted_media={painted_media} target_rect={:?} c_refresh={:?} {}",
+                    zoom_trace_rect(target_rect),
+                    crate::windows_zoom_stage::dwm_composition_refresh_count(),
+                    zoom_trace_prefix(main_hwnd, stage_visible, is_video, !painted_media),
+                )
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = _painted_media;
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -204,6 +345,47 @@ impl ImageViewer {
     pub(crate) fn cancel_floating_zoom_stage_immediately(&mut self) {
         #[cfg(target_os = "windows")]
         {
+            if zoom_trace_enabled() {
+                if let Some(session) = self.floating_zoom_session.as_ref() {
+                    let main_hwnd = self.resolved_main_hwnd();
+                    let target_rect = match session.phase {
+                        FloatingZoomPhase::Settling { target_rect, .. } => target_rect,
+                        FloatingZoomPhase::Travelling { .. } => session.state.last_window_rect,
+                    };
+                    let (
+                        phase_name,
+                        resized_main,
+                        painted_frames,
+                        uncloaked_under_stage,
+                        uncloaked_frames_presented,
+                    ) = match &session.phase {
+                        FloatingZoomPhase::Travelling { .. } => ("travelling", false, 0, false, 0),
+                        FloatingZoomPhase::Settling {
+                            resized_main,
+                            painted_frames,
+                            uncloaked_under_stage,
+                            uncloaked_frames_presented,
+                            ..
+                        } => (
+                            "settling",
+                            *resized_main,
+                            *painted_frames,
+                            *uncloaked_under_stage,
+                            *uncloaked_frames_presented,
+                        ),
+                    };
+                    let stage_visible = self.zoom_trace_stage_visible();
+                    let is_video = self.zoom_trace_is_video();
+                    zoom_trace("cancel", || {
+                        format!(
+                            "phase={phase_name} target_rect={:?} resized_main={resized_main} painted_frames={painted_frames} uncloaked_under_stage={uncloaked_under_stage} uncloaked_frames_presented={uncloaked_frames_presented} c_refresh={:?} did_flush=false reenter=false {}",
+                            zoom_trace_rect(target_rect),
+                            crate::windows_zoom_stage::dwm_composition_refresh_count(),
+                            zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                        )
+                    });
+                }
+            }
             self.floating_zoom_source_proxy = None;
             self.floating_zoom_last_pan_key = None;
             crate::windows_zoom_stage::set_zoom_capture_armed(false, false);
@@ -269,12 +451,20 @@ impl ImageViewer {
         if session.key_interrupt_synced_view.is_none() {
             let frame = session.state.freeze_for_interrupt();
             if matches!(session.phase, FloatingZoomPhase::Travelling { .. }) {
-                session.phase = self.begin_settling_main_window(
-                    ctx,
-                    main_hwnd,
-                    &session.state,
-                    frame.window_rect,
-                );
+                let target_rect = frame.window_rect;
+                session.phase =
+                    self.begin_settling_main_window(ctx, main_hwnd, &session.state, target_rect);
+                let stage_visible = self.zoom_trace_stage_visible();
+                let is_video = self.zoom_trace_is_video();
+                zoom_trace("settling_start", || {
+                    format!(
+                        "reason=key_interrupt target_rect={:?} resized_main=true client_matches=false painted_frames=0 uncloaked_under_stage={} uncloaked_frames_presented=0 c_refresh={:?} did_flush=false reenter=false {}",
+                        zoom_trace_rect(target_rect),
+                        !session.main_cloaked,
+                        crate::windows_zoom_stage::dwm_composition_refresh_count(),
+                        zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                    )
+                });
             } else {
                 let ppp = ctx.pixels_per_point().max(0.01);
                 let (zoom, (ox, oy)) = session.state.to_eframe_state(ppp);
@@ -354,6 +544,7 @@ impl ImageViewer {
         explicit_cursor: Option<(i32, i32)>,
     ) -> bool {
         if !notches.is_finite() || notches == 0.0 {
+            self.zoom_trace_entry_fail("notches");
             return false;
         }
         if self.floating_zoom_session.is_some() {
@@ -388,24 +579,30 @@ impl ImageViewer {
         crate::windows_zoom_stage::register_egui_ctx(ctx);
 
         if !self.is_floating_zoom_stage_eligible(ctx) {
+            self.zoom_trace_entry_fail("ineligible");
             return false;
         }
 
         let main_hwnd = self.resolved_main_hwnd();
         if main_hwnd.is_null() {
+            self.zoom_trace_entry_fail("main_hwnd_null");
             return false;
         }
         let Some(win_r) = crate::windows_env::window_rect(main_hwnd) else {
+            self.zoom_trace_entry_fail("window_rect");
             return false;
         };
         let Some(display) = self.current_display(ctx) else {
+            self.zoom_trace_entry_fail("display");
             return false;
         };
         let Some((media_w_u, media_h_u)) = self.media_display_dimensions() else {
+            self.zoom_trace_entry_fail("media_dims");
             return false;
         };
         let ppp = ctx.pixels_per_point();
         if !ppp.is_finite() || ppp <= 0.01 {
+            self.zoom_trace_entry_fail("ppp");
             return false;
         }
 
@@ -429,6 +626,7 @@ impl ImageViewer {
             config_zoom_step: self.config.zoom_step,
             inside_window_locked: self.floating_zoom_inside_window_locked,
         }) else {
+            self.zoom_trace_entry_fail("state");
             return false;
         };
 
@@ -436,6 +634,7 @@ impl ImageViewer {
             self.zoom_stage_window = crate::windows_zoom_stage::ZoomStageWindow::new();
         }
         if self.zoom_stage_window.is_none() {
+            self.zoom_trace_entry_fail("stage_window");
             return false;
         }
 
@@ -453,6 +652,7 @@ impl ImageViewer {
             stage.place_above(main_hwnd);
         }
         if !self.commit_floating_zoom_frame(entry_frame) {
+            self.zoom_trace_entry_fail("commit");
             return false;
         }
         // Wait one DWM composition before cloaking main_hwnd so zoom_hwnd is on screen (0px vanish flash on both zoom-in and zoom-out).
@@ -462,6 +662,16 @@ impl ImageViewer {
         if !cloaked {
             if let Some(stage) = self.zoom_stage_window.as_mut() {
                 stage.hide();
+            }
+            if zoom_trace_enabled() {
+                let stage_visible = self.zoom_trace_stage_visible();
+                let is_video = self.zoom_trace_is_video();
+                zoom_trace("entry", || {
+                    format!(
+                        "result=fail reason=cloak cloak_ok=false {}",
+                        zoom_trace_prefix(main_hwnd, stage_visible, is_video, false)
+                    )
+                });
             }
             return false;
         }
@@ -493,6 +703,17 @@ impl ImageViewer {
             allow_ctrl_wheel,
             pending_inputs: PendingZoomStageInputs::default(),
             key_interrupt_synced_view: None,
+            travelling_media_paint_logged: false,
+        });
+        let stage_visible = self.zoom_trace_stage_visible();
+        let is_video = self.zoom_trace_is_video();
+        let target_rect = entry_frame.window_rect;
+        zoom_trace("entry", || {
+            format!(
+                "result=ok cloak_ok={cloaked} target_rect={:?} resized_main=false client_matches=false painted_frames=0 uncloaked_under_stage=false uncloaked_frames_presented=0 c_refresh={last_committed_c_refresh:?} did_flush=true reenter=false {}",
+                zoom_trace_rect(target_rect),
+                zoom_trace_prefix(main_hwnd, stage_visible, is_video, false)
+            )
         });
         ctx.request_repaint();
         true
@@ -617,6 +838,7 @@ impl ImageViewer {
                 return;
             }
             self.floating_zoom_settled_zoom = None;
+            let did_flush = session.main_cloaked;
             if session.main_cloaked {
                 crate::windows_env::set_window_cloaked(main_hwnd, false);
                 crate::windows_zoom_stage::dwm_flush();
@@ -631,6 +853,34 @@ impl ImageViewer {
                 allow_ctrl_wheel,
             );
             crate::windows_env::sync_main_window_cursor_pos(main_hwnd);
+            let (target_rect, resized_main, uncloaked_under_stage, uncloaked_frames_presented) =
+                match session.phase {
+                    FloatingZoomPhase::Settling {
+                        target_rect,
+                        resized_main,
+                        uncloaked_under_stage,
+                        uncloaked_frames_presented,
+                        ..
+                    } => (
+                        target_rect,
+                        resized_main,
+                        uncloaked_under_stage,
+                        uncloaked_frames_presented,
+                    ),
+                    FloatingZoomPhase::Travelling { .. } => {
+                        (session.state.last_window_rect, false, false, 0)
+                    }
+                };
+            let stage_visible = self.zoom_trace_stage_visible();
+            let is_video = self.zoom_trace_is_video();
+            zoom_trace("key_interrupt_reveal", || {
+                format!(
+                    "target_rect={:?} resized_main={resized_main} painted_frames={painted_frames} uncloaked_under_stage={uncloaked_under_stage} uncloaked_frames_presented={uncloaked_frames_presented} c_refresh={:?} did_flush={did_flush} reenter=false {}",
+                    zoom_trace_rect(target_rect),
+                    crate::windows_zoom_stage::dwm_composition_refresh_count(),
+                    zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                )
+            });
             ctx.request_repaint();
             return;
         }
@@ -686,12 +936,24 @@ impl ImageViewer {
                     // Bypass quiet settle grace immediately (0ms delay): freeze right where the
                     // user interrupted/grabbed it and start settling `main_hwnd` in this frame.
                     let frame = session.state.freeze_for_interrupt();
+                    let target_rect = frame.window_rect;
                     session.phase = self.begin_settling_main_window(
                         ctx,
                         main_hwnd,
                         &session.state,
-                        frame.window_rect,
+                        target_rect,
                     );
+                    let stage_visible = self.zoom_trace_stage_visible();
+                    let is_video = self.zoom_trace_is_video();
+                    zoom_trace("settling_start", || {
+                        format!(
+                            "reason=soft_interrupt target_rect={:?} resized_main=true client_matches=false painted_frames=0 uncloaked_under_stage={} uncloaked_frames_presented=0 c_refresh={:?} did_flush=false reenter=false {}",
+                            zoom_trace_rect(target_rect),
+                            !session.main_cloaked,
+                            crate::windows_zoom_stage::dwm_composition_refresh_count(),
+                            zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                        )
+                    });
                     self.floating_zoom_session = Some(session);
                     ctx.request_repaint();
                     return;
@@ -714,12 +976,24 @@ impl ImageViewer {
                     let check_now = Instant::now();
                     if should_enter_settling_from_travelling(Some(since), check_now, false, false) {
                         let frame = session.state.current_frame();
+                        let target_rect = frame.window_rect;
                         session.phase = self.begin_settling_main_window(
                             ctx,
                             main_hwnd,
                             &session.state,
-                            frame.window_rect,
+                            target_rect,
                         );
+                        let stage_visible = self.zoom_trace_stage_visible();
+                        let is_video = self.zoom_trace_is_video();
+                        zoom_trace("settling_start", || {
+                            format!(
+                                "reason=quiet_grace target_rect={:?} resized_main=true client_matches=false painted_frames=0 uncloaked_under_stage={} uncloaked_frames_presented=0 c_refresh={:?} did_flush=false reenter=false {}",
+                                zoom_trace_rect(target_rect),
+                                !session.main_cloaked,
+                                crate::windows_zoom_stage::dwm_composition_refresh_count(),
+                                zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                            )
+                        });
                         self.floating_zoom_session = Some(session);
                         ctx.request_repaint();
                         return;
@@ -864,6 +1138,16 @@ impl ImageViewer {
                                 session.main_cloaked = false;
                             }
                             uncloaked_under_stage = true;
+                            let stage_visible = self.zoom_trace_stage_visible();
+                            let is_video = self.zoom_trace_is_video();
+                            zoom_trace("uncloak_under_stage", || {
+                                format!(
+                                    "target_rect={:?} resized_main={resized_main} client_matches={client_matches} painted_frames={painted_frames} uncloaked_under_stage=true uncloaked_frames_presented={uncloaked_frames_presented} c_refresh={current_c_refresh:?} did_flush=false reenter=false elapsed_ms={} {}",
+                                    zoom_trace_rect(target_rect),
+                                    started_at.elapsed().as_millis() as u64,
+                                    zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                                )
+                            });
                             session.phase = FloatingZoomPhase::Settling {
                                 target_rect,
                                 resized_main,
@@ -895,13 +1179,17 @@ impl ImageViewer {
                             ctx.request_repaint();
                         }
                         FloatingZoomSettleAction::Reveal { needs_dwm_flush } => {
+                            let elapsed = started_at.elapsed();
                             // 1) Ensure `main_hwnd` is uncloaked and DWM has composited it.
+                            let mut did_flush = false;
                             if session.main_cloaked {
                                 crate::windows_env::set_window_cloaked(main_hwnd, false);
                                 session.main_cloaked = false;
                                 crate::windows_zoom_stage::dwm_flush();
+                                did_flush = true;
                             } else if needs_dwm_flush {
                                 crate::windows_zoom_stage::dwm_flush();
+                                did_flush = true;
                             }
                             // 2) Drain any mouse events that arrived before/during flush.
                             let reveal_now = Instant::now();
@@ -945,6 +1233,16 @@ impl ImageViewer {
                                         last_update_exit: None,
                                         settled_since: None,
                                     };
+                                    let stage_visible = self.zoom_trace_stage_visible();
+                                    let is_video = self.zoom_trace_is_video();
+                                    zoom_trace("reveal", || {
+                                        format!(
+                                            "branch=reenter reenter=true target_rect={:?} resized_main={resized_main} client_matches={client_matches} painted_frames={painted_frames} uncloaked_under_stage={uncloaked_under_stage} uncloaked_frames_presented={uncloaked_frames_presented} c_refresh={current_c_refresh:?} did_flush={did_flush} elapsed_ms={} {}",
+                                            zoom_trace_rect(target_rect),
+                                            elapsed.as_millis() as u64,
+                                            zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                                        )
+                                    });
                                     self.floating_zoom_session = Some(session);
                                     ctx.request_repaint();
                                     return;
@@ -983,6 +1281,28 @@ impl ImageViewer {
                                 target_rect,
                                 session.pending_inputs,
                             );
+                            let branch = if elapsed >= FLOATING_ZOOM_SETTLE_HARD_TIMEOUT {
+                                "hard_timeout"
+                            } else if uncloaked_under_stage
+                                && uncloaked_frames_presented
+                                    >= FLOATING_ZOOM_UNCLOAKED_REVEAL_FRAMES
+                            {
+                                "normal"
+                            } else if elapsed >= FLOATING_ZOOM_SETTLE_TIMEOUT {
+                                "timeout"
+                            } else {
+                                "normal"
+                            };
+                            let stage_visible = self.zoom_trace_stage_visible();
+                            let is_video = self.zoom_trace_is_video();
+                            zoom_trace("reveal", || {
+                                format!(
+                                    "branch={branch} reenter=false target_rect={:?} resized_main={resized_main} client_matches={client_matches} painted_frames={painted_frames} uncloaked_under_stage={uncloaked_under_stage} uncloaked_frames_presented={uncloaked_frames_presented} c_refresh={current_c_refresh:?} did_flush={did_flush} elapsed_ms={} {}",
+                                    zoom_trace_rect(target_rect),
+                                    elapsed.as_millis() as u64,
+                                    zoom_trace_prefix(main_hwnd, stage_visible, is_video, false),
+                                )
+                            });
                             ctx.request_repaint();
                         }
                     }

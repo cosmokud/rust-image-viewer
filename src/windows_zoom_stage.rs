@@ -22,10 +22,10 @@ use winapi::um::winuser::{
     ShowWindow, UpdateLayeredWindow, CS_DBLCLKS, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
     HWND_TOP, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MK_CONTROL, MK_SHIFT, SM_CXDOUBLECLK,
     SM_CYDOUBLECLK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    VK_CONTROL, VK_MENU, VK_SHIFT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+    VK_CONTROL, VK_MENU, VK_SHIFT, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 
 use crate::app::{ZoomStageModifiers, ZoomStageMouseEvent};
@@ -386,6 +386,10 @@ unsafe extern "system" fn zoom_stage_wndproc(
             1
         }
         WM_XBUTTONUP => 1,
+        // Stage rects are always placed in physical pixels via `UpdateLayeredWindow`;
+        // letting `DefWindowProcW` apply the OS-suggested rect would misplace/resize the
+        // stage across mixed-DPI monitors.
+        WM_DPICHANGED => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -518,6 +522,7 @@ impl ZoomStageWindow {
             if hwnd.is_null() {
                 return None;
             }
+            crate::windows_env::disable_window_transitions(hwnd);
             Some(Self {
                 hwnd,
                 surface: None,
@@ -530,6 +535,10 @@ impl ZoomStageWindow {
 
     pub(crate) fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
     }
 
     /// Places `zoom_hwnd` immediately above `main_hwnd` in Z-order (preserving topmost if set).

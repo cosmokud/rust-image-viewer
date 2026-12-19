@@ -657,8 +657,10 @@ impl ImageViewer {
             && matches!(self.current_media_type, Some(MediaType::Video))
             && !self.startup_ready_to_show();
         // While the Win32 layered floating zoom stage is `Travelling`, `main_hwnd` is DWM-cloaked
-        // and invisible: skip expensive egui controls/image layout work so cloaked `SwapBuffers`
-        // finishes in <0.2ms with zero GPU contention (detached Settings/Stash viewports stay alive).
+        // and invisible: skip expensive egui chrome/controls/input layout work. Instead of leaving
+        // the frame clear-only, paint the frozen solo media below so both `FLIP_DISCARD` swapchain
+        // backbuffers retain the media frame if DWM exposes `main_hwnd` during a cloak/MPO/G-Sync
+        // transition (detached Settings/Stash viewports stay alive).
         let skip_cloaked_zoom_travelling = self.floating_zoom_stage_is_travelling();
         let skip_drawing = skip_startup_video_draw || skip_cloaked_zoom_travelling;
 
@@ -717,6 +719,9 @@ impl ImageViewer {
 
         // Draw image/video and check if draw animations need repaint
         let draw_animation_active = if skip_drawing {
+            if skip_cloaked_zoom_travelling && !skip_startup_video_draw {
+                self.paint_solo_media_only(ui);
+            }
             false
         } else {
             self.draw_image(ui)
