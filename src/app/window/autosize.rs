@@ -227,6 +227,7 @@ impl ImageViewer {
 
         // Handle image texture updates
         let allow_image_animation = self.mode().is_solo();
+        let mut commit_retained_placeholder = false;
         if let Some(ref mut img) = self.image {
             // In manga mode, keep the main image static (first frame only).
             let allow_animation = allow_image_animation;
@@ -317,6 +318,9 @@ impl ImageViewer {
                 self.image_texture_dims = Some((w, h));
                 self.texture_frame = img.current_frame_index();
                 self.solo_texture_updated_this_frame = true;
+                if self.retained_media_placeholder_visible {
+                    commit_retained_placeholder = true;
+                }
             }
 
             // Only request repaint for animated images that are not paused
@@ -333,6 +337,13 @@ impl ImageViewer {
                     needs_repaint = true;
                 }
             }
+        }
+
+        if commit_retained_placeholder {
+            // The completed frame's texture is now uploaded: hand the view over from the
+            // retained placeholder (layout runs right after `update_texture`).
+            self.retained_media_placeholder_visible = false;
+            self.consume_deferred_media_view_reset();
         }
 
         // Handle video frame updates

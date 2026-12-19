@@ -912,6 +912,228 @@ pub(crate) fn solo_navigation_keeps_previous_image_visible_until_next_ready() {
 }
 
 #[test]
+pub(crate) fn retained_placeholder_uses_source_display_dims_over_lod_texture_dims() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from("image_a.png");
+    let image_b = PathBuf::from("image_b.png");
+    let image_c = PathBuf::from("image_c.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone(), image_c.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_a.clone(),
+        ImageFrame::from_rgba(vec![255, 0, 0, 255], 8, 6, 0),
+        4000,
+        3000,
+    ));
+    viewer.texture = Some(ctx.load_texture(
+        "lod_downscaled_frame",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    // What update_texture records for a still: the decoded LOD texture's texel size.
+    viewer.image_texture_dims = Some((8, 6));
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+
+    let first = viewer
+        .capture_current_media_placeholder()
+        .expect("displayed image must be capturable");
+    assert_eq!(
+        first.dims,
+        (4000, 3000),
+        "placeholder must carry the source display dimensions the solo camera zoom is based on, not the LOD texel size"
+    );
+
+    // First swap installs the display-sized placeholder while the next image loads.
+    viewer.set_current_index_clamped(1);
+    viewer.load_media_internal(&image_b, true);
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(viewer.image.is_none());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+
+    // Chained rapid navigation while already showing the retained placeholder keeps the
+    // placeholder's display dimensions (there is no loaded image to read them from).
+    viewer.set_current_index_clamped(2);
+    viewer.load_media_internal(&image_c, true);
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(viewer.texture.is_some());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+    assert_eq!(viewer.zoom, 0.36);
+    assert_eq!(viewer.media_display_dimensions(), Some((4000, 3000)));
+}
+
+#[test]
+pub(crate) fn completed_image_keeps_placeholder_across_same_frame_next_navigation() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from("image_a.png");
+    let image_b = PathBuf::from("image_b.png");
+    let image_c = PathBuf::from("image_c.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone(), image_c.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_a.clone(),
+        ImageFrame::from_rgba(vec![255, 0, 0, 255], 8, 6, 0),
+        4000,
+        3000,
+    ));
+    viewer.texture = Some(ctx.load_texture(
+        "current_image_before_completion",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    viewer.image_texture_dims = Some((8, 6));
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+
+    viewer.set_current_index_clamped(1);
+    viewer.load_media_internal(&image_b, true);
+    // The nonexistent relative path falls back to a one-item scan list; restore the real list
+    // and target index for navigation.
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone(), image_c.clone()]);
+    viewer.set_current_index_clamped(1);
+    let request_id = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("navigation load pending")
+        .request_id;
+
+    let loaded_b = LoadedImage::from_single_frame(
+        image_b.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 255, 255].repeat(24), 6, 4, 0),
+        2000,
+        1000,
+    );
+    viewer
+        .media_load_coordinator
+        .push_test_result(MediaLoadResult::Image {
+            request_id,
+            path: image_b.clone(),
+            result: Ok(AsyncImageLoad {
+                image: loaded_b,
+                stream_kind: None,
+                max_texture_side: 2048,
+                gif_filter: FilterType::Triangle,
+            }),
+            worker_elapsed: Duration::from_millis(1),
+        });
+
+    // poll_pending_media_load runs before handle_input: B completes while the placeholder
+    // from A is still the last painted frame.
+    viewer.poll_pending_media_load(&ctx);
+    assert!(viewer.image.is_some(), "B is decoded and ready");
+    assert!(
+        viewer.retained_media_placeholder_visible,
+        "placeholder stays up until update_texture uploads B"
+    );
+    assert!(viewer.texture.is_some());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+    assert_eq!(
+        viewer.zoom, 0.36,
+        "frozen placeholder view is kept until the upload commits"
+    );
+    assert!(viewer.defer_media_view_reset);
+    assert_eq!(viewer.media_display_dimensions(), Some((4000, 3000)));
+
+    // Same frame, before update_texture: the user presses Next to C.
+    viewer.next_image();
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(
+        viewer.texture.is_some(),
+        "Next in the completion frame must not drop the visible placeholder"
+    );
+    assert!(viewer.image.is_none());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+    assert_eq!(viewer.zoom, 0.36);
+    assert!(viewer.defer_media_view_reset);
+    assert_eq!(
+        viewer.pending_media_load.as_ref().map(|p| p.path.clone()),
+        Some(image_c)
+    );
+    assert!(
+        !viewer.image_changed,
+        "no layout may run for the placeholder while C loads"
+    );
+}
+
+#[test]
+pub(crate) fn completed_image_commits_placeholder_after_texture_upload() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from("image_a.png");
+    let image_b = PathBuf::from("image_b.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_a.clone(),
+        ImageFrame::from_rgba(vec![255, 0, 0, 255], 8, 6, 0),
+        4000,
+        3000,
+    ));
+    viewer.texture = Some(ctx.load_texture(
+        "current_image_before_completion",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    viewer.image_texture_dims = Some((8, 6));
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+
+    viewer.set_current_index_clamped(1);
+    viewer.load_media_internal(&image_b, true);
+    let request_id = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("navigation load pending")
+        .request_id;
+    viewer
+        .media_load_coordinator
+        .push_test_result(MediaLoadResult::Image {
+            request_id,
+            path: image_b.clone(),
+            result: Ok(AsyncImageLoad {
+                image: LoadedImage::from_single_frame(
+                    image_b.clone(),
+                    ImageFrame::from_rgba(vec![0, 0, 255, 255].repeat(24), 6, 4, 0),
+                    2000,
+                    1000,
+                ),
+                stream_kind: None,
+                max_texture_side: 2048,
+                gif_filter: FilterType::Triangle,
+            }),
+            worker_elapsed: Duration::from_millis(1),
+        });
+
+    viewer.poll_pending_media_load(&ctx);
+    assert!(viewer.retained_media_placeholder_visible);
+
+    // update_texture is the point where the completed frame actually replaces the placeholder.
+    viewer.update_texture(&ctx);
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert!(!viewer.defer_media_view_reset);
+    assert!(viewer.texture.is_some());
+    assert_eq!(
+        viewer.image_texture_dims,
+        Some((6, 4)),
+        "image_texture_dims returns to the uploaded texture's texel dimensions"
+    );
+    assert_eq!(viewer.texture_frame, 0);
+    assert_eq!(viewer.media_display_dimensions(), Some((2000, 1000)));
+    assert!(
+        viewer.image_changed,
+        "layout still runs after the upload commits B"
+    );
+}
+
+#[test]
 pub(crate) fn floating_fullscreen_entry_carries_floating_view_without_fullscreen_memory() {
     let mut viewer = ImageViewer::default();
     viewer.config.fullscreen_reset_fit_on_mode_switch = false;
@@ -1592,6 +1814,63 @@ pub(crate) fn fullscreen_remember_view_state_in_ram_saves_without_explicit_memor
     assert_eq!(state.zoom, 2.5);
     assert_eq!(state.zoom_target, 2.75);
     assert_eq!(state.offset, egui::vec2(120.0, -80.0));
+}
+
+#[test]
+pub(crate) fn fullscreen_view_state_save_skips_retained_placeholder_and_pending_target() {
+    let mut viewer = ImageViewer::default();
+    let image_a = std::path::PathBuf::from("image_a.png");
+    let image_b = std::path::PathBuf::from("image_b.png");
+    viewer.image_list = vec![image_a.clone(), image_b.clone()];
+    viewer.current_index = 1;
+    set_test_mode(
+        &mut viewer,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    viewer.config.fullscreen_remember_view_state_in_ram = true;
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+    viewer.offset = egui::vec2(12.0, -8.0);
+    viewer.retained_media_placeholder_visible = true;
+
+    viewer.save_current_fullscreen_view_state();
+    assert!(
+        !viewer.fullscreen_view_states.contains_key(&image_b),
+        "the placeholder's camera must not be saved under the still-loading target path"
+    );
+
+    // A target load with nothing rendered yet must not store the pre-layout camera either.
+    viewer.retained_media_placeholder_visible = false;
+    viewer.pending_media_load = Some(PendingMediaLoad {
+        request_id: 1,
+        path: image_b.clone(),
+        kind: PendingMediaLoadKind::Image,
+        max_texture_side: None,
+        preserve_view_on_complete: false,
+        started_at: Instant::now(),
+        show_loading_overlay: true,
+    });
+    viewer.save_current_fullscreen_view_state();
+    assert!(!viewer.fullscreen_view_states.contains_key(&image_b));
+
+    // Once a real image is displayed, saving works as before.
+    viewer.pending_media_load = None;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_b.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 255, 255], 2, 2, 0),
+        2,
+        2,
+    ));
+    viewer.zoom = 2.5;
+    viewer.zoom_target = 2.75;
+    viewer.save_current_fullscreen_view_state();
+    let state = viewer
+        .fullscreen_view_states
+        .get(&image_b)
+        .expect("loaded image view state saves normally");
+    assert_eq!(state.zoom, 2.5);
+    assert_eq!(state.zoom_target, 2.75);
 }
 
 #[test]

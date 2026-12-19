@@ -257,6 +257,9 @@ impl ImageViewer {
         if keep_current_view_until_swap {
             self.freeze_current_media_view();
             self.defer_media_view_reset = true;
+            // The visible placeholder is already laid out: a layout pending for a superseded
+            // target must not run for it while the new target loads.
+            self.image_changed = false;
         } else {
             self.reset_media_view_for_swap();
             self.defer_media_view_reset = false;
@@ -473,6 +476,18 @@ impl ImageViewer {
         if !self.mode().is_fullscreen()
             || !self.mode().is_solo()
             || !self.config.fullscreen_remember_view_state_in_ram
+        {
+            return;
+        }
+
+        // While a retained placeholder is what is on screen, or a pending load has nothing
+        // rendered yet, `image_list[current_index]` names the incoming file while the camera
+        // still belongs to the previous media or a pre-layout default. Saving that under the
+        // incoming path would poison its remembered view state.
+        if self.retained_media_placeholder_visible
+            || (self.pending_media_load.is_some()
+                && self.image.is_none()
+                && self.video_player.is_none())
         {
             return;
         }
