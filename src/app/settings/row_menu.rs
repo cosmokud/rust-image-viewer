@@ -859,7 +859,7 @@ impl ImageViewer {
             // a new click extends the sequence (a third click locks in triple at once).
             let mut binding = expire_pending_mouse_click(&mut capture, now);
             if binding.is_none() {
-                binding = poll_mouse_area_click(ctx, &mut capture, mouse_area_rect, now);
+                binding = poll_mouse_area_click(ctx, &mut capture, mouse_area_rect, now, modifiers);
             }
             if let Some(binding) = binding {
                 capture.pending_click = None;
@@ -901,19 +901,24 @@ impl ImageViewer {
 pub(crate) const CAPTURE_MULTI_CLICK_DELAY_SECS: f64 = 0.30;
 const CAPTURE_CLICK_MAX_DIST: f32 = 6.0;
 
-/// The binding text a mouse click sequence records.
-fn capture_mouse_binding(button: CaptureMouseButton, count: u8) -> InputBinding {
-    match (button, count) {
-        (CaptureMouseButton::Left, 1) => InputBinding::MouseLeft,
-        (CaptureMouseButton::Left, 2) => InputBinding::MouseLeftDouble,
-        (CaptureMouseButton::Left, _) => InputBinding::MouseLeftTriple,
-        (CaptureMouseButton::Right, 1) => InputBinding::MouseRight,
-        (CaptureMouseButton::Right, 2) => InputBinding::MouseRightDouble,
-        (CaptureMouseButton::Right, _) => InputBinding::MouseRightTriple,
-        (CaptureMouseButton::Middle, 1) => InputBinding::MouseMiddle,
-        (CaptureMouseButton::Middle, 2) => InputBinding::MouseMiddleDouble,
-        (CaptureMouseButton::Middle, _) => InputBinding::MouseMiddleTriple,
-    }
+/// The binding a mouse click sequence records, with any held modifiers folded in.
+fn capture_mouse_binding(
+    button: CaptureMouseButton,
+    count: u8,
+    modifiers: ShortcutModifier,
+) -> InputBinding {
+    let gesture = match (button, count) {
+        (CaptureMouseButton::Left, 1) => MouseGesture::Left,
+        (CaptureMouseButton::Left, 2) => MouseGesture::LeftDouble,
+        (CaptureMouseButton::Left, _) => MouseGesture::LeftTriple,
+        (CaptureMouseButton::Right, 1) => MouseGesture::Right,
+        (CaptureMouseButton::Right, 2) => MouseGesture::RightDouble,
+        (CaptureMouseButton::Right, _) => MouseGesture::RightTriple,
+        (CaptureMouseButton::Middle, 1) => MouseGesture::Middle,
+        (CaptureMouseButton::Middle, 2) => MouseGesture::MiddleDouble,
+        (CaptureMouseButton::Middle, _) => MouseGesture::MiddleTriple,
+    };
+    InputBinding::mouse_with_modifiers(gesture, modifiers)
 }
 
 /// Converts a captured binding to the text a row stores. Key rows accept a single
@@ -941,7 +946,11 @@ fn expire_pending_mouse_click(capture: &mut SettingsCapture, now: f64) -> Option
     let pending = capture.pending_click?;
     if now - pending.last_time >= CAPTURE_MULTI_CLICK_DELAY_SECS {
         capture.pending_click = None;
-        Some(capture_mouse_binding(pending.button, pending.count))
+        Some(capture_mouse_binding(
+            pending.button,
+            pending.count,
+            pending.modifiers,
+        ))
     } else {
         None
     }
@@ -950,12 +959,15 @@ fn expire_pending_mouse_click(capture: &mut SettingsCapture, now: f64) -> Option
 /// Watches clicks inside the Mouse Area. Left/right/middle clicks feed the
 /// multi-click counter; the third click locks in a triple immediately, while
 /// single/double waits for the delay handled by `expire_pending_mouse_click`.
-/// Extra mouse buttons record as single clicks right away.
+/// A click sequence only extends while the same modifiers stay held (a combo
+/// change settles the previous click and starts a new sequence). Extra mouse
+/// buttons record as single clicks right away, with held modifiers folded in.
 fn poll_mouse_area_click(
     ctx: &egui::Context,
     capture: &mut SettingsCapture,
     mouse_area_rect: Option<egui::Rect>,
     now: f64,
+    modifiers: ShortcutModifier,
 ) -> Option<InputBinding> {
     let area = mouse_area_rect?;
     let pos = ctx.input(|input| input.pointer.interact_pos())?;
@@ -972,28 +984,35 @@ fn poll_mouse_area_click(
         }
         if let Some(pending) = capture.pending_click {
             if pending.button == button
+                && pending.modifiers == modifiers
                 && now - pending.last_time <= CAPTURE_MULTI_CLICK_DELAY_SECS
                 && pending.last_pos.distance(pos) <= CAPTURE_CLICK_MAX_DIST
             {
                 if pending.count >= 2 {
                     capture.pending_click = None;
-                    return Some(capture_mouse_binding(button, 3));
+                    return Some(capture_mouse_binding(button, 3, modifiers));
                 }
                 capture.pending_click = Some(PendingMouseClick {
                     button,
+                    modifiers,
                     count: pending.count + 1,
                     last_time: now,
                     last_pos: pos,
                 });
                 return None;
             }
-            // Different button, moved too far or the delay already lapsed:
+            // Different button/modifiers, moved too far or the delay already lapsed:
             // settle the previous click before this new one can start.
             capture.pending_click = None;
-            return Some(capture_mouse_binding(pending.button, pending.count));
+            return Some(capture_mouse_binding(
+                pending.button,
+                pending.count,
+                pending.modifiers,
+            ));
         }
         capture.pending_click = Some(PendingMouseClick {
             button,
+            modifiers,
             count: 1,
             last_time: now,
             last_pos: pos,
@@ -1002,10 +1021,16 @@ fn poll_mouse_area_click(
     }
     if capture.pending_click.is_none() {
         if ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Extra1)) {
-            return Some(InputBinding::Mouse4);
+            return Some(InputBinding::mouse_with_modifiers(
+                MouseGesture::Mouse4,
+                modifiers,
+            ));
         }
         if ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Extra2)) {
-            return Some(InputBinding::Mouse5);
+            return Some(InputBinding::mouse_with_modifiers(
+                MouseGesture::Mouse5,
+                modifiers,
+            ));
         }
     }
     None
@@ -1018,10 +1043,25 @@ fn mouse_click_progress_label(click: &PendingMouseClick) -> String {
         CaptureMouseButton::Right => "Right",
         CaptureMouseButton::Middle => "Middle",
     };
-    if click.count <= 1 {
+    let click_label = if click.count <= 1 {
         format!("{button} click")
     } else {
         format!("Double {button} click")
+    };
+    if click.modifiers.is_empty() {
+        click_label
+    } else {
+        let mut parts: Vec<&str> = Vec::new();
+        if click.modifiers.ctrl {
+            parts.push("Ctrl");
+        }
+        if click.modifiers.shift {
+            parts.push("Shift");
+        }
+        if click.modifiers.alt {
+            parts.push("Alt");
+        }
+        format!("{} + {click_label}", parts.join(" + "))
     }
 }
 
@@ -1036,7 +1076,7 @@ fn capture_capability_note(control: crate::settings_registry::RowControl) -> &'s
         }
         crate::settings_registry::RowControl::BindingText
         | crate::settings_registry::RowControl::BindingListText => {
-            "Key combos allowed — Ctrl/Shift/Alt + key, single keys, mouse clicks (single/double/triple), or wheel (numpad keys are distinct)."
+            "Key combos allowed — Ctrl/Shift/Alt + key or mouse click (single/double/triple), single keys, or wheel (numpad keys are distinct)."
         }
         _ => "",
     }
@@ -1052,10 +1092,17 @@ fn capture_live_hint(
 ) -> String {
     if let Some(click) = pending_click {
         let button = click.button.label();
-        return if click.count <= 1 {
-            format!("{button} click — click again for double, or wait to lock in single.")
+        let prefix = if click.modifiers.is_empty() {
+            String::new()
         } else {
-            format!("Double {button} click — click again for triple, or wait to lock in double.")
+            format!("{} + ", click.modifiers.as_str())
+        };
+        return if click.count <= 1 {
+            format!("{prefix}{button} click — click again for double, or wait to lock in single.")
+        } else {
+            format!(
+                "{prefix}Double {button} click — click again for triple, or wait to lock in double."
+            )
         };
     }
     if let Some(pending) = pending {
@@ -1113,20 +1160,36 @@ mod tests {
     }
 
     fn click_raw(pos: egui::Pos2, time: f64, button: egui::PointerButton) -> egui::RawInput {
+        click_raw_with_modifiers(pos, time, button, egui::Modifiers::NONE)
+    }
+
+    fn click_raw_with_modifiers(
+        pos: egui::Pos2,
+        time: f64,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) -> egui::RawInput {
         let mut raw = empty_raw(time);
+        raw.events.push(egui::Event::ModifiersChanged(modifiers));
         raw.events.push(egui::Event::PointerMoved(pos));
         raw.events.push(egui::Event::PointerButton {
             pos,
             button,
             pressed: true,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         });
         raw.events.push(egui::Event::PointerButton {
             pos,
             button,
             pressed: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         });
+        raw
+    }
+
+    fn modifiers_raw(time: f64, modifiers: egui::Modifiers) -> egui::RawInput {
+        let mut raw = empty_raw(time);
+        raw.events.push(egui::Event::ModifiersChanged(modifiers));
         raw
     }
 
@@ -1254,6 +1317,137 @@ mod tests {
             assert_eq!(capture.captured.as_deref(), Some(triple));
             assert!(capture.pending_click.is_none());
         }
+    }
+
+    #[test]
+    fn capture_mouse_click_with_ctrl_records_combo_after_release() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw_with_modifiers(pos, 1.0, egui::PointerButton::Primary, ctrl),
+        );
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None);
+        let pending_click = armed.pending_click.expect("click pending");
+        assert_eq!(pending_click.modifiers, ShortcutModifier::CTRL);
+
+        // The click settles into its combo text, but Ctrl still being held keeps it pending.
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            empty_raw(1.0 + CAPTURE_MULTI_CLICK_DELAY_SECS + 0.01),
+        );
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None, "Ctrl still held");
+        assert_eq!(armed.pending.as_deref(), Some("ctrl+mouse_left"));
+        assert!(armed.pending_click.is_none());
+
+        run_capture_frame(&mut viewer, &ctx, modifiers_raw(1.4, egui::Modifiers::NONE));
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("ctrl+mouse_left"));
+        viewer.apply_settings_capture(&ctx, &capture);
+        assert!(viewer.config.get_bindings(Action::NextImage).contains(
+            &InputBinding::MouseWithModifiers(MouseGesture::Left, ShortcutModifier::CTRL)
+        ));
+    }
+
+    #[test]
+    fn capture_shift_middle_triple_click_records_combo() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+        let mut shift = egui::Modifiers::NONE;
+        shift.shift = true;
+        for time in [1.0, 1.05, 1.1] {
+            run_capture_frame(
+                &mut viewer,
+                &ctx,
+                click_raw_with_modifiers(pos, time, egui::PointerButton::Middle, shift),
+            );
+        }
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None, "Shift still held");
+        assert_eq!(armed.pending.as_deref(), Some("shift+mouse_middle_triple"));
+        assert!(armed.pending_click.is_none());
+        run_capture_frame(&mut viewer, &ctx, modifiers_raw(1.2, egui::Modifiers::NONE));
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(
+            capture.captured.as_deref(),
+            Some("shift+mouse_middle_triple")
+        );
+        viewer.apply_settings_capture(&ctx, &capture);
+        assert!(viewer.config.get_bindings(Action::NextImage).contains(
+            &InputBinding::MouseWithModifiers(
+                MouseGesture::MiddleTriple,
+                ShortcutModifier {
+                    ctrl: false,
+                    shift: true,
+                    alt: false,
+                },
+            )
+        ));
+    }
+
+    #[test]
+    fn capture_click_sequence_does_not_merge_across_modifier_changes() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw_with_modifiers(pos, 1.0, egui::PointerButton::Primary, ctrl),
+        );
+        // A plain click on top of a ctrl click settles the ctrl sequence instead of
+        // forming ctrl+mouse_left_double.
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw_with_modifiers(
+                pos,
+                1.1,
+                egui::PointerButton::Primary,
+                egui::Modifiers::NONE,
+            ),
+        );
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("ctrl+mouse_left"));
+    }
+
+    #[test]
+    fn capture_extra_mouse_button_with_modifier_records_combo() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+        let mut alt = egui::Modifiers::NONE;
+        alt.alt = true;
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw_with_modifiers(pos, 1.0, egui::PointerButton::Extra1, alt),
+        );
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None, "Alt still held");
+        assert_eq!(armed.pending.as_deref(), Some("alt+mouse4"));
+        run_capture_frame(&mut viewer, &ctx, modifiers_raw(1.1, egui::Modifiers::NONE));
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("alt+mouse4"));
     }
 
     #[test]
@@ -1660,6 +1854,7 @@ mod tests {
         );
         let pending = PendingMouseClick {
             button: CaptureMouseButton::Left,
+            modifiers: ShortcutModifier::NONE,
             count: 2,
             last_time: 0.0,
             last_pos: egui::pos2(0.0, 0.0),
@@ -1839,6 +2034,7 @@ mod tests {
             held_modifiers: Some(ShortcutModifier::CTRL),
             pending_click: Some(PendingMouseClick {
                 button: CaptureMouseButton::Left,
+                modifiers: ShortcutModifier::NONE,
                 count: 1,
                 last_time: 0.0,
                 last_pos: egui::pos2(0.0, 0.0),

@@ -77,6 +77,7 @@ impl ImageViewer {
         if self.input_capture_active() {
             return false;
         }
+        let held = ShortcutModifier { ctrl, shift, alt };
         match binding {
             InputBinding::Key(key) => !ctrl && !shift && !alt && self.main_key_pressed(*key, input),
             InputBinding::KeyWithCtrl(key) => {
@@ -100,31 +101,36 @@ impl ImageViewer {
                     && modifiers.alt == alt
                     && self.numpad_input.pressed(*key)
             }
-            InputBinding::MouseLeft => input.pointer.button_pressed(egui::PointerButton::Primary),
+            InputBinding::MouseLeft => Self::plain_mouse_triggered(MouseGesture::Left, held, input),
             InputBinding::MouseRight => {
-                input.pointer.button_clicked(egui::PointerButton::Secondary)
+                Self::plain_mouse_triggered(MouseGesture::Right, held, input)
             }
-            InputBinding::MouseMiddle => input.pointer.button_pressed(egui::PointerButton::Middle),
-            InputBinding::MouseLeftDouble => input
-                .pointer
-                .button_double_clicked(egui::PointerButton::Primary),
-            InputBinding::MouseLeftTriple => input
-                .pointer
-                .button_triple_clicked(egui::PointerButton::Primary),
-            InputBinding::MouseRightDouble => input
-                .pointer
-                .button_double_clicked(egui::PointerButton::Secondary),
-            InputBinding::MouseRightTriple => input
-                .pointer
-                .button_triple_clicked(egui::PointerButton::Secondary),
-            InputBinding::MouseMiddleDouble => input
-                .pointer
-                .button_double_clicked(egui::PointerButton::Middle),
-            InputBinding::MouseMiddleTriple => input
-                .pointer
-                .button_triple_clicked(egui::PointerButton::Middle),
-            InputBinding::Mouse4 => input.pointer.button_pressed(egui::PointerButton::Extra1),
-            InputBinding::Mouse5 => input.pointer.button_pressed(egui::PointerButton::Extra2),
+            InputBinding::MouseMiddle => {
+                Self::plain_mouse_triggered(MouseGesture::Middle, held, input)
+            }
+            InputBinding::MouseLeftDouble => {
+                Self::plain_mouse_triggered(MouseGesture::LeftDouble, held, input)
+            }
+            InputBinding::MouseLeftTriple => {
+                Self::plain_mouse_triggered(MouseGesture::LeftTriple, held, input)
+            }
+            InputBinding::MouseRightDouble => {
+                Self::plain_mouse_triggered(MouseGesture::RightDouble, held, input)
+            }
+            InputBinding::MouseRightTriple => {
+                Self::plain_mouse_triggered(MouseGesture::RightTriple, held, input)
+            }
+            InputBinding::MouseMiddleDouble => {
+                Self::plain_mouse_triggered(MouseGesture::MiddleDouble, held, input)
+            }
+            InputBinding::MouseMiddleTriple => {
+                Self::plain_mouse_triggered(MouseGesture::MiddleTriple, held, input)
+            }
+            InputBinding::MouseWithModifiers(gesture, modifiers) => {
+                *modifiers == held && Self::mouse_gesture_triggered(*gesture, input)
+            }
+            InputBinding::Mouse4 => Self::plain_mouse_triggered(MouseGesture::Mouse4, held, input),
+            InputBinding::Mouse5 => Self::plain_mouse_triggered(MouseGesture::Mouse5, held, input),
             InputBinding::ScrollUp => input.smooth_scroll_delta.y > 0.0,
             InputBinding::ScrollDown => input.smooth_scroll_delta.y < 0.0,
             InputBinding::ScrollRight => input.smooth_scroll_delta.x > 0.0,
@@ -151,6 +157,7 @@ impl ImageViewer {
         if self.input_capture_active() {
             return false;
         }
+        let held = ShortcutModifier { ctrl, shift, alt };
         match binding {
             InputBinding::Key(key) => !ctrl && !shift && !alt && self.main_key_down(*key, input),
             InputBinding::KeyWithCtrl(key) => {
@@ -174,11 +181,24 @@ impl ImageViewer {
                     && modifiers.alt == alt
                     && self.numpad_input.down(*key)
             }
-            InputBinding::MouseLeft => input.pointer.button_down(egui::PointerButton::Primary),
-            InputBinding::MouseRight => input.pointer.button_down(egui::PointerButton::Secondary),
-            InputBinding::MouseMiddle => input.pointer.button_down(egui::PointerButton::Middle),
-            InputBinding::Mouse4 => input.pointer.button_down(egui::PointerButton::Extra1),
-            InputBinding::Mouse5 => input.pointer.button_down(egui::PointerButton::Extra2),
+            InputBinding::MouseLeft => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Left, input)
+            }
+            InputBinding::MouseRight => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Right, input)
+            }
+            InputBinding::MouseMiddle => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Middle, input)
+            }
+            InputBinding::Mouse4 => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Mouse4, input)
+            }
+            InputBinding::Mouse5 => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Mouse5, input)
+            }
+            InputBinding::MouseWithModifiers(gesture, modifiers) => {
+                *modifiers == held && Self::mouse_gesture_down(*gesture, input)
+            }
             InputBinding::MouseLeftDouble
             | InputBinding::MouseLeftTriple
             | InputBinding::MouseRightDouble
@@ -200,13 +220,62 @@ impl ImageViewer {
         }
     }
 
+    /// True when a mouse gesture's click event happened this frame (modifiers ignored).
+    pub(crate) fn mouse_gesture_triggered(gesture: MouseGesture, input: &egui::InputState) -> bool {
+        let button = gesture.pointer_button();
+        match gesture.click_count() {
+            // Single-button bindings keep their historical events: Right fires on
+            // click, the others on press so drag buttons start immediately.
+            1 if matches!(gesture, MouseGesture::Right) => input.pointer.button_clicked(button),
+            1 => input.pointer.button_pressed(button),
+            2 => input.pointer.button_double_clicked(button),
+            _ => input.pointer.button_triple_clicked(button),
+        }
+    }
+
+    /// True while a mouse gesture's button is held (multi-clicks cannot be held).
+    pub(crate) fn mouse_gesture_down(gesture: MouseGesture, input: &egui::InputState) -> bool {
+        gesture.click_count() == 1 && input.pointer.button_down(gesture.pointer_button())
+    }
+
+    /// A plain mouse binding fires only with no Ctrl/Shift/Alt held, mirroring keys.
+    fn plain_mouse_triggered(
+        gesture: MouseGesture,
+        held: ShortcutModifier,
+        input: &egui::InputState,
+    ) -> bool {
+        held.is_empty() && Self::mouse_gesture_triggered(gesture, input)
+    }
+
+    fn mouse_binding_modifiers(input: &egui::InputState) -> ShortcutModifier {
+        ShortcutModifier {
+            ctrl: input.modifiers.ctrl,
+            shift: input.modifiers.shift,
+            alt: input.modifiers.alt,
+        }
+    }
+
     pub(crate) fn mouse_binding_down(binding: &InputBinding, input: &egui::InputState) -> bool {
+        let held = Self::mouse_binding_modifiers(input);
         match binding {
-            InputBinding::MouseLeft => input.pointer.button_down(egui::PointerButton::Primary),
-            InputBinding::MouseRight => input.pointer.button_down(egui::PointerButton::Secondary),
-            InputBinding::MouseMiddle => input.pointer.button_down(egui::PointerButton::Middle),
-            InputBinding::Mouse4 => input.pointer.button_down(egui::PointerButton::Extra1),
-            InputBinding::Mouse5 => input.pointer.button_down(egui::PointerButton::Extra2),
+            InputBinding::MouseLeft => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Left, input)
+            }
+            InputBinding::MouseRight => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Right, input)
+            }
+            InputBinding::MouseMiddle => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Middle, input)
+            }
+            InputBinding::Mouse4 => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Mouse4, input)
+            }
+            InputBinding::Mouse5 => {
+                held.is_empty() && Self::mouse_gesture_down(MouseGesture::Mouse5, input)
+            }
+            InputBinding::MouseWithModifiers(gesture, modifiers) => {
+                *modifiers == held && Self::mouse_gesture_down(*gesture, input)
+            }
             _ => false,
         }
     }
@@ -215,32 +284,38 @@ impl ImageViewer {
         binding: &InputBinding,
         input: &egui::InputState,
     ) -> bool {
+        let held = Self::mouse_binding_modifiers(input);
         match binding {
-            InputBinding::MouseLeft => input.pointer.button_pressed(egui::PointerButton::Primary),
+            InputBinding::MouseLeft => Self::plain_mouse_triggered(MouseGesture::Left, held, input),
             InputBinding::MouseRight => {
-                input.pointer.button_clicked(egui::PointerButton::Secondary)
+                Self::plain_mouse_triggered(MouseGesture::Right, held, input)
             }
-            InputBinding::MouseMiddle => input.pointer.button_pressed(egui::PointerButton::Middle),
-            InputBinding::MouseLeftDouble => input
-                .pointer
-                .button_double_clicked(egui::PointerButton::Primary),
-            InputBinding::MouseLeftTriple => input
-                .pointer
-                .button_triple_clicked(egui::PointerButton::Primary),
-            InputBinding::MouseRightDouble => input
-                .pointer
-                .button_double_clicked(egui::PointerButton::Secondary),
-            InputBinding::MouseRightTriple => input
-                .pointer
-                .button_triple_clicked(egui::PointerButton::Secondary),
-            InputBinding::MouseMiddleDouble => input
-                .pointer
-                .button_double_clicked(egui::PointerButton::Middle),
-            InputBinding::MouseMiddleTriple => input
-                .pointer
-                .button_triple_clicked(egui::PointerButton::Middle),
-            InputBinding::Mouse4 => input.pointer.button_pressed(egui::PointerButton::Extra1),
-            InputBinding::Mouse5 => input.pointer.button_pressed(egui::PointerButton::Extra2),
+            InputBinding::MouseMiddle => {
+                Self::plain_mouse_triggered(MouseGesture::Middle, held, input)
+            }
+            InputBinding::MouseLeftDouble => {
+                Self::plain_mouse_triggered(MouseGesture::LeftDouble, held, input)
+            }
+            InputBinding::MouseLeftTriple => {
+                Self::plain_mouse_triggered(MouseGesture::LeftTriple, held, input)
+            }
+            InputBinding::MouseRightDouble => {
+                Self::plain_mouse_triggered(MouseGesture::RightDouble, held, input)
+            }
+            InputBinding::MouseRightTriple => {
+                Self::plain_mouse_triggered(MouseGesture::RightTriple, held, input)
+            }
+            InputBinding::MouseMiddleDouble => {
+                Self::plain_mouse_triggered(MouseGesture::MiddleDouble, held, input)
+            }
+            InputBinding::MouseMiddleTriple => {
+                Self::plain_mouse_triggered(MouseGesture::MiddleTriple, held, input)
+            }
+            InputBinding::MouseWithModifiers(gesture, modifiers) => {
+                *modifiers == held && Self::mouse_gesture_triggered(*gesture, input)
+            }
+            InputBinding::Mouse4 => Self::plain_mouse_triggered(MouseGesture::Mouse4, held, input),
+            InputBinding::Mouse5 => Self::plain_mouse_triggered(MouseGesture::Mouse5, held, input),
             _ => false,
         }
     }
@@ -318,21 +393,30 @@ mod tests {
     }
 
     fn click_raw_at(time: f64, button: egui::PointerButton) -> egui::RawInput {
+        click_raw_at_with_modifiers(time, button, egui::Modifiers::NONE)
+    }
+
+    fn click_raw_at_with_modifiers(
+        time: f64,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) -> egui::RawInput {
         let pos = egui::pos2(100.0, 100.0);
         let mut raw = egui::RawInput::default();
         raw.time = Some(time);
+        raw.events.push(egui::Event::ModifiersChanged(modifiers));
         raw.events.push(egui::Event::PointerMoved(pos));
         raw.events.push(egui::Event::PointerButton {
             pos,
             button,
             pressed: true,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         });
         raw.events.push(egui::Event::PointerButton {
             pos,
             button,
             pressed: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         });
         raw
     }
@@ -385,6 +469,93 @@ mod tests {
             assert!(!double_probe);
             assert!(!triple_probe);
         }
+    }
+
+    #[test]
+    fn modifier_mouse_bindings_require_matching_modifiers_and_gesture() {
+        let viewer = ImageViewer::default();
+        let ctrl_left =
+            InputBinding::MouseWithModifiers(MouseGesture::Left, ShortcutModifier::CTRL);
+        let shift_middle_triple = InputBinding::MouseWithModifiers(
+            MouseGesture::MiddleTriple,
+            ShortcutModifier {
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
+        );
+        let mut ctrl = egui::Modifiers::NONE;
+        ctrl.ctrl = true;
+        let mut shift = egui::Modifiers::NONE;
+        shift.shift = true;
+
+        // Ctrl + left click fires ctrl+mouse_left, not plain mouse_left, and only with
+        // the matching modifiers passed by the caller.
+        let check = |raw: egui::RawInput, flags: (bool, bool, bool), binding: InputBinding| {
+            probe(&viewer, raw, move |v, input| {
+                v.binding_triggered(&binding, input, flags.0, flags.1, flags.2)
+            })
+        };
+        assert!(check(
+            click_raw_at_with_modifiers(1.0, egui::PointerButton::Primary, ctrl),
+            (true, false, false),
+            ctrl_left.clone()
+        ));
+        assert!(!check(
+            click_raw_at_with_modifiers(2.0, egui::PointerButton::Primary, ctrl),
+            (false, false, false),
+            ctrl_left.clone()
+        ));
+        assert!(!check(
+            click_raw_at_with_modifiers(3.0, egui::PointerButton::Primary, ctrl),
+            (true, false, false),
+            InputBinding::MouseLeft
+        ));
+        // The static helper reads modifiers from the input state itself.
+        assert!(probe(
+            &viewer,
+            click_raw_at_with_modifiers(4.0, egui::PointerButton::Primary, ctrl),
+            |_v, input| ImageViewer::mouse_binding_triggered(&ctrl_left, input)
+        ));
+        assert!(!probe(
+            &viewer,
+            click_raw_at(5.0, egui::PointerButton::Primary),
+            |_v, input| ImageViewer::mouse_binding_triggered(&ctrl_left, input)
+        ));
+
+        // Shift + middle triple click fires on the third click only, never the plain
+        // triple-click binding.
+        let ctx = egui::Context::default();
+        let run = |time: f64| {
+            let mut triggered = false;
+            let mut plain_triggered = false;
+            let mut out = ctx.run_ui(
+                click_raw_at_with_modifiers(time, egui::PointerButton::Middle, shift),
+                |ui| {
+                    ui.input(|input| {
+                        triggered = viewer.binding_triggered(
+                            &shift_middle_triple,
+                            input,
+                            false,
+                            true,
+                            false,
+                        );
+                        plain_triggered = viewer.binding_triggered(
+                            &InputBinding::MouseMiddleTriple,
+                            input,
+                            false,
+                            true,
+                            false,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            (triggered, plain_triggered)
+        };
+        assert_eq!(run(1.0), (false, false), "one middle click is not triple");
+        assert_eq!(run(1.1), (false, false), "two middle clicks are not triple");
+        assert_eq!(run(1.16), (true, false), "third middle click fires combo");
     }
 
     #[test]

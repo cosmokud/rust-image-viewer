@@ -366,7 +366,6 @@ impl ImageViewer {
             let alt = input.modifiers.alt;
             let manga_fullscreen = self.mode().is_strip();
             let masonry_fullscreen = manga_fullscreen && self.mode().is_masonry();
-            let middle_pressed = input.pointer.button_pressed(egui::PointerButton::Middle);
             let secondary_clicked = input.pointer.button_clicked(egui::PointerButton::Secondary);
             let pointer_pos = input
                 .pointer
@@ -545,66 +544,17 @@ impl ImageViewer {
                                 actions_to_run.push(action);
                             }
                         }
-                        InputBinding::MouseMiddle => {
-                            if middle_pressed {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::MouseLeftDouble => {
-                            if input
-                                .pointer
-                                .button_double_clicked(egui::PointerButton::Primary)
-                            {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::MouseLeftTriple => {
-                            if input
-                                .pointer
-                                .button_triple_clicked(egui::PointerButton::Primary)
-                            {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::MouseRightDouble => {
-                            if input
-                                .pointer
-                                .button_double_clicked(egui::PointerButton::Secondary)
-                            {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::MouseRightTriple => {
-                            if input
-                                .pointer
-                                .button_triple_clicked(egui::PointerButton::Secondary)
-                            {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::MouseMiddleDouble => {
-                            if input
-                                .pointer
-                                .button_double_clicked(egui::PointerButton::Middle)
-                            {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::MouseMiddleTriple => {
-                            if input
-                                .pointer
-                                .button_triple_clicked(egui::PointerButton::Middle)
-                            {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::Mouse4 => {
-                            if input.pointer.button_pressed(egui::PointerButton::Extra1) {
-                                actions_to_run.push(action);
-                            }
-                        }
-                        InputBinding::Mouse5 => {
-                            if input.pointer.button_pressed(egui::PointerButton::Extra2) {
+                        InputBinding::MouseMiddle
+                        | InputBinding::MouseLeftDouble
+                        | InputBinding::MouseLeftTriple
+                        | InputBinding::MouseRightDouble
+                        | InputBinding::MouseRightTriple
+                        | InputBinding::MouseMiddleDouble
+                        | InputBinding::MouseMiddleTriple
+                        | InputBinding::Mouse4
+                        | InputBinding::Mouse5
+                        | InputBinding::MouseWithModifiers(_, _) => {
+                            if Self::mouse_binding_triggered(binding, input) {
                                 actions_to_run.push(action);
                             }
                         }

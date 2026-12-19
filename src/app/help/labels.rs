@@ -54,6 +54,20 @@ impl ImageViewer {
             InputBinding::MouseRightTriple => "Right Triple Click".to_string(),
             InputBinding::MouseMiddleDouble => "Middle Double Click".to_string(),
             InputBinding::MouseMiddleTriple => "Middle Triple Click".to_string(),
+            InputBinding::MouseWithModifiers(gesture, modifiers) => {
+                let mut parts: Vec<&str> = Vec::new();
+                if modifiers.ctrl {
+                    parts.push("Ctrl");
+                }
+                if modifiers.shift {
+                    parts.push("Shift");
+                }
+                if modifiers.alt {
+                    parts.push("Alt");
+                }
+                parts.push(gesture.help_label());
+                parts.join(" + ")
+            }
             InputBinding::Mouse4 => "Mouse 4".to_string(),
             InputBinding::Mouse5 => "Mouse 5".to_string(),
             InputBinding::ScrollUp => "Wheel Up".to_string(),

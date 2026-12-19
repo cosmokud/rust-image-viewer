@@ -39,6 +39,13 @@ pub(crate) fn binding_to_string(binding: &InputBinding) -> String {
         InputBinding::MouseRightTriple => "mouse_right_triple".to_string(),
         InputBinding::MouseMiddleDouble => "mouse_middle_double".to_string(),
         InputBinding::MouseMiddleTriple => "mouse_middle_triple".to_string(),
+        InputBinding::MouseWithModifiers(gesture, modifiers) => {
+            if modifiers.is_empty() {
+                gesture.as_str().to_string()
+            } else {
+                format!("{}+{}", modifiers.as_str(), gesture.as_str())
+            }
+        }
         InputBinding::Mouse4 => "mouse4".to_string(),
         InputBinding::Mouse5 => "mouse5".to_string(),
         InputBinding::ScrollUp => "scroll_up".to_string(),

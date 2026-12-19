@@ -344,6 +344,8 @@ impl CaptureMouseButton {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingMouseClick {
     pub(crate) button: CaptureMouseButton,
+    /// Modifiers held for this click sequence (each click must match to extend it).
+    pub(crate) modifiers: ShortcutModifier,
     pub(crate) count: u8,
     pub(crate) last_time: f64,
     pub(crate) last_pos: egui::Pos2,

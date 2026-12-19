@@ -542,7 +542,9 @@ pub(crate) fn multi_modifier_key_bindings_roundtrip_canonically() {
 
 #[test]
 pub(crate) fn mouse_multi_click_bindings_roundtrip() {
-    use crate::config::{binding_to_string, parse_input_binding, InputBinding};
+    use crate::config::{
+        binding_to_string, parse_input_binding, InputBinding, MouseGesture, ShortcutModifier,
+    };
 
     for (text, binding) in [
         ("mouse_left_double", InputBinding::MouseLeftDouble),
@@ -563,8 +565,85 @@ pub(crate) fn mouse_multi_click_bindings_roundtrip() {
         parse_input_binding("triple_click_middle"),
         Some(InputBinding::MouseMiddleTriple)
     );
-    // Multi-click bindings, like the other mouse buttons, take no modifier prefix.
-    assert_eq!(parse_input_binding("ctrl+mouse_left_double"), None);
+    // Multi-click bindings take modifier prefixes too.
+    assert_eq!(
+        parse_input_binding("ctrl+mouse_left_double"),
+        Some(InputBinding::MouseWithModifiers(
+            MouseGesture::LeftDouble,
+            ShortcutModifier::CTRL,
+        ))
+    );
+}
+
+#[test]
+pub(crate) fn modifier_mouse_bindings_roundtrip() {
+    use crate::config::{
+        binding_to_string, parse_input_binding, InputBinding, MouseGesture, ShortcutModifier,
+    };
+
+    let shift = ShortcutModifier {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+    let all = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: true,
+    };
+    for (text, binding) in [
+        (
+            "ctrl+mouse_left",
+            InputBinding::MouseWithModifiers(MouseGesture::Left, ShortcutModifier::CTRL),
+        ),
+        (
+            "shift+mouse_middle_triple",
+            InputBinding::MouseWithModifiers(MouseGesture::MiddleTriple, shift),
+        ),
+        (
+            "ctrl+shift+alt+mouse5",
+            InputBinding::MouseWithModifiers(MouseGesture::Mouse5, all),
+        ),
+    ] {
+        assert_eq!(parse_input_binding(text), Some(binding.clone()), "{text}");
+        assert_eq!(binding_to_string(&binding), text, "{text}");
+    }
+    // Any modifier order parses; canonical text emits ctrl, shift, alt.
+    assert_eq!(
+        binding_to_string(&parse_input_binding("alt+shift+ctrl+mouse_right_double").unwrap()),
+        "ctrl+shift+alt+mouse_right_double"
+    );
+    // Aliases work with modifiers too.
+    assert_eq!(
+        parse_input_binding("shift+triple_click_middle"),
+        Some(InputBinding::MouseWithModifiers(
+            MouseGesture::MiddleTriple,
+            shift
+        ))
+    );
+    assert_eq!(
+        parse_input_binding("alt+xbutton1"),
+        Some(InputBinding::MouseWithModifiers(
+            MouseGesture::Mouse4,
+            ShortcutModifier {
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+        ))
+    );
+    // No modifier prefix keeps the plain canonical variants.
+    assert_eq!(
+        parse_input_binding("mouse_left"),
+        Some(InputBinding::MouseLeft)
+    );
+    assert_eq!(
+        binding_to_string(&InputBinding::mouse_with_modifiers(
+            MouseGesture::MiddleTriple,
+            shift
+        )),
+        "shift+mouse_middle_triple"
+    );
 }
 
 #[test]

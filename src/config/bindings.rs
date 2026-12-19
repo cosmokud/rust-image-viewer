@@ -32,6 +32,79 @@ impl TextureFilter {
     }
 }
 
+/// A mouse click gesture without modifiers: which button and how many clicks.
+/// Plain clicks keep the dedicated `InputBinding::Mouse*` variants; a non-empty
+/// modifier combination lives in `InputBinding::MouseWithModifiers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseGesture {
+    Left,
+    Right,
+    Middle,
+    LeftDouble,
+    LeftTriple,
+    RightDouble,
+    RightTriple,
+    MiddleDouble,
+    MiddleTriple,
+    Mouse4,
+    Mouse5,
+}
+
+impl MouseGesture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "mouse_left",
+            Self::Right => "mouse_right",
+            Self::Middle => "mouse_middle",
+            Self::LeftDouble => "mouse_left_double",
+            Self::LeftTriple => "mouse_left_triple",
+            Self::RightDouble => "mouse_right_double",
+            Self::RightTriple => "mouse_right_triple",
+            Self::MiddleDouble => "mouse_middle_double",
+            Self::MiddleTriple => "mouse_middle_triple",
+            Self::Mouse4 => "mouse4",
+            Self::Mouse5 => "mouse5",
+        }
+    }
+
+    /// Human-readable label used in the shortcuts help overlay.
+    pub fn help_label(self) -> &'static str {
+        match self {
+            Self::Left => "Left Click",
+            Self::Right => "Right Click",
+            Self::Middle => "Middle Click",
+            Self::LeftDouble => "Left Double Click",
+            Self::LeftTriple => "Left Triple Click",
+            Self::RightDouble => "Right Double Click",
+            Self::RightTriple => "Right Triple Click",
+            Self::MiddleDouble => "Middle Double Click",
+            Self::MiddleTriple => "Middle Triple Click",
+            Self::Mouse4 => "Mouse 4",
+            Self::Mouse5 => "Mouse 5",
+        }
+    }
+
+    /// Pointer button this gesture watches.
+    pub fn pointer_button(self) -> egui::PointerButton {
+        match self {
+            Self::Left | Self::LeftDouble | Self::LeftTriple => egui::PointerButton::Primary,
+            Self::Right | Self::RightDouble | Self::RightTriple => egui::PointerButton::Secondary,
+            Self::Middle | Self::MiddleDouble | Self::MiddleTriple => egui::PointerButton::Middle,
+            Self::Mouse4 => egui::PointerButton::Extra1,
+            Self::Mouse5 => egui::PointerButton::Extra2,
+        }
+    }
+
+    /// Click count: 1 = single, 2 = double click, 3 = triple click.
+    pub fn click_count(self) -> u8 {
+        match self {
+            Self::Left | Self::Right | Self::Middle | Self::Mouse4 | Self::Mouse5 => 1,
+            Self::LeftDouble | Self::RightDouble | Self::MiddleDouble => 2,
+            Self::LeftTriple | Self::RightTriple | Self::MiddleTriple => 3,
+        }
+    }
+}
+
 /// Represents all possible input types for shortcuts
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InputBinding {
@@ -50,6 +123,9 @@ pub enum InputBinding {
     MouseRightTriple,
     MouseMiddleDouble,
     MouseMiddleTriple,
+    /// A mouse click with a held modifier combination (e.g. Ctrl+left click,
+    /// Shift+middle triple click). Plain clicks keep the dedicated `Mouse*` variants.
+    MouseWithModifiers(MouseGesture, ShortcutModifier),
     // Scroll wheel
     ScrollUp,
     ScrollDown,
@@ -94,6 +170,27 @@ impl InputBinding {
         match key {
             ShortcutKey::Main(key) => Self::key_with_modifiers(key, modifiers),
             ShortcutKey::Numpad(key) => Self::NumpadKey(key, modifiers),
+        }
+    }
+
+    /// Builds a mouse binding from a gesture and modifier combination, folding an
+    /// empty modifier set into the dedicated plain `Mouse*` variants.
+    pub fn mouse_with_modifiers(gesture: MouseGesture, modifiers: ShortcutModifier) -> Self {
+        if !modifiers.is_empty() {
+            return Self::MouseWithModifiers(gesture, modifiers);
+        }
+        match gesture {
+            MouseGesture::Left => Self::MouseLeft,
+            MouseGesture::Right => Self::MouseRight,
+            MouseGesture::Middle => Self::MouseMiddle,
+            MouseGesture::LeftDouble => Self::MouseLeftDouble,
+            MouseGesture::LeftTriple => Self::MouseLeftTriple,
+            MouseGesture::RightDouble => Self::MouseRightDouble,
+            MouseGesture::RightTriple => Self::MouseRightTriple,
+            MouseGesture::MiddleDouble => Self::MouseMiddleDouble,
+            MouseGesture::MiddleTriple => Self::MouseMiddleTriple,
+            MouseGesture::Mouse4 => Self::Mouse4,
+            MouseGesture::Mouse5 => Self::Mouse5,
         }
     }
 }
@@ -159,32 +256,11 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
         return None;
     };
 
-    // Mouse buttons have no modifier variants.
-    if modifiers.is_empty() {
-        match *base {
-            "mouse_left" | "left_click" | "lmb" => return Some(InputBinding::MouseLeft),
-            "mouse_right" | "right_click" | "rmb" => return Some(InputBinding::MouseRight),
-            "mouse_middle" | "middle_click" | "mmb" => return Some(InputBinding::MouseMiddle),
-            "mouse_left_double" | "double_mouse_left" | "double_click_left"
-            | "left_double_click" => return Some(InputBinding::MouseLeftDouble),
-            "mouse_left_triple" | "triple_mouse_left" | "triple_click_left"
-            | "left_triple_click" => return Some(InputBinding::MouseLeftTriple),
-            "mouse_right_double" | "double_mouse_right" | "double_click_right"
-            | "right_double_click" => return Some(InputBinding::MouseRightDouble),
-            "mouse_right_triple" | "triple_mouse_right" | "triple_click_right"
-            | "right_triple_click" => return Some(InputBinding::MouseRightTriple),
-            "mouse_middle_double"
-            | "double_mouse_middle"
-            | "double_click_middle"
-            | "middle_double_click" => return Some(InputBinding::MouseMiddleDouble),
-            "mouse_middle_triple"
-            | "triple_mouse_middle"
-            | "triple_click_middle"
-            | "middle_triple_click" => return Some(InputBinding::MouseMiddleTriple),
-            "mouse4" | "mouse_4" | "xbutton1" => return Some(InputBinding::Mouse4),
-            "mouse5" | "mouse_5" | "xbutton2" => return Some(InputBinding::Mouse5),
-            _ => {}
-        }
+    // Mouse buttons: plain clicks keep their dedicated variants, while held
+    // ctrl/shift/alt combinations record `MouseWithModifiers` (e.g. `ctrl+mouse_left`,
+    // `shift+mouse_middle_triple`).
+    if let Some(gesture) = parse_mouse_gesture(base) {
+        return Some(InputBinding::mouse_with_modifiers(gesture, modifiers));
     }
 
     // Scroll wheel bindings accept no modifier, ctrl, or shift.
@@ -229,7 +305,49 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
     parse_key(base).map(|key| InputBinding::key_with_modifiers(key, modifiers))
 }
 
+/// Parses a mouse token (button plus optional single/double/triple click) into its
+/// gesture. Modifier prefixes are handled by the caller.
+fn parse_mouse_gesture(base: &str) -> Option<MouseGesture> {
+    Some(match base {
+        "mouse_left" | "left_click" | "lmb" => MouseGesture::Left,
+        "mouse_right" | "right_click" | "rmb" => MouseGesture::Right,
+        "mouse_middle" | "middle_click" | "mmb" => MouseGesture::Middle,
+        "mouse_left_double" | "double_mouse_left" | "double_click_left" | "left_double_click" => {
+            MouseGesture::LeftDouble
+        }
+        "mouse_left_triple" | "triple_mouse_left" | "triple_click_left" | "left_triple_click" => {
+            MouseGesture::LeftTriple
+        }
+        "mouse_right_double" | "double_mouse_right" | "double_click_right"
+        | "right_double_click" => MouseGesture::RightDouble,
+        "mouse_right_triple" | "triple_mouse_right" | "triple_click_right"
+        | "right_triple_click" => MouseGesture::RightTriple,
+        "mouse_middle_double"
+        | "double_mouse_middle"
+        | "double_click_middle"
+        | "middle_double_click" => MouseGesture::MiddleDouble,
+        "mouse_middle_triple"
+        | "triple_mouse_middle"
+        | "triple_click_middle"
+        | "middle_triple_click" => MouseGesture::MiddleTriple,
+        "mouse4" | "mouse_4" | "xbutton1" => MouseGesture::Mouse4,
+        "mouse5" | "mouse_5" | "xbutton2" => MouseGesture::Mouse5,
+        _ => return None,
+    })
+}
+
 pub(crate) fn is_strip_item_open_binding(binding: &InputBinding) -> bool {
+    if let InputBinding::MouseWithModifiers(gesture, _) = binding {
+        return matches!(
+            gesture,
+            MouseGesture::Right
+                | MouseGesture::Middle
+                | MouseGesture::RightDouble
+                | MouseGesture::RightTriple
+                | MouseGesture::MiddleDouble
+                | MouseGesture::MiddleTriple
+        );
+    }
     matches!(
         binding,
         InputBinding::MouseRight
