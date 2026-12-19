@@ -1938,6 +1938,76 @@ fn should_suppress_moved_during_native_drag(in_native_size_move: bool, flags: u3
     in_native_size_move && (flags & winapi::um::winuser::SWP_NOSIZE) != 0
 }
 
+/// Most distinct `WM_WINDOWPOSCHANGED` flag combinations kept in a drag's diag summary.
+const NATIVE_DRAG_FLAG_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct DragFlagSample {
+    flags: u32,
+    suppressed: bool,
+}
+
+/// Message counts for one native move loop, filled only while `RIV_DIAG` is enabled and printed
+/// once at `WM_EXITSIZEMOVE`.
+#[derive(Debug)]
+struct NativeDragStats {
+    started: Instant,
+    wpc_suppressed: u32,
+    wpc_forwarded: u32,
+    wm_move: u32,
+    wm_size: u32,
+    wm_mousemove: u32,
+    wm_paint: u32,
+    flags: Vec<DragFlagSample>,
+}
+
+impl NativeDragStats {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            wpc_suppressed: 0,
+            wpc_forwarded: 0,
+            wm_move: 0,
+            wm_size: 0,
+            wm_mousemove: 0,
+            wm_paint: 0,
+            flags: Vec::with_capacity(NATIVE_DRAG_FLAG_CAP),
+        }
+    }
+
+    fn record_windowposchanged(&mut self, flags: u32, suppressed: bool) {
+        if suppressed {
+            self.wpc_suppressed += 1;
+        } else {
+            self.wpc_forwarded += 1;
+        }
+        if self.flags.len() < NATIVE_DRAG_FLAG_CAP
+            && !self
+                .flags
+                .iter()
+                .any(|entry| entry.flags == flags && entry.suppressed == suppressed)
+        {
+            self.flags.push(DragFlagSample { flags, suppressed });
+        }
+    }
+}
+
+/// Drag-loop telemetry for `scale_change_wndproc`, touched only while `RIV_DIAG` is on and a
+/// native move loop is running.
+static NATIVE_DRAG_STATS: std::sync::Mutex<Option<NativeDragStats>> = std::sync::Mutex::new(None);
+
+/// Applies `update` to the in-flight drag stats; callers check `diag::enabled()` first.
+#[inline]
+fn note_native_drag(update: impl FnOnce(&mut NativeDragStats)) {
+    if let Some(stats) = NATIVE_DRAG_STATS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_mut()
+    {
+        update(stats);
+    }
+}
+
 /// Starts a native window drag through Windows' modal move loop (`WM_NCLBUTTONDOWN` with
 /// `HTCAPTION`), which lets the compositor move the window at the display's refresh rate
 /// instead of one app frame at a time. Returns `false` without posting anything when the
@@ -1946,8 +2016,9 @@ fn should_suppress_moved_during_native_drag(in_native_size_move: bool, flags: u3
 pub fn start_native_window_drag(hwnd: HWND) -> bool {
     use winapi::shared::windef::POINT;
     use winapi::um::winuser::{
-        GetAsyncKeyState, GetCursorPos, IsIconic, PostMessageW, ReleaseCapture, HTCAPTION,
-        VK_LBUTTON, WM_NCLBUTTONDOWN,
+        GetAsyncKeyState, GetCursorPos, GetWindowLongPtrW, IsIconic, PostMessageW, ReleaseCapture,
+        GWL_STYLE, HTCAPTION, VK_LBUTTON, WM_NCLBUTTONDOWN, WS_CAPTION, WS_MAXIMIZEBOX,
+        WS_THICKFRAME,
     };
 
     if hwnd.is_null() || unsafe { IsIconic(hwnd) } != 0 {
@@ -1958,6 +2029,14 @@ pub fn start_native_window_drag(hwnd: HWND) -> bool {
     }
     if NATIVE_DRAG_ACTIVE.swap(true, Ordering::AcqRel) {
         return true;
+    }
+    let mut style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
+    if (style & WS_THICKFRAME) != 0 {
+        // Safety net: winit rewrites the whole `GWL_STYLE` from its flags on `set_visible`,
+        // minimize/restore and DPI changes, putting the sizing border back; with it set, the
+        // posted `HTCAPTION` press turns into Windows 11 Aero Snap.
+        strip_thick_frame(hwnd);
+        style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
     }
     let mut pt = POINT { x: 0, y: 0 };
     let posted = unsafe {
@@ -1971,6 +2050,22 @@ pub fn start_native_window_drag(hwnd: HWND) -> bool {
             ) != 0
         }
     };
+    if crate::diag::enabled() {
+        crate::diag::trace(
+            "drag",
+            &format!(
+                "start hwnd=0x{:x} style=0x{:x} thick={} maxbox={} caption={} cursor=({},{}) post_ok={}",
+                hwnd as usize,
+                style,
+                (style & WS_THICKFRAME) != 0,
+                (style & WS_MAXIMIZEBOX) != 0,
+                (style & WS_CAPTION) != 0,
+                pt.x,
+                pt.y,
+                posted
+            ),
+        );
+    }
     if !posted {
         NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
         if unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 } {
@@ -2833,14 +2928,15 @@ unsafe extern "system" fn scale_change_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     use winapi::um::winuser::{
-        CallWindowProcW, GetAsyncKeyState, GetKeyState, HTCAPTION, SC_MAXIMIZE, SWP_NOACTIVATE,
-        SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, VK_CONTROL, VK_LBUTTON, VK_MENU,
-        VK_SHIFT, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSELEAVE,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN,
-        WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
-        WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
+        CallWindowProcW, GetAsyncKeyState, GetKeyState, GWL_STYLE, HTCAPTION, SC_MAXIMIZE,
+        STYLESTRUCT, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+        VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
+        WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING,
+        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+        WM_XBUTTONDOWN,
     };
 
     let previous = PREVIOUS_WNDPROC.load(Ordering::SeqCst);
@@ -2848,6 +2944,39 @@ unsafe extern "system" fn scale_change_wndproc(
         return def_proc(hwnd, msg, wparam, lparam);
     }
     let previous: WNDPROC = std::mem::transmute(previous);
+
+    // winit rewrites the whole `GWL_STYLE` from its own flags (`set_visible`, minimize/restore,
+    // `set_outer_position`, `request_inner_size`, `WM_DPICHANGED`), silently putting the sizing
+    // border back on this borderless window — and Aero Snap with it. Filtering `styleNew` keeps
+    // `WS_THICKFRAME` off for good while still letting the style change through.
+    if msg == WM_STYLECHANGING {
+        if wparam == GWL_STYLE as usize && lparam != 0 {
+            let ss = &mut *(lparam as *mut STYLESTRUCT);
+            let (filtered, removed) = strip_thick_frame_from_style(ss.styleNew);
+            if removed {
+                ss.styleNew = filtered;
+                if crate::diag::enabled() {
+                    crate::diag::trace(
+                        "drag",
+                        &format!(
+                            "WM_STYLECHANGING stripped WS_THICKFRAME old=0x{:x} new=0x{:x}",
+                            ss.styleOld, filtered
+                        ),
+                    );
+                }
+            }
+        }
+        return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_PAINT && crate::diag::enabled() && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) {
+        note_native_drag(|stats| stats.wm_paint += 1);
+    }
+
+    if msg == WM_MOUSEMOVE && crate::diag::enabled() && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire)
+    {
+        note_native_drag(|stats| stats.wm_mousemove += 1);
+    }
 
     if msg == WM_MOUSELEAVE {
         MAIN_POINTER_GONE.store(true, Ordering::SeqCst);
@@ -2944,6 +3073,12 @@ unsafe extern "system" fn scale_change_wndproc(
     // are suppressed and the app's geometry passes stand aside for the duration.
     if msg == WM_ENTERSIZEMOVE {
         IN_NATIVE_SIZE_MOVE.store(true, Ordering::Release);
+        if crate::diag::enabled() {
+            *NATIVE_DRAG_STATS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(NativeDragStats::new(Instant::now()));
+        }
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
 
@@ -2954,6 +3089,7 @@ unsafe extern "system" fn scale_change_wndproc(
             // The button came up between the post and this dispatch: never enter the move loop
             // with no button held. Capture was released, so the real release may have gone to
             // another window: hand egui the release itself at the cursor position.
+            crate::diag::trace("drag", "cancel early_release");
             NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
             post_left_button_up_at_cursor(hwnd);
             return 0;
@@ -2961,6 +3097,7 @@ unsafe extern "system" fn scale_change_wndproc(
         let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
         if NATIVE_DRAG_ACTIVE.swap(false, Ordering::AcqRel) {
             // The modal loop ended without `WM_EXITSIZEMOVE` ever firing.
+            crate::diag::trace("drag", "cancel no_exitsizemove");
             IN_NATIVE_SIZE_MOVE.store(false, Ordering::Release);
             if (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 {
                 post_left_button_up_at_cursor(hwnd);
@@ -2971,6 +3108,45 @@ unsafe extern "system" fn scale_change_wndproc(
 
     if msg == WM_EXITSIZEMOVE {
         IN_NATIVE_SIZE_MOVE.store(false, Ordering::Release);
+        if crate::diag::enabled() {
+            let stats = NATIVE_DRAG_STATS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(stats) = stats {
+                let ms = stats.started.elapsed().as_secs_f64() * 1000.0;
+                let wpc = stats.wpc_suppressed + stats.wpc_forwarded;
+                let wpc_per_s = if ms > 0.0 {
+                    wpc as f64 * 1000.0 / ms
+                } else {
+                    0.0
+                };
+                let flags = stats
+                    .flags
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "0x{:x}:{}",
+                            entry.flags,
+                            if entry.suppressed { 'S' } else { 'F' }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                crate::diag::trace(
+                    "drag",
+                    &format!(
+                        "exit dur_ms={ms:.1} wpc_suppressed={} wpc_forwarded={} wpc_per_s={wpc_per_s:.1} wm_move={} wm_size={} wm_mousemove={} wm_paint={} flags=[{flags}]",
+                        stats.wpc_suppressed,
+                        stats.wpc_forwarded,
+                        stats.wm_move,
+                        stats.wm_size,
+                        stats.wm_mousemove,
+                        stats.wm_paint,
+                    ),
+                );
+            }
+        }
         if win_key_down() {
             settle_window_rect(hwnd);
         } else {
@@ -3016,6 +3192,19 @@ unsafe extern "system" fn scale_change_wndproc(
             }
             redirect_chord_placement(hwnd, lparam);
             return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+        }
+        if msg == WM_WINDOWPOSCHANGED
+            && lparam != 0
+            && crate::diag::enabled()
+            && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire)
+        {
+            let flags = (*(lparam as *const WINDOWPOS)).flags;
+            note_native_drag(|stats| {
+                stats.record_windowposchanged(
+                    flags,
+                    should_suppress_moved_during_native_drag(true, flags),
+                )
+            });
         }
         // During a native move loop, winit turns every position step into `Moved`, which
         // egui-winit 0.37 answers with a repaint request: a full CPU/GPU frame per OS move
@@ -3064,9 +3253,15 @@ unsafe extern "system" fn scale_change_wndproc(
     if msg == WM_MOVE || msg == WM_SIZE {
         let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
         if msg == WM_MOVE && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) {
+            if crate::diag::enabled() {
+                note_native_drag(|stats| stats.wm_move += 1);
+            }
             // Recorded once on `WM_EXITSIZEMOVE`: writing the settled rectangle on every step of
             // the OS move loop would take the mutex per pixel for a rectangle that is not final.
             return result;
+        }
+        if msg == WM_SIZE && crate::diag::enabled() && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) {
+            note_native_drag(|stats| stats.wm_size += 1);
         }
         if msg == WM_SIZE && size_change_crosses_a_display(hwnd) {
             // The window has nothing drawn yet for the size it just took: with no background brush
@@ -3545,6 +3740,18 @@ unsafe fn refuse_snap_placement(hwnd: HWND, lparam: LPARAM) -> bool {
     true
 }
 
+/// Removes `WS_THICKFRAME` from a window style and reports whether it was present.
+///
+/// `winit` rewrites the whole `GWL_STYLE` from its own flags on `set_visible`, minimize/restore
+/// and DPI changes, putting the sizing border back on a borderless window; filtering
+/// `WM_STYLECHANGING` through this keeps it off permanently.
+#[inline]
+fn strip_thick_frame_from_style(style: u32) -> (u32, bool) {
+    use winapi::um::winuser::WS_THICKFRAME;
+
+    (style & !WS_THICKFRAME, (style & WS_THICKFRAME) != 0)
+}
+
 /// Takes the sizing border off: Aero Snap divides the screen with it, and the snap's resize is what
 /// the window is seen doing before it is put back.
 ///
@@ -3911,5 +4118,49 @@ mod native_drag_tests {
         assert!(!should_suppress_moved_during_native_drag(false, SWP_NOSIZE));
         assert!(!should_suppress_moved_during_native_drag(true, 0));
         assert!(!should_suppress_moved_during_native_drag(false, 0));
+    }
+
+    #[test]
+    fn strip_thick_frame_from_style_removes_only_the_sizing_border() {
+        use winapi::um::winuser::{
+            WS_CAPTION, WS_MAXIMIZEBOX, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+        };
+
+        let styled = WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE;
+        let (stripped, removed) = strip_thick_frame_from_style(styled);
+        assert!(removed);
+        assert_eq!(stripped & WS_THICKFRAME, 0);
+        assert_eq!(
+            stripped,
+            WS_CAPTION | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE
+        );
+
+        let (unchanged, removed) = strip_thick_frame_from_style(stripped);
+        assert!(!removed);
+        assert_eq!(unchanged, stripped);
+    }
+
+    #[test]
+    fn native_drag_stats_records_unique_flags_up_to_the_cap() {
+        use winapi::um::winuser::{SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER};
+
+        let mut stats = NativeDragStats::new(Instant::now());
+        stats.record_windowposchanged(SWP_NOSIZE, true);
+        stats.record_windowposchanged(SWP_NOSIZE, true);
+        stats.record_windowposchanged(SWP_NOMOVE | SWP_NOZORDER, false);
+        assert_eq!(stats.wpc_suppressed, 2);
+        assert_eq!(stats.wpc_forwarded, 1);
+        assert_eq!(stats.flags.len(), 2);
+
+        for value in 0..10 {
+            stats.record_windowposchanged(value, false);
+        }
+        assert_eq!(stats.flags.len(), NATIVE_DRAG_FLAG_CAP);
+        assert_eq!(stats.wpc_suppressed, 2);
+        assert_eq!(stats.wpc_forwarded, 11);
+        assert_eq!(stats.wm_move, 0);
+        assert_eq!(stats.wm_size, 0);
+        assert_eq!(stats.wm_mousemove, 0);
+        assert_eq!(stats.wm_paint, 0);
     }
 }
