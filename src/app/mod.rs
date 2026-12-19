@@ -195,6 +195,9 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_media_directory_scan_kind: Option<PendingMediaDirectoryScanKind>,
     /// Start time for the in-flight async directory scan.
     pub(crate) pending_media_directory_started_at: Option<Instant>,
+    /// Next/previous/first/last navigation requested before the initial directory list has
+    /// resolved; replayed as soon as the scan applies so startup input never gets dropped.
+    pub(crate) pending_solo_navigation: Option<SoloPendingNavigation>,
     /// Monotonic request id for non-blocking solo media loads.
     pub(crate) next_media_load_request_id: u64,
     /// Latest-only non-blocking solo media load coordinator.
@@ -996,6 +999,8 @@ pub(crate) struct ImageViewer {
     pub(crate) solo_probe_window_signature: u64,
     /// When that window was last submitted, so a dropped batch can retry.
     pub(crate) solo_probe_window_at: Option<Instant>,
+    /// A dimension probe finished: rebuild the neighbor window once the active batch drains.
+    pub(crate) solo_probe_reschedule_pending: bool,
     /// Bumped whenever a solo texture cache entry is added or removed: the neighbour
     /// preload pass only has new work to do when this changes.
     pub(crate) solo_texture_cache_generation: u64,
@@ -1284,6 +1289,7 @@ impl ImageViewer {
             pending_media_directory_target: None,
             pending_media_directory_scan_kind: None,
             pending_media_directory_started_at: None,
+            pending_solo_navigation: None,
             next_media_load_request_id: 1,
             media_load_coordinator: MediaLoadCoordinator::new(),
             solo_probe_coordinator: SoloProbeCoordinator::new(),
@@ -1655,6 +1661,7 @@ impl ImageViewer {
             solo_preload_momentum_until: None,
             solo_probe_window_signature: 0,
             solo_probe_window_at: None,
+            solo_probe_reschedule_pending: false,
             solo_texture_cache_generation: 0,
             solo_preload_window_signature: 0,
             solo_preload_window_at: None,

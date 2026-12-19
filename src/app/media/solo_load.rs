@@ -376,9 +376,7 @@ impl ImageViewer {
                         }
                         self.error_message = None;
                         self.clear_video_playback_unavailable_state();
-                        if !self.defer_directory_work_for_fast_startup() {
-                            self.schedule_solo_probe_window(&path, Some(MediaType::Image));
-                        }
+                        self.schedule_solo_probe_window(&path, Some(MediaType::Image));
 
                         if loaded.stream_kind.is_some() {
                             if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
@@ -519,9 +517,7 @@ impl ImageViewer {
                                 self.pending_media_layout = true;
                             }
 
-                            if !self.defer_directory_work_for_fast_startup() {
-                                self.schedule_solo_probe_window(&path, Some(MediaType::Video));
-                            }
+                            self.schedule_solo_probe_window(&path, Some(MediaType::Video));
                         }
                         Err(err) => {
                             self.discard_retained_solo_media_on_failure();
@@ -1110,9 +1106,7 @@ impl ImageViewer {
         self.clear_pending_solo_video_upgrade_sync();
         self.solo_video_upgrade_reseek_attempts = 0;
 
-        if !self.defer_directory_work_for_fast_startup() {
-            self.schedule_solo_probe_window(&path, Some(MediaType::Video));
-        }
+        self.schedule_solo_probe_window(&path, Some(MediaType::Video));
 
         crate::diag::trace_lazy("solo-upgrade-swap", || {
             let drift_ms = match (hq_ms, lq_ms) {

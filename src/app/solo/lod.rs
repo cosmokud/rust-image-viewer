@@ -204,14 +204,6 @@ impl ImageViewer {
         self.failed_decode_memo.clear();
     }
 
-    /// Drops everything memoized about one path: a reload must be tried again.
-    pub(crate) fn forget_solo_path_memos(&mut self, path: &Path) {
-        self.clear_solo_decode_failure(path);
-        let key = (path.to_path_buf(), self.metadata_options().options_mask());
-        self.solo_dim_memo.borrow_mut().remove(&key);
-        self.solo_dim_pending.borrow_mut().remove(&key);
-    }
-
     /// Texture sides worth looking up for `desired_side`, smallest first: every LOD bucket
     /// that already covers it, then the GPU ceiling.
     pub(crate) fn solo_lod_candidate_sides(desired_side: u32, max_texture_side: u32) -> Vec<u32> {
@@ -324,9 +316,7 @@ impl ImageViewer {
             }) {
                 self.pending_media_load = None;
             }
-            if !self.defer_directory_work_for_fast_startup() {
-                self.schedule_solo_probe_window(&path, Some(MediaType::Image));
-            }
+            self.schedule_solo_probe_window(&path, Some(MediaType::Image));
             return;
         }
 
@@ -346,8 +336,14 @@ impl ImageViewer {
         allow_sync_image_probe: bool,
     ) -> f32 {
         let viewport = self.solo_viewport_size_for_lod();
-        let display_size =
-            self.solo_expected_display_size_for_path(path, media_type, allow_sync_image_probe);
+        let dims = if allow_sync_image_probe {
+            self.solo_known_media_dimensions(path, media_type, true)
+        } else {
+            // Window sizing runs on the frame path: a RAM miss must only fall back to the
+            // viewport, never queue/block a dimension probe from inside the lookup.
+            self.solo_known_media_dimensions_cached(path, media_type)
+        };
+        let display_size = self.solo_expected_display_size_for_dims(dims, path);
         (viewport.y / display_size.y.max(1.0)).max(1.0)
     }
 

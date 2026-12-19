@@ -1020,6 +1020,16 @@ impl ImageViewer {
             // A seek or track switch still holds `playbin`: keep polling until it settles.
             repaint_reason = "video-control-work";
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.pending_media_directory_scan.is_some()
+            || self.solo_probe_reschedule_pending
+            || self.solo_probe_coordinator.has_pending_work()
+        {
+            // Directory listing and neighbor lookback/lookfront probes finish on worker
+            // threads that cannot wake the reactive event loop; keep one cheap poll frame
+            // alive until their results are applied (the next/previous window must be ready
+            // before any user input arrives).
+            repaint_reason = "solo-preload";
+            ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.video_player.is_some() && !self.mode().is_manga() {
             // A resident paused solo video player must never skip manga settle/spinner/demand wakes.
             if let Some(delay) = cursor_idle_repaint_after {
