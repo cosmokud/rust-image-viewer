@@ -976,7 +976,8 @@ pub(crate) fn floating_image_exceeds_window_size(
     }
 }
 
-/// Outward tie-break quantization around `centre`, then minimal shift into `monitor_rect`.
+/// Outward tie-break quantization around `centre`, then keeps the window reachable: overhang past
+/// any monitor edge is preserved, and only a window lying entirely outside is pulled back.
 ///
 /// Every pixel center in `[left, right) x [top, bottom)` lies within `[cx - hw, cx + hw] x [cy - hh, cy + hh]`.
 pub(crate) fn quantize_and_clamp_window(
@@ -1004,20 +1005,20 @@ pub(crate) fn quantize_and_clamp_window(
     let mon_w = monitor.width();
     let mon_h = monitor.height();
 
-    if mon_w > 0 && w <= mon_w {
-        if left < monitor.left {
+    if mon_w > 0 {
+        if right <= monitor.left {
             left = monitor.left;
             right = left + w;
-        } else if right > monitor.right {
+        } else if left >= monitor.right {
             right = monitor.right;
             left = right - w;
         }
     }
-    if mon_h > 0 && h <= mon_h {
-        if top < monitor.top {
+    if mon_h > 0 {
+        if bottom <= monitor.top {
             top = monitor.top;
             bottom = top + h;
-        } else if bottom > monitor.bottom {
+        } else if top >= monitor.bottom {
             bottom = monitor.bottom;
             top = bottom - h;
         }
@@ -1646,6 +1647,80 @@ mod tests {
     }
 
     #[test]
+    fn zooming_keeps_window_overhang_on_all_four_monitor_edges() {
+        let monitor = monitor_1080p();
+        let cases = [
+            (PhysicalRect::new(-100, 240, 700, 840), "left"),
+            (PhysicalRect::new(560, -100, 1360, 500), "top"),
+            (PhysicalRect::new(1200, 240, 2000, 840), "right"),
+            (PhysicalRect::new(560, 600, 1360, 1200), "bottom"),
+        ];
+        for (window_rect, edge) in cases {
+            let centre = window_rect.centre_f32();
+            let mut state = FloatingZoomState::new(FloatingZoomInit {
+                window_rect,
+                monitor_rect: monitor,
+                media_w: 800.0,
+                media_h: 600.0,
+                current_zoom: 1.0,
+                current_offset_pt: (0.0, 0.0),
+                pixels_per_point: 1.0,
+                max_zoom_factor: 10.0,
+                config_zoom_step: 1.02,
+                inside_window_locked: false,
+            })
+            .unwrap();
+
+            // Entry frame must not snap the overhanging window back inside the monitor.
+            let f0 = state.current_frame();
+            assert_eq!(f0.window_rect, window_rect, "{edge} entry snapped");
+
+            state.add_notches(2.0);
+            let mut frame = state.step(0.016);
+            for _ in 0..120 {
+                frame = state.step(0.016);
+            }
+            assert!(frame.settled && !frame.is_stage2, "{edge}");
+            let (cx, cy) = frame.window_rect.centre_f32();
+            assert!((cx - centre.0).abs() <= 0.5 + 1e-4, "{edge} cx moved");
+            assert!((cy - centre.1).abs() <= 0.5 + 1e-4, "{edge} cy moved");
+            match edge {
+                "left" => assert!(frame.window_rect.left < monitor.left, "left lost overhang"),
+                "top" => assert!(frame.window_rect.top < monitor.top, "top lost overhang"),
+                "right" => {
+                    assert!(
+                        frame.window_rect.right > monitor.right,
+                        "right lost overhang"
+                    )
+                }
+                "bottom" => {
+                    assert!(
+                        frame.window_rect.bottom > monitor.bottom,
+                        "bottom lost overhang"
+                    )
+                }
+                _ => unreachable!(),
+            }
+
+            // Zooming back out keeps the centre anchored instead of snapping either.
+            state.add_notches(-20.0);
+            for _ in 0..160 {
+                frame = state.step(0.016);
+                let (cx, cy) = frame.window_rect.centre_f32();
+                assert!(
+                    (cx - centre.0).abs() <= 0.5 + 1e-4,
+                    "{edge} zoom-out cx snapped"
+                );
+                assert!(
+                    (cy - centre.1).abs() <= 0.5 + 1e-4,
+                    "{edge} zoom-out cy snapped"
+                );
+            }
+            assert!(frame.settled, "{edge} zoom-out did not settle");
+        }
+    }
+
+    #[test]
     fn two_stage_zoom_grows_caps_preserves_free_pan_and_shrinks_with_zero_black_bars() {
         let mut state = FloatingZoomState::new(FloatingZoomInit {
             window_rect: PhysicalRect::new(560, 240, 1360, 840), // 800x600 centered at (960, 540)
@@ -1951,10 +2026,11 @@ mod tests {
             }
             assert!(frame.window_rect.width() >= min_px);
             assert!(frame.window_rect.height() >= min_px);
-            assert!(frame.window_rect.left >= neg_mon.left);
-            assert!(frame.window_rect.right <= neg_mon.right);
-            assert!(frame.window_rect.top >= neg_mon.top);
-            assert!(frame.window_rect.bottom <= neg_mon.bottom);
+            // Overhang is allowed, but the window must still overlap its display.
+            assert!(frame.window_rect.right > neg_mon.left);
+            assert!(frame.window_rect.left < neg_mon.right);
+            assert!(frame.window_rect.bottom > neg_mon.top);
+            assert!(frame.window_rect.top < neg_mon.bottom);
             assert!(frame.picture_rect.2.is_finite() && frame.picture_rect.3.is_finite());
         }
     }

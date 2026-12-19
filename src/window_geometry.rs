@@ -105,20 +105,27 @@ pub fn maximize_target(monitor: Rect, work: Rect) -> (i32, i32, i32, i32) {
     )
 }
 
-/// Position-only correction: the top and right edges are pulled back into `work`, size never
-/// changes (the title-bar buttons live on those two edges).
+/// Position-only correction: a window may overhang any edge of `work`, and is only pulled back
+/// when it lies entirely outside it, so it stays reachable. Size never changes.
 pub fn clamp_into(work: Rect, rect: Rect) -> (i32, i32) {
+    let width = rect.width();
+    let height = rect.height();
     let mut left = rect.left;
     let mut top = rect.top;
 
-    if top < work.top {
-        top = work.top;
+    if work.width() > 0 {
+        if left + width <= work.left {
+            left = work.left;
+        } else if left >= work.right {
+            left = work.right - width;
+        }
     }
-    if left + rect.width() <= work.left {
-        left = work.left;
-    }
-    if left + rect.width() > work.right {
-        left = work.right - rect.width();
+    if work.height() > 0 {
+        if top + height <= work.top {
+            top = work.top;
+        } else if top >= work.bottom {
+            top = work.bottom - height;
+        }
     }
 
     (left, top)
@@ -341,22 +348,73 @@ mod tests {
     }
 
     #[test]
-    fn clamp_never_resizes() {
+    fn clamp_keeps_partial_overhang_on_every_edge_and_never_resizes() {
         let display = mon2();
-        let rect = Rect::new(3500, -500, 3500 + 800, -500 + 600);
-        let (x, y) = clamp_into(display.work, rect);
+        let work = display.work;
+        let partly_over = [
+            Rect::new(
+                work.left + 100,
+                work.top - 100,
+                work.left + 900,
+                work.top + 500,
+            ),
+            Rect::new(
+                work.right - 100,
+                work.top + 100,
+                work.right + 700,
+                work.top + 700,
+            ),
+            Rect::new(
+                work.left - 100,
+                work.top + 100,
+                work.left + 700,
+                work.top + 700,
+            ),
+            Rect::new(
+                work.left + 100,
+                work.bottom - 100,
+                work.left + 900,
+                work.bottom + 500,
+            ),
+        ];
+        for rect in partly_over {
+            assert_eq!(clamp_into(work, rect), (rect.left, rect.top));
+        }
 
-        assert_eq!(x, rect.left);
-        assert_eq!(y, display.work.top);
-        // Pulled back inside the right edge, same width.
-        let off_right = Rect::new(display.work.right - 100, 0, display.work.right + 700, 600);
-        let (x, _) = clamp_into(display.work, off_right);
-        assert_eq!(x, display.work.right - 800);
-        assert_eq!(off_right.width(), 800);
-        // Completely off the left edge is pulled back onto the work area.
-        let off_left = Rect::new(-10000, -10000, -10000 + 960, -10000 + 540);
-        let (x, y) = clamp_into(display.work, off_left);
-        assert_eq!(x, display.work.left);
-        assert_eq!(y, display.work.top);
+        // Entirely off the work area is pulled back onto it, keeping its size.
+        let off_left = Rect::new(
+            work.left - 1000,
+            work.top + 100,
+            work.left - 40,
+            work.top + 640,
+        );
+        assert_eq!(clamp_into(work, off_left), (work.left, work.top + 100));
+        let off_right = Rect::new(
+            work.right + 100,
+            work.top + 100,
+            work.right + 900,
+            work.top + 700,
+        );
+        assert_eq!(
+            clamp_into(work, off_right),
+            (work.right - off_right.width(), work.top + 100)
+        );
+        let off_top = Rect::new(
+            work.left + 100,
+            work.top - 1000,
+            work.left + 900,
+            work.top - 500,
+        );
+        assert_eq!(clamp_into(work, off_top), (work.left + 100, work.top));
+        let off_bottom = Rect::new(
+            work.left + 100,
+            work.bottom + 100,
+            work.left + 900,
+            work.bottom + 700,
+        );
+        assert_eq!(
+            clamp_into(work, off_bottom),
+            (work.left + 100, work.bottom - off_bottom.height())
+        );
     }
 }

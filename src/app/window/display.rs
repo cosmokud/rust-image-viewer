@@ -115,7 +115,7 @@ impl ImageViewer {
         let Some(outer) = self.main_window_rect_physical(ctx) else {
             return;
         };
-        // No-op when already inside: only the two edges the buttons live on are corrected.
+        // No-op while the window still overlaps the work area.
         let (left, top) = crate::window_geometry::clamp_into(display.work, outer);
         if left == outer.left && top == outer.top {
             return;
@@ -134,7 +134,7 @@ impl ImageViewer {
         }
 
         // OS restore puts the window back where it thinks it belongs; keep it on the display
-        // the maximize started from, and inside that display's work area.
+        // the maximize started from, and overlapping that display's work area.
         let display = crate::window_geometry::display_for_window_centre(anchor)
             .or_else(|| self.current_display(ctx));
         let Some(display) = display else {
@@ -194,8 +194,8 @@ impl ImageViewer {
         }
     }
 
-    /// A remembered corner for a wanted inner size: pulled back inside the display's work area,
-    /// so a window that grew on a smaller file is still fully reachable on a larger one.
+    /// A remembered corner for a wanted inner size: partial overhang is kept, and it is pulled
+    /// back onto the display's work area only when it would otherwise lie entirely off screen.
     pub(crate) fn floating_position_for_inner(
         &self,
         ctx: &egui::Context,

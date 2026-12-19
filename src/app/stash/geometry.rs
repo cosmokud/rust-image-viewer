@@ -156,8 +156,8 @@ fn display_scale(dpi: u32) -> f32 {
 /// Physical rectangle and display scale a remembered window belongs to.
 ///
 /// The rectangle is kept whole when a display still covers it. A window left on a display that
-/// has since been unplugged resolves to the nearest one and is pulled inside its work area, so it
-/// is never placed off-screen.
+/// has since been unplugged resolves to the nearest one and is pulled back onto its work area,
+/// so it is never placed entirely off-screen.
 #[cfg(target_os = "windows")]
 pub(crate) fn side_window_target(
     remembered: StashWindowGeometry,
