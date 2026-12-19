@@ -141,6 +141,39 @@ pub(crate) fn build_video_appsink_caps(
     build_video_appsink_caps_with_zero_copy(output_dimensions, None)
 }
 
+/// Configures playbin's internal `deinterlace` element.
+///
+/// `mode=auto` keeps progressive streams bit-exact (passthrough) and skips interlaced caps
+/// the element cannot handle. `yadif` matches ffmpeg's `yadif=0:-1:0`, and `fields=top`
+/// keeps 1:1 output cadence instead of doubling frames with `fields=all` / `fields=auto`.
+pub(crate) fn configure_deinterlace_element(element: &gst::Element) {
+    let is_deinterlace = element
+        .factory()
+        .is_some_and(|factory| factory.name().as_str() == "deinterlace");
+    if !is_deinterlace {
+        return;
+    }
+    set_deinterlace_property_from_str(element, "mode", "auto");
+    set_deinterlace_property_from_str(element, "method", "yadif");
+    set_deinterlace_property_from_str(element, "fields", "top");
+}
+
+fn set_deinterlace_property_from_str(element: &gst::Element, name: &str, value: &str) {
+    if !element.has_property(name, None) {
+        return;
+    }
+    let Some(pspec) = element.find_property(name) else {
+        return;
+    };
+    let Some(enum_class) = gst::glib::EnumClass::with_type(pspec.value_type()) else {
+        return;
+    };
+    if enum_class.value_by_nick(value).is_none() {
+        return;
+    }
+    element.set_property_from_str(name, value);
+}
+
 fn try_build_zero_copy_video_bin(
     backend: SharedGpuBackend,
     output_dimensions: Option<(u32, u32)>,
@@ -491,6 +524,17 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             }
         };
 
+        // playsink inserts its own `deinterlace` element inside the video bin; configure it
+        // as it is created for both `playbin` and the `playbin3` fallback.
+        playbin.connect("element-setup", false, |values| {
+            if let Some(element) = values
+                .get(1)
+                .and_then(|value| value.get::<gst::Element>().ok())
+            {
+                configure_deinterlace_element(&element);
+            }
+            None
+        });
         configure_local_file_playback_buffering(&playbin, uri.as_str());
         configure_local_file_source_read_behavior(&playbin, uri.as_str());
 

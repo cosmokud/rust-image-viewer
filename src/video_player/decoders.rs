@@ -71,16 +71,23 @@ pub(crate) fn apply_decoder_preference_windows(
     enable_d3d12_decode: bool,
 ) {
     pub(crate) const D3D12_DECODE_RANKS: &str =
-        "d3d12h264dec:1024,d3d12h265dec:1024,d3d12vp8dec:1024,d3d12vp9dec:1024,d3d12av1dec:1024,d3d12mpeg2dec:1024";
+        "d3d12h264dec:1024,d3d12h265dec:1024,d3d12vp8dec:1024,d3d12vp9dec:1024,d3d12av1dec:1024";
     // Keep software `avdec_*` decoders at MARGINAL (64) rather than NONE (0): D3D12 (1024) and
     // D3D11 (512) still win normal autoplugging, while `force-sw-decoders=true` (first-frame
     // thumbnails) and hardware-demotion fallbacks can still autoplug `avdec_h265` etc.
     pub(crate) const D3D11_DECODE_RANKS: &str =
-        "d3d11h264dec:512,d3d11h265dec:512,d3d11vp8dec:512,d3d11vp9dec:512,d3d11av1dec:512,d3d11mpeg2dec:512,\
-avdec_h264:64,avdec_h265:64,avdec_hevc:64,avdec_vp8:64,avdec_vp9:64,avdec_av1:64,avdec_mpeg2video:64";
+        "d3d11h264dec:512,d3d11h265dec:512,d3d11vp8dec:512,d3d11vp9dec:512,d3d11av1dec:512,\
+avdec_h264:64,avdec_h265:64,avdec_hevc:64,avdec_vp8:64,avdec_vp9:64,avdec_av1:64";
+    // Interlaced MPEG-2 from the DXVA/NVDEC hardware decoders is blocky and strips the
+    // `INTERLACED|TFF` buffer flags `deinterlace` needs; `avdec_mpeg2video` decodes it
+    // correctly and preserves the flags. Keep the hardware decoders at lower positive ranks
+    // so one can still take over when `avdec_mpeg2video` is not installed.
+    pub(crate) const MPEG2_HARDWARE_DECODE_RANKS: &str =
+        "d3d12mpeg2dec:1024,d3d12mpeg2device1dec:257,d3d11mpeg2dec:512,d3d11mpeg2device1dec:256,nvmpeg2videodec:256";
+    pub(crate) const MPEG2_SOFTWARE_DECODE_RANK: &str = "avdec_mpeg2video:2048";
     pub(crate) const DISABLE_HW_DECODE_RANKS: &str =
-        "d3d12h264dec:0,d3d12h265dec:0,d3d12vp8dec:0,d3d12vp9dec:0,d3d12av1dec:0,d3d12mpeg2dec:0,\
-d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpeg2dec:0";
+        "d3d12h264dec:0,d3d12h265dec:0,d3d12vp8dec:0,d3d12vp9dec:0,d3d12av1dec:0,d3d12mpeg2dec:0,d3d12mpeg2device1dec:0,\
+d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpeg2dec:0,d3d11mpeg2device1dec:0,nvmpeg2videodec:0";
     // The D3D12 AV1 decoder (d3d12av1dec) has been observed to hang the entire GStreamer
     // pipeline on some NVIDIA driver configurations, freezing video navigation. Prefer the
     // more battle-tested D3D11 AV1 decoder whenever both are present; D3D12 remains
@@ -89,7 +96,10 @@ d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpe
     pub(crate) const AV1_D3D12_STABILITY_RANK: &str = "d3d12av1dec:256";
 
     if disable_hardware_decode {
-        std::env::set_var("GST_PLUGIN_FEATURE_RANK", DISABLE_HW_DECODE_RANKS);
+        std::env::set_var(
+            "GST_PLUGIN_FEATURE_RANK",
+            format!("{DISABLE_HW_DECODE_RANKS},{MPEG2_SOFTWARE_DECODE_RANK}"),
+        );
         return;
     }
 
@@ -103,6 +113,12 @@ d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpe
             rank_overrides.push(D3D12_DECODE_RANKS);
         }
         rank_overrides.push(D3D11_DECODE_RANKS);
+    }
+    // Applied in every non-disabled mode: GStreamer's default ranks put the hardware MPEG-2
+    // decoders ahead of `avdec_mpeg2video` even when hardware preference is off.
+    rank_overrides.push(MPEG2_HARDWARE_DECODE_RANKS);
+    rank_overrides.push(MPEG2_SOFTWARE_DECODE_RANK);
+    if prefer_hardware_decode {
         // The D3D12 AV1 decoder (d3d12av1dec) has been observed to hang the entire
         // GStreamer pipeline on some NVIDIA driver configurations, freezing video
         // navigation. Prefer the more battle-tested D3D11 AV1 decoder whenever both are
@@ -175,7 +191,13 @@ pub(crate) const DECODER_FAMILIES: &[DecoderFamily] = &[
         software: &["dav1ddec", "av1dec", "avdec_av1"],
     },
     DecoderFamily {
-        hardware: &["d3d12mpeg2dec", "d3d11mpeg2dec"],
+        hardware: &[
+            "d3d12mpeg2dec",
+            "d3d12mpeg2device1dec",
+            "d3d11mpeg2dec",
+            "d3d11mpeg2device1dec",
+            "nvmpeg2videodec",
+        ],
         software: &["mpeg2dec", "avdec_mpeg2video"],
     },
 ];

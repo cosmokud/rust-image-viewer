@@ -126,13 +126,37 @@ mod tests {
     static RANK_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[cfg(target_os = "windows")]
+    struct RankEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl RankEnvGuard {
+        fn clear() -> Self {
+            let previous = std::env::var_os("GST_PLUGIN_FEATURE_RANK");
+            std::env::remove_var("GST_PLUGIN_FEATURE_RANK");
+            Self { previous }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for RankEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("GST_PLUGIN_FEATURE_RANK", value),
+                None => std::env::remove_var("GST_PLUGIN_FEATURE_RANK"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     #[test]
     pub(crate) fn decoder_rank_env_appends_av1_stability_override_last() {
         let _guard = RANK_ENV_TEST_LOCK.lock();
         // GST_PLUGIN_FEATURE_RANK is applied in order with later entries winning, so the
         // d3d12av1dec stability demotion must come after the D3D12 ranks.
         let d3d12_available = detect_video_acceleration_capabilities().d3d12_available;
-        std::env::remove_var("GST_PLUGIN_FEATURE_RANK");
+        let _env = RankEnvGuard::clear();
         apply_decoder_preference_windows(true, false, true);
         let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
             .expect("ranks must be set in hardware-preferred mode");
@@ -152,7 +176,7 @@ mod tests {
         // Hardware-preferred mode must keep avdec_h265/avdec_h264 at positive MARGINAL rank (64)
         // below D3D11 (512) and D3D12 (1024) so `force-sw-decoders=true` (first-frame thumbnails)
         // can still autoplug software HEVC/H.264 decoders instead of falling back to Windows Shell.
-        std::env::remove_var("GST_PLUGIN_FEATURE_RANK");
+        let _env = RankEnvGuard::clear();
         apply_decoder_preference_windows(true, false, true);
         let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
             .expect("ranks must be set in hardware-preferred mode");
@@ -163,7 +187,6 @@ mod tests {
             "avdec_vp8",
             "avdec_vp9",
             "avdec_av1",
-            "avdec_mpeg2video",
         ] {
             assert!(
                 ranks.contains(&format!("{sw}:64")),
@@ -176,6 +199,108 @@ mod tests {
         }
         assert!(ranks.contains("d3d11h265dec:512"), "ranks: {ranks}");
         assert!(ranks.contains("d3d11h264dec:512"), "ranks: {ranks}");
+    }
+
+    #[cfg(target_os = "windows")]
+    fn rank_overrides(ranks: &str) -> std::collections::HashMap<&str, i32> {
+        ranks
+            .split(',')
+            .filter_map(|entry| entry.split_once(':'))
+            .filter_map(|(name, rank)| rank.parse::<i32>().ok().map(|rank| (name, rank)))
+            .collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn assert_software_mpeg2_outranks_hardware(ranks: &str, hardware_disabled: bool) {
+        let overrides = rank_overrides(ranks);
+        let software = overrides
+            .get("avdec_mpeg2video")
+            .copied()
+            .unwrap_or_else(|| panic!("avdec_mpeg2video rank missing from: {ranks}"));
+        assert!(
+            software > 0,
+            "avdec_mpeg2video must stay autopluggable: {ranks}"
+        );
+        for hardware in [
+            "d3d12mpeg2dec",
+            "d3d12mpeg2device1dec",
+            "d3d11mpeg2dec",
+            "d3d11mpeg2device1dec",
+            "nvmpeg2videodec",
+        ] {
+            let rank = overrides
+                .get(hardware)
+                .copied()
+                .unwrap_or_else(|| panic!("{hardware} rank missing from: {ranks}"));
+            if hardware_disabled {
+                assert_eq!(rank, 0, "{hardware} must be disabled: {ranks}");
+            } else {
+                assert!(
+                    rank > 0,
+                    "{hardware} must stay a positive-rank fallback: {ranks}"
+                );
+            }
+            assert!(
+                software > rank,
+                "avdec_mpeg2video ({software}) must outrank {hardware} ({rank}): {ranks}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    pub(crate) fn decoder_rank_env_prefers_software_mpeg2_in_hardware_mode() {
+        let _guard = RANK_ENV_TEST_LOCK.lock();
+        let _env = RankEnvGuard::clear();
+        apply_decoder_preference_windows(true, false, true);
+        let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
+            .expect("ranks must be set in hardware-preferred mode");
+        assert_software_mpeg2_outranks_hardware(&ranks, false);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    pub(crate) fn decoder_rank_env_prefers_software_mpeg2_without_hardware_preference() {
+        let _guard = RANK_ENV_TEST_LOCK.lock();
+        let _env = RankEnvGuard::clear();
+        apply_decoder_preference_windows(false, false, false);
+        let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
+            .expect("MPEG-2 rank override must apply even without hardware preference");
+        assert_software_mpeg2_outranks_hardware(&ranks, false);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    pub(crate) fn decoder_rank_env_prefers_software_mpeg2_when_hardware_disabled() {
+        let _guard = RANK_ENV_TEST_LOCK.lock();
+        let _env = RankEnvGuard::clear();
+        apply_decoder_preference_windows(true, true, true);
+        let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
+            .expect("ranks must be set when hardware decoding is disabled");
+        assert_software_mpeg2_outranks_hardware(&ranks, true);
+    }
+
+    #[test]
+    pub(crate) fn configure_deinterlace_element_sets_yadif_auto_top() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let Ok(deinterlace) = gst::ElementFactory::make("deinterlace").build() else {
+            return;
+        };
+        configure_deinterlace_element(&deinterlace);
+        for (name, expected) in [("mode", "auto"), ("method", "yadif"), ("fields", "top")] {
+            let value = deinterlace.property_value(name);
+            let Some((_, enum_value)) = gst::glib::EnumValue::from_value(&value) else {
+                panic!("{name} is not an enum property");
+            };
+            assert_eq!(enum_value.nick(), expected, "{name}");
+        }
+        let Ok(identity) = gst::ElementFactory::make("identity").build() else {
+            return;
+        };
+        configure_deinterlace_element(&identity);
+        assert!(identity.find_property("method").is_none());
     }
 
     /// Subtitle switches queued for the control thread that carry a flush seek.
