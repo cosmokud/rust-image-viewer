@@ -3081,6 +3081,73 @@ unsafe fn override_maximize_target(hwnd: HWND, lparam: LPARAM) {
 /// The low-level keyboard hook, kept alive by the thread that pumps its messages.
 static SWALLOW_HOOK: AtomicIsize = AtomicIsize::new(0);
 
+/// Physical numpad key state. egui merges numpad keys into their main-keyboard
+/// counterparts, so the shortcut layer reads this mask to keep them separate.
+static NUMPAD_DOWN: AtomicU32 = AtomicU32::new(0);
+static NUMPAD_PRESSED: AtomicU32 = AtomicU32::new(0);
+static NUMPAD_RELEASED: AtomicU32 = AtomicU32::new(0);
+
+/// PS/2 set-1 scan code + extended flag -> physical numpad key.
+fn numpad_key_from_scan(scan: u32, extended: bool) -> Option<crate::config::NumpadKey> {
+    use crate::config::NumpadKey;
+
+    Some(match (scan, extended) {
+        (0x52, false) => NumpadKey::Num0,
+        (0x4F, false) => NumpadKey::Num1,
+        (0x50, false) => NumpadKey::Num2,
+        (0x51, false) => NumpadKey::Num3,
+        (0x4B, false) => NumpadKey::Num4,
+        (0x4C, false) => NumpadKey::Num5,
+        (0x4D, false) => NumpadKey::Num6,
+        (0x47, false) => NumpadKey::Num7,
+        (0x48, false) => NumpadKey::Num8,
+        (0x49, false) => NumpadKey::Num9,
+        (0x4E, false) => NumpadKey::Add,
+        (0x4A, false) => NumpadKey::Subtract,
+        (0x37, false) => NumpadKey::Multiply,
+        (0x35, true) => NumpadKey::Divide,
+        (0x53, false) => NumpadKey::Decimal,
+        (0x7E, false) => NumpadKey::Comma,
+        (0x59, false) => NumpadKey::Equal,
+        (0x1C, true) => NumpadKey::Enter,
+        _ => return None,
+    })
+}
+
+fn record_numpad_transition(scan: u32, extended: bool, down: bool) {
+    let Some(key) = numpad_key_from_scan(scan, extended) else {
+        return;
+    };
+    let bit = key.bit_mask();
+    if down {
+        let was_down = NUMPAD_DOWN.fetch_or(bit, Ordering::SeqCst);
+        if was_down & bit == 0 && app_window_focused() {
+            NUMPAD_PRESSED.fetch_or(bit, Ordering::SeqCst);
+        }
+    } else {
+        let was_down = NUMPAD_DOWN.fetch_and(!bit, Ordering::SeqCst);
+        if was_down & bit != 0 && app_window_focused() {
+            NUMPAD_RELEASED.fetch_or(bit, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Snapshot and clear this frame's physical numpad edges. Only reports state
+/// while one of this app's windows owns the foreground, so numpad keys pressed
+/// in another app can never trigger or capture here.
+pub fn take_numpad_input_state() -> crate::app::NumpadInputState {
+    if !app_window_focused() {
+        NUMPAD_PRESSED.store(0, Ordering::SeqCst);
+        NUMPAD_RELEASED.store(0, Ordering::SeqCst);
+        return crate::app::NumpadInputState::default();
+    }
+    crate::app::NumpadInputState {
+        pressed: NUMPAD_PRESSED.swap(0, Ordering::SeqCst),
+        released: NUMPAD_RELEASED.swap(0, Ordering::SeqCst),
+        down: NUMPAD_DOWN.load(Ordering::SeqCst),
+    }
+}
+
 /// Set while the chord guard is writing the rectangle itself, so its own writes are not refused.
 static RESTORE_WRITE: AtomicBool = AtomicBool::new(false);
 
@@ -3258,6 +3325,12 @@ unsafe extern "system" fn win_arrow_swallow_hook(
         let message = wparam as u32;
         let key_up = message == WM_KEYUP || message == WM_SYSKEYUP;
         let key_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+
+        if key_down || key_up {
+            // LLKHF_EXTENDED (0x01) distinguishes numpad Enter/Divide from
+            // the main-keyboard keys on the same scan code.
+            record_numpad_transition((*event).scanCode, (*event).flags & 0x01 != 0, key_down);
+        }
 
         if let Some(bit) = modifier_bit(vk) {
             if key_down {

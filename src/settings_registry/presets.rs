@@ -28,6 +28,8 @@ pub(crate) fn deprecated_gallery_alias(key: &str) -> Option<&'static str> {
         "gallery_toggle_mark_file" => Some("masonry_toggle_mark_file"),
         "gallery_pan_up" => Some("masonry_pan_up"),
         "gallery_pan_down" => Some("masonry_pan_down"),
+        "gallery_pan_left" => Some("masonry_pan_left"),
+        "gallery_pan_right" => Some("masonry_pan_right"),
         "gallery_pan_up_2" => Some("masonry_pan_up_2"),
         "gallery_pan_down_2" => Some("masonry_pan_down_2"),
         "gallery_pan_up_3" => Some("masonry_pan_up_3"),

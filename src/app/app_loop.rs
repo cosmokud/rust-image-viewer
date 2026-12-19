@@ -44,6 +44,9 @@ impl ImageViewer {
         let ctx = &ctx_owned;
         // Only read the clock for the trace: a disabled frame must not pay for it.
         let frame_started = crate::diag::enabled().then(Instant::now);
+        // Snapshot physical numpad keys before any input/capture handling this frame
+        // (egui merges numpad keys into their main-keyboard equivalents).
+        self.numpad_input = crate::app::take_system_numpad_state();
         crate::diag::note_frame_start();
         crate::diag::note_stage("update");
 
@@ -839,6 +842,14 @@ impl ImageViewer {
                 if self.mode().is_masonry() {
                     self.action_binding_down(Action::MasonryPanUp, input, ctrl, shift, alt)
                         || self.action_binding_down(Action::MasonryPanDown, input, ctrl, shift, alt)
+                        || self.action_binding_down(Action::MasonryPanLeft, input, ctrl, shift, alt)
+                        || self.action_binding_down(
+                            Action::MasonryPanRight,
+                            input,
+                            ctrl,
+                            shift,
+                            alt,
+                        )
                         || self.action_binding_down(Action::MasonryPanUp2, input, ctrl, shift, alt)
                         || self.action_binding_down(
                             Action::MasonryPanDown2,
@@ -874,6 +885,8 @@ impl ImageViewer {
                         || self.action_binding_down(Action::MangaNextImage, input, ctrl, shift, alt)
                         || self.action_binding_down(Action::MangaPanUp, input, ctrl, shift, alt)
                         || self.action_binding_down(Action::MangaPanDown, input, ctrl, shift, alt)
+                        || self.action_binding_down(Action::MangaPanLeft, input, ctrl, shift, alt)
+                        || self.action_binding_down(Action::MangaPanRight, input, ctrl, shift, alt)
                 }
             });
 

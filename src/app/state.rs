@@ -286,6 +286,10 @@ pub(crate) struct SettingsModal {
     pub(crate) row_rects: Vec<(usize, egui::Rect)>,
     /// Open row context menu: the setting it acts on and where it was opened.
     pub(crate) row_menu: Option<SettingsRowMenu>,
+    /// Input capture in progress for one row (row menu → Capture Input): the modal
+    /// waits for any key/mouse/wheel input, then holds the captured binding text
+    /// until the user confirms with the ✓ button.
+    pub(crate) capture: Option<SettingsCapture>,
     /// Painted rect of the open row menu, so a right-click inside it never re-anchors it.
     pub(crate) row_menu_rect: Option<egui::Rect>,
 }
@@ -295,6 +299,73 @@ pub(crate) struct SettingsModal {
 pub(crate) struct SettingsRowMenu {
     pub(crate) id: usize,
     pub(crate) pos: egui::Pos2,
+}
+
+/// Pending input capture for a settings row. `captured` holds the binding text
+/// ready to apply once the user confirms; `pending` holds a captured chord whose
+/// modifiers are still held down (locked in only once ctrl/shift/alt are released);
+/// `held_modifiers` tracks modifier-combo rows (toggle-mark), which record on
+/// release. `pending_click` counts a live mouse-click sequence in the modal's
+/// Mouse Area until the multi-click delay settles single/double/triple.
+/// `prev_macro_mask` edge-detects polled F13–F24 macro keys (bit i = VK_F13+i
+/// currently down); `mouse_area_rect` is the Mouse Area painted last frame.
+#[derive(Clone, Debug)]
+pub(crate) struct SettingsCapture {
+    pub(crate) id: usize,
+    pub(crate) captured: Option<String>,
+    pub(crate) pending: Option<String>,
+    pub(crate) held_modifiers: Option<ShortcutModifier>,
+    pub(crate) pending_click: Option<PendingMouseClick>,
+    pub(crate) mouse_area_rect: Option<egui::Rect>,
+    pub(crate) prev_macro_mask: u32,
+    /// egui time of the first drawn frame after arming: mouse clicks are ignored
+    /// until `CAPTURE_START_GRACE_SECS` passes, so the click that opened the modal
+    /// cannot be recorded as a Mouse Area click when the cursor lands on it.
+    pub(crate) armed_at: Option<f64>,
+}
+
+/// Which mouse button a captured click sequence is counting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureMouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl CaptureMouseButton {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+}
+
+/// A mouse click sequence in progress inside the capture modal's Mouse Area.
+/// `count` is 1 or 2 while it waits for the multi-click delay; the third click
+/// locks in a triple click immediately.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingMouseClick {
+    pub(crate) button: CaptureMouseButton,
+    /// Modifiers held for this click sequence (each click must match to extend it).
+    pub(crate) modifiers: ShortcutModifier,
+    pub(crate) count: u8,
+    pub(crate) last_time: f64,
+    pub(crate) last_pos: egui::Pos2,
+}
+
+impl SettingsCapture {
+    /// Returns to the waiting stage for the Retry button, re-seeding the macro-key
+    /// poll so a key still held from the previous capture does not fire again.
+    pub(crate) fn reset_for_retry(&mut self, macro_mask: u32) {
+        self.captured = None;
+        self.pending = None;
+        self.held_modifiers = None;
+        self.pending_click = None;
+        self.prev_macro_mask = macro_mask;
+        self.armed_at = None;
+    }
 }
 
 /// Preset actions resolved after the modal is drawn (avoids re-borrowing `self` while the

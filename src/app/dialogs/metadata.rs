@@ -23,6 +23,7 @@ impl ImageViewer {
         let viewport_id = metadata_viewer_viewport_id();
         let mut close_requested = false;
         let mut copy_summary: Option<String> = None;
+        let capture_active = self.input_capture_active();
 
         let frame_choice = dialog_window_frame(
             ctx,
@@ -31,7 +32,7 @@ impl ImageViewer {
             metadata_viewer_window_size(),
             &mut place_frames,
             |ctx, ui| {
-                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                if !capture_active && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                     close_requested = true;
                 }
 

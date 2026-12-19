@@ -34,12 +34,12 @@ impl Config {
             floating_mode_remember_position: true,
             confirm_delete_to_recycle_bin: true,
             auto_unmark_after_paste: true,
-            mark_file: Some(egui::Key::Space),
-            toggle_mark_file: Some(ShortcutModifier::Ctrl),
-            manga_mark_file: Some(egui::Key::Space),
-            manga_toggle_mark_file: Some(ShortcutModifier::Ctrl),
-            masonry_mark_file: Some(egui::Key::Space),
-            masonry_toggle_mark_file: Some(ShortcutModifier::Ctrl),
+            mark_file: Some(ShortcutKey::main(egui::Key::Space)),
+            toggle_mark_file: Some(ShortcutModifier::CTRL),
+            manga_mark_file: Some(ShortcutKey::main(egui::Key::Space)),
+            manga_toggle_mark_file: Some(ShortcutModifier::CTRL),
+            masonry_mark_file: Some(ShortcutKey::main(egui::Key::Space)),
+            masonry_toggle_mark_file: Some(ShortcutModifier::CTRL),
             zoom_animation_speed: 20.0,
             precise_rotation_step_degrees: 2.0,
             zoom_step: 1.02,
@@ -162,13 +162,23 @@ impl Config {
         );
         self.add_binding(InputBinding::KeyWithCtrl(egui::Key::W), Action::Exit);
         self.add_binding(InputBinding::Key(egui::Key::Escape), Action::Exit);
+        self.add_binding(InputBinding::Key(egui::Key::Home), Action::FirstImage);
+        self.add_binding(InputBinding::Key(egui::Key::End), Action::LastImage);
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::Z),
+            Action::UndoFileAction,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::Y),
+            Action::RedoFileAction,
+        );
 
         // Floating + fullscreen shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::Pan);
-        self.add_binding(InputBinding::CtrlScrollUp, Action::Pan);
-        self.add_binding(InputBinding::CtrlScrollDown, Action::Pan);
-        self.add_binding(InputBinding::ShiftScrollUp, Action::Pan);
-        self.add_binding(InputBinding::ShiftScrollDown, Action::Pan);
+        self.add_binding(InputBinding::CtrlScrollUp, Action::PanUp);
+        self.add_binding(InputBinding::CtrlScrollDown, Action::PanDown);
+        self.add_binding(InputBinding::ShiftScrollDown, Action::PanLeft);
+        self.add_binding(InputBinding::ShiftScrollUp, Action::PanRight);
         self.add_binding(InputBinding::MouseRight, Action::SelectArea);
         self.add_binding(InputBinding::MouseRight, Action::GotoFile);
         self.add_binding(InputBinding::MouseMiddle, Action::FreehandAutoscroll);
@@ -212,14 +222,16 @@ impl Config {
         // Zoom
         self.add_binding(InputBinding::ScrollUp, Action::ZoomIn);
         self.add_binding(InputBinding::ScrollDown, Action::ZoomOut);
+        self.add_binding(InputBinding::MouseLeftDouble, Action::ResetZoom);
 
         // Video controls
+        self.add_binding(InputBinding::Key(egui::Key::Space), Action::VideoPlayPause);
         self.add_binding(InputBinding::Key(egui::Key::M), Action::VideoMute);
 
         // Long strip shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::MangaPan);
-        self.add_binding(InputBinding::ShiftScrollUp, Action::MangaPan);
-        self.add_binding(InputBinding::ShiftScrollDown, Action::MangaPan);
+        self.add_binding(InputBinding::ShiftScrollDown, Action::MangaPanLeft);
+        self.add_binding(InputBinding::ShiftScrollUp, Action::MangaPanRight);
         self.add_binding(InputBinding::MouseRight, Action::MangaGotoFile);
         self.add_binding(InputBinding::MouseMiddle, Action::MangaFreehandAutoscroll);
         self.add_binding(InputBinding::Key(egui::Key::ArrowUp), Action::MangaPanUp);
@@ -249,11 +261,12 @@ impl Config {
         self.add_binding(InputBinding::ScrollDown, Action::MangaScrollDown);
         self.add_binding(InputBinding::CtrlScrollUp, Action::MangaZoomIn);
         self.add_binding(InputBinding::CtrlScrollDown, Action::MangaZoomOut);
+        self.add_binding(InputBinding::MouseLeftDouble, Action::MangaResetZoom);
 
         // Masonry shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::MasonryPan);
-        self.add_binding(InputBinding::ShiftScrollUp, Action::MasonryPan);
-        self.add_binding(InputBinding::ShiftScrollDown, Action::MasonryPan);
+        self.add_binding(InputBinding::ShiftScrollDown, Action::MasonryPanLeft);
+        self.add_binding(InputBinding::ShiftScrollUp, Action::MasonryPanRight);
         self.add_binding(InputBinding::MouseRight, Action::MasonryGotoFile);
         self.add_binding(InputBinding::MouseMiddle, Action::MasonryFreehandAutoscroll);
         self.add_binding(InputBinding::Key(egui::Key::ArrowUp), Action::MasonryPanUp);
@@ -280,6 +293,82 @@ impl Config {
         self.add_binding(InputBinding::ScrollDown, Action::MasonryScrollDown);
         self.add_binding(InputBinding::CtrlScrollUp, Action::MasonryZoomIn);
         self.add_binding(InputBinding::CtrlScrollDown, Action::MasonryZoomOut);
+        self.add_binding(InputBinding::MouseLeftDouble, Action::MasonryResetZoom);
+
+        // Stash window keyboard navigation
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowLeft),
+            Action::StashNavigateLeft,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowRight),
+            Action::StashNavigateRight,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowUp),
+            Action::StashNavigateUp,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowDown),
+            Action::StashNavigateDown,
+        );
+        self.add_binding(InputBinding::Key(egui::Key::PageUp), Action::StashPageUp);
+        self.add_binding(
+            InputBinding::Key(egui::Key::PageDown),
+            Action::StashPageDown,
+        );
+        self.add_binding(InputBinding::Key(egui::Key::Home), Action::StashFirst);
+        self.add_binding(InputBinding::Key(egui::Key::End), Action::StashLast);
+        self.add_binding(InputBinding::Key(egui::Key::Enter), Action::StashOpen);
+        self.add_binding(InputBinding::Key(egui::Key::Delete), Action::StashRemove);
+        self.add_binding(
+            InputBinding::KeyWithShift(egui::Key::Delete),
+            Action::StashDeleteFiles,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::A),
+            Action::StashSelectAll,
+        );
+        self.add_binding(
+            InputBinding::KeyWithModifiers(
+                egui::Key::A,
+                ShortcutModifier {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                },
+            ),
+            Action::StashClearSelection,
+        );
+        self.add_binding(InputBinding::KeyWithCtrl(egui::Key::C), Action::StashCopy);
+        self.add_binding(InputBinding::KeyWithCtrl(egui::Key::X), Action::StashCut);
+
+        // Marked-file keyboard actions in the viewer
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::C),
+            Action::MarkedFileCopy,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::X),
+            Action::MarkedFileCut,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::V),
+            Action::MarkedFilePaste,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::Delete),
+            Action::MarkedFileDelete,
+        );
+    }
+
+    /// Presets written before the reset bindings existed shipped `reset_zoom =`
+    /// (unbound) while double-click still reset the view. Upgrade that old default
+    /// to the double-click binding once; later explicit empty values stay unbound.
+    pub(crate) fn migrate_legacy_reset_zoom_default(&mut self) {
+        if self.action_bindings_match_exact(Action::ResetZoom, &[]) {
+            self.replace_action_bindings(Action::ResetZoom, &[InputBinding::MouseLeftDouble]);
+        }
     }
 
     /// Add a binding
@@ -421,6 +510,122 @@ impl Config {
             );
             self.replace_action_bindings(Action::MasonryZoomIn, &[InputBinding::CtrlScrollUp]);
             self.replace_action_bindings(Action::MasonryZoomOut, &[InputBinding::CtrlScrollDown]);
+        }
+    }
+
+    /// Split a legacy single-list pan binding (`pan = mouse_left, ctrl+scroll_up, ...`) into
+    /// the drag row plus one row per direction. Wheel bindings move to their direction by
+    /// viewport naming (Ctrl+scroll_up pans up, Shift+scroll_down pans left); mouse buttons
+    /// stay on the drag row; any other legacy binding (keys) is copied onto all four
+    /// directional rows and kept on the drag row. A directional action the preset already
+    /// customized (it differs from the shipped default) is left alone: the new keys win.
+    pub(crate) fn migrate_legacy_pan_bindings(&mut self) {
+        fn is_wheel(binding: &InputBinding) -> bool {
+            matches!(
+                binding,
+                InputBinding::ScrollUp
+                    | InputBinding::ScrollDown
+                    | InputBinding::CtrlScrollUp
+                    | InputBinding::CtrlScrollDown
+                    | InputBinding::ShiftScrollUp
+                    | InputBinding::ShiftScrollDown
+            )
+        }
+        let defaults = Config::default();
+        let groups: [(Action, [Action; 4], [InputBinding; 4]); 3] = [
+            (
+                Action::Pan,
+                [
+                    Action::PanUp,
+                    Action::PanDown,
+                    Action::PanLeft,
+                    Action::PanRight,
+                ],
+                [
+                    InputBinding::CtrlScrollUp,
+                    InputBinding::CtrlScrollDown,
+                    InputBinding::ShiftScrollDown,
+                    InputBinding::ShiftScrollUp,
+                ],
+            ),
+            (
+                Action::MangaPan,
+                [
+                    Action::MangaPanUp,
+                    Action::MangaPanDown,
+                    Action::MangaPanLeft,
+                    Action::MangaPanRight,
+                ],
+                [
+                    InputBinding::CtrlScrollUp,
+                    InputBinding::CtrlScrollDown,
+                    InputBinding::ShiftScrollDown,
+                    InputBinding::ShiftScrollUp,
+                ],
+            ),
+            (
+                Action::MasonryPan,
+                [
+                    Action::MasonryPanUp,
+                    Action::MasonryPanDown,
+                    Action::MasonryPanLeft,
+                    Action::MasonryPanRight,
+                ],
+                [
+                    InputBinding::CtrlScrollUp,
+                    InputBinding::CtrlScrollDown,
+                    InputBinding::ShiftScrollDown,
+                    InputBinding::ShiftScrollUp,
+                ],
+            ),
+        ];
+        for (drag, directions, wheels) in groups {
+            let legacy = self.get_bindings(drag);
+            if !legacy.iter().any(is_wheel) {
+                continue;
+            }
+            let extra: Vec<InputBinding> = legacy
+                .iter()
+                .filter(|binding| !is_wheel(binding))
+                .filter(|binding| {
+                    !matches!(
+                        binding,
+                        InputBinding::MouseLeft
+                            | InputBinding::MouseRight
+                            | InputBinding::MouseMiddle
+                            | InputBinding::Mouse4
+                            | InputBinding::Mouse5
+                    )
+                })
+                .cloned()
+                .collect();
+            for (direction, wheel) in directions.iter().zip(wheels.iter()) {
+                let default_bindings = defaults.get_bindings(*direction);
+                if self.get_bindings(*direction) != default_bindings {
+                    continue;
+                }
+                let mut next: Vec<InputBinding> = Vec::new();
+                if legacy.contains(wheel) {
+                    next.push(wheel.clone());
+                }
+                for binding in default_bindings.iter().filter(|b| !is_wheel(b)) {
+                    if !next.contains(binding) {
+                        next.push(binding.clone());
+                    }
+                }
+                for binding in &extra {
+                    if !next.contains(binding) {
+                        next.push(binding.clone());
+                    }
+                }
+                self.replace_action_bindings(*direction, &next);
+            }
+            let retained: Vec<InputBinding> = legacy
+                .iter()
+                .filter(|binding| !is_wheel(binding))
+                .cloned()
+                .collect();
+            self.replace_action_bindings(drag, &retained);
         }
     }
 }

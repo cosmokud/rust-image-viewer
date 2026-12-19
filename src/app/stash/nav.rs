@@ -14,8 +14,9 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn handle_stash_keyboard(&mut self, ctx: &egui::Context) {
-        // Its own confirmation window owns the keyboard while it is up.
-        if self.history_confirm.is_some() {
+        // A Settings → Shortcuts capture owns the keyboard, and its own confirmation
+        // window owns the keyboard while it is up.
+        if self.input_capture_active() || self.history_confirm.is_some() {
             return;
         }
 
@@ -58,53 +59,57 @@ impl ImageViewer {
         let mut cut_selected = false;
         let mut delete_to_recycle = false;
         ctx.input(|input| {
-            // Shift wins: Ctrl+Shift+A clears, Ctrl+A selects.
-            if input.key_pressed(egui::Key::A) && (input.modifiers.command || input.modifiers.ctrl)
-            {
-                if input.modifiers.shift {
-                    deselect_all = true;
-                } else {
-                    select_all = true;
-                }
+            let ctrl = input.modifiers.ctrl;
+            let shift = input.modifiers.shift;
+            let alt = input.modifiers.alt;
+            let triggered =
+                |action: Action| self.action_binding_triggered(action, input, ctrl, shift, alt);
+
+            if triggered(Action::StashSelectAll) {
+                select_all = true;
             }
-            if input.key_pressed(egui::Key::ArrowRight) {
+            if triggered(Action::StashClearSelection) {
+                deselect_all = true;
+            }
+            if triggered(Action::StashNavigateRight) {
                 target += 1;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::ArrowLeft) {
+            if triggered(Action::StashNavigateLeft) {
                 target -= 1;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::ArrowDown) {
+            if triggered(Action::StashNavigateDown) {
                 target += columns;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::ArrowUp) {
+            if triggered(Action::StashNavigateUp) {
                 target -= columns;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::PageDown) {
+            if triggered(Action::StashPageDown) {
                 target += page;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::PageUp) {
+            if triggered(Action::StashPageUp) {
                 target -= page;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::Home) {
+            if triggered(Action::StashFirst) {
                 target = 0;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::End) {
+            if triggered(Action::StashLast) {
                 target = last;
                 moved = true;
             }
-            if input.key_pressed(egui::Key::Enter) {
+            if triggered(Action::StashOpen) {
                 open_selected = true;
             }
-            let shortcut_mod = input.modifiers.command || input.modifiers.ctrl;
+
             // The clipboard chords arrive as `Copy`/`Cut` events with the key press dropped, so
-            // checking the keys alone never saw Ctrl+C or Ctrl+X: both forms are accepted.
+            // accept those events only while the matching action still owns Ctrl+C / Ctrl+X (or
+            // Shift+Delete, which Windows reports as a Cut event).
             let saw_copy_event = input
                 .raw
                 .events
@@ -115,25 +120,32 @@ impl ImageViewer {
                 .events
                 .iter()
                 .any(|event| matches!(event, egui::Event::Cut));
-            if (shortcut_mod && input.key_pressed(egui::Key::C)) || saw_copy_event {
-                copy_selected = true;
-            }
-            // On Windows Shift+Delete is reported as a cut command too, so a cut event under
-            // Shift is the destructive delete rather than a cut.
-            let shift_delete = input.modifiers.shift
-                && (saw_cut_event
-                    || input.key_pressed(egui::Key::X)
-                    || input.key_pressed(egui::Key::Delete));
-            if !shift_delete && ((shortcut_mod && input.key_pressed(egui::Key::X)) || saw_cut_event)
-            {
-                cut_selected = true;
-            }
-            // Plain Delete empties the stash entry; Shift+Delete is the destructive one and goes
-            // through the same confirmation dialog the viewer uses.
+            let copy_event_bound = self
+                .config
+                .action_uses_binding(Action::StashCopy, &InputBinding::KeyWithCtrl(egui::Key::C));
+            let cut_event_bound = self
+                .config
+                .action_uses_binding(Action::StashCut, &InputBinding::KeyWithCtrl(egui::Key::X));
+            let delete_files_event_bound = self.config.action_uses_binding(
+                Action::StashDeleteFiles,
+                &InputBinding::KeyWithShift(egui::Key::Delete),
+            );
+
+            copy_selected = triggered(Action::StashCopy) || (saw_copy_event && copy_event_bound);
+            let shift_delete = triggered(Action::StashDeleteFiles)
+                || (input.modifiers.shift && saw_cut_event && delete_files_event_bound);
             if shift_delete {
                 delete_to_recycle = true;
-            } else if input.key_pressed(egui::Key::Delete) {
-                remove_selected = true;
+            } else {
+                cut_selected = triggered(Action::StashCut) || (saw_cut_event && cut_event_bound);
+                if triggered(Action::StashRemove) {
+                    remove_selected = true;
+                }
+            }
+            if delete_to_recycle {
+                copy_selected = false;
+                cut_selected = false;
+                remove_selected = false;
             }
         });
 

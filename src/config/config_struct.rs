@@ -59,15 +59,15 @@ pub struct Config {
     /// When true, successful paste clears current marked-file selection by default.
     pub auto_unmark_after_paste: bool,
     /// Floating/fullscreen mark shortcut key.
-    pub mark_file: Option<egui::Key>,
+    pub mark_file: Option<ShortcutKey>,
     /// Floating/fullscreen mark toggle click modifier (held with primary click).
     pub toggle_mark_file: Option<ShortcutModifier>,
     /// Long-strip mark shortcut key.
-    pub manga_mark_file: Option<egui::Key>,
+    pub manga_mark_file: Option<ShortcutKey>,
     /// Long-strip mark toggle click modifier (held with primary click).
     pub manga_toggle_mark_file: Option<ShortcutModifier>,
     /// Masonry mark shortcut key.
-    pub masonry_mark_file: Option<egui::Key>,
+    pub masonry_mark_file: Option<ShortcutKey>,
     /// Masonry mark toggle click modifier (held with primary click).
     pub masonry_toggle_mark_file: Option<ShortcutModifier>,
     /// Floating-mode zoom animation speed. Higher = faster. 0 = instant snap.

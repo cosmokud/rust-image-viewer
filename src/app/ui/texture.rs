@@ -98,7 +98,11 @@ impl ImageViewer {
         &mut self,
         binding: InputBinding,
     ) -> bool {
-        if !self.mode().is_solo() || self.any_modal_dialog_open() || self.viewer_menu_open() {
+        if self.input_capture_active()
+            || !self.mode().is_solo()
+            || self.any_modal_dialog_open()
+            || self.viewer_menu_open()
+        {
             return false;
         }
 
@@ -144,6 +148,8 @@ impl ImageViewer {
                         | Action::Close
                         | Action::NextImage
                         | Action::PreviousImage
+                        | Action::FirstImage
+                        | Action::LastImage
                         | Action::RotateClockwise
                         | Action::RotateCounterClockwise
                         | Action::FlipVertically
@@ -206,6 +212,16 @@ impl ImageViewer {
 
     /// Handle keyboard and mouse input
     pub(crate) fn handle_input(&mut self, ctx: &egui::Context) {
+        // A Settings → Shortcuts capture modal owns the keyboard/mouse: no viewer
+        // shortcut, mark toggle, history step, or wheel navigation may fire while the
+        // user is recording a binding.
+        if self.input_capture_active() {
+            self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
+            self.solo_scroll_tick_accumulator = 0.0;
+            self.solo_scroll_tick_accumulator_x = 0.0;
+            return;
+        }
+
         if !self.window_allows_keyboard_shortcuts(ctx) {
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
             return;
@@ -255,7 +271,7 @@ impl ImageViewer {
             !input.modifiers.ctrl
                 && !input.modifiers.shift
                 && !input.modifiers.alt
-                && mark_file_key.is_some_and(|key| input.key_pressed(key))
+                && mark_file_key.is_some_and(|key| self.shortcut_key_pressed(key, input))
         });
 
         if mark_file_pressed {
@@ -285,13 +301,73 @@ impl ImageViewer {
             None
         };
 
+        // Discrete scroll-bound actions (e.g. Next/Previous file on the wheel) fire
+        // once per physical notch: egui reports a smooth-scroll tail for ~13 frames
+        // per notch, so gating on `smooth_scroll_delta` alone skipped many files
+        // per tick. Accumulate raw wheel steps into whole ticks instead.
+        let scroll_guards_ok = !self.mode().is_strip()
+            && !slider_wheel_guard_active
+            && !self.pointer_over_shortcut_blocking_ui(
+                ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                    .or(live_pointer_fallback),
+                ctx.content_rect(),
+            );
+        let (scroll_up_ticks, scroll_down_ticks, scroll_left_ticks, scroll_right_ticks) =
+            if scroll_guards_ok {
+                let (raw_scroll_steps, raw_scroll_steps_x) = ctx.input(|i| {
+                    let normalize = |unit: &egui::MouseWheelUnit, value: f32| match unit {
+                        // One physical detent arrives as 1.0 line units: winit
+                        // divides the Windows wheel delta (120 per notch) by
+                        // WHEEL_DELTA, so a single click is exactly one tick.
+                        egui::MouseWheelUnit::Line => value,
+                        egui::MouseWheelUnit::Page => value,
+                        egui::MouseWheelUnit::Point => value / 50.0,
+                    };
+                    let (mut total_y, mut total_x) = (0.0f32, 0.0f32);
+                    for e in &i.raw.events {
+                        let egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                            ..
+                        } = e
+                        else {
+                            continue;
+                        };
+                        if modifiers.ctrl || modifiers.shift || modifiers.alt {
+                            continue;
+                        }
+                        if delta.y.is_finite() && delta.y != 0.0 {
+                            total_y += normalize(unit, delta.y).clamp(-6.0, 6.0);
+                        }
+                        if delta.x.is_finite() && delta.x != 0.0 {
+                            total_x += normalize(unit, delta.x).clamp(-6.0, 6.0);
+                        }
+                    }
+                    (total_y, total_x)
+                });
+                let (up, down) = Self::discrete_scroll_tick_counts(
+                    &mut self.solo_scroll_tick_accumulator,
+                    raw_scroll_steps,
+                );
+                // Positive x steps are scroll_right ticks (see binding_triggered).
+                let (right, left) = Self::discrete_scroll_tick_counts(
+                    &mut self.solo_scroll_tick_accumulator_x,
+                    raw_scroll_steps_x,
+                );
+                (up, down, left, right)
+            } else {
+                self.solo_scroll_tick_accumulator = 0.0;
+                self.solo_scroll_tick_accumulator_x = 0.0;
+                (0, 0, 0, 0)
+            };
+
         ctx.input(|input| {
             let ctrl = input.modifiers.ctrl;
             let shift = input.modifiers.shift;
             let alt = input.modifiers.alt;
             let manga_fullscreen = self.mode().is_strip();
             let masonry_fullscreen = manga_fullscreen && self.mode().is_masonry();
-            let middle_pressed = input.pointer.button_pressed(egui::PointerButton::Middle);
             let secondary_clicked = input.pointer.button_clicked(egui::PointerButton::Secondary);
             let pointer_pos = input
                 .pointer
@@ -368,6 +444,8 @@ impl ImageViewer {
                         | Action::MangaFreehandAutoscroll
                         | Action::MangaPanUp
                         | Action::MangaPanDown
+                        | Action::MangaPanLeft
+                        | Action::MangaPanRight
                         | Action::MangaNextImageFit
                         | Action::MangaPreviousImageFit
                         | Action::MangaScrollUp
@@ -375,8 +453,15 @@ impl ImageViewer {
                         | Action::MasonryPan
                         | Action::MasonryGotoFile
                         | Action::MasonryFreehandAutoscroll
+                        | Action::ResetZoom
+                        | Action::MangaResetZoom
+                        | Action::MasonryResetZoom
+                        | Action::UndoFileAction
+                        | Action::RedoFileAction
                         | Action::MasonryPanUp
                         | Action::MasonryPanDown
+                        | Action::MasonryPanLeft
+                        | Action::MasonryPanRight
                         | Action::MasonryPanUp2
                         | Action::MasonryPanDown2
                         | Action::MasonryPanUp3
@@ -392,11 +477,16 @@ impl ImageViewer {
                     Action::ToggleFullscreen
                     | Action::GotoFile
                     | Action::Exit
-                    | Action::ResetZoom
+                    | Action::FirstImage
+                    | Action::LastImage
                     | Action::Minimize
                     | Action::Close => true,
                     Action::NextImage
                     | Action::PreviousImage
+                    | Action::PanUp
+                    | Action::PanDown
+                    | Action::PanLeft
+                    | Action::PanRight
                     | Action::RotateClockwise
                     | Action::RotateCounterClockwise
                     | Action::FlipVertically
@@ -422,69 +512,96 @@ impl ImageViewer {
                 for binding in bindings {
                     match binding {
                         InputBinding::Key(key) => {
-                            if mark_file_pressed && Some(*key) == mark_file_key {
+                            if mark_file_pressed && mark_file_key == Some(ShortcutKey::Main(*key)) {
                                 continue;
                             }
-                            if !ctrl && !shift && !alt && input.key_pressed(*key) {
+                            if !ctrl && !shift && !alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
                         InputBinding::KeyWithCtrl(key) => {
-                            if ctrl && !shift && !alt && input.key_pressed(*key) {
+                            if ctrl && !shift && !alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
                         InputBinding::KeyWithShift(key) => {
-                            if !ctrl && shift && !alt && input.key_pressed(*key) {
+                            if !ctrl && shift && !alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
                         InputBinding::KeyWithAlt(key) => {
-                            if !ctrl && !shift && alt && input.key_pressed(*key) {
+                            if !ctrl && !shift && alt && self.main_key_pressed(*key, input) {
                                 actions_to_run.push(action);
                             }
                         }
-                        InputBinding::MouseMiddle => {
-                            if middle_pressed {
+                        InputBinding::KeyWithModifiers(key, modifiers) => {
+                            if modifiers.ctrl == ctrl
+                                && modifiers.shift == shift
+                                && modifiers.alt == alt
+                                && self.main_key_pressed(*key, input)
+                            {
                                 actions_to_run.push(action);
                             }
                         }
-                        InputBinding::Mouse4 => {
-                            if input.pointer.button_pressed(egui::PointerButton::Extra1) {
+                        InputBinding::NumpadKey(key, modifiers) => {
+                            if modifiers.ctrl == ctrl
+                                && modifiers.shift == shift
+                                && modifiers.alt == alt
+                                && self.numpad_input.pressed(*key)
+                            {
                                 actions_to_run.push(action);
                             }
                         }
-                        InputBinding::Mouse5 => {
-                            if input.pointer.button_pressed(egui::PointerButton::Extra2) {
+                        InputBinding::MouseMiddle
+                        | InputBinding::MouseLeftDouble
+                        | InputBinding::MouseLeftTriple
+                        | InputBinding::MouseRightDouble
+                        | InputBinding::MouseRightTriple
+                        | InputBinding::MouseMiddleDouble
+                        | InputBinding::MouseMiddleTriple
+                        | InputBinding::Mouse4
+                        | InputBinding::Mouse5
+                        | InputBinding::MouseWithModifiers(_, _) => {
+                            if Self::mouse_binding_triggered(binding, input) {
                                 actions_to_run.push(action);
                             }
                         }
                         InputBinding::ScrollUp => {
-                            if !manga_fullscreen
-                                && !pointer_over_shortcut_ui
-                                && !slider_wheel_guard_active
-                                && input.smooth_scroll_delta.y > 0.0
-                            {
-                                if action != Action::ZoomIn && action != Action::ZoomOut {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_up_ticks {
                                     actions_to_run.push(action);
                                 }
                             }
                         }
                         InputBinding::ScrollDown => {
-                            if !manga_fullscreen
-                                && !pointer_over_shortcut_ui
-                                && !slider_wheel_guard_active
-                                && input.smooth_scroll_delta.y < 0.0
-                            {
-                                if action != Action::ZoomIn && action != Action::ZoomOut {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_down_ticks {
+                                    actions_to_run.push(action);
+                                }
+                            }
+                        }
+                        InputBinding::ScrollLeft => {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_left_ticks {
+                                    actions_to_run.push(action);
+                                }
+                            }
+                        }
+                        InputBinding::ScrollRight => {
+                            if action != Action::ZoomIn && action != Action::ZoomOut {
+                                for _ in 0..scroll_right_ticks {
                                     actions_to_run.push(action);
                                 }
                             }
                         }
                         InputBinding::CtrlScrollUp
                         | InputBinding::CtrlScrollDown
+                        | InputBinding::CtrlScrollLeft
+                        | InputBinding::CtrlScrollRight
                         | InputBinding::ShiftScrollUp
-                        | InputBinding::ShiftScrollDown => {}
+                        | InputBinding::ShiftScrollDown
+                        | InputBinding::ShiftScrollLeft
+                        | InputBinding::ShiftScrollRight => {}
                         InputBinding::MouseLeft | InputBinding::MouseRight => {}
                     }
                 }
@@ -609,7 +726,7 @@ impl ImageViewer {
         }
 
         // Backward-compatible fallback: treat Enter as fullscreen toggle when unbound.
-        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_pressed = ctx.input(|i| self.main_key_pressed(egui::Key::Enter, i));
         let enter_bound = self.config.action_uses_binding(
             Action::ToggleFullscreen,
             &InputBinding::Key(egui::Key::Enter),
@@ -649,56 +766,33 @@ impl ImageViewer {
                         self.action_mouse_binding_down(Action::MangaNextImage, input),
                     )
                 });
-            let home = ctx.input(|i| i.key_pressed(egui::Key::Home));
-            let end = ctx.input(|i| i.key_pressed(egui::Key::End));
-
             if masonry_fullscreen {
                 self.manga_prev_image_mouse_repeat_at = None;
                 self.manga_next_image_mouse_repeat_at = None;
-                let (pan_up, pan_down, pan_up_2, pan_down_2, pan_up_3, pan_down_3) =
-                    ctx.input(|input| {
-                        let ctrl = input.modifiers.ctrl;
-                        let shift = input.modifiers.shift;
-                        let alt = input.modifiers.alt;
-                        (
-                            self.action_binding_down(Action::MasonryPanUp, input, ctrl, shift, alt),
-                            self.action_binding_down(
-                                Action::MasonryPanDown,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanUp2,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanDown2,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanUp3,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                            self.action_binding_down(
-                                Action::MasonryPanDown3,
-                                input,
-                                ctrl,
-                                shift,
-                                alt,
-                            ),
-                        )
-                    });
+                let (
+                    pan_up,
+                    pan_down,
+                    pan_left,
+                    pan_right,
+                    pan_up_2,
+                    pan_down_2,
+                    pan_up_3,
+                    pan_down_3,
+                ) = ctx.input(|input| {
+                    let ctrl = input.modifiers.ctrl;
+                    let shift = input.modifiers.shift;
+                    let alt = input.modifiers.alt;
+                    (
+                        self.action_binding_down(Action::MasonryPanUp, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanDown, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanLeft, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanRight, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanUp2, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanDown2, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanUp3, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MasonryPanDown3, input, ctrl, shift, alt),
+                    )
+                });
 
                 self.manga_arrow_left_was_down = false;
                 self.manga_arrow_right_was_down = false;
@@ -708,6 +802,12 @@ impl ImageViewer {
                 }
                 if pan_down {
                     self.apply_manga_pan_step(1.0, 1.0);
+                }
+                if pan_left {
+                    self.apply_manga_horizontal_pan_step(1.0);
+                }
+                if pan_right {
+                    self.apply_manga_horizontal_pan_step(-1.0);
                 }
                 if pan_up_2 {
                     self.apply_manga_pan_step(-1.0, 1.5);
@@ -741,6 +841,8 @@ impl ImageViewer {
                     next_fit_down,
                     pan_up,
                     pan_down,
+                    pan_left,
+                    pan_right,
                 ) = ctx.input(|input| {
                     let ctrl = input.modifiers.ctrl;
                     let shift = input.modifiers.shift;
@@ -776,6 +878,8 @@ impl ImageViewer {
                         ),
                         self.action_binding_down(Action::MangaPanUp, input, ctrl, shift, alt),
                         self.action_binding_down(Action::MangaPanDown, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MangaPanLeft, input, ctrl, shift, alt),
+                        self.action_binding_down(Action::MangaPanRight, input, ctrl, shift, alt),
                     )
                 });
 
@@ -805,19 +909,18 @@ impl ImageViewer {
                 if pan_down {
                     self.apply_manga_pan_step(1.0, 1.0);
                 }
+                if pan_left {
+                    self.apply_manga_horizontal_pan_step(1.0);
+                }
+                if pan_right {
+                    self.apply_manga_horizontal_pan_step(-1.0);
+                }
                 if page_up_pressed || page_up_repeat {
                     self.manga_page_up();
                 }
                 if page_down_pressed || page_down_repeat {
                     self.manga_page_down();
                 }
-            }
-
-            if home {
-                self.manga_go_to_start();
-            }
-            if end {
-                self.manga_go_to_end();
             }
         } else {
             self.manga_arrow_left_was_down = false;
@@ -847,23 +950,14 @@ impl ImageViewer {
                 ctx,
             );
 
-            let page_up = ctx.input(|i| i.key_pressed(egui::Key::PageUp));
-            let page_down = ctx.input(|i| i.key_pressed(egui::Key::PageDown));
-            let home = ctx.input(|i| i.key_pressed(egui::Key::Home));
-            let end = ctx.input(|i| i.key_pressed(egui::Key::End));
-
+            let page_up = ctx.input(|i| self.main_key_pressed(egui::Key::PageUp, i));
+            let page_down = ctx.input(|i| self.main_key_pressed(egui::Key::PageDown, i));
             let page_up_bound = self
                 .config
                 .action_uses_binding(Action::PreviousImage, &InputBinding::Key(egui::Key::PageUp));
             let page_down_bound = self
                 .config
                 .action_uses_binding(Action::NextImage, &InputBinding::Key(egui::Key::PageDown));
-            let home_bound = self
-                .config
-                .any_action_uses_binding(&InputBinding::Key(egui::Key::Home));
-            let end_bound = self
-                .config
-                .any_action_uses_binding(&InputBinding::Key(egui::Key::End));
 
             if page_up && !page_up_bound {
                 if self.video_navigation_mode_active() {
@@ -884,12 +978,6 @@ impl ImageViewer {
             }
             if next_mouse_repeat {
                 self.next_image();
-            }
-            if home && !home_bound {
-                self.first_image();
-            }
-            if end && !end_bound {
-                self.last_image();
             }
         }
     }

@@ -35,6 +35,28 @@ impl ImageViewer {
         }
     }
 
+    pub(crate) fn apply_solo_pan_step(&mut self, action: Action) {
+        match action {
+            Action::PanUp => {
+                self.offset.y += self.modifier_wheel_pan_step(1.0, false, self.screen_size.y);
+            }
+            Action::PanDown => {
+                self.offset.y -= self.modifier_wheel_pan_step(-1.0, false, self.screen_size.y);
+            }
+            Action::PanLeft => {
+                self.offset.x += self.modifier_wheel_pan_step(-1.0, true, self.screen_size.x);
+            }
+            Action::PanRight => {
+                self.offset.x -= self.modifier_wheel_pan_step(1.0, true, self.screen_size.x);
+            }
+            _ => return,
+        }
+        self.zoom_velocity = 0.0;
+        if self.mode().is_fullscreen() {
+            self.remember_current_fullscreen_view_state();
+        }
+    }
+
     pub(crate) fn manga_layout_goto_file_action(&self) -> Action {
         if self.mode().is_masonry() {
             Action::MasonryGotoFile
@@ -70,6 +92,8 @@ impl ImageViewer {
             }
             Action::NextImage => self.next_image(),
             Action::PreviousImage => self.prev_image(),
+            Action::FirstImage => self.first_image(),
+            Action::LastImage => self.last_image(),
             Action::RotateClockwise => {
                 if let Some(ref mut img) = self.image {
                     img.rotate_clockwise();
@@ -103,6 +127,9 @@ impl ImageViewer {
             Action::FlipVertically => self.toggle_media_flip(false, true),
             Action::FlipHorizontally => self.toggle_media_flip(true, false),
             Action::ResetZoom => {
+                // Kept as a fallback for direct callers; solo/floating and strip draw
+                // paths handle the configured reset bindings themselves (reset_view /
+                // manga reset) so double-click resets match the configured action.
                 self.offset = egui::Vec2::ZERO;
                 self.zoom_target = 1.0;
                 self.zoom_velocity = 0.0;
@@ -141,8 +168,13 @@ impl ImageViewer {
                     self.zoom_velocity = 0.0;
                 }
             }
+            Action::PanUp | Action::PanDown | Action::PanLeft | Action::PanRight => {
+                self.apply_solo_pan_step(action)
+            }
             Action::MangaPanUp => self.apply_manga_pan_step(-1.0, 1.0),
             Action::MangaPanDown => self.apply_manga_pan_step(1.0, 1.0),
+            Action::MangaPanLeft => self.apply_manga_horizontal_pan_step(1.0),
+            Action::MangaPanRight => self.apply_manga_horizontal_pan_step(-1.0),
             Action::MangaNextImageFit => self.manga_page_down_smooth(),
             Action::MangaPreviousImageFit => self.manga_page_up_smooth(),
             Action::MangaNextImage => self.manga_page_down(),
@@ -159,6 +191,8 @@ impl ImageViewer {
             }
             Action::MasonryPanUp => self.apply_manga_pan_step(-1.0, 1.0),
             Action::MasonryPanDown => self.apply_manga_pan_step(1.0, 1.0),
+            Action::MasonryPanLeft => self.apply_manga_horizontal_pan_step(1.0),
+            Action::MasonryPanRight => self.apply_manga_horizontal_pan_step(-1.0),
             Action::MasonryPanUp2 => self.apply_manga_pan_step(-1.0, 1.5),
             Action::MasonryPanDown2 => self.apply_manga_pan_step(1.0, 1.5),
             Action::MasonryPanUp3 => self.apply_manga_pan_step(-1.0, 2.0),

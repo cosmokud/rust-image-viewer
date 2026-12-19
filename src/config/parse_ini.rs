@@ -18,8 +18,8 @@ impl Config {
         let mut applied_registry_keys: Vec<&'static str> = Vec::new();
         let mut masonry_actions_explicit: HashMap<Action, Vec<InputBinding>> = HashMap::new();
         let mut gallery_actions_alias: HashMap<Action, Vec<InputBinding>> = HashMap::new();
-        let mut masonry_mark_explicit: Option<Option<egui::Key>> = None;
-        let mut gallery_mark_alias: Option<Option<egui::Key>> = None;
+        let mut masonry_mark_explicit: Option<Option<ShortcutKey>> = None;
+        let mut gallery_mark_alias: Option<Option<ShortcutKey>> = None;
         let mut masonry_toggle_explicit: Option<Option<ShortcutModifier>> = None;
         let mut gallery_toggle_alias: Option<Option<ShortcutModifier>> = None;
 
@@ -361,6 +361,10 @@ impl Config {
 
         config.migrate_legacy_toggle_fullscreen_binding();
         config.migrate_legacy_modifier_wheel_defaults();
+        config.migrate_legacy_pan_bindings();
+        if !content.to_ascii_lowercase().contains("manga_reset_zoom") {
+            config.migrate_legacy_reset_zoom_default();
+        }
 
         config
     }

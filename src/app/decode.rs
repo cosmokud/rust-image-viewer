@@ -116,6 +116,21 @@ pub(crate) fn video_output_dimensions_for_bounds(
     ))
 }
 
+/// Turn off egui's built-in keyboard shortcuts that are not part of this app's
+/// configurable binding table. Without this:
+/// - `Ctrl+Q` sends `ViewportCommand::Close` (egui's default `quit_shortcuts`, shown
+///   as Cmd+Q/Ctrl+Q), closing the focused window / app even while capturing a binding.
+/// - `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` rescale the whole egui UI
+///   (`zoom_with_keyboard`), colliding with image zoom / `reset_zoom` bindings and
+///   changing the UI scale while capturing.
+/// Exit stays an explicit `Action::Exit` binding (`ctrl+w`, `escape` by default).
+pub(crate) fn disable_egui_default_shortcuts(ctx: &egui::Context) {
+    ctx.options_mut(|opt| {
+        opt.quit_shortcuts.clear();
+        opt.zoom_with_keyboard = false;
+    });
+}
+
 impl ImageViewer {
     pub(crate) fn apply_video_audio_overrides(
         player: &mut VideoPlayer,
@@ -279,6 +294,7 @@ impl ImageViewer {
         cc.egui_ctx.options_mut(|opt| {
             opt.sync_window_theme = false;
         });
+        disable_egui_default_shortcuts(&cc.egui_ctx);
 
         // Give users a Windows-grade forgiving double-click detection window and click radius.
         cc.egui_ctx.options_mut(|opt| {

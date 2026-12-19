@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 159);
+        assert_eq!(SETTINGS.len(), 192);
         for (tab, expected) in [
             (SettingsTab::General, 6),
             (SettingsTab::Appearance, 8),
@@ -97,7 +97,7 @@ mod tests {
             (SettingsTab::Image, 8),
             (SettingsTab::Video, 23),
             (SettingsTab::Performance, 22),
-            (SettingsTab::Shortcuts, 51),
+            (SettingsTab::Shortcuts, 84),
         ] {
             assert_eq!(tab_count(tab), expected, "{tab:?}");
         }
@@ -630,7 +630,10 @@ mod tests {
             "{rewritten}"
         );
         assert!(rewritten.contains("\n[Shortcuts]\n"), "{rewritten}");
-        assert!(rewritten.contains("\nvideo_play_pause =\n"), "{rewritten}");
+        assert!(
+            rewritten.contains("\nvideo_play_pause = space\n"),
+            "{rewritten}"
+        );
         // Re-running the rewriter on its own output is a no-op.
         let (again, warnings) = rewrite_preset(&rewritten, &capture(&config));
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -677,7 +680,7 @@ mod tests {
         use super::format_enum_option;
 
         let id = setting_index_for_key("theme").unwrap();
-        assert_eq!(id, 132);
+        assert_eq!(id, 140);
         assert_eq!(SETTINGS[id].tab, SettingsTab::Appearance);
         assert_eq!(SETTINGS[id].group, "Theme");
 
@@ -772,8 +775,7 @@ mod tests {
         }
 
         // When masonry_* is still default and gallery_* was customized, gallery_* wins.
-        let gallery_edited =
-            "[Shortcuts]\nmasonry_pan = mouse_left, shift+scroll_up, shift+scroll_down\ngallery_pan = mouse_middle\n";
+        let gallery_edited = "[Shortcuts]\nmasonry_pan = mouse_left\ngallery_pan = mouse_middle\n";
         let (values, warnings) = parse_preset(gallery_edited);
         assert!(warnings.is_empty(), "{warnings:?}");
         let mut config = Config::default();
@@ -781,6 +783,88 @@ mod tests {
         assert_eq!(
             config.get_bindings(crate::config::Action::MasonryPan),
             vec![crate::config::InputBinding::MouseMiddle]
+        );
+    }
+
+    #[test]
+    pub(crate) fn legacy_single_list_pan_splits_into_drag_and_directions() {
+        use crate::config::{Action, InputBinding};
+        // A pre-split preset: one list per mode holding drag + wheel bindings.
+        let content = "[Shortcuts]\npan = mouse_left, ctrl+scroll_up, ctrl+scroll_down, shift+scroll_up, shift+scroll_down\nmanga_pan = mouse_left, shift+scroll_up, shift+scroll_down\nmasonry_pan = mouse_left, shift+scroll_up, shift+scroll_down\n";
+        let (values, warnings) = parse_preset(content);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut config = Config::default();
+        assert!(apply_values(&mut config, &values).is_empty());
+        // Drag rows keep only the mouse button.
+        assert_eq!(
+            config.get_bindings(Action::Pan),
+            vec![InputBinding::MouseLeft]
+        );
+        assert_eq!(
+            config.get_bindings(Action::MangaPan),
+            vec![InputBinding::MouseLeft]
+        );
+        assert_eq!(
+            config.get_bindings(Action::MasonryPan),
+            vec![InputBinding::MouseLeft]
+        );
+        // Wheel bindings land on their direction row (viewport naming).
+        assert_eq!(
+            config.get_bindings(Action::PanUp),
+            vec![InputBinding::CtrlScrollUp]
+        );
+        assert_eq!(
+            config.get_bindings(Action::PanDown),
+            vec![InputBinding::CtrlScrollDown]
+        );
+        assert_eq!(
+            config.get_bindings(Action::PanLeft),
+            vec![InputBinding::ShiftScrollDown]
+        );
+        assert_eq!(
+            config.get_bindings(Action::PanRight),
+            vec![InputBinding::ShiftScrollUp]
+        );
+        assert_eq!(
+            config.get_bindings(Action::MangaPanLeft),
+            vec![InputBinding::ShiftScrollDown]
+        );
+        assert_eq!(
+            config.get_bindings(Action::MangaPanRight),
+            vec![InputBinding::ShiftScrollUp]
+        );
+        assert_eq!(
+            config.get_bindings(Action::MasonryPanLeft),
+            vec![InputBinding::ShiftScrollDown]
+        );
+        assert_eq!(
+            config.get_bindings(Action::MasonryPanRight),
+            vec![InputBinding::ShiftScrollUp]
+        );
+        // The pre-existing continuous arrow pans are untouched.
+        assert_eq!(
+            config.get_bindings(Action::MangaPanUp),
+            vec![InputBinding::Key(egui::Key::ArrowUp)]
+        );
+        // Saving writes the split back out.
+        let rendered = render_preset("split", false, &capture(&config));
+        assert!(rendered.contains("\npan = mouse_left\n"), "{rendered}");
+        assert!(rendered.contains("\npan_left = shift+scroll_down\n"));
+
+        // A customized new-format key wins over the migrated wheel binding.
+        let content =
+            "[Shortcuts]\npan = mouse_left, ctrl+scroll_up, ctrl+scroll_down\npan_up = alt+u\n";
+        let (values, warnings) = parse_preset(content);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut config = Config::default();
+        assert!(apply_values(&mut config, &values).is_empty());
+        assert_eq!(
+            config.get_bindings(Action::PanUp),
+            vec![InputBinding::KeyWithAlt(egui::Key::U)]
+        );
+        assert_eq!(
+            config.get_bindings(Action::PanDown),
+            vec![InputBinding::CtrlScrollDown]
         );
     }
 
@@ -847,6 +931,43 @@ mod tests {
                 "rewrite duplicated {header} in:\n{rewritten}"
             );
         }
+    }
+
+    #[test]
+    pub(crate) fn horizontal_scroll_f13_and_modifier_combos_roundtrip() {
+        use crate::config::{Action, InputBinding, ShortcutModifier};
+        let preset = "[Shortcuts]\nnext_image = scroll_right, ctrl+scroll_left, f13\ntoggle_mark_file = ctrl+shift\n";
+        let (values, warnings) = parse_preset(preset);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut config = Config::default();
+        assert!(apply_values(&mut config, &values).is_empty());
+        assert_eq!(
+            config.get_bindings(Action::NextImage),
+            vec![
+                InputBinding::ScrollRight,
+                InputBinding::CtrlScrollLeft,
+                InputBinding::Key(egui::Key::F13),
+            ]
+        );
+        assert_eq!(
+            config.toggle_mark_file,
+            Some(ShortcutModifier {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            })
+        );
+        let rendered = render_preset("horiz", false, &capture(&config));
+        assert!(rendered.contains("\nnext_image = scroll_right, ctrl+scroll_left, f13\n"));
+        assert!(rendered.contains("\ntoggle_mark_file = ctrl+shift\n"));
+        // An unknown modifier token rejects the whole value.
+        let toggle_id = setting_index_for_key("toggle_mark_file").unwrap();
+        assert!(set(
+            &mut config,
+            toggle_id,
+            &SettingValue::Text("ctrl+bogus".to_string())
+        )
+        .is_err());
     }
 
     #[test]

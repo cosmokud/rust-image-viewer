@@ -58,6 +58,9 @@ impl ImageViewer {
     /// `PointerGone` (cursor left the window) clears `hover_pos()` for the rest of the
     /// drag. These two helpers keep the physical button state authoritative instead.
     pub(crate) fn binding_held(&self, binding: &InputBinding, input: &egui::InputState) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         match binding {
             InputBinding::MouseLeft => global_mouse_button_down(GLOBAL_MOUSE_LEFT),
             InputBinding::MouseMiddle => global_mouse_button_down(GLOBAL_MOUSE_MIDDLE),
@@ -114,6 +117,9 @@ impl ImageViewer {
         action: Action,
         input: &egui::InputState,
     ) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         self.config
             .get_bindings(action)
             .iter()
@@ -125,6 +131,9 @@ impl ImageViewer {
         action: Action,
         input: &egui::InputState,
     ) -> bool {
+        if self.input_capture_active() {
+            return false;
+        }
         self.config
             .get_bindings(action)
             .iter()
@@ -144,6 +153,8 @@ impl ImageViewer {
             &[
                 Action::MasonryPanUp,
                 Action::MasonryPanDown,
+                Action::MasonryPanLeft,
+                Action::MasonryPanRight,
                 Action::MasonryPanUp2,
                 Action::MasonryPanDown2,
                 Action::MasonryPanUp3,
@@ -153,6 +164,8 @@ impl ImageViewer {
             &[
                 Action::MangaPanUp,
                 Action::MangaPanDown,
+                Action::MangaPanLeft,
+                Action::MangaPanRight,
                 Action::MangaPreviousImageFit,
                 Action::MangaNextImageFit,
                 Action::MangaPreviousImage,
@@ -171,6 +184,8 @@ impl ImageViewer {
                             | InputBinding::KeyWithCtrl(_)
                             | InputBinding::KeyWithShift(_)
                             | InputBinding::KeyWithAlt(_)
+                            | InputBinding::KeyWithModifiers(_, _)
+                            | InputBinding::NumpadKey(_, _)
                     ) && self.binding_down(binding, input, ctrl, shift, alt)
                 })
             })
@@ -358,6 +373,142 @@ mod tests {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(raw, |ui| viewer.handle_input(ui.ctx()));
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn discrete_scroll_ticks_fire_once_per_notch() {
+        let mut acc = 0.0f32;
+        // One physical notch (one tick of steps) fires exactly once.
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -1.0),
+            (0, 1)
+        );
+        assert_eq!(acc, 0.0);
+        // Sub-tick steps accumulate until they complete a tick.
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.4),
+            (0, 0)
+        );
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.4),
+            (0, 0)
+        );
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.4),
+            (0, 1)
+        );
+        assert!(acc < 0.0 && acc > -0.5, "remainder carries over: {acc}");
+        // Opposite steps cancel the remainder.
+        acc = 0.0;
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, -0.5),
+            (0, 0)
+        );
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, 0.5),
+            (0, 0)
+        );
+        assert_eq!(acc, 0.0);
+        // A huge flick is clamped to the 25-tick sanity bound instead of
+        // queueing an unbounded run from one oversized event.
+        assert_eq!(
+            ImageViewer::discrete_scroll_tick_counts(&mut acc, 100.0),
+            (25, 0)
+        );
+        assert_eq!(acc, 0.0);
+    }
+
+    #[test]
+    fn solo_wheel_notch_navigates_exactly_one_file() {
+        let mut viewer = solo_image_viewer("sample_0.png", 1);
+        // Distinct decodable entries: copies of the shipped icon in a temp dir
+        // (identical paths would collapse to index 0 in the loader's lookup).
+        let icon_bytes = std::fs::read("assets/icon.png").expect("shipped icon reads");
+        let temp_dir =
+            std::env::temp_dir().join(format!("riv_solo_wheel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("temp dir creates");
+        viewer.image_list = (0..20)
+            .map(|i| {
+                let path = temp_dir.join(format!("sample_{i:02}.png"));
+                std::fs::write(&path, &icon_bytes).expect("temp image writes");
+                path
+            })
+            .collect();
+        viewer.current_index = 0;
+        // Seed the directory cache as the app's own scan would, so the loader's
+        // list lookup keeps all 20 entries instead of collapsing to the loaded path.
+        viewer.media_directory_index.apply_directory_scan_result(
+            crate::media_index::DirectoryScanResult {
+                directory: temp_dir.clone(),
+                files: viewer.image_list.clone(),
+                modified_at: std::fs::metadata(&temp_dir).and_then(|m| m.modified()).ok(),
+            },
+        );
+        viewer
+            .config
+            .replace_action_bindings(Action::NextImage, &[InputBinding::ScrollDown]);
+        viewer
+            .config
+            .replace_action_bindings(Action::PreviousImage, &[InputBinding::ScrollUp]);
+        let ctx = egui::Context::default();
+        let wheel_frame = |viewer: &mut ImageViewer, dy: f32| {
+            let mut raw = egui::RawInput::default();
+            if dy != 0.0 {
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(raw, |ui| viewer.handle_input(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        // One click down (one detent = 1.0 line units) advances exactly one file...
+        wheel_frame(&mut viewer, -1.0);
+        assert_eq!(viewer.current_index, 1);
+        // ...and the smooth-scroll tail frames that follow do not advance further.
+        for _ in 0..8 {
+            wheel_frame(&mut viewer, 0.0);
+        }
+        assert_eq!(viewer.current_index, 1);
+        // One notch up returns to the first file.
+        wheel_frame(&mut viewer, 1.0);
+        assert_eq!(viewer.current_index, 0);
+        // Two notches in one event advance two files, no more.
+        wheel_frame(&mut viewer, -2.0);
+        assert_eq!(viewer.current_index, 2);
+        // Horizontal wheel bindings tick the same way, one detent per file.
+        viewer
+            .config
+            .replace_action_bindings(Action::NextImage, &[InputBinding::ScrollRight]);
+        viewer
+            .config
+            .replace_action_bindings(Action::PreviousImage, &[InputBinding::ScrollLeft]);
+        let wheel_frame_x = |viewer: &mut ImageViewer, dx: f32| {
+            let mut raw = egui::RawInput::default();
+            if dx != 0.0 {
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(dx, 0.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(raw, |ui| viewer.handle_input(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        wheel_frame_x(&mut viewer, 1.0);
+        assert_eq!(viewer.current_index, 3);
+        wheel_frame(&mut viewer, 0.0);
+        wheel_frame_x(&mut viewer, 0.0);
+        assert_eq!(viewer.current_index, 3);
+        wheel_frame_x(&mut viewer, -1.0);
+        assert_eq!(viewer.current_index, 2);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

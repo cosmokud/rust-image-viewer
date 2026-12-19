@@ -18,17 +18,70 @@ impl ImageViewer {
             InputBinding::KeyWithAlt(key) => {
                 format!("Alt + {}", Self::key_to_help_label(*key))
             }
+            InputBinding::KeyWithModifiers(key, modifiers) => {
+                let mut parts: Vec<&str> = Vec::new();
+                if modifiers.ctrl {
+                    parts.push("Ctrl");
+                }
+                if modifiers.shift {
+                    parts.push("Shift");
+                }
+                if modifiers.alt {
+                    parts.push("Alt");
+                }
+                format!("{} + {}", parts.join(" + "), Self::key_to_help_label(*key))
+            }
+            InputBinding::NumpadKey(key, modifiers) => {
+                let mut parts: Vec<&str> = Vec::new();
+                if modifiers.ctrl {
+                    parts.push("Ctrl");
+                }
+                if modifiers.shift {
+                    parts.push("Shift");
+                }
+                if modifiers.alt {
+                    parts.push("Alt");
+                }
+                parts.push(key.help_label());
+                parts.join(" + ")
+            }
             InputBinding::MouseLeft => "Left Click".to_string(),
             InputBinding::MouseRight => "Right Click".to_string(),
             InputBinding::MouseMiddle => "Middle Click".to_string(),
+            InputBinding::MouseLeftDouble => "Left Double Click".to_string(),
+            InputBinding::MouseLeftTriple => "Left Triple Click".to_string(),
+            InputBinding::MouseRightDouble => "Right Double Click".to_string(),
+            InputBinding::MouseRightTriple => "Right Triple Click".to_string(),
+            InputBinding::MouseMiddleDouble => "Middle Double Click".to_string(),
+            InputBinding::MouseMiddleTriple => "Middle Triple Click".to_string(),
+            InputBinding::MouseWithModifiers(gesture, modifiers) => {
+                let mut parts: Vec<&str> = Vec::new();
+                if modifiers.ctrl {
+                    parts.push("Ctrl");
+                }
+                if modifiers.shift {
+                    parts.push("Shift");
+                }
+                if modifiers.alt {
+                    parts.push("Alt");
+                }
+                parts.push(gesture.help_label());
+                parts.join(" + ")
+            }
             InputBinding::Mouse4 => "Mouse 4".to_string(),
             InputBinding::Mouse5 => "Mouse 5".to_string(),
             InputBinding::ScrollUp => "Wheel Up".to_string(),
             InputBinding::ScrollDown => "Wheel Down".to_string(),
+            InputBinding::ScrollLeft => "Wheel Left".to_string(),
+            InputBinding::ScrollRight => "Wheel Right".to_string(),
             InputBinding::CtrlScrollUp => "Ctrl + Wheel Up".to_string(),
             InputBinding::CtrlScrollDown => "Ctrl + Wheel Down".to_string(),
+            InputBinding::CtrlScrollLeft => "Ctrl + Wheel Left".to_string(),
+            InputBinding::CtrlScrollRight => "Ctrl + Wheel Right".to_string(),
             InputBinding::ShiftScrollUp => "Shift + Wheel Up".to_string(),
             InputBinding::ShiftScrollDown => "Shift + Wheel Down".to_string(),
+            InputBinding::ShiftScrollLeft => "Shift + Wheel Left".to_string(),
+            InputBinding::ShiftScrollRight => "Shift + Wheel Right".to_string(),
         }
     }
 

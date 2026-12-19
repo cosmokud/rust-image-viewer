@@ -420,7 +420,9 @@ pub(crate) fn text_field_layouter(
     }
 }
 
-/// Character range of the word around `index`, using egui's own notion of a word character.
+/// Character range of the word around `index`: ASCII alphanumeric/underscore run.
+/// A double-click selects this word (`shift` in `shift+scroll_down`), matching
+/// Notepad/Windows edit double-click behavior.
 pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
@@ -437,7 +439,6 @@ pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
         (None, Some(a)) => is_word(a),
         (None, None) => return (0, 0),
     };
-
     let mut start = index;
     while 0 < start && is_word(chars[start - 1]) == word {
         start -= 1;
@@ -449,32 +450,105 @@ pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// egui counts clicks by time alone, not per widget: clicking a field to place the caret and
-/// then double-clicking a word in it counts as three clicks, and egui selects the whole line.
-/// A triple click is reduced back to the word under the pointer, which is what the double
-/// click asked for.
+/// Character range of the line containing `index` (for single-line fields, the whole text).
+pub(crate) fn line_range_at(text: &str, index: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let index = index.min(len);
+    let mut start = index;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = index;
+    while end < len && chars[end] != '\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Selection range for one rapid-click streak step, matching Notepad/Windows edit
+/// click counting: double-click (2) selects the word (`shift`), triple-click (3+)
+/// selects the whole line. A single click returns `None` so egui places the caret
+/// normally.
+fn click_cycle_range_at(text: &str, index: usize, streak: u32) -> Option<(usize, usize)> {
+    match streak {
+        2 => Some(word_range_at(text, index)),
+        3.. => Some(line_range_at(text, index)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClickCycleState {
+    streak: u32,
+    last_time: f64,
+    last_pos: Option<egui::Pos2>,
+}
+
+/// Standard Notepad/Windows edit click selection: double-click selects the word
+/// (`shift` in `shift+scroll_down`), triple-click selects the whole line. Track the
+/// rapid-click streak per field so both the press and release frames of a gesture
+/// apply the same range instead of egui's triple-click selection flashing.
 pub(crate) fn tame_triple_click(
     ui: &egui::Ui,
     output: &mut egui::widgets::text_edit::TextEditOutput,
 ) {
-    if !output.response.triple_clicked() {
+    let response = &output.response;
+    let press_pos = ui.input(|i| {
+        i.pointer
+            .primary_pressed()
+            .then(|| i.pointer.press_origin())
+            .flatten()
+            .filter(|pos| response.rect.contains(*pos))
+    });
+    let released_click = response.clicked();
+    if press_pos.is_none() && !released_click {
         return;
     }
-    let Some(pos) = ui.ctx().pointer_interact_pos() else {
+    let now = ui.input(|i| i.time);
+    let (max_delay, max_dist) = ui.ctx().options(|opt| {
+        (
+            opt.input_options.max_double_click_delay,
+            opt.input_options.max_click_dist,
+        )
+    });
+    let state_id = response.id.with("click_cycle");
+    let state = ui.ctx().data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<ClickCycleState>(state_id);
+        if let Some(pos) = press_pos {
+            let continues = state.last_pos.is_some_and(|last_pos| {
+                now - state.last_time <= max_delay && last_pos.distance(pos) <= max_dist
+            });
+            state.streak = if continues {
+                (state.streak + 1).min(3)
+            } else {
+                1
+            };
+            state.last_time = now;
+            state.last_pos = Some(pos);
+        }
+        *state
+    });
+    if ui.input(|i| i.modifiers.shift) {
+        return;
+    }
+    let Some(pos) = response.interact_pointer_pos().or(press_pos) else {
         return;
     };
-    let cursor = output
-        .galley
-        .cursor_from_pos(pos - output.response.rect.min);
-    let (start, end) = word_range_at(output.galley.text(), cursor.index.0);
+    let cursor = output.galley.cursor_from_pos(pos - response.rect.min);
+    let Some((start, end)) =
+        click_cycle_range_at(output.galley.text(), cursor.index.0, state.streak)
+    else {
+        return;
+    };
     let range = egui::text_selection::CCursorRange::two(
         egui::text::CCursor::new(start),
         egui::text::CCursor::new(end),
     );
-    let id = output.response.id;
-    if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id) {
-        state.cursor.set_char_range(Some(range));
-        state.store(ui.ctx(), id);
+    let id = response.id;
+    if let Some(mut text_state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id) {
+        text_state.cursor.set_char_range(Some(range));
+        text_state.store(ui.ctx(), id);
     }
     ui.ctx().request_repaint();
 }
@@ -662,6 +736,78 @@ pub(crate) fn settings_button_width(ui: &egui::Ui, label: &str) -> f32 {
             .size()
             .x
     }) + 30.0
+}
+
+/// Lucide icon used by the capture modal's and shortcut rows' icon-only buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsButtonIcon {
+    Check,
+    Close,
+    Retry,
+    ScanSquare,
+}
+
+/// Icon-only sibling of [`settings_button`]: same fills, hover/pressed steps and
+/// disabled tone, with a Lucide glyph centred on the button.
+pub(crate) fn settings_icon_button(
+    ui: &mut egui::Ui,
+    icon: SettingsButtonIcon,
+    size: egui::Vec2,
+    enabled: bool,
+    kind: SettingsButtonKind,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let palette = ui_palette_for_ui(ui);
+    let (base, hover, pressed) = match kind {
+        SettingsButtonKind::Primary => (palette.accent, palette.text_strong, palette.text),
+        SettingsButtonKind::Secondary => (
+            palette.surface,
+            palette.surface_hover,
+            palette.surface_active,
+        ),
+    };
+    let fill = if !enabled {
+        ui_alpha(palette.surface, 140)
+    } else if response.is_pointer_button_down_on() {
+        pressed
+    } else if response.hovered() {
+        hover
+    } else {
+        base
+    };
+    let icon_color = match (enabled, kind) {
+        (false, _) => palette.text_faint,
+        (true, SettingsButtonKind::Primary) => palette.accent_text,
+        (true, SettingsButtonKind::Secondary) => palette.text_strong,
+    };
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, 8.0, fill);
+        let source = match icon {
+            SettingsButtonIcon::Check => egui::include_image!("../../assets/lucide/check.svg"),
+            SettingsButtonIcon::Close => egui::include_image!("../../assets/lucide/x.svg"),
+            SettingsButtonIcon::Retry => {
+                egui::include_image!("../../assets/lucide/rotate-ccw.svg")
+            }
+            SettingsButtonIcon::ScanSquare => {
+                egui::include_image!("../../assets/lucide/scan-square.svg")
+            }
+        };
+        let side = 19.0_f32
+            .min(rect.width().min(rect.height()) - 8.0)
+            .max(10.0);
+        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+        ImageViewer::paint_lucide_icon(ui, icon_rect, source, icon_color);
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Paint a smooth, semi-transparent loading spinner in the bottom-right corner
@@ -1476,5 +1622,93 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_range_tests {
+    use super::{click_cycle_range_at, line_range_at, tame_triple_click, word_range_at};
+
+    fn run_text_frame(
+        ctx: &egui::Context,
+        text: &mut String,
+        id: &mut Option<egui::Id>,
+        pos: &mut egui::Pos2,
+        time: f64,
+        button: Option<bool>,
+    ) {
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(640.0, 480.0),
+        ));
+        raw.events.push(egui::Event::PointerMoved(*pos));
+        if let Some(pressed) = button {
+            raw.events.push(egui::Event::PointerButton {
+                pos: *pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(320.0, 20.0));
+            let mut output = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    egui::TextEdit::singleline(text).show(ui)
+                })
+                .inner;
+            if id.is_none() {
+                *pos = output.galley_pos + egui::vec2(6.0, output.galley.size().y * 0.5);
+            }
+            *id = Some(output.response.id);
+            tame_triple_click(ui, &mut output);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn selected_text(ctx: &egui::Context, id: egui::Id, text: &str) -> String {
+        let state = egui::widgets::text_edit::TextEditState::load(ctx, id).expect("state");
+        let range = state.cursor.char_range().expect("cursor range");
+        let start = range.primary.index.0.min(range.secondary.index.0);
+        let end = range.primary.index.0.max(range.secondary.index.0);
+        text.chars().skip(start).take(end - start).collect()
+    }
+
+    #[test]
+    fn double_click_selects_word_and_triple_click_selects_line() {
+        let ctx = egui::Context::default();
+        let mut text = "shift+scroll_down, shift+scroll_up".to_string();
+        let mut id = None;
+        let mut pos = egui::Pos2::ZERO;
+        run_text_frame(&ctx, &mut text, &mut id, &mut pos, 0.9, None);
+        let id = id.expect("text edit id");
+        let mut id_state = Some(id);
+        let mut click = |time: f64, press: bool| {
+            run_text_frame(&ctx, &mut text, &mut id_state, &mut pos, time, Some(press));
+            selected_text(&ctx, id, &text)
+        };
+        // click 1: caret; click 2 completes the double-click: the word only.
+        assert_eq!(click(1.0, true), "");
+        assert_eq!(click(1.05, false), "");
+        assert_eq!(click(1.1, true), "shift");
+        assert_eq!(click(1.15, false), "shift");
+        // click 3 completes the triple-click: whole line, stable on press and release.
+        assert_eq!(click(1.2, true), "shift+scroll_down, shift+scroll_up");
+        assert_eq!(click(1.25, false), "shift+scroll_down, shift+scroll_up");
+        // Further rapid clicks keep the line selected.
+        assert_eq!(click(1.3, true), "shift+scroll_down, shift+scroll_up");
+        assert_eq!(click(1.35, false), "shift+scroll_down, shift+scroll_up");
+    }
+
+    #[test]
+    fn click_cycle_ranges_match_notepad() {
+        let text = "shift+scroll_down, shift+scroll_up";
+        assert_eq!(click_cycle_range_at(text, 2, 1), None);
+        assert_eq!(click_cycle_range_at(text, 2, 2), Some((0, 5)));
+        assert_eq!(click_cycle_range_at(text, 2, 3), Some((0, 34)));
+        assert_eq!(word_range_at(text, 2), (0, 5));
+        assert_eq!(line_range_at("one\ntwo\nthree", 5), (4, 7));
     }
 }

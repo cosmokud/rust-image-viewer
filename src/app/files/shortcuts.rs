@@ -7,6 +7,10 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn try_handle_global_marked_file_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        if self.input_capture_active() {
+            self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
+            return false;
+        }
         if !self.window_allows_keyboard_shortcuts(ctx) {
             // Keep edge detection aligned while unfocused/minimized to avoid paste on refocus.
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
@@ -42,10 +46,8 @@ impl ImageViewer {
 
         let shortcut = ctx.input(|input| {
             let ctrl = input.modifiers.ctrl;
-            let command = input.modifiers.command;
             let shift = input.modifiers.shift;
             let alt = input.modifiers.alt;
-            let shortcut_mod = (ctrl || command) && !shift && !alt;
             let saw_copy_event = input
                 .raw
                 .events
@@ -72,18 +74,47 @@ impl ImageViewer {
                     } if (modifiers.ctrl || modifiers.command) && !modifiers.shift && !modifiers.alt
                 )
             });
+            // The OS clipboard events replace the key press on some platforms, so the
+            // event form only counts while the action still owns the standard chord.
+            let copy_event_bound = self.config.action_uses_binding(
+                Action::MarkedFileCopy,
+                &InputBinding::KeyWithCtrl(egui::Key::C),
+            );
+            let cut_event_bound = self.config.action_uses_binding(
+                Action::MarkedFileCut,
+                &InputBinding::KeyWithCtrl(egui::Key::X),
+            );
+            let paste_event_bound = self.config.action_uses_binding(
+                Action::MarkedFilePaste,
+                &InputBinding::KeyWithCtrl(egui::Key::V),
+            );
 
-            if (shortcut_mod && input.key_pressed(egui::Key::C)) || saw_copy_event {
+            if self.action_binding_triggered(Action::MarkedFileCopy, input, ctrl, shift, alt)
+                || (saw_copy_event && copy_event_bound)
+            {
                 Some(MarkedFileShortcut::Copy)
-            } else if (shortcut_mod && input.key_pressed(egui::Key::X)) || saw_cut_event {
+            } else if self.action_binding_triggered(Action::MarkedFileCut, input, ctrl, shift, alt)
+                || (saw_cut_event && cut_event_bound)
+            {
                 Some(MarkedFileShortcut::Cut)
-            } else if (shortcut_mod && input.key_pressed(egui::Key::V))
-                || saw_paste_event
-                || saw_ctrl_v_key_event
-                || ctrl_v_pressed_edge
+            } else if self.action_binding_triggered(
+                Action::MarkedFilePaste,
+                input,
+                ctrl,
+                shift,
+                alt,
+            ) || (saw_paste_event && paste_event_bound)
+                || (saw_ctrl_v_key_event && paste_event_bound)
+                || (ctrl_v_pressed_edge && paste_event_bound)
             {
                 Some(MarkedFileShortcut::Paste)
-            } else if !ctrl && !shift && !alt && input.key_pressed(egui::Key::Delete) {
+            } else if self.action_binding_triggered(
+                Action::MarkedFileDelete,
+                input,
+                ctrl,
+                shift,
+                alt,
+            ) {
                 Some(MarkedFileShortcut::Delete)
             } else {
                 None

@@ -101,6 +101,7 @@ impl Default for SettingsModal {
             save_due_at: None,
             row_rects: Vec::new(),
             row_menu: None,
+            capture: None,
             row_menu_rect: None,
         }
     }
@@ -292,6 +293,9 @@ pub(crate) struct ImageViewer {
     pub(crate) stash: StashState,
     /// Tracks Ctrl+V hold state so paste triggers once per key press even if key_pressed is swallowed.
     pub(crate) paste_shortcut_ctrl_v_was_down: bool,
+    /// Physical numpad key state for the current frame (egui merges numpad keys
+    /// into their main-keyboard counterparts, so the shortcut layer reads this).
+    pub(crate) numpad_input: NumpadInputState,
     /// Cached thumbnail textures used by delete/rename dialogs.
     pub(crate) modal_thumbnail_cache: HashMap<PathBuf, ModalThumbnailTexture>,
     /// Background folder scan jobs currently in-flight for placeholder media candidate selection.
@@ -837,6 +841,11 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_autoscroll_middle_hold_started_at: Option<Instant>,
     /// Horizontal velocity used for smooth shift+wheel panning in strip/masonry layouts.
     pub(crate) manga_shift_wheel_pan_velocity_x: f32,
+    /// Fractional wheel-tick backlog for discrete scroll-bound actions in solo mode:
+    /// whole ticks fire once each, sub-tick remainders carry over between frames.
+    pub(crate) solo_scroll_tick_accumulator: f32,
+    /// Horizontal twin of `solo_scroll_tick_accumulator` for `scroll_left/right` bindings.
+    pub(crate) solo_scroll_tick_accumulator_x: f32,
 
     /// Cached total height of all pages in manga mode for the current zoom/screen height.
     /// This avoids an O(n) scan on every scroll tick for large folders.
@@ -1331,6 +1340,7 @@ impl ImageViewer {
             settings: SettingsModal::default(),
             stash: StashState::default(),
             paste_shortcut_ctrl_v_was_down: false,
+            numpad_input: NumpadInputState::default(),
             modal_thumbnail_cache: HashMap::new(),
             folder_placeholder_preview_scan_pending: HashSet::new(),
             folder_placeholder_preview_scan_request_tx,
@@ -1573,6 +1583,8 @@ impl ImageViewer {
             manga_autoscroll_cancel_on_middle_release: false,
             manga_autoscroll_middle_hold_started_at: None,
             manga_shift_wheel_pan_velocity_x: 0.0,
+            solo_scroll_tick_accumulator: 0.0,
+            solo_scroll_tick_accumulator_x: 0.0,
 
             manga_total_height_cache: 0.0,
             manga_total_height_cache_zoom: 1.0,

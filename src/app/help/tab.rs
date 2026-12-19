@@ -62,8 +62,28 @@ impl ImageViewer {
             ),
             (
                 Action::Pan,
-                "Pan image/video",
+                "Pan image/video (drag)",
                 "Drag the media while in floating/fullscreen view.",
+            ),
+            (
+                Action::PanUp,
+                "Pan up",
+                "Pan the floating/fullscreen viewport upward.",
+            ),
+            (
+                Action::PanDown,
+                "Pan down",
+                "Pan the floating/fullscreen viewport downward.",
+            ),
+            (
+                Action::PanLeft,
+                "Pan left",
+                "Pan the floating/fullscreen viewport leftward.",
+            ),
+            (
+                Action::PanRight,
+                "Pan right",
+                "Pan the floating/fullscreen viewport rightward.",
             ),
             (
                 Action::SelectArea,
@@ -89,6 +109,26 @@ impl ImageViewer {
                 Action::PreviousImage,
                 "Previous file",
                 "Move to the previous file in the current directory list.",
+            ),
+            (
+                Action::FirstImage,
+                "Jump to first file",
+                "Jump to the first file (or the start of the strip/grid in Long Strip and Masonry).",
+            ),
+            (
+                Action::LastImage,
+                "Jump to last file",
+                "Jump to the last file (or the end of the strip/grid in Long Strip and Masonry).",
+            ),
+            (
+                Action::UndoFileAction,
+                "Undo file action",
+                "Undo the last file rename, delete, copy, or cut action.",
+            ),
+            (
+                Action::RedoFileAction,
+                "Redo file action",
+                "Redo the last undone file action.",
             ),
             (
                 Action::RotateClockwise,
@@ -131,6 +171,11 @@ impl ImageViewer {
                 "Zoom current media in floating/fullscreen mode.",
             ),
             (
+                Action::ResetZoom,
+                "Reset zoom",
+                "Reset zoom, pan, and rotation to the fitted view in floating/fullscreen mode (default: double-click).",
+            ),
+            (
                 Action::VideoMute,
                 "Mute/unmute video",
                 "Toggle audio mute for the active video player.",
@@ -159,6 +204,16 @@ impl ImageViewer {
                 "Start Long Strip autoscroll anchored to pointer direction.",
             ),
             (
+                Action::MangaScrollUp,
+                "Wheel scroll up",
+                "Scroll Long Strip content upward.",
+            ),
+            (
+                Action::MangaScrollDown,
+                "Wheel scroll down",
+                "Scroll Long Strip content downward.",
+            ),
+            (
                 Action::MangaPanUp,
                 "Pan up",
                 "Move Long Strip viewport upward.",
@@ -167,6 +222,16 @@ impl ImageViewer {
                 Action::MangaPanDown,
                 "Pan down",
                 "Move Long Strip viewport downward.",
+            ),
+            (
+                Action::MangaPanLeft,
+                "Pan left",
+                "Pan the Long Strip viewport leftward.",
+            ),
+            (
+                Action::MangaPanRight,
+                "Pan right",
+                "Pan the Long Strip viewport rightward.",
             ),
             (
                 Action::MangaPreviousImageFit,
@@ -189,16 +254,6 @@ impl ImageViewer {
                 "Jump to the next file in Long Strip mode.",
             ),
             (
-                Action::MangaScrollUp,
-                "Wheel scroll up",
-                "Scroll Long Strip content upward.",
-            ),
-            (
-                Action::MangaScrollDown,
-                "Wheel scroll down",
-                "Scroll Long Strip content downward.",
-            ),
-            (
                 Action::MangaZoomIn,
                 "Long Strip zoom in",
                 "Zoom Long Strip layout in.",
@@ -207,6 +262,11 @@ impl ImageViewer {
                 Action::MangaZoomOut,
                 "Long Strip zoom out",
                 "Zoom Long Strip layout out.",
+            ),
+            (
+                Action::MangaResetZoom,
+                "Long Strip reset zoom",
+                "Reset Long Strip zoom and pan to the baseline view (default: double-click).",
             ),
         ];
 
@@ -227,6 +287,16 @@ impl ImageViewer {
                 "Start Masonry autoscroll anchored to pointer direction.",
             ),
             (
+                Action::MasonryScrollUp,
+                "Masonry wheel up",
+                "Scroll Masonry layout upward.",
+            ),
+            (
+                Action::MasonryScrollDown,
+                "Masonry wheel down",
+                "Scroll Masonry layout downward.",
+            ),
+            (
                 Action::MasonryPanUp,
                 "Masonry pan up",
                 "Move Masonry viewport upward.",
@@ -235,6 +305,16 @@ impl ImageViewer {
                 Action::MasonryPanDown,
                 "Masonry pan down",
                 "Move Masonry viewport downward.",
+            ),
+            (
+                Action::MasonryPanLeft,
+                "Masonry pan left",
+                "Pan the Masonry viewport leftward.",
+            ),
+            (
+                Action::MasonryPanRight,
+                "Masonry pan right",
+                "Pan the Masonry viewport rightward.",
             ),
             (
                 Action::MasonryPanUp2,
@@ -257,16 +337,6 @@ impl ImageViewer {
                 "Move Masonry viewport downward at 2.0x speed.",
             ),
             (
-                Action::MasonryScrollUp,
-                "Masonry wheel up",
-                "Scroll Masonry layout upward.",
-            ),
-            (
-                Action::MasonryScrollDown,
-                "Masonry wheel down",
-                "Scroll Masonry layout downward.",
-            ),
-            (
                 Action::MasonryZoomIn,
                 "Masonry zoom in",
                 "Zoom Masonry thumbnails/layout in.",
@@ -275,6 +345,11 @@ impl ImageViewer {
                 Action::MasonryZoomOut,
                 "Masonry zoom out",
                 "Zoom Masonry thumbnails/layout out.",
+            ),
+            (
+                Action::MasonryResetZoom,
+                "Masonry reset zoom",
+                "Reset Masonry zoom and pan to the baseline view (default: double-click).",
             ),
         ];
 

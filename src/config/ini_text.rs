@@ -75,7 +75,7 @@ pub(crate) fn parse_optional_binding(value: &str) -> Option<Option<InputBinding>
     parse_input_binding(value).map(Some)
 }
 
-pub(crate) fn parse_optional_mark_key(value: &str) -> Option<Option<egui::Key>> {
+pub(crate) fn parse_optional_mark_key(value: &str) -> Option<Option<ShortcutKey>> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("none")
         || value.eq_ignore_ascii_case("off")
@@ -84,7 +84,7 @@ pub(crate) fn parse_optional_mark_key(value: &str) -> Option<Option<egui::Key>> 
         return Some(None);
     }
 
-    parse_key(value).map(Some)
+    ShortcutKey::parse(value).map(Some)
 }
 
 pub(crate) fn parse_optional_shortcut_modifier(value: &str) -> Option<Option<ShortcutModifier>> {

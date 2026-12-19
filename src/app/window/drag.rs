@@ -120,4 +120,13 @@ impl ImageViewer {
         let dt = self.manga_frame_scroll_dt();
         self.apply_manga_pan_step_with_dt(direction, multiplier, dt);
     }
+
+    /// Horizontal twin of `apply_manga_pan_step`: direction +1 pans the viewport left
+    /// (content right, `offset.x` grows), -1 pans right.
+    pub(crate) fn apply_manga_horizontal_pan_step(&mut self, direction: f32) {
+        let dt = self.manga_frame_scroll_dt().clamp(0.0, 1.0 / 30.0);
+        let amount = self.config.manga_arrow_scroll_speed * 0.5 * (dt * 60.0);
+        self.offset.x += direction * amount;
+        self.manga_shift_wheel_pan_velocity_x = 0.0;
+    }
 }

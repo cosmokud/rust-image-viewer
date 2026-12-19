@@ -152,7 +152,9 @@ impl ImageViewer {
                     );
                 }
             }
-            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if !self.input_capture_active()
+                && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+            {
                 // Esc backs out one step at a time: the right-click menu, then the selection, and
                 // only a window with nothing left to back out of closes.
                 if self.stash.menu_pos.is_some() {

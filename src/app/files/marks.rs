@@ -6,7 +6,7 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    pub(crate) fn active_mark_shortcuts(&self) -> (Option<egui::Key>, Option<ShortcutModifier>) {
+    pub(crate) fn active_mark_shortcuts(&self) -> (Option<ShortcutKey>, Option<ShortcutModifier>) {
         if self.mode().is_strip() {
             if self.mode().is_masonry() {
                 (
@@ -28,11 +28,9 @@ impl ImageViewer {
         modifier: ShortcutModifier,
         modifiers: egui::Modifiers,
     ) -> bool {
-        match modifier {
-            ShortcutModifier::Ctrl => modifiers.ctrl && !modifiers.shift && !modifiers.alt,
-            ShortcutModifier::Shift => !modifiers.ctrl && modifiers.shift && !modifiers.alt,
-            ShortcutModifier::Alt => !modifiers.ctrl && !modifiers.shift && modifiers.alt,
-        }
+        modifiers.ctrl == modifier.ctrl
+            && modifiers.shift == modifier.shift
+            && modifiers.alt == modifier.alt
     }
 
     pub(crate) fn is_markable_index(&self, index: usize) -> bool {

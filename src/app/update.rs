@@ -242,7 +242,7 @@ impl ImageViewer {
             return;
         };
 
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if !self.input_capture_active() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             if !crate::updater::is_downloading() {
                 crate::updater::clear_error();
             }

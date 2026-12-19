@@ -538,6 +538,234 @@ pub(crate) fn parse_ini_defers_masonry_max_clamp_and_preserves_background_rgb() 
 }
 
 #[test]
+pub(crate) fn multi_modifier_key_bindings_roundtrip_canonically() {
+    use crate::config::{binding_to_string, parse_input_binding, InputBinding, ShortcutModifier};
+
+    let ctrl_shift = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    let all = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: true,
+    };
+    let shift_alt = ShortcutModifier {
+        ctrl: false,
+        shift: true,
+        alt: true,
+    };
+    for (text, key, modifiers) in [
+        ("ctrl+w", egui::Key::W, ShortcutModifier::CTRL),
+        ("ctrl+shift+a", egui::Key::A, ctrl_shift),
+        ("ctrl+shift+alt+f3", egui::Key::F3, all),
+        ("shift+alt+arrowleft", egui::Key::ArrowLeft, shift_alt),
+    ] {
+        let binding = parse_input_binding(text).unwrap_or_else(|| panic!("parse {text}"));
+        assert_eq!(
+            binding,
+            InputBinding::key_with_modifiers(key, modifiers),
+            "{text}"
+        );
+        assert_eq!(binding_to_string(&binding), text, "{text}");
+    }
+
+    // Any modifier order parses to the canonical ctrl/shift/alt order.
+    assert_eq!(
+        binding_to_string(&parse_input_binding("alt+shift+ctrl+k").unwrap()),
+        "ctrl+shift+alt+k"
+    );
+    // Single modifiers keep their dedicated variants.
+    assert_eq!(
+        parse_input_binding("ctrl+k"),
+        Some(InputBinding::KeyWithCtrl(egui::Key::K))
+    );
+}
+
+#[test]
+pub(crate) fn mouse_multi_click_bindings_roundtrip() {
+    use crate::config::{
+        binding_to_string, parse_input_binding, InputBinding, MouseGesture, ShortcutModifier,
+    };
+
+    for (text, binding) in [
+        ("mouse_left_double", InputBinding::MouseLeftDouble),
+        ("mouse_left_triple", InputBinding::MouseLeftTriple),
+        ("mouse_right_double", InputBinding::MouseRightDouble),
+        ("mouse_right_triple", InputBinding::MouseRightTriple),
+        ("mouse_middle_double", InputBinding::MouseMiddleDouble),
+        ("mouse_middle_triple", InputBinding::MouseMiddleTriple),
+    ] {
+        assert_eq!(parse_input_binding(text), Some(binding.clone()), "{text}");
+        assert_eq!(binding_to_string(&binding), text, "{text}");
+    }
+    assert_eq!(
+        parse_input_binding("double_click_right"),
+        Some(InputBinding::MouseRightDouble)
+    );
+    assert_eq!(
+        parse_input_binding("triple_click_middle"),
+        Some(InputBinding::MouseMiddleTriple)
+    );
+    // Multi-click bindings take modifier prefixes too.
+    assert_eq!(
+        parse_input_binding("ctrl+mouse_left_double"),
+        Some(InputBinding::MouseWithModifiers(
+            MouseGesture::LeftDouble,
+            ShortcutModifier::CTRL,
+        ))
+    );
+}
+
+#[test]
+pub(crate) fn modifier_mouse_bindings_roundtrip() {
+    use crate::config::{
+        binding_to_string, parse_input_binding, InputBinding, MouseGesture, ShortcutModifier,
+    };
+
+    let shift = ShortcutModifier {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+    let all = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: true,
+    };
+    for (text, binding) in [
+        (
+            "ctrl+mouse_left",
+            InputBinding::MouseWithModifiers(MouseGesture::Left, ShortcutModifier::CTRL),
+        ),
+        (
+            "shift+mouse_middle_triple",
+            InputBinding::MouseWithModifiers(MouseGesture::MiddleTriple, shift),
+        ),
+        (
+            "ctrl+shift+alt+mouse5",
+            InputBinding::MouseWithModifiers(MouseGesture::Mouse5, all),
+        ),
+    ] {
+        assert_eq!(parse_input_binding(text), Some(binding.clone()), "{text}");
+        assert_eq!(binding_to_string(&binding), text, "{text}");
+    }
+    // Any modifier order parses; canonical text emits ctrl, shift, alt.
+    assert_eq!(
+        binding_to_string(&parse_input_binding("alt+shift+ctrl+mouse_right_double").unwrap()),
+        "ctrl+shift+alt+mouse_right_double"
+    );
+    // Aliases work with modifiers too.
+    assert_eq!(
+        parse_input_binding("shift+triple_click_middle"),
+        Some(InputBinding::MouseWithModifiers(
+            MouseGesture::MiddleTriple,
+            shift
+        ))
+    );
+    assert_eq!(
+        parse_input_binding("alt+xbutton1"),
+        Some(InputBinding::MouseWithModifiers(
+            MouseGesture::Mouse4,
+            ShortcutModifier {
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+        ))
+    );
+    // No modifier prefix keeps the plain canonical variants.
+    assert_eq!(
+        parse_input_binding("mouse_left"),
+        Some(InputBinding::MouseLeft)
+    );
+    assert_eq!(
+        binding_to_string(&InputBinding::mouse_with_modifiers(
+            MouseGesture::MiddleTriple,
+            shift
+        )),
+        "shift+mouse_middle_triple"
+    );
+}
+
+#[test]
+pub(crate) fn numpad_keys_roundtrip_distinct_from_main_keys() {
+    use crate::config::{
+        binding_to_string, parse_input_binding, parse_optional_mark_key, InputBinding, NumpadKey,
+        ShortcutKey, ShortcutModifier,
+    };
+
+    let plain_pairs: &[(&str, NumpadKey, Option<&str>)] = &[
+        ("numpad0", NumpadKey::Num0, Some("num0")),
+        ("numpad1", NumpadKey::Num1, Some("num1")),
+        ("numpad2", NumpadKey::Num2, Some("num2")),
+        ("numpad3", NumpadKey::Num3, Some("num3")),
+        ("numpad4", NumpadKey::Num4, Some("num4")),
+        ("numpad5", NumpadKey::Num5, Some("num5")),
+        ("numpad6", NumpadKey::Num6, Some("num6")),
+        ("numpad7", NumpadKey::Num7, Some("num7")),
+        ("numpad8", NumpadKey::Num8, Some("num8")),
+        ("numpad9", NumpadKey::Num9, Some("num9")),
+        ("numpad_add", NumpadKey::Add, None),
+        ("numpad_subtract", NumpadKey::Subtract, Some("minus")),
+        ("numpad_multiply", NumpadKey::Multiply, None),
+        ("numpad_divide", NumpadKey::Divide, None),
+        ("numpad_decimal", NumpadKey::Decimal, None),
+        ("numpad_comma", NumpadKey::Comma, None),
+        ("numpad_equal", NumpadKey::Equal, Some("equals")),
+        ("numpad_enter", NumpadKey::Enter, Some("enter")),
+    ];
+    for (text, key, main_text) in plain_pairs {
+        let binding = parse_input_binding(text).unwrap_or_else(|| panic!("parse {text}"));
+        assert_eq!(
+            binding,
+            InputBinding::NumpadKey(*key, ShortcutModifier::NONE),
+            "{text}"
+        );
+        assert_eq!(binding_to_string(&binding), *text, "{text}");
+        if let Some(main_text) = main_text {
+            let main = parse_input_binding(main_text).expect("main counterpart parses");
+            assert_ne!(main, binding, "{text} must not equal {main_text}");
+        }
+    }
+
+    let combo = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    let combined = parse_input_binding("shift+ctrl+numpad1").unwrap();
+    assert_eq!(combined, InputBinding::NumpadKey(NumpadKey::Num1, combo));
+    assert_eq!(binding_to_string(&combined), "ctrl+shift+numpad1");
+    assert_eq!(
+        parse_input_binding("ctrl+shift+alt+numpad_add"),
+        Some(InputBinding::NumpadKey(
+            NumpadKey::Add,
+            ShortcutModifier {
+                ctrl: true,
+                shift: true,
+                alt: true,
+            }
+        ))
+    );
+
+    // Single-key rows keep the same numpad/main distinction.
+    assert_eq!(
+        parse_optional_mark_key("numpad1"),
+        Some(Some(ShortcutKey::Numpad(NumpadKey::Num1)))
+    );
+    assert_eq!(
+        parse_optional_mark_key("1"),
+        Some(Some(ShortcutKey::Main(egui::Key::Num1)))
+    );
+    assert_eq!(
+        parse_optional_mark_key("num1"),
+        Some(Some(ShortcutKey::Main(egui::Key::Num1)))
+    );
+}
+
+#[test]
 pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
     // Customized masonry_pan beats default gallery_pan.
     let edited_masonry = Config::parse_ini(
@@ -549,9 +777,8 @@ pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
     );
 
     // Default masonry_pan yields to customized gallery_pan.
-    let edited_gallery = Config::parse_ini(
-        "[Shortcuts]\nmasonry_pan = mouse_left, shift+scroll_up, shift+scroll_down\ngallery_pan = mouse_middle\n",
-    );
+    let edited_gallery =
+        Config::parse_ini("[Shortcuts]\nmasonry_pan = mouse_left\ngallery_pan = mouse_middle\n");
     assert_eq!(
         edited_gallery.get_bindings(Action::MasonryPan),
         vec![InputBinding::MouseMiddle]
@@ -560,10 +787,16 @@ pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
     // Same smart precedence for mark_file.
     let edited_mark =
         Config::parse_ini("[Shortcuts]\nmasonry_mark_file = m\ngallery_mark_file = space\n");
-    assert_eq!(edited_mark.masonry_mark_file, Some(egui::Key::M));
+    assert_eq!(
+        edited_mark.masonry_mark_file,
+        Some(ShortcutKey::Main(egui::Key::M))
+    );
     let edited_gallery_mark =
         Config::parse_ini("[Shortcuts]\nmasonry_mark_file = space\ngallery_mark_file = m\n");
-    assert_eq!(edited_gallery_mark.masonry_mark_file, Some(egui::Key::M));
+    assert_eq!(
+        edited_gallery_mark.masonry_mark_file,
+        Some(ShortcutKey::Main(egui::Key::M))
+    );
 }
 
 #[test]
@@ -877,4 +1110,83 @@ pub(crate) fn image_section_legacy_keys_parse_into_config() {
     assert!(parsed.metadata_xmp_orientation);
     assert!(parsed.metadata_icc);
     assert!(!parsed.metadata_iptc);
+}
+
+#[test]
+pub(crate) fn default_shortcuts_cover_reset_navigation_and_actions() {
+    let config = Config::default();
+    let contains = |action, binding: InputBinding| config.get_bindings(action).contains(&binding);
+    // Double-click reset rows for every mode.
+    assert!(contains(Action::ResetZoom, InputBinding::MouseLeftDouble));
+    assert!(contains(
+        Action::MangaResetZoom,
+        InputBinding::MouseLeftDouble
+    ));
+    assert!(contains(
+        Action::MasonryResetZoom,
+        InputBinding::MouseLeftDouble
+    ));
+    // Home/End navigation and Ctrl+Z/Y file history.
+    assert!(contains(
+        Action::FirstImage,
+        InputBinding::Key(egui::Key::Home)
+    ));
+    assert!(contains(
+        Action::LastImage,
+        InputBinding::Key(egui::Key::End)
+    ));
+    assert!(contains(
+        Action::UndoFileAction,
+        InputBinding::KeyWithCtrl(egui::Key::Z)
+    ));
+    assert!(contains(
+        Action::RedoFileAction,
+        InputBinding::KeyWithCtrl(egui::Key::Y)
+    ));
+    // Video play/pause row reflects the Space default (priority binding also Space).
+    assert!(contains(
+        Action::VideoPlayPause,
+        InputBinding::Key(egui::Key::Space)
+    ));
+    // Stash navigation and marked-file clipboard actions.
+    assert!(contains(
+        Action::StashNavigateLeft,
+        InputBinding::Key(egui::Key::ArrowLeft)
+    ));
+    assert!(contains(
+        Action::StashDeleteFiles,
+        InputBinding::KeyWithShift(egui::Key::Delete)
+    ));
+    assert!(contains(
+        Action::StashClearSelection,
+        InputBinding::KeyWithModifiers(
+            egui::Key::A,
+            ShortcutModifier {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+        )
+    ));
+    assert!(contains(
+        Action::MarkedFileCopy,
+        InputBinding::KeyWithCtrl(egui::Key::C)
+    ));
+    assert!(contains(
+        Action::MarkedFilePaste,
+        InputBinding::KeyWithCtrl(egui::Key::V)
+    ));
+}
+
+#[test]
+pub(crate) fn legacy_empty_reset_zoom_migrates_to_double_click_default() {
+    let legacy = Config::parse_ini("[Shortcuts]\nreset_zoom =\n");
+    assert_eq!(
+        legacy.get_bindings(Action::ResetZoom),
+        vec![InputBinding::MouseLeftDouble]
+    );
+    // Once the new reset keys exist, an explicit empty reset_zoom stays unbound.
+    let modern =
+        Config::parse_ini("[Shortcuts]\nmanga_reset_zoom = mouse_left_double\nreset_zoom =\n");
+    assert!(modern.get_bindings(Action::ResetZoom).is_empty());
 }
