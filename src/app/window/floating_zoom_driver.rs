@@ -117,6 +117,26 @@ pub(crate) struct FloatingZoomSession {
     pub(crate) travelling_media_paint_logged: bool,
 }
 
+/// Ready to reveal a keyboard-interrupted zoom settle once `main_hwnd` matches the frozen
+/// target rect, the media can actually paint, and the post-interrupt frames have retired.
+/// Soft/hard settle timeouts bound the wait when the key action changed the window size so
+/// `target_rect` can no longer match.
+#[cfg(target_os = "windows")]
+fn key_interrupt_reveal_ready(
+    painted_frames: u8,
+    client_matches: bool,
+    has_renderable_media: bool,
+    elapsed: Duration,
+) -> bool {
+    if elapsed >= FLOATING_ZOOM_SETTLE_HARD_TIMEOUT {
+        return true;
+    }
+    if elapsed >= FLOATING_ZOOM_SETTLE_TIMEOUT && painted_frames >= 1 {
+        return true;
+    }
+    key_interrupt_ready_to_reveal(painted_frames) && client_matches && has_renderable_media
+}
+
 impl ImageViewer {
     pub(crate) fn floating_zoom_stage_active(&self) -> bool {
         #[cfg(target_os = "windows")]
@@ -794,8 +814,10 @@ impl ImageViewer {
 
         // If a keyboard action (`ResetZoom`, `ZoomIn`, `ZoomOut`, etc.) mutated `(zoom_target, offset)`
         // after `prepare_floating_zoom_stage_for_input` synced the frozen zoom state, keep `main_hwnd`
-        // cloaked for 1 painted non-`Travelling` frame so we never expose the blank `Travelling`
-        // swapchain or a mismatched-rect `main_hwnd` behind `zoom_hwnd`, then reveal cleanly.
+        // cloaked until the target rect, the media and the post-`Travelling` paint are all ready
+        // (bounded by the settle timeouts when the action changed the window size), so we never
+        // expose the blank `Travelling` swapchain, missing media or a mismatched-rect `main_hwnd`
+        // behind `zoom_hwnd`, then reveal cleanly.
         let key_interrupt_active = matches!(
             session.phase,
             FloatingZoomPhase::Settling {
@@ -813,19 +835,37 @@ impl ImageViewer {
             },
         );
         if key_interrupt_active {
-            let painted_frames = match session.phase {
-                FloatingZoomPhase::Settling { painted_frames, .. } => painted_frames,
-                FloatingZoomPhase::Travelling { .. } => 0,
+            let (target_rect, started_at, painted_frames) = match session.phase {
+                FloatingZoomPhase::Settling {
+                    target_rect,
+                    started_at,
+                    painted_frames,
+                    ..
+                } => (target_rect, started_at, painted_frames),
+                FloatingZoomPhase::Travelling { .. } => {
+                    (session.state.last_window_rect, Instant::now(), 0)
+                }
             };
-            if !key_interrupt_ready_to_reveal(painted_frames) {
-                let target_rect = match session.phase {
-                    FloatingZoomPhase::Settling { target_rect, .. } => target_rect,
-                    FloatingZoomPhase::Travelling { .. } => session.state.last_window_rect,
-                };
+            let ppp = ctx.pixels_per_point().max(0.01);
+            let screen_px = ctx.content_rect().size() * ppp;
+            let client_matches =
+                crate::windows_zoom_stage::client_size(main_hwnd).is_some_and(|(cw, ch)| {
+                    (cw - target_rect.width()).abs() <= 1
+                        && (ch - target_rect.height()).abs() <= 1
+                        && (screen_px.x - cw as f32).abs() <= 2.0
+                        && (screen_px.y - ch as f32).abs() <= 2.0
+                });
+            let has_renderable_media = self.has_renderable_solo_media();
+            if !key_interrupt_reveal_ready(
+                painted_frames,
+                client_matches,
+                has_renderable_media,
+                started_at.elapsed(),
+            ) {
                 session.phase = FloatingZoomPhase::Settling {
                     target_rect,
                     resized_main: true,
-                    started_at: Instant::now(),
+                    started_at,
                     painted_frames,
                     uncloaked_under_stage: !session.main_cloaked,
                     uncloaked_frames_presented: 0,
@@ -1775,5 +1815,60 @@ impl ImageViewer {
         }
 
         false
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_interrupt_reveal_waits_for_client_match_and_media_until_timeout() {
+        // Early frames stay hidden even with two painted frames until the client matches and
+        // renderable media exists.
+        assert!(!key_interrupt_reveal_ready(
+            2,
+            false,
+            true,
+            Duration::from_millis(10)
+        ));
+        assert!(!key_interrupt_reveal_ready(
+            2,
+            true,
+            false,
+            Duration::from_millis(10)
+        ));
+        assert!(!key_interrupt_reveal_ready(
+            1,
+            true,
+            true,
+            Duration::from_millis(10)
+        ));
+        assert!(key_interrupt_reveal_ready(
+            2,
+            true,
+            true,
+            Duration::from_millis(10)
+        ));
+
+        // Soft timeout requires one painted frame; hard timeout always reveals.
+        assert!(!key_interrupt_reveal_ready(
+            0,
+            false,
+            false,
+            FLOATING_ZOOM_SETTLE_TIMEOUT
+        ));
+        assert!(key_interrupt_reveal_ready(
+            1,
+            false,
+            false,
+            FLOATING_ZOOM_SETTLE_TIMEOUT
+        ));
+        assert!(key_interrupt_reveal_ready(
+            0,
+            false,
+            false,
+            FLOATING_ZOOM_SETTLE_HARD_TIMEOUT
+        ));
     }
 }

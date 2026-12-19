@@ -1139,7 +1139,9 @@ impl ImageViewer {
     /// clear-only `Travelling` frame leaves solid `background_rgb` that DWM can expose for a
     /// frame during a cloak/MPO/G-Sync transition. Painting the existing media texture or GPU
     /// surface at the frozen `zoom`/`offset`/flip keeps both backbuffers on the media frame.
-    /// No chrome, subtitles, overlays, or input run and no zoom/pan/texture state is mutated.
+    /// `ensure_current_solo_image_texture_uploaded` may perform a one-shot upload when
+    /// `self.texture` is `None`; no chrome, subtitles, ASS, overlays, input, zoom/offset or
+    /// video state is mutated.
     pub(crate) fn paint_solo_media_only(&mut self, root_ui: &mut egui::Ui) {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
@@ -1158,7 +1160,8 @@ impl ImageViewer {
     /// media-only paint. Returns `(final_rect, (img_w, img_h))` for overlays/subtitles.
     ///
     /// When `frozen_media_only` is true, only existing textures / GPU video surfaces are read:
-    /// no uploads happen and `video_texture` / error-panel state is not mutated.
+    /// no uploads happen and `video_texture` / error-panel state is not mutated. A failed or
+    /// unavailable GPU video surface falls back to painting the existing `video_texture`.
     fn paint_solo_media_quad(
         &mut self,
         ctx: &egui::Context,
@@ -1177,6 +1180,8 @@ impl ImageViewer {
                 // still fill their intended floating window without apparent black bars.
                 // While we are still showing a retained placeholder, stick to the placeholder
                 // texture dimensions so the temporary frame does not jump/stretch.
+                let video_texture = self.video_texture.as_ref().map(|t| (t.id(), t.size()));
+                let texture_dims = video_texture.map(|(_, size)| (size[0] as u32, size[1] as u32));
                 let dims = if self.retained_media_placeholder_visible {
                     self.video_texture_dims.or(solo_gpu_dims).or_else(|| {
                         self.video_player.as_ref().and_then(|p| {
@@ -1193,19 +1198,20 @@ impl ImageViewer {
                         })
                         .or(self.video_texture_dims)
                         .or(solo_gpu_dims)
-                };
-                (
-                    self.video_texture.as_ref().map(|t| (t.id(), t.size())),
-                    dims,
-                    true,
-                )
+                }
+                .or(texture_dims);
+                (video_texture, dims, true)
             } else if let Some(ref texture) = self.texture {
                 // Image mode
                 let dims = if self.retained_media_placeholder_visible {
                     self.image_texture_dims
                 } else if let Some(img) = self.image.as_ref() {
                     let frame = img.current_frame_data();
-                    if Self::solo_texture_dims_match_frame(self.image_texture_dims, frame) {
+                    if Self::solo_texture_dims_match_frame_with_limit(
+                        self.image_texture_dims,
+                        frame,
+                        self.max_texture_side,
+                    ) {
                         Some(img.display_dimensions())
                     } else {
                         None
@@ -1337,6 +1343,10 @@ impl ImageViewer {
                 });
         }
 
+        if frozen_media_only && !painted_with_shader && fallback_texture_id.is_none() {
+            return None;
+        }
+
         if !painted_with_shader {
             if let Some(texture_id) = fallback_texture_id {
                 if precise_rotation_degrees.abs() < 0.01 && !flip_horizontal && !flip_vertical {
@@ -1362,6 +1372,28 @@ impl ImageViewer {
         }
 
         Some((final_rect, (img_w, img_h)))
+    }
+
+    /// True when `texture_dims` match the current frame exactly, or match the deterministic
+    /// downscale the uploader applies when the frame itself exceeds `max_texture_side`.
+    /// The exact match comes first so a stale previous-image texture is never accepted.
+    fn solo_texture_dims_match_frame_with_limit(
+        texture_dims: Option<(u32, u32)>,
+        frame: &ImageFrame,
+        max_texture_side: u32,
+    ) -> bool {
+        if Self::solo_texture_dims_match_frame(texture_dims, frame) {
+            return true;
+        }
+        let Some(dims) = texture_dims else {
+            return false;
+        };
+        if max_texture_side == 0
+            || (frame.width <= max_texture_side && frame.height <= max_texture_side)
+        {
+            return false;
+        }
+        dims == LoadedImage::target_dimensions(frame.width, frame.height, Some(max_texture_side))
     }
 
     /// Paints the one frame a floating media swap spends changing the client size.
@@ -1407,8 +1439,12 @@ impl ImageViewer {
                     } else if let Some(ref texture) = self.texture {
                         let dims = self.image.as_ref().and_then(|img| {
                             let frame = img.current_frame_data();
-                            Self::solo_texture_dims_match_frame(self.image_texture_dims, frame)
-                                .then_some(img.display_dimensions())
+                            Self::solo_texture_dims_match_frame_with_limit(
+                                self.image_texture_dims,
+                                frame,
+                                self.max_texture_side,
+                            )
+                            .then_some(img.display_dimensions())
                         });
                         (Some((texture.id(), texture.size())), dims, false)
                     } else {
@@ -1856,5 +1892,129 @@ impl ImageViewer {
             egui::FontId::proportional(16.0),
             palette.text,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscaled_texture_dims_accept_exact_or_deterministic_upload_downscale() {
+        let frame = ImageFrame {
+            pixels: Vec::new(),
+            width: 4000,
+            height: 3000,
+            delay_ms: 0,
+            color_image: None,
+        };
+        assert_eq!(
+            LoadedImage::target_dimensions(4000, 3000, Some(2000)),
+            (2000, 1500)
+        );
+        assert!(ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((4000, 3000)),
+            &frame,
+            2000
+        ));
+        assert!(ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((2000, 1500)),
+            &frame,
+            2000
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((2000, 1500)),
+            &frame,
+            8192
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((1999, 1500)),
+            &frame,
+            2000
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            None, &frame, 2000
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((2000, 1500)),
+            &frame,
+            0
+        ));
+    }
+
+    #[test]
+    fn frozen_video_paint_falls_back_to_existing_video_texture() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        crate::app::tests::set_test_mode(
+            &mut viewer,
+            Mode::FloatingSolo(MangaLayoutMode::LongStrip),
+        );
+        viewer.current_media_type = Some(MediaType::Video);
+        viewer.video_texture = Some(ctx.load_texture(
+            "solo_video_texture_fallback",
+            egui::ColorImage::filled([160, 90], egui::Color32::from_rgb(20, 40, 60)),
+            egui::TextureOptions::default(),
+        ));
+        viewer.video_texture_dims = Some((160, 90));
+        viewer.solo_video_gpu_surface =
+            Some((crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 320, 180));
+
+        // No render state: the GPU shader paint fails, so the existing texture must paint.
+        let mut painted = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(
+            painted,
+            "existing video_texture must paint when shader fails"
+        );
+        assert!(
+            viewer.video_texture.is_some(),
+            "frozen paint must not drop video_texture"
+        );
+        assert_eq!(viewer.video_texture_dims, Some((160, 90)));
+
+        // Non-90-degree rotation skips the GPU shader path and still paints the texture.
+        viewer.precise_rotation_degrees = 30.0;
+        viewer.precise_rotation_target_degrees = 30.0;
+        let mut painted_rotated = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted_rotated = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(painted_rotated, "rotated fallback texture must paint");
+        assert!(viewer.video_texture.is_some());
+
+        // GPU surface alone with no shader success paints nothing in frozen mode.
+        viewer.precise_rotation_degrees = 0.0;
+        viewer.precise_rotation_target_degrees = 0.0;
+        viewer.video_texture = None;
+        viewer.video_texture_dims = None;
+        let mut painted_without_texture = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted_without_texture = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(!painted_without_texture);
+
+        // Without metadata dims, an existing video_texture still sizes and paints itself.
+        viewer.video_texture = Some(ctx.load_texture(
+            "solo_video_texture_size_fallback",
+            egui::ColorImage::filled([160, 90], egui::Color32::from_rgb(20, 40, 60)),
+            egui::TextureOptions::default(),
+        ));
+        viewer.solo_video_gpu_surface = None;
+        let mut painted_by_texture_size = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted_by_texture_size = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(painted_by_texture_size);
     }
 }
