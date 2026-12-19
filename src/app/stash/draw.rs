@@ -27,6 +27,16 @@ pub(crate) const STASH_DETAILS_GAP: f32 = 14.0;
 /// Gap between the groups of the command bar (chips, file count, details toggle).
 const STASH_CHROME_GAP: f32 = 8.0;
 
+/// Top padding of the command bar. Toolbar tooltips open above their button, and the card is
+/// 30 pt tall plus the 4 pt tooltip gap, so the row must sit at least that far below the window
+/// top for the card to fit inside the viewport instead of being clamped back over the buttons.
+const STASH_COMMAND_BAR_TOP_MARGIN: i8 = 36;
+
+/// Toolbar tooltips prefer the top edge of the button, flipping to its other end only when the
+/// card would overflow the window sideways. Below-the-button placement overlaps the hand cursor.
+const STASH_TOOLBAR_TOOLTIP_ALIGNS: [egui::RectAlign; 2] =
+    [egui::RectAlign::TOP_START, egui::RectAlign::TOP_END];
+
 /// Chip button side and the gap between two chips.
 const STASH_CHIP_WIDTH: f32 = 28.0;
 const STASH_CHIP_GAP: f32 = 3.0;
@@ -179,7 +189,12 @@ impl ImageViewer {
                 .frame(egui::Frame::NONE.fill(palette.content))
                 .show(root_ui, |ui| {
                     egui::Frame::NONE
-                        .inner_margin(egui::Margin::symmetric(16, 12))
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: STASH_COMMAND_BAR_TOP_MARGIN,
+                            bottom: 12,
+                        })
                         .show(ui, |ui| {
                             self.draw_stash_command_bar(ui);
                         });
@@ -281,16 +296,18 @@ impl ImageViewer {
                 } else {
                     SettingsButtonKind::Secondary
                 };
-                if settings_button(
+                let peek_response = settings_button(
                     ui,
                     STASH_PEEK_LABEL,
                     egui::vec2(peek_width, 26.0),
                     true,
                     peek_kind,
-                )
-                .on_hover_text("Open the selected file as soon as it is selected")
-                .clicked()
-                {
+                );
+                stash_toolbar_tooltip(
+                    &peek_response,
+                    "Open the selected file as soon as it is selected",
+                );
+                if peek_response.clicked() {
                     self.stash.peek = !self.stash.peek;
                 }
 
@@ -985,7 +1002,37 @@ fn stash_chip_button(ui: &mut egui::Ui, action: StashAction) -> egui::Response {
         );
     }
 
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    stash_toolbar_tooltip(&response, stash_action_tooltip(action));
     response
-        .on_hover_text(stash_action_tooltip(action))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Hover text for the command-bar buttons. It opens above the button instead of below it, where
+/// the default placement sits right under the pointing-hand cursor. Also mirrors
+/// `on_hover_text`'s accessible description/name so the icon-only chips stay labelled.
+fn stash_toolbar_tooltip(response: &egui::Response, text: &str) {
+    let ctx = &response.ctx;
+    if ctx.has_accesskit_node(response.id) {
+        ctx.accesskit_node_builder(response.id, |node| {
+            if node.description().is_none() {
+                node.set_description(text);
+            }
+            if node.role() != egui::Role::Label
+                && node.labelled_by().is_empty()
+                && node.label().is_none_or(str::is_empty)
+            {
+                node.set_label(text);
+            }
+        });
+    }
+
+    let mut tooltip = egui::Tooltip::for_enabled(response);
+    tooltip.popup = tooltip
+        .popup
+        .align(STASH_TOOLBAR_TOOLTIP_ALIGNS[0])
+        .align_alternatives(&STASH_TOOLBAR_TOOLTIP_ALIGNS);
+    tooltip.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::widgets::Label::new(text));
+    });
 }
