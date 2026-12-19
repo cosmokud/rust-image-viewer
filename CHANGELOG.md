@@ -11,6 +11,10 @@
 
 - The masonry layout warmup overlay now says `close to continue in Gallery mode`.
 
+### Fixed
+
+- **`background_rgb` no longer leaks into the hamburger menu and other dark-mode popups**: the startup dark-theme visuals copied the viewer canvas background into egui's `window_fill`/`panel_fill`, which egui uses for default-framed popups, menus, and tooltips — so a red background turned the title-bar menu, breadcrumb popups, video FPS list, and tooltips red in dark mode (and only after a restart, since the visuals were installed once at launch). The canvas colour is now painted only by the viewer `CentralPanel` and the window clear colour, and both theme visual sets keep their neutral surfaces.
+
 ## [0.5.7] - 2026-12-19
 
 ### Added

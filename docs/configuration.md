@@ -22,7 +22,7 @@ The settings live in the preset file `%APPDATA%\rust-image-viewer\presets\<name>
 | `metadata_cache_max_size_mb`                    | `1024`     | Max on-disk size of the metadata cache in MiB, enforced by evicting oldest-written records first (no entry-count cap); older record shapes migrate in place on open instead of wiping the cache. `0` disables the cap. |
 | `masonry_metadata_ram_cache_limit_mb`           | `2048`     | Maximum RAM budget in MiB for per-folder Masonry metadata preload snapshots.                       |
 | `theme`                                         | `system`   | UI color theme: `system` (follow Windows), `light`, or `dark`.                                     |
-| `background_rgb`                                | `0, 0, 0`  | Background color as an RGB triplet.                                                                |
+| `background_rgb`                                | `0, 0, 0`  | Viewer canvas background color as an RGB triplet (the picture area only; menus, popups, tooltips, and dialogs keep their theme surfaces). |
 | `marked_file_border_rgb`                        | `94, 214, 255` | Border color for marked item boxes and the `MARKED` badge outline as an RGB triplet.           |
 | `fullscreen_mode`                               | `borderless` | `borderless` = whole display, taskbar covered. `windowed` = whole display above the taskbar, so a non-auto-hide taskbar stays visible. |
 | `fullscreen_reset_fit_on_mode_switch`           | `true`     | Fit media when switching between floating and fullscreen.                                          |
@@ -186,4 +186,5 @@ The `theme` key takes `system` (default), `light`, or `dark`, and applies live: 
 title bar, breadcrumbs, media bars, Settings, Stash, and the detached dialogs all switch together,
 and the native title bars of the secondary windows follow through DWM's immersive dark-mode
 attribute. `system` tracks the Windows app-mode setting. The picture keeps the configured
-`background_rgb` in every theme.
+`background_rgb` in every theme; that canvas colour never tints menus, popups, tooltips, or
+dialogs.

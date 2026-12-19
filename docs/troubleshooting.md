@@ -34,7 +34,7 @@
 ## Appearance
 
 1. Nothing visibly changes after setting `theme` — the value is `system`, or the key is misspelled. The accepted values are exactly `system`, `light`, `dark`; an invalid value falls back to `system`.
-2. The main viewer background stays black in Light theme — that is `background_rgb`, which is independent of the UI theme. Set it to a light triplet if you want a light canvas too.
+2. The main viewer background stays black in Light theme — that is `background_rgb`, which is independent of the UI theme. Set it to a light triplet if you want a light canvas too; the canvas colour only affects the picture area, not menus, popups, tooltips, or dialogs.
 3. A secondary window's title bar does not follow the theme — that attribute is DWM's immersive dark mode (Windows 10 build 18362+ / Windows 11); older systems keep the system title bar.
 4. The title-bar update chip costs screen space — turn `check_for_updates` off in Settings -> General -> Updates and the chip and the periodic check both stop.
 

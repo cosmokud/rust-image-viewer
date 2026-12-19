@@ -270,16 +270,12 @@ impl ImageViewer {
         // Fall back to a modern-safe default when the backend cannot report limits.
         viewer.max_texture_side = queried_max_texture_side.unwrap_or(8192);
 
-        // Configure visuals for both Dark and Light OS themes. Dark mode preserves the exact
-        // viewer background fill; Light mode uses crisp light popup/window visuals (the main
-        // viewer CentralPanel paints `self.background_color32()` explicitly).
-        let mut dark_visuals = egui::Visuals::dark();
-        let bg = viewer.background_color32();
-        dark_visuals.window_fill = bg;
-        dark_visuals.panel_fill = bg;
-        cc.egui_ctx.set_visuals_of(egui::Theme::Dark, dark_visuals);
-        cc.egui_ctx
-            .set_visuals_of(egui::Theme::Light, settings_visuals(false));
+        // Configure visuals for both Dark and Light OS themes up front. Neither carries the
+        // viewer canvas background in `window_fill`/`panel_fill`: egui fills default-framed
+        // popups, menus, and tooltips from `window_fill`, so copying `background_rgb` there
+        // leaked the canvas colour into the hamburger menu, breadcrumb popups, and tooltips in
+        // dark mode. The main viewer CentralPanel paints `self.background_color32()` explicitly.
+        install_viewer_visuals(&cc.egui_ctx);
         cc.egui_ctx
             .set_theme(viewer.config.theme.to_egui_theme_preference());
 

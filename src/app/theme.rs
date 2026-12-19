@@ -561,6 +561,18 @@ pub(crate) fn ui_divider(ui: &mut egui::Ui) {
     ui.painter().rect_filled(rect, 0.0, palette.border);
 }
 
+/// Installs the per-theme visuals the viewer runs under: Dark keeps egui's neutral dark
+/// widget surfaces and Light uses the crisp dialog palette. Neither theme copies the viewer
+/// canvas background (`background_rgb`) into `window_fill`/`panel_fill`: egui's default
+/// frame for popups, menus, and tooltips (`Frame::popup`) fills from `window_fill`, so a
+/// custom canvas colour placed there leaked into the hamburger menu, breadcrumb popups, and
+/// tooltips in dark mode. The viewer's own `CentralPanel` paints `background_color32()`
+/// explicitly in both themes.
+pub(crate) fn install_viewer_visuals(ctx: &egui::Context) {
+    ctx.set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
+    ctx.set_visuals_of(egui::Theme::Light, settings_visuals(false));
+}
+
 /// Dialog style: the viewer style with the monochrome palette and roomier spacing.
 pub(crate) fn settings_style(base: &egui::Style, dark_mode: bool) -> egui::Style {
     let mut style = base.clone();
@@ -1319,6 +1331,32 @@ mod tests {
                 light.widgets.hovered.weak_bg_fill
             ) >= 4.5,
             "light hovered button text contrast too low"
+        );
+    }
+
+    #[test]
+    fn viewer_visuals_keep_the_canvas_background_out_of_popup_surfaces() {
+        let ctx = egui::Context::default();
+        install_viewer_visuals(&ctx);
+
+        // A viewer launched with a custom canvas colour (e.g. a red `background_rgb`) must not
+        // paint it into the default-framed popups, menus, and tooltips: egui fills those from
+        // `window_fill`, which is the path the dark theme leaked through before.
+        let dark_style = ctx.style_of(egui::Theme::Dark);
+        let default_dark = egui::Visuals::dark();
+        assert_eq!(dark_style.visuals.window_fill, default_dark.window_fill);
+        assert_eq!(dark_style.visuals.panel_fill, default_dark.panel_fill);
+        assert_eq!(
+            egui::Frame::popup(dark_style.as_ref()).fill,
+            default_dark.window_fill
+        );
+
+        let light_style = ctx.style_of(egui::Theme::Light);
+        assert_eq!(light_style.visuals.window_fill, LIGHT_PALETTE.chrome);
+        assert_eq!(light_style.visuals.panel_fill, LIGHT_PALETTE.content);
+        assert_eq!(
+            egui::Frame::popup(light_style.as_ref()).fill,
+            LIGHT_PALETTE.chrome
         );
     }
 

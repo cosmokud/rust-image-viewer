@@ -304,11 +304,14 @@ instead of twice. It then configures the `Dark` and `Light` visual sets and appl
 `config.theme`, adjusts double-click timing, and issues the first `load_image` /
 `load_media_internal`.
 
-One `Visuals` per theme is installed up front (`set_visuals_of(Theme::Dark, ...)`,
-`set_visuals_of(Theme::Light, ...)`) so a live theme switch is a `ctx.set_theme(...)` and not a
-restyle: dark keeps the configured background fill, light uses the crisp popup/window palette. The
-main viewer paints `background_color32()` explicitly either way, so the picture keeps its own
-background colour in both themes.
+One `Visuals` per theme is installed up front by `theme::install_viewer_visuals`
+(`set_visuals_of(Theme::Dark, ...)`, `set_visuals_of(Theme::Light, ...)`) so a live theme switch is a
+`ctx.set_theme(...)` and not a restyle: dark keeps egui's neutral dark widget surfaces, light uses
+the crisp popup/window palette. Neither theme carries the canvas background in
+`window_fill`/`panel_fill`: egui's default frame for popups, menus, and tooltips (`Frame::popup`)
+fills from `window_fill`, so copying `background_rgb` there leaked it into the hamburger menu,
+breadcrumb popups, and tooltips in dark mode. The main viewer paints `background_color32()`
+explicitly either way, so the picture keeps its own background colour in both themes.
 
 ### 3.5 Multi-monitor geometry
 
