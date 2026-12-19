@@ -17,7 +17,7 @@ use std::path::PathBuf;
 /// The table is per section, and a spelling may appear in more than one section only when it
 /// must route to a different key there: `[Settings] controls_hide_delay` is the controls
 /// delay, `[Video] controls_hide_delay` is the legacy name for the bottom overlay delay.
-pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 100] = [
+pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 108] = [
     (
         IniSection::Settings,
         &["controls_hide_delay"],
@@ -292,6 +292,46 @@ pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 100] = [
         IniSection::Settings,
         &["manga_wheel_max_velocity", "manga_wheel_velocity_cap"],
         "manga_wheel_max_velocity",
+    ),
+    (
+        IniSection::Settings,
+        &["scroll_vertical_power"],
+        "scroll_vertical_power",
+    ),
+    (
+        IniSection::Settings,
+        &["scroll_horizontal_power"],
+        "scroll_horizontal_power",
+    ),
+    (
+        IniSection::Settings,
+        &["scroll_vertical_max_steps_per_event"],
+        "scroll_vertical_max_steps_per_event",
+    ),
+    (
+        IniSection::Settings,
+        &["scroll_horizontal_max_steps_per_event"],
+        "scroll_horizontal_max_steps_per_event",
+    ),
+    (
+        IniSection::Settings,
+        &["scroll_vertical_points_per_tick"],
+        "scroll_vertical_points_per_tick",
+    ),
+    (
+        IniSection::Settings,
+        &["scroll_horizontal_points_per_tick"],
+        "scroll_horizontal_points_per_tick",
+    ),
+    (
+        IniSection::Settings,
+        &["invert_vertical_scroll"],
+        "invert_vertical_scroll",
+    ),
+    (
+        IniSection::Settings,
+        &["invert_horizontal_scroll"],
+        "invert_horizontal_scroll",
     ),
     (
         IniSection::Settings,

@@ -199,17 +199,11 @@ impl ImageViewer {
         // - Trackpads are usually "point" deltas (many small pixel-ish deltas)
         // Vertical and horizontal axes share the same normalization, modifier split and
         // per-event clamp so scroll_left/scroll_right behave exactly like scroll_up/scroll_down.
-        const MANGA_WHEEL_POINTS_PER_LINE: f32 = 50.0;
-        const MANGA_WHEEL_MAX_STEPS_PER_EVENT: f32 = 6.0;
         let raw_wheel = ctx.input(|i| {
-            Self::wheel_steps_from_input(i, MANGA_WHEEL_MAX_STEPS_PER_EVENT, |unit, value| {
-                match unit {
-                    egui::MouseWheelUnit::Line => value,
-                    egui::MouseWheelUnit::Page => {
-                        value * (screen_height / MANGA_WHEEL_POINTS_PER_LINE).max(1.0)
-                    }
-                    egui::MouseWheelUnit::Point => value / MANGA_WHEEL_POINTS_PER_LINE,
-                }
+            self.wheel_steps_from_input(i, |unit, value, points| match unit {
+                egui::MouseWheelUnit::Line => value,
+                egui::MouseWheelUnit::Page => value * (screen_height / points).max(1.0),
+                egui::MouseWheelUnit::Point => value / points,
             })
         });
         let slider_wheel_guard_active = self.media_slider_wheel_guard_active();
@@ -565,7 +559,8 @@ impl ImageViewer {
             // (not a raw wheel event); synthesize the vertical ctrl token when that happens.
             let raw_ctrl_wheel = effective_wheel.y_ctrl != 0.0 || effective_wheel.x_ctrl != 0.0;
             if !raw_ctrl_wheel && ctrl_held && !shift_held && !alt_held && zoom_delta != 1.0 {
-                effective_wheel.y_ctrl = if zoom_delta > 1.0 { 1.0 } else { -1.0 };
+                effective_wheel.y_ctrl =
+                    self.interpreted_wheel_delta(true, if zoom_delta > 1.0 { 1.0 } else { -1.0 });
             }
 
             let pan_vertical_steps = self.wheel_action_steps(&effective_wheel, mode_pan_up_action)

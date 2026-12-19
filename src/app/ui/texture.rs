@@ -315,36 +315,17 @@ impl ImageViewer {
         let (scroll_up_ticks, scroll_down_ticks, scroll_left_ticks, scroll_right_ticks) =
             if scroll_guards_ok {
                 let (raw_scroll_steps, raw_scroll_steps_x) = ctx.input(|i| {
-                    let normalize = |unit: &egui::MouseWheelUnit, value: f32| match unit {
+                    let steps = self.wheel_steps_from_input(i, |unit, value, points| match unit {
                         // One physical detent arrives as 1.0 line units: winit
                         // divides the Windows wheel delta (120 per notch) by
                         // WHEEL_DELTA, so a single click is exactly one tick.
                         egui::MouseWheelUnit::Line => value,
                         egui::MouseWheelUnit::Page => value,
-                        egui::MouseWheelUnit::Point => value / 50.0,
-                    };
-                    let (mut total_y, mut total_x) = (0.0f32, 0.0f32);
-                    for e in &i.raw.events {
-                        let egui::Event::MouseWheel {
-                            unit,
-                            delta,
-                            modifiers,
-                            ..
-                        } = e
-                        else {
-                            continue;
-                        };
-                        if modifiers.ctrl || modifiers.shift || modifiers.alt {
-                            continue;
-                        }
-                        if delta.y.is_finite() && delta.y != 0.0 {
-                            total_y += normalize(unit, delta.y).clamp(-6.0, 6.0);
-                        }
-                        if delta.x.is_finite() && delta.x != 0.0 {
-                            total_x += normalize(unit, delta.x).clamp(-6.0, 6.0);
-                        }
-                    }
-                    (total_y, total_x)
+                        egui::MouseWheelUnit::Point => value / points,
+                    });
+                    // Only plain wheel events: the modifier buckets stay for the
+                    // modified-wheel handlers in draw paths.
+                    (steps.y, steps.x)
                 });
                 let (up, down) = Self::discrete_scroll_tick_counts(
                     &mut self.solo_scroll_tick_accumulator,

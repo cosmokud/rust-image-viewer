@@ -2,6 +2,10 @@
 
 ## [0.5.7] - Unreleased
 
+### Added
+
+- **Wheel scroll tuning** (Settings → Zoom & Scroll → Wheel scroll): per-axis controls for the vertical (scroll up/down) and horizontal (scroll left/right) wheel — power multiplier, per-event max steps, trackpad points per tick — plus **Flip scroll up / scroll down** and **Flip scroll left / scroll right** toggles. The flips only reverse how the app interprets wheel input (physical up behaves as down, left as right); mouse and Windows settings are untouched.
+
 ### Changed
 
 - **Capture Input button on shortcut rows**: every shortcut/key/modifier row in Settings → Shortcuts now has a scan-square button to the right of its text field that opens the same **Capture Input** modal as the row's right-click menu.

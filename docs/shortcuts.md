@@ -117,7 +117,7 @@ masonry_goto_file = enter
 | Type          | Values                                                                                                  |
 | ------------- | ------------------------------------------------------------------------------------------------------- |
 | Mouse buttons | `mouse_left`, `mouse_right`, `mouse_middle`, `mouse4`, `mouse5`; double/triple clicks `mouse_left_double`, `mouse_left_triple`, `mouse_right_double`, `mouse_right_triple`, `mouse_middle_double`, `mouse_middle_triple` (aliases `double_click_left`, `left_double_click`, …); each also with `ctrl+` / `shift+` / `alt+` or combinations such as `ctrl+shift+mouse_left` / `shift+mouse_middle_triple` (any order; plain clicks require no held modifiers) |
-| Scroll wheel  | `scroll_up`, `scroll_down`, `scroll_left`, `scroll_right` (each also as `ctrl+…` / `shift+…`; both axes share the same per-detent tick behavior and action bindings) |
+| Scroll wheel  | `scroll_up`, `scroll_down`, `scroll_left`, `scroll_right` (each also as `ctrl+…` / `shift+…`; both axes share the same per-detent tick behavior and action bindings, and Settings → Zoom & Scroll → Wheel scroll tunes each axis's power, per-event cap, trackpad points per tick, and direction flip) |
 | Modifiers     | `ctrl+<key>`, `shift+<key>`, `alt+<key>`, or combinations such as `ctrl+shift+<key>` / `ctrl+shift+alt+<key>` (any order; saved as ctrl/shift/alt); prefixes numpad tokens too (`ctrl+numpad1`) |
 | Letters       | `a` – `z`                                                                                               |
 | Numbers       | `0` – `9` (main row; saved as `num0`–`num9`)                                                            |

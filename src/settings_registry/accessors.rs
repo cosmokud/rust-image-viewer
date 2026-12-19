@@ -32,6 +32,12 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         11 => SettingValue::Num(config.ctrl_scroll_down_pan_speed_px_per_step as f64),
         12 => SettingValue::Num(config.shift_scroll_up_pan_speed_px_per_step as f64),
         13 => SettingValue::Num(config.shift_scroll_down_pan_speed_px_per_step as f64),
+        190 => SettingValue::Num(config.scroll_vertical_power as f64),
+        191 => SettingValue::Num(config.scroll_horizontal_power as f64),
+        192 => SettingValue::Num(config.scroll_vertical_max_steps_per_event as f64),
+        193 => SettingValue::Num(config.scroll_horizontal_max_steps_per_event as f64),
+        194 => SettingValue::Num(config.scroll_vertical_points_per_tick as f64),
+        195 => SettingValue::Num(config.scroll_horizontal_points_per_tick as f64),
         14 => SettingValue::Num(config.max_zoom_percent as f64),
         15 => SettingValue::Num(config.manga_drag_pan_speed as f64),
         16 => SettingValue::Num(config.manga_wheel_impulse_per_step as f64),
@@ -236,6 +242,8 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         187 => SettingValue::Text(config.action_bindings_csv(Action::MarkedFileCut)),
         188 => SettingValue::Text(config.action_bindings_csv(Action::MarkedFilePaste)),
         189 => SettingValue::Text(config.action_bindings_csv(Action::MarkedFileDelete)),
+        196 => SettingValue::Bool(config.invert_vertical_scroll),
+        197 => SettingValue::Bool(config.invert_horizontal_scroll),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -277,6 +285,8 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
         161 => config.metadata_c2pa = value,
         162 => config.metadata_icc = value,
         163 => config.metadata_makernotes = value,
+        196 => config.invert_vertical_scroll = value,
+        197 => config.invert_horizontal_scroll = value,
         _ => {}
     }
 }
@@ -295,6 +305,12 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         11 => config.ctrl_scroll_down_pan_speed_px_per_step = value as f32,
         12 => config.shift_scroll_up_pan_speed_px_per_step = value as f32,
         13 => config.shift_scroll_down_pan_speed_px_per_step = value as f32,
+        190 => config.scroll_vertical_power = value as f32,
+        191 => config.scroll_horizontal_power = value as f32,
+        192 => config.scroll_vertical_max_steps_per_event = value as f32,
+        193 => config.scroll_horizontal_max_steps_per_event = value as f32,
+        194 => config.scroll_vertical_points_per_tick = value as f32,
+        195 => config.scroll_horizontal_points_per_tick = value as f32,
         14 => config.max_zoom_percent = value as f32,
         15 => config.manga_drag_pan_speed = value as f32,
         16 => config.manga_wheel_impulse_per_step = value as f32,

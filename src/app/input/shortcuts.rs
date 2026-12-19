@@ -5,6 +5,38 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Per-axis wheel interpretation from config: power multiplier, per-event clamp,
+/// trackpad points-per-tick, and app-side direction flip.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WheelAxisTuning {
+    pub power: f32,
+    pub max_steps_per_event: f32,
+    pub points_per_tick: f32,
+    pub flip: bool,
+}
+
+impl WheelAxisTuning {
+    fn apply(&self, raw_steps: f32) -> f32 {
+        let power = if self.power.is_finite() {
+            self.power.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
+        let max_steps = if self.max_steps_per_event.is_finite() {
+            self.max_steps_per_event.clamp(0.5, 100.0)
+        } else {
+            6.0
+        };
+        let clamped = raw_steps.clamp(-max_steps, max_steps);
+        let scaled = clamped * power;
+        if self.flip {
+            -scaled
+        } else {
+            scaled
+        }
+    }
+}
+
 /// One frame's raw wheel travel in detents (1.0 = one physical notch), split by axis
 /// and held modifier. Positive is up (vertical) / right (horizontal).
 #[derive(Clone, Copy, Debug, Default)]
@@ -90,21 +122,50 @@ impl ImageViewer {
         }
     }
 
-    /// Fold one frame's raw wheel steps (1.0 = one physical notch) into whole ticks:
-    /// returns `(up_ticks, down_ticks)`, carrying the sub-tick remainder in the
-    /// accumulator. Ticks are proportional to actual wheel travel (fast spinning
-    /// still navigates fast); the backlog is only clamped to ±25 ticks as a sanity
-    /// bound against one pathological oversized event.
+    /// Config-driven tuning for one wheel axis (`vertical` = scroll up/down,
+    /// `horizontal` = scroll left/right).
+    pub(crate) fn wheel_axis_tuning(&self, vertical: bool) -> WheelAxisTuning {
+        if vertical {
+            WheelAxisTuning {
+                power: self.config.scroll_vertical_power,
+                max_steps_per_event: self.config.scroll_vertical_max_steps_per_event,
+                points_per_tick: self.config.scroll_vertical_points_per_tick,
+                flip: self.config.invert_vertical_scroll,
+            }
+        } else {
+            WheelAxisTuning {
+                power: self.config.scroll_horizontal_power,
+                max_steps_per_event: self.config.scroll_horizontal_max_steps_per_event,
+                points_per_tick: self.config.scroll_horizontal_points_per_tick,
+                flip: self.config.invert_horizontal_scroll,
+            }
+        }
+    }
+
+    /// Applies the configured power multiplier and direction flip to a signed wheel
+    /// amount on one axis. This is the single interpretation point for smooth-scroll,
+    /// synthesized zoom-delta, and raw Win32 wheel paths that bypass event extraction.
+    pub(crate) fn interpreted_wheel_delta(&self, vertical: bool, steps: f32) -> f32 {
+        if !steps.is_finite() || steps == 0.0 {
+            return 0.0;
+        }
+        self.wheel_axis_tuning(vertical).apply(steps)
+    }
+
     /// Extracts one frame's raw wheel travel into per-axis, per-modifier detent steps.
     /// Positive values are up (vertical) / right (horizontal), matching the signs of
     /// `ScrollUp` and `ScrollRight`. Modifier events are split into the ctrl/shift buckets
     /// so every wheel consumer can evaluate the same bindings; alt/ctrl+shift+alt wheel
-    /// events are ignored because no alt-scroll binding tokens exist.
+    /// events are ignored because no alt-scroll binding tokens exist. Each axis applies
+    /// its own trackpad points-per-tick, per-event max-step clamp, power multiplier, and
+    /// direction flip from config.
     pub(crate) fn wheel_steps_from_input(
+        &self,
         input: &egui::InputState,
-        max_steps_per_event: f32,
-        normalize: impl Fn(&egui::MouseWheelUnit, f32) -> f32,
+        normalize: impl Fn(&egui::MouseWheelUnit, f32, f32) -> f32,
     ) -> WheelSteps {
+        let vertical = self.wheel_axis_tuning(true);
+        let horizontal = self.wheel_axis_tuning(false);
         let mut wheel = WheelSteps::default();
         for event in &input.raw.events {
             let egui::Event::MouseWheel {
@@ -120,25 +181,29 @@ impl ImageViewer {
                 continue;
             }
             if delta.y.is_finite() && delta.y != 0.0 {
-                let steps =
-                    normalize(unit, delta.y).clamp(-max_steps_per_event, max_steps_per_event);
-                if modifiers.ctrl {
-                    wheel.y_ctrl += steps;
-                } else if modifiers.shift {
-                    wheel.y_shift += steps;
-                } else {
-                    wheel.y += steps;
+                let raw = normalize(unit, delta.y, vertical.points_per_tick);
+                if raw.is_finite() {
+                    let steps = vertical.apply(raw);
+                    if modifiers.ctrl {
+                        wheel.y_ctrl += steps;
+                    } else if modifiers.shift {
+                        wheel.y_shift += steps;
+                    } else {
+                        wheel.y += steps;
+                    }
                 }
             }
             if delta.x.is_finite() && delta.x != 0.0 {
-                let steps =
-                    normalize(unit, delta.x).clamp(-max_steps_per_event, max_steps_per_event);
-                if modifiers.ctrl {
-                    wheel.x_ctrl += steps;
-                } else if modifiers.shift {
-                    wheel.x_shift += steps;
-                } else {
-                    wheel.x += steps;
+                let raw = normalize(unit, delta.x, horizontal.points_per_tick);
+                if raw.is_finite() {
+                    let steps = horizontal.apply(raw);
+                    if modifiers.ctrl {
+                        wheel.x_ctrl += steps;
+                    } else if modifiers.shift {
+                        wheel.x_shift += steps;
+                    } else {
+                        wheel.x += steps;
+                    }
                 }
             }
         }
@@ -194,6 +259,11 @@ impl ImageViewer {
         })
     }
 
+    /// Fold one frame's raw wheel steps (1.0 = one physical notch) into whole ticks:
+    /// returns `(up_ticks, down_ticks)`, carrying the sub-tick remainder in the
+    /// accumulator. Ticks are proportional to actual wheel travel (fast spinning
+    /// still navigates fast); the backlog is only clamped to ±25 ticks as a sanity
+    /// bound against one pathological oversized event.
     pub(crate) fn discrete_scroll_tick_counts(accumulator: &mut f32, steps: f32) -> (u32, u32) {
         *accumulator = (*accumulator + steps).clamp(-25.0, 25.0);
         let mut up = 0;
@@ -274,10 +344,18 @@ impl ImageViewer {
             }
             InputBinding::Mouse4 => Self::plain_mouse_triggered(MouseGesture::Mouse4, held, input),
             InputBinding::Mouse5 => Self::plain_mouse_triggered(MouseGesture::Mouse5, held, input),
-            InputBinding::ScrollUp => input.smooth_scroll_delta.y > 0.0,
-            InputBinding::ScrollDown => input.smooth_scroll_delta.y < 0.0,
-            InputBinding::ScrollRight => input.smooth_scroll_delta.x > 0.0,
-            InputBinding::ScrollLeft => input.smooth_scroll_delta.x < 0.0,
+            InputBinding::ScrollUp => {
+                self.interpreted_wheel_delta(true, input.smooth_scroll_delta.y) > 0.0
+            }
+            InputBinding::ScrollDown => {
+                self.interpreted_wheel_delta(true, input.smooth_scroll_delta.y) < 0.0
+            }
+            InputBinding::ScrollRight => {
+                self.interpreted_wheel_delta(false, input.smooth_scroll_delta.x) > 0.0
+            }
+            InputBinding::ScrollLeft => {
+                self.interpreted_wheel_delta(false, input.smooth_scroll_delta.x) < 0.0
+            }
             InputBinding::CtrlScrollUp
             | InputBinding::CtrlScrollDown
             | InputBinding::CtrlScrollLeft
@@ -884,13 +962,14 @@ mod tests {
             source: egui::MouseWheelSource::Wheel,
             modifiers: alt,
         });
+        let viewer = ImageViewer::default();
         let mut steps = WheelSteps::default();
         let mut out = ctx.run_ui(raw, |ui| {
             ui.input(|input| {
-                steps = ImageViewer::wheel_steps_from_input(input, 6.0, |unit, value| match unit {
+                steps = viewer.wheel_steps_from_input(input, |unit, value, points| match unit {
                     egui::MouseWheelUnit::Line => value,
                     egui::MouseWheelUnit::Page => value,
-                    egui::MouseWheelUnit::Point => value / 50.0,
+                    egui::MouseWheelUnit::Point => value / points,
                 });
             });
         });
@@ -902,5 +981,96 @@ mod tests {
         assert_eq!(steps.y_shift, 1.0);
         assert_eq!(steps.x_shift, 0.5);
         assert!(steps.has_raw_input());
+    }
+
+    #[test]
+    fn wheel_axis_tuning_scales_clamps_flips_per_axis() {
+        let mut viewer = ImageViewer::default();
+        viewer.config.scroll_vertical_power = 2.0;
+        viewer.config.scroll_horizontal_power = 0.5;
+        viewer.config.scroll_vertical_max_steps_per_event = 3.0;
+        viewer.config.scroll_horizontal_max_steps_per_event = 4.0;
+        viewer.config.scroll_vertical_points_per_tick = 25.0;
+        viewer.config.scroll_horizontal_points_per_tick = 100.0;
+        viewer.config.invert_vertical_scroll = true;
+        viewer.config.invert_horizontal_scroll = false;
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(1.0, -5.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(50.0, 25.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut steps = WheelSteps::default();
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.input(|input| {
+                steps = viewer.wheel_steps_from_input(input, |unit, value, points| match unit {
+                    egui::MouseWheelUnit::Line => value,
+                    egui::MouseWheelUnit::Page => value,
+                    egui::MouseWheelUnit::Point => value / points,
+                });
+            });
+        });
+        out.textures_delta.clear();
+        // Vertical: -5 lines clamps to -3, *2 power, flipped => +6.
+        // Point 25 / 25 points-per-tick = +1, *2 power, flipped => -2. Total +4.
+        assert_eq!(steps.y, 4.0);
+        // Horizontal: +1 line *0.5 = +0.5; point 50 / 100 = 0.5 *0.5 = 0.25. Total 0.75.
+        assert!((steps.x - 0.75).abs() < 1e-6, "x = {}", steps.x);
+        assert_eq!(steps.y_ctrl, 0.0);
+        assert_eq!(steps.x_ctrl, 0.0);
+
+        viewer.config.invert_vertical_scroll = false;
+        viewer.config.invert_horizontal_scroll = true;
+        viewer.config.scroll_vertical_power = 1.0;
+        viewer.config.scroll_horizontal_power = 1.0;
+        viewer.config.scroll_vertical_max_steps_per_event = 6.0;
+        viewer.config.scroll_horizontal_max_steps_per_event = 6.0;
+        viewer.config.scroll_vertical_points_per_tick = 50.0;
+        viewer.config.scroll_horizontal_points_per_tick = 50.0;
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(1.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.input(|input| {
+                steps = viewer.wheel_steps_from_input(input, |unit, value, points| match unit {
+                    egui::MouseWheelUnit::Line => value,
+                    egui::MouseWheelUnit::Page => value,
+                    egui::MouseWheelUnit::Point => value / points,
+                });
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(steps.y, 1.0);
+        assert_eq!(steps.x, -1.0);
+        // Flipped horizontal scroll right is suddenly a scroll-left input, so an action
+        // bound to scroll_right does not fire while one bound to scroll_left does.
+        viewer
+            .config
+            .replace_action_bindings(Action::NextImage, &[InputBinding::ScrollRight]);
+        viewer
+            .config
+            .replace_action_bindings(Action::PreviousImage, &[InputBinding::ScrollLeft]);
+        assert_eq!(viewer.wheel_action_steps(&steps, Action::NextImage), 0.0);
+        assert_eq!(
+            viewer.wheel_action_steps(&steps, Action::PreviousImage),
+            1.0
+        );
     }
 }

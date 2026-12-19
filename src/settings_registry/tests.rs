@@ -85,11 +85,11 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 190);
+        assert_eq!(SETTINGS.len(), 198);
         for (tab, expected) in [
             (SettingsTab::General, 6),
             (SettingsTab::Appearance, 6),
-            (SettingsTab::ZoomScroll, 8),
+            (SettingsTab::ZoomScroll, 16),
             (SettingsTab::Motion, 7),
             (SettingsTab::Autoscroll, 12),
             (SettingsTab::Window, 11),
