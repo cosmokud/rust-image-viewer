@@ -750,6 +750,12 @@ fn paint_loading_spinner_ring(
     painter.add(egui::Shape::line(points.to_vec(), stroke));
 }
 
+/// Scales an overlay backing alpha (0-255) by the user's overlay opacity percent (0-100).
+fn scale_overlay_alpha(alpha: u8, opacity_percent: u8) -> u8 {
+    let percent = opacity_percent.min(100) as u32;
+    ((alpha as u32 * percent + 50) / 100).min(255) as u8
+}
+
 /// Subtle translucent loading overlay painted over the previous image/video frame while the
 /// next/previous file is still loading in Floating or Solo Fullscreen.
 pub(crate) fn paint_solo_loading_overlay(
@@ -757,10 +763,14 @@ pub(crate) fn paint_solo_loading_overlay(
     media_rect: egui::Rect,
     text: &str,
     show_spinner: bool,
+    opacity_percent: u8,
     time: f64,
 ) {
     let painter = ui.painter();
     let dark = ui.visuals().dark_mode;
+    // Only the backdrop (scrim, pill, border, shadow, spinner track) fades with the setting;
+    // the spinner arc and text stay opaque so the overlay remains readable.
+    let alpha = |base: u8| scale_overlay_alpha(base, opacity_percent);
 
     // Soft scrim only over the visible media, never a hard background replacing it.
     let visible_media = media_rect.intersect(painter.clip_rect());
@@ -769,9 +779,9 @@ pub(crate) fn paint_solo_loading_overlay(
             visible_media,
             0.0,
             if dark {
-                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 58)
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, alpha(58))
             } else {
-                egui::Color32::from_rgba_unmultiplied(16, 18, 22, 26)
+                egui::Color32::from_rgba_unmultiplied(16, 18, 22, alpha(26))
             },
         );
     }
@@ -802,16 +812,16 @@ pub(crate) fn paint_solo_loading_overlay(
     let pill = egui::Rect::from_center_size(center, content + pad * 2.0);
     let radius = pill.height() * 0.5;
     let bg = if dark {
-        egui::Color32::from_rgba_unmultiplied(18, 20, 24, 188)
+        egui::Color32::from_rgba_unmultiplied(18, 20, 24, alpha(188))
     } else {
-        egui::Color32::from_rgba_unmultiplied(250, 251, 253, 220)
+        egui::Color32::from_rgba_unmultiplied(250, 251, 253, alpha(220))
     };
     let border = if dark {
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha(30))
     } else {
-        egui::Color32::from_rgba_unmultiplied(24, 28, 36, 34)
+        egui::Color32::from_rgba_unmultiplied(24, 28, 36, alpha(34))
     };
-    let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 70 } else { 34 });
+    let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, alpha(if dark { 70 } else { 34 }));
 
     painter.rect_filled(
         pill.translate(egui::vec2(0.0, 3.0)).expand(1.0),
@@ -834,9 +844,9 @@ pub(crate) fn paint_solo_loading_overlay(
             spinner_radius,
             time,
             if dark {
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha(42))
             } else {
-                egui::Color32::from_rgba_unmultiplied(24, 28, 36, 38)
+                egui::Color32::from_rgba_unmultiplied(24, 28, 36, alpha(38))
             },
             if dark {
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220)
@@ -991,6 +1001,16 @@ mod tests {
                 .clamp(0.0, 255.0) as u8
         };
         egui::Color32::from_rgb(blend(fr, bg.r()), blend(fg_c, bg.g()), blend(fb, bg.b()))
+    }
+
+    #[test]
+    fn overlay_opacity_scales_backing_alpha() {
+        assert_eq!(scale_overlay_alpha(188, 100), 188);
+        assert_eq!(scale_overlay_alpha(188, 50), 94);
+        assert_eq!(scale_overlay_alpha(188, 0), 0);
+        assert_eq!(scale_overlay_alpha(255, 100), 255);
+        // Out-of-range percents saturate like the registry clamp.
+        assert_eq!(scale_overlay_alpha(255, 200), 255);
     }
 
     #[test]

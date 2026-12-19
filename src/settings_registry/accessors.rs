@@ -204,6 +204,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         155 => SettingValue::Bool(config.metadata_makernotes),
         156 => SettingValue::Num(config.anim_hover_delay_ms as f64),
         157 => SettingValue::Num(config.solo_navigation_loading_delay_ms as f64),
+        158 => SettingValue::Num(config.solo_navigation_loading_overlay_opacity as f64),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -299,6 +300,7 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         146 => config.subtitle_bottom_margin_percent = value as u8,
         156 => config.anim_hover_delay_ms = value.max(0.0) as u32,
         157 => config.solo_navigation_loading_delay_ms = value.max(0.0) as u32,
+        158 => config.solo_navigation_loading_overlay_opacity = value.clamp(0.0, 100.0) as u8,
         _ => {}
     }
 }

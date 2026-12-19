@@ -1247,6 +1247,7 @@ impl ImageViewer {
                             final_rect,
                             loading_text,
                             self.config.show_loading_spinners,
+                            self.config.solo_navigation_loading_overlay_opacity,
                             time,
                         );
                     }

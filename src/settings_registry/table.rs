@@ -2009,4 +2009,21 @@ pub const SETTINGS: &[Setting] = &[
         unused: false,
         action: None,
     },
+    Setting {
+        id: 158,
+        key: "solo_navigation_loading_overlay_opacity",
+        tab: SettingsTab::Appearance,
+        label: "Navigation loading overlay opacity",
+        group: "Overlays",
+        help: "Opacity of the navigation loading overlay's dim scrim and pill in percent (0-100%, default 50%). 100% is the full-strength overlay; lower values let more of the previous frame show through. The spinner and loading text stay opaque so they remain readable.",
+        kind: SettingKind::Int {
+            min: 0,
+            max: 100,
+            slider_only: false,
+            hard_min: 0,
+        },
+        applies: Applies::Live,
+        unused: false,
+        action: None,
+    },
 ];
