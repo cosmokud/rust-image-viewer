@@ -5,6 +5,14 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Frames a covered placement waits for the transition screenshot it asked for.
+///
+/// `eframe` captures the screenshot on the paint after the request, and `wgpu-core` returns the
+/// read-back on a following queue submission, so a delivery needs a few frames to land. The cap
+/// keeps a screenshot that never arrives from stalling the resize forever.
+#[cfg(target_os = "windows")]
+const TRANSITION_COVER_WAIT_FRAMES: u8 = 6;
+
 impl ImageViewer {
     pub(crate) fn monitor_size_points(&self, ctx: &egui::Context) -> egui::Vec2 {
         // The display the window is on, never the primary: a window moved to monitor 2 that still
@@ -445,8 +453,7 @@ impl ImageViewer {
                     top + height,
                 ));
             }
-            self.transition_cover = None;
-            self.transition_cover_waits = 0;
+            self.cancel_transition_cover_wait();
             self.cover_next_placement = false;
             self.floating_resize_pre_distort_frame = Some(FloatingResizePreDistortFrame {
                 old_client_size_pt,
@@ -484,8 +491,7 @@ impl ImageViewer {
                     // next frame's surface reconfigure matches it exactly.
                     crate::windows_env::clear_posted_window_rect();
                     crate::windows_env::strip_thick_frame(hwnd);
-                    self.transition_cover = None;
-                    self.transition_cover_waits = 0;
+                    self.cancel_transition_cover_wait();
                     self.cover_next_placement = false;
                     crate::diag::trace(
                         "rect",
@@ -527,8 +533,7 @@ impl ImageViewer {
                 .main_window_rect_physical(ctx)
                 .is_some_and(|current| current == rect)
             {
-                self.transition_cover = None;
-                self.transition_cover_waits = 0;
+                self.cancel_transition_cover_wait();
                 self.cover_next_placement = false;
                 return;
             }
@@ -537,11 +542,7 @@ impl ImageViewer {
                 && crate::windows_env::is_window_visible(hwnd)
                 && !crate::windows_env::is_window_cloaked(hwnd);
             if !window_visible {
-                self.transition_cover = None;
-                self.transition_cover_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                *self.pending_transition_screenshot.lock() = None;
-                self.transition_cover_waits = 0;
+                self.cancel_transition_cover_wait();
                 self.cover_next_placement = false;
                 if crate::windows_env::post_window_rect(hwnd, rect) {
                     ctx.request_repaint();
@@ -561,15 +562,43 @@ impl ImageViewer {
             let touches_a_display = crate::windows_env::rect_covers_display(rect)
                 || crate::windows_env::window_covers_display(hwnd);
             let cover_wanted = touches_a_display || self.cover_next_placement;
-            if cover_wanted && !cover_is_current && self.transition_cover_waits < 3 {
+            let request_in_flight = self.transition_cover_request.is_some_and(|request| {
+                request.generation == current_generation
+                    && request.rect == rect
+                    && request.width == frame_w
+                    && request.height == frame_h
+            });
+            if cover_wanted
+                && !cover_is_current
+                && self.transition_cover_waits < TRANSITION_COVER_WAIT_FRAMES
+            {
+                if request_in_flight {
+                    // Keep the request that is already in flight across wait frames: `eframe`
+                    // captures it on the paint after it was asked for and `wgpu-core` returns it
+                    // on a later submission. Replacing it every wait frame would discard each
+                    // delivery before it could be promoted, and waiting keeps the window at the
+                    // frame size the request was made for.
+                    self.transition_cover_waits += 1;
+                    self.pending_viewer_rect = Some(rect);
+                    ctx.request_repaint();
+                    return;
+                }
                 self.transition_cover = None;
                 self.transition_cover_waits += 1;
                 self.pending_viewer_rect = Some(rect);
+                let source_crop =
+                    self.transition_cover_source_crop(ctx, hwnd, rect, frame_w, frame_h);
                 let slot = Arc::clone(&self.pending_transition_screenshot);
                 let generation_counter = Arc::clone(&self.transition_cover_generation);
                 let generation =
                     generation_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 *slot.lock() = None;
+                self.transition_cover_request = Some(TransitionCoverRequest {
+                    generation,
+                    rect,
+                    width: frame_w,
+                    height: frame_h,
+                });
                 let repaint_ctx = ctx.clone();
                 ctx.request_screenshot(move |image| {
                     let mut delivered = slot.lock();
@@ -580,6 +609,7 @@ impl ImageViewer {
                         generation,
                         rect,
                         image,
+                        source_crop,
                     });
                     drop(delivered);
                     repaint_ctx.request_repaint();
@@ -587,19 +617,30 @@ impl ImageViewer {
                 ctx.request_repaint();
                 return;
             }
-            self.transition_cover_waits = 0;
-            self.cover_next_placement = false;
-            if cover_is_current {
-                if let Some(cover) = self.transition_cover.take() {
-                    crate::windows_env::set_pending_cover(
-                        rect,
-                        cover.width,
-                        cover.height,
-                        &cover.pixels,
-                    );
-                }
+            // Waiting is over: apply the frame if it arrived, otherwise go ahead uncovered.
+            let applied_cover = if cover_is_current {
+                self.transition_cover.take()
             } else {
                 self.transition_cover = None;
+                None
+            };
+            self.transition_cover_waits = 0;
+            self.cover_next_placement = false;
+            self.transition_cover_request = None;
+            if applied_cover.is_none() {
+                // A wait that timed out must not let a late frame be promoted over a later one.
+                self.transition_cover_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *self.pending_transition_screenshot.lock() = None;
+            }
+            if let Some(cover) = applied_cover {
+                crate::windows_env::set_pending_cover(
+                    rect,
+                    cover.width,
+                    cover.height,
+                    cover.source_crop,
+                    &cover.pixels,
+                );
             }
             if crate::windows_env::post_window_rect(self.resolved_main_hwnd(), rect) {
                 ctx.request_repaint();
@@ -608,6 +649,112 @@ impl ImageViewer {
         }
 
         let _ = ctx;
+    }
+
+    /// Clears a transition cover wait and invalidates any screenshot still in flight for it, so
+    /// a late delivery can never be promoted onto a later placement.
+    pub(crate) fn cancel_transition_cover_wait(&mut self) {
+        self.transition_cover = None;
+        self.transition_cover_waits = 0;
+        #[cfg(target_os = "windows")]
+        {
+            self.transition_cover_request = None;
+            self.transition_cover_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.pending_transition_screenshot.lock() = None;
+        }
+    }
+
+    /// The region `(x, y, width, height)` of the current frame a Fullscreen → Floating cover
+    /// should show: the solo media quad in physical pixels, with the fullscreen background bars
+    /// around it left out so the floating cover holds pure image/video pixels edge to edge.
+    ///
+    /// `None` for every other placement, Floating → Fullscreen included, so those keep showing
+    /// the whole frame aspect-fit exactly as before.
+    #[cfg(target_os = "windows")]
+    fn transition_cover_source_crop(
+        &self,
+        ctx: &egui::Context,
+        hwnd: winapi::shared::windef::HWND,
+        rect: crate::window_geometry::Rect,
+        frame_w: usize,
+        frame_h: usize,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if !self.mode().is_solo()
+            || self.mode().is_fullscreen()
+            || !matches!(
+                self.current_media_type,
+                Some(MediaType::Image) | Some(MediaType::Video)
+            )
+            || self.solo_media_error_text().is_some()
+            || !(self.image.is_some()
+                || self.video_player.is_some()
+                || self.retained_media_placeholder_visible)
+            || !crate::windows_env::window_covers_display(hwnd)
+            || crate::windows_env::rect_covers_display(rect)
+        {
+            return None;
+        }
+        let content_rect = ctx.content_rect();
+        let media_rect = self.current_media_rect(content_rect)?;
+        Self::solo_media_source_crop(
+            media_rect,
+            content_rect,
+            ctx.pixels_per_point(),
+            frame_w,
+            frame_h,
+        )
+    }
+
+    /// Physical-pixel crop `(x, y, width, height)` of a solo media quad inside a fullscreen
+    /// transition frame, clamped strictly to `(0, 0, frame_w, frame_h)`.
+    ///
+    /// `media_rect` and `content_rect` are in logical points with the content's top-left as the
+    /// origin. The quad's fractional edges round inward, so the crop never samples the fullscreen
+    /// background bars that surround it. `None` when the crop is empty or degenerate: the caller
+    /// then falls back to showing the whole frame.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn solo_media_source_crop(
+        media_rect: egui::Rect,
+        content_rect: egui::Rect,
+        ppp: f32,
+        frame_w: usize,
+        frame_h: usize,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if frame_w == 0
+            || frame_h == 0
+            || !ppp.is_finite()
+            || ppp <= 0.01
+            || !media_rect.min.x.is_finite()
+            || !media_rect.min.y.is_finite()
+            || !media_rect.max.x.is_finite()
+            || !media_rect.max.y.is_finite()
+            || !content_rect.min.x.is_finite()
+            || !content_rect.min.y.is_finite()
+        {
+            return None;
+        }
+        let ppp = f64::from(ppp);
+        let origin_x = f64::from(content_rect.min.x);
+        let origin_y = f64::from(content_rect.min.y);
+        let left = ((f64::from(media_rect.min.x) - origin_x) * ppp)
+            .ceil()
+            .clamp(0.0, frame_w as f64) as i32;
+        let top = ((f64::from(media_rect.min.y) - origin_y) * ppp)
+            .ceil()
+            .clamp(0.0, frame_h as f64) as i32;
+        let right = ((f64::from(media_rect.max.x) - origin_x) * ppp)
+            .floor()
+            .clamp(0.0, frame_w as f64) as i32;
+        let bottom = ((f64::from(media_rect.max.y) - origin_y) * ppp)
+            .floor()
+            .clamp(0.0, frame_h as f64) as i32;
+        let width = right - left;
+        let height = bottom - top;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some((left, top, width, height))
     }
 
     /// The size of the frame the window is showing, in physical pixels.
@@ -659,5 +806,118 @@ impl ImageViewer {
         if let Some(hz) = get_monitor_refresh_hz_for_hwnd(hwnd) {
             self.fps_display_refresh_hz = Some(hz);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod transition_cover_tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+    }
+
+    #[test]
+    fn fullscreen_to_floating_cover_crop_excludes_side_bars_for_wide_media() {
+        // 16:9 media fitted into a 21:9 fullscreen: 2560x1440 centred at x=440, red bars at
+        // x=0..440 and x=3000..3440. The crop keeps only the media quad.
+        let content = rect(0.0, 0.0, 3440.0, 1440.0);
+        let media = rect(440.0, 0.0, 2560.0, 1440.0);
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(media, content, 1.0, 3440, 1440),
+            Some((440, 0, 2560, 1440))
+        );
+    }
+
+    #[test]
+    fn fullscreen_to_floating_cover_crop_excludes_side_bars_for_portrait_media() {
+        // 9:16 media fitted into a 3440x1440 fullscreen: 810x1440 centred at x=1315.
+        let content = rect(0.0, 0.0, 3440.0, 1440.0);
+        let media = rect(1315.0, 0.0, 810.0, 1440.0);
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(media, content, 1.0, 3440, 1440),
+            Some((1315, 0, 810, 1440))
+        );
+    }
+
+    #[test]
+    fn fullscreen_to_floating_cover_crop_scales_through_display_ppp() {
+        // The same 3440x1440 frame at 125% scaling is 2752x1152 logical points; the 16:9 media
+        // quad is 2048x1152 points at x=352, which lands back on the physical 440,0,2560,1440.
+        let content = rect(0.0, 0.0, 2752.0, 1152.0);
+        let media = rect(352.0, 0.0, 2048.0, 1152.0);
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(media, content, 1.25, 3440, 1440),
+            Some((440, 0, 2560, 1440))
+        );
+    }
+
+    #[test]
+    fn fullscreen_to_floating_cover_crop_rounds_inward_and_clamps_to_frame() {
+        let content = rect(0.0, 0.0, 100.0, 100.0);
+        // Fractional edges round inward: left/top up, right/bottom down, so no surrounding
+        // background pixel leaks into the crop. The negative edge clamps to the frame.
+        let media = rect(-10.3, 5.25, 100.0, 85.5);
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(media, content, 1.0, 100, 100),
+            Some((0, 6, 89, 84))
+        );
+        // Media that overflows the right edge is clamped to the frame width.
+        let overflowing = rect(80.0, 10.0, 70.0, 50.0);
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(overflowing, content, 1.0, 100, 100),
+            Some((80, 10, 20, 50))
+        );
+        // A media quad entirely outside the frame has nothing to crop.
+        let outside = rect(150.0, 0.0, 50.0, 100.0);
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(outside, content, 1.0, 100, 100),
+            None
+        );
+    }
+
+    #[test]
+    fn degenerate_fullscreen_to_floating_cover_crop_falls_back_to_whole_frame() {
+        let content = rect(0.0, 0.0, 3440.0, 1440.0);
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(
+                rect(100.0, 100.0, 0.0, 100.0),
+                content,
+                1.0,
+                3440,
+                1440
+            ),
+            None
+        );
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(
+                rect(100.0, 100.0, 100.0, 100.0),
+                content,
+                1.0,
+                0,
+                1440
+            ),
+            None
+        );
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(
+                rect(100.0, 100.0, 100.0, 100.0),
+                content,
+                0.0,
+                3440,
+                1440
+            ),
+            None
+        );
+        assert_eq!(
+            ImageViewer::solo_media_source_crop(
+                rect(f32::NAN, 100.0, 100.0, 100.0),
+                content,
+                1.0,
+                3440,
+                1440
+            ),
+            None
+        );
     }
 }

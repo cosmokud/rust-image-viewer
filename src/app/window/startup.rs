@@ -83,8 +83,7 @@ impl ImageViewer {
             let position = self.floating_centred_position(ctx, size);
             // Clear stale pre-show placement so async WM_PLACE_RECT cannot overwrite startup rect.
             self.pending_viewer_rect = None;
-            self.transition_cover = None;
-            self.transition_cover_waits = 0;
+            self.cancel_transition_cover_wait();
             self.cover_next_placement = false;
             self.floating_window_position = None;
 

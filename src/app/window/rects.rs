@@ -64,8 +64,7 @@ impl ImageViewer {
         // transition: repeating the same one must not restart the frame it is covered with.
         let target = self.fullscreen_target_rect(display);
         if self.pending_viewer_rect != Some(target) {
-            self.transition_cover = None;
-            self.transition_cover_waits = 0;
+            self.cancel_transition_cover_wait();
         }
         self.pending_viewer_rect = Some(target);
         ctx.request_repaint();

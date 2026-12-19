@@ -133,8 +133,13 @@ impl ImageViewer {
                         width,
                         height,
                         pixels: cover,
+                        source_crop: pending.source_crop,
                     });
                     ctx.request_repaint();
+                } else {
+                    // The delivery was consumed without being used: the request it belonged to
+                    // must be re-issued if that placement comes back, not waited on again.
+                    self.transition_cover_request = None;
                 }
             }
         }

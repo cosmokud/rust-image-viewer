@@ -697,8 +697,7 @@ impl ImageViewer {
         }
 
         self.pending_viewer_rect = None;
-        self.transition_cover = None;
-        self.transition_cover_waits = 0;
+        self.cancel_transition_cover_wait();
         self.zoom_target = self.zoom;
         self.zoom_velocity = 0.0;
         self.floating_zoom_settled_zoom = None;
@@ -1367,8 +1366,7 @@ impl ImageViewer {
         self.offset = egui::vec2(ox, oy);
         self.floating_zoom_inside_window_locked = state.inside_window_locked;
         self.pending_viewer_rect = None;
-        self.transition_cover = None;
-        self.transition_cover_waits = 0;
+        self.cancel_transition_cover_wait();
         crate::windows_env::clear_posted_window_rect();
         self.maybe_refresh_current_solo_image_lod();
         self.ensure_current_solo_image_texture_uploaded(ctx);

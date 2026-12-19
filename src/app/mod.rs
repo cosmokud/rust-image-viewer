@@ -185,6 +185,10 @@ pub(crate) struct TransitionCover {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Vec<u32>,
+    /// Cropped region `(x, y, width, height)` of the captured frame to show instead of the
+    /// whole frame: the solo media quad of a Fullscreen → Floating shrink, in physical pixels.
+    /// `None` shows the whole frame aspect-fit (Floating → Fullscreen and every other placement).
+    pub(crate) source_crop: Option<(i32, i32, i32, i32)>,
 }
 
 /// Screenshot delivered asynchronously by `egui::Context::request_screenshot`.
@@ -193,6 +197,21 @@ pub(crate) struct PendingTransitionScreenshot {
     pub(crate) generation: u64,
     pub(crate) rect: crate::window_geometry::Rect,
     pub(crate) image: std::sync::Arc<egui::ColorImage>,
+    /// Cropped region `(x, y, width, height)` of `image` to stand over a Fullscreen → Floating
+    /// shrink; `None` stands the whole frame over the placement.
+    pub(crate) source_crop: Option<(i32, i32, i32, i32)>,
+}
+
+/// A transition screenshot request still in flight: the generation its delivery will carry and
+/// the placement and frame size it was asked for, so wait frames keep the request alive instead
+/// of replacing it before the renderer can hand it back.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TransitionCoverRequest {
+    pub(crate) generation: u64,
+    pub(crate) rect: crate::window_geometry::Rect,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
 }
 
 /// Application state
@@ -542,6 +561,10 @@ pub(crate) struct ImageViewer {
     pub(crate) transition_cover_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Frames spent waiting for that frame to arrive before the resize goes ahead without it.
     pub(crate) transition_cover_waits: u8,
+    /// The screenshot request the cover wait is still waiting on, kept across wait frames so its
+    /// delivery is not discarded before the renderer can return it.
+    #[cfg(target_os = "windows")]
+    pub(crate) transition_cover_request: Option<TransitionCoverRequest>,
     /// The next placement shows another mode, and is covered even if it stays inside the window's
     /// own display area: switching modes resizes the window, and a resize empties it either way.
     pub(crate) cover_next_placement: bool,
@@ -1484,6 +1507,8 @@ impl ImageViewer {
             #[cfg(target_os = "windows")]
             transition_cover_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             transition_cover_waits: 0,
+            #[cfg(target_os = "windows")]
+            transition_cover_request: None,
             cover_next_placement: false,
             floating_size_cap: None,
             floating_window_position: None,

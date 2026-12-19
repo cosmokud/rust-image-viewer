@@ -1268,6 +1268,55 @@ fn aspect_fit_destination(
     Some((left, top, width, height))
 }
 
+/// Clamps a `source_crop` `(x, y, width, height)` to the `source_w` x `source_h` frame.
+/// `None` when the crop is degenerate or its intersection with the frame is empty.
+fn clamp_cover_source_crop(
+    crop: (i32, i32, i32, i32),
+    source_w: usize,
+    source_h: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    let (x, y, width, height) = crop;
+    if width <= 0 || height <= 0 || source_w == 0 || source_h == 0 {
+        return None;
+    }
+    let left = i64::from(x).max(0);
+    let top = i64::from(y).max(0);
+    let right = (i64::from(x) + i64::from(width)).min(source_w as i64);
+    let bottom = (i64::from(y) + i64::from(height)).min(source_h as i64);
+    let clamped_w = right - left;
+    let clamped_h = bottom - top;
+    if clamped_w <= 0 || clamped_h <= 0 {
+        return None;
+    }
+    Some((left as i32, top as i32, clamped_w as i32, clamped_h as i32))
+}
+
+/// Source and destination rectangles `(x, y, width, height)` for the cover blit.
+///
+/// With a `source_crop` the cropped part of the frame is aspect-fit into the target: a
+/// Fullscreen → Floating cover shows the solo media quad alone, without the fullscreen
+/// background bars around it, and fills the floating rectangle edge to edge. Without one (all
+/// other placements, Floating → Fullscreen included) the whole frame is aspect-fit exactly as
+/// before.
+fn cover_blit_geometry(
+    source_w: usize,
+    source_h: usize,
+    target_w: usize,
+    target_h: usize,
+    source_crop: Option<(i32, i32, i32, i32)>,
+) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+    let (src_x, src_y, src_w, src_h) = match source_crop {
+        Some(crop) => clamp_cover_source_crop(crop, source_w, source_h)?,
+        None => (0, 0, source_w as i32, source_h as i32),
+    };
+    let (dst_left, dst_top, dst_w, dst_h) =
+        aspect_fit_destination(src_w as usize, src_h as usize, target_w, target_h)?;
+    Some((
+        (src_x, src_y, src_w, src_h),
+        (dst_left, dst_top, dst_w, dst_h),
+    ))
+}
+
 /// Draws the frame the viewer has just painted over `rect`, ready for the placement that takes it.
 ///
 /// A resize takes the window's composited surface with it: until the frame for the new size is
@@ -1282,6 +1331,7 @@ fn prepare_cover(
     rect: crate::window_geometry::Rect,
     source_w: usize,
     source_h: usize,
+    source_crop: Option<(i32, i32, i32, i32)>,
     words: &[u32],
 ) -> bool {
     use winapi::um::wingdi::{
@@ -1297,8 +1347,14 @@ fn prepare_cover(
     if words.len() < source_w * source_h {
         return false;
     }
-    let Some((dst_left, dst_top, dst_w, dst_h)) =
-        aspect_fit_destination(source_w, source_h, width as usize, height as usize)
+    let Some(((src_x, src_y, src_w, src_h), (dst_left, dst_top, dst_w, dst_h))) =
+        cover_blit_geometry(
+            source_w,
+            source_h,
+            width as usize,
+            height as usize,
+            source_crop,
+        )
     else {
         return false;
     };
@@ -1346,23 +1402,16 @@ fn prepare_cover(
             DeleteObject(brush as *mut _);
         }
         // Both DIBs are created top-down (`biHeight = -height`), so StretchBlt maps the source's
-        // top row to the destination's top row and the picture stays upright. Scale the frame
+        // top row to the destination's top row and the picture stays upright. With a source crop
+        // (Fullscreen → Floating) only the solo media quad is scaled to the floating target, so
+        // the fullscreen bars around it never enter the cover; otherwise the whole frame is scaled
         // uniformly to fit up to the target's edges: growing to fullscreen or shrinking back to
         // floating shows the whole frame stretched, never a 1:1 crop or a tiny frame inside a
         // background border. The remaining bars (when the aspects differ) stay the background.
         SetStretchBltMode(cover_dc, HALFTONE);
         SetBrushOrgEx(cover_dc, 0, 0, std::ptr::null_mut());
         let stretched = StretchBlt(
-            cover_dc,
-            dst_left,
-            dst_top,
-            dst_w,
-            dst_h,
-            source_dc,
-            0,
-            0,
-            source_w as i32,
-            source_h as i32,
+            cover_dc, dst_left, dst_top, dst_w, dst_h, source_dc, src_x, src_y, src_w, src_h,
             SRCCOPY,
         );
         if stretched == 0 {
@@ -1382,13 +1431,14 @@ fn prepare_cover(
             return false;
         }
 
-        let sample = words[(source_h / 2) * source_w + source_w / 2];
+        let sample =
+            words[((src_y + src_h / 2) as usize) * source_w + (src_x + src_w / 2) as usize];
         let middle = (height / 2) as usize * width as usize + (width / 2) as usize;
         let drawn_pixel = *cover_bits.add(middle);
         let corner = *cover_bits.add((height / 8) as usize * width as usize + (width / 8) as usize);
         fs_trace("ghost", || {
             format!(
-                "prepared ({},{}) {width}x{height} from {source_w}x{source_h} \
+                "prepared ({},{}) {width}x{height} from {source_w}x{source_h} crop={source_crop:?} \
                  dst=({dst_left},{dst_top}) {dst_w}x{dst_h} sample={:06x} drawn={:06x},{:06x}",
                 rect.left, rect.top, sample, drawn_pixel, corner
             )
@@ -1453,12 +1503,13 @@ pub fn set_pending_cover(
     rect: crate::window_geometry::Rect,
     width: usize,
     height: usize,
+    source_crop: Option<(i32, i32, i32, i32)>,
     cover: &[u32],
 ) {
     // The window is stood up before it is needed, so that creating it is not part of the
     // placement it is there to cover.
     let _ = ghost_window();
-    if prepare_cover(rect, width, height, cover) {
+    if prepare_cover(rect, width, height, source_crop, cover) {
         return;
     }
     // A cover that could not be drawn must not leave an earlier prepared frame behind: it may
@@ -4001,7 +4052,7 @@ pub fn refresh_process_path_from_registry() {
 
 #[cfg(all(test, target_os = "windows"))]
 mod cover_aspect_fit_tests {
-    use super::aspect_fit_destination;
+    use super::{aspect_fit_destination, clamp_cover_source_crop, cover_blit_geometry};
 
     #[test]
     fn grow_from_floating_to_fullscreen_fills_the_height() {
@@ -4037,6 +4088,64 @@ mod cover_aspect_fit_tests {
         assert_eq!(aspect_fit_destination(1280, 0, 1280, 720), None);
         assert_eq!(aspect_fit_destination(1280, 720, 0, 720), None);
         assert_eq!(aspect_fit_destination(1280, 720, 1280, 0), None);
+    }
+
+    #[test]
+    fn fullscreen_to_floating_cover_crops_baked_in_side_bars() {
+        // 16:9 media in a 21:9 fullscreen frame: the frame's bars at x=0..440 and x=3000..3440
+        // are outside the crop, so the floating target is filled edge to edge with media pixels.
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1200, 675, Some((440, 0, 2560, 1440))),
+            Some(((440, 0, 2560, 1440), (0, 0, 1200, 675)))
+        );
+    }
+
+    #[test]
+    fn portrait_fullscreen_to_floating_cover_crops_wide_side_bars() {
+        // 9:16 media fitted into 3440x1440: 810x1440 at x=1315, with all the rest background.
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 506, 900, Some((1315, 0, 810, 1440))),
+            Some(((1315, 0, 810, 1440), (0, 0, 506, 900)))
+        );
+    }
+
+    #[test]
+    fn cropped_cover_geometry_fits_the_crop_aspect_not_the_whole_frame() {
+        // The 16:9 crop fills the 4:3 target's height; the uncropped 21:9 frame letterboxes it
+        // into a thin strip, which is why cropping the source bars matters.
+        let cropped = cover_blit_geometry(3440, 1440, 800, 600, Some((440, 0, 2560, 1440)));
+        assert_eq!(cropped, Some(((440, 0, 2560, 1440), (0, 75, 800, 450))));
+        assert_ne!(cropped, cover_blit_geometry(3440, 1440, 800, 600, None));
+    }
+
+    #[test]
+    fn uncropped_cover_geometry_keeps_the_whole_frame_unchanged() {
+        // Floating → Fullscreen and every other placement pass `None` and keep the existing fit.
+        assert_eq!(
+            cover_blit_geometry(2560, 1440, 800, 600, None),
+            Some(((0, 0, 2560, 1440), (0, 75, 800, 450)))
+        );
+    }
+
+    #[test]
+    fn cover_source_crop_clamps_to_the_source_frame() {
+        assert_eq!(
+            clamp_cover_source_crop((3000, -10, 1000, 2000), 3440, 1440),
+            Some((3000, 0, 440, 1440))
+        );
+        assert_eq!(
+            clamp_cover_source_crop((-50, -50, 200, 300), 3440, 1440),
+            Some((0, 0, 150, 250))
+        );
+        assert_eq!(clamp_cover_source_crop((0, 0, 0, 100), 3440, 1440), None);
+        assert_eq!(
+            clamp_cover_source_crop((5000, 0, 100, 100), 3440, 1440),
+            None
+        );
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1200, 675, Some((5000, 0, 100, 100))),
+            None
+        );
     }
 }
 
