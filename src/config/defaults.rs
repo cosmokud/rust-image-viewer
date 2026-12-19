@@ -48,6 +48,14 @@ impl Config {
             ctrl_scroll_down_pan_speed_px_per_step: 20.0,
             shift_scroll_up_pan_speed_px_per_step: 20.0,
             shift_scroll_down_pan_speed_px_per_step: 20.0,
+            scroll_vertical_power: 1.0,
+            scroll_horizontal_power: 1.0,
+            scroll_vertical_max_steps_per_event: 6.0,
+            scroll_horizontal_max_steps_per_event: 6.0,
+            scroll_vertical_points_per_tick: 50.0,
+            scroll_horizontal_points_per_tick: 50.0,
+            invert_vertical_scroll: false,
+            invert_horizontal_scroll: false,
             manga_drag_pan_speed: 1.0,
             manga_wheel_impulse_per_step: 2400.0,
             manga_wheel_decay_rate: 11.0,
@@ -364,11 +372,15 @@ impl Config {
 
     /// Presets written before the reset bindings existed shipped `reset_zoom =`
     /// (unbound) while double-click still reset the view. Upgrade that old default
-    /// to the double-click binding once; later explicit empty values stay unbound.
+    /// to the double-click binding once while keeping any custom binding the user
+    /// added; later explicit empty values (new-format presets) stay unbound because
+    /// the migration only runs when the new reset keys are absent.
     pub(crate) fn migrate_legacy_reset_zoom_default(&mut self) {
-        if self.action_bindings_match_exact(Action::ResetZoom, &[]) {
-            self.replace_action_bindings(Action::ResetZoom, &[InputBinding::MouseLeftDouble]);
+        let mut bindings = self.get_bindings(Action::ResetZoom);
+        if !bindings.contains(&InputBinding::MouseLeftDouble) {
+            bindings.push(InputBinding::MouseLeftDouble);
         }
+        self.replace_action_bindings(Action::ResetZoom, &bindings);
     }
 
     /// Add a binding
@@ -627,5 +639,32 @@ impl Config {
                 .collect();
             self.replace_action_bindings(drag, &retained);
         }
+    }
+
+    /// Runs every binding migration for a parsed preset or legacy INI.
+    /// `legacy_reset_zoom` is true when the source has neither of the new reset-row
+    /// keys, so an old empty/custom `reset_zoom` becomes double-click capable.
+    /// Returns true when the bindings changed.
+    pub(crate) fn migrate_legacy_bindings(&mut self, legacy_reset_zoom: bool) -> bool {
+        let before = self.action_bindings.clone();
+        self.migrate_legacy_toggle_fullscreen_binding();
+        self.migrate_legacy_modifier_wheel_defaults();
+        self.migrate_legacy_pan_bindings();
+        if legacy_reset_zoom {
+            self.migrate_legacy_reset_zoom_default();
+        }
+        before != self.action_bindings
+    }
+
+    /// Applies a preset file's values onto this config and runs every legacy binding
+    /// migration. Returns parser/apply warnings and whether migrations changed the bindings.
+    pub(crate) fn apply_preset_content(&mut self, content: &str) -> (Vec<String>, bool) {
+        let parsed = crate::settings_registry::parse_preset_detailed(content);
+        let legacy_reset_zoom =
+            !parsed.has_key("manga_reset_zoom") && !parsed.has_key("masonry_reset_zoom");
+        let mut warnings = parsed.warnings;
+        warnings.extend(crate::settings_registry::apply_values(self, &parsed.values));
+        let migrated = self.migrate_legacy_bindings(legacy_reset_zoom);
+        (warnings, migrated)
     }
 }

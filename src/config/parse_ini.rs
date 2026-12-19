@@ -22,6 +22,7 @@ impl Config {
         let mut gallery_mark_alias: Option<Option<ShortcutKey>> = None;
         let mut masonry_toggle_explicit: Option<Option<ShortcutModifier>> = None;
         let mut gallery_toggle_alias: Option<Option<ShortcutModifier>> = None;
+        let mut has_new_reset_keys = false;
 
         let mut section = IniSection::Other;
         for line in content.lines() {
@@ -127,6 +128,9 @@ impl Config {
                     }
 
                     if let Some(action) = Action::from_str(&key) {
+                        if matches!(action, Action::MangaResetZoom | Action::MasonryResetZoom) {
+                            has_new_reset_keys = true;
+                        }
                         let bindings = parse_binding_list(value);
                         if key.starts_with("gallery_") {
                             gallery_actions_alias.insert(action, bindings);
@@ -359,12 +363,7 @@ impl Config {
             }
         }
 
-        config.migrate_legacy_toggle_fullscreen_binding();
-        config.migrate_legacy_modifier_wheel_defaults();
-        config.migrate_legacy_pan_bindings();
-        if !content.to_ascii_lowercase().contains("manga_reset_zoom") {
-            config.migrate_legacy_reset_zoom_default();
-        }
+        config.migrate_legacy_bindings(!has_new_reset_keys);
 
         config
     }

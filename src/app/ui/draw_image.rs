@@ -157,14 +157,11 @@ impl ImageViewer {
                 self.pointer_over_shortcut_blocking_ui(pointer_pos_for_wheel, screen_rect);
             let slider_wheel_guard_active = self.media_slider_wheel_guard_active();
 
-            const WHEEL_POINTS_PER_LINE: f32 = 50.0;
-            const WHEEL_MAX_STEPS_PER_EVENT: f32 = 6.0;
             let raw_wheel = ctx.input(|i| {
-                Self::wheel_steps_from_input(i, WHEEL_MAX_STEPS_PER_EVENT, |unit, value| match unit
-                {
+                self.wheel_steps_from_input(i, |unit, value, points| match unit {
                     egui::MouseWheelUnit::Line => value,
                     egui::MouseWheelUnit::Page => value,
-                    egui::MouseWheelUnit::Point => value / WHEEL_POINTS_PER_LINE,
+                    egui::MouseWheelUnit::Point => value / points,
                 })
             });
 
@@ -178,7 +175,8 @@ impl ImageViewer {
             };
             let raw_ctrl_wheel = modifier_wheel.y_ctrl != 0.0 || modifier_wheel.x_ctrl != 0.0;
             if !raw_ctrl_wheel && ctrl_held && !shift_held && !alt_held && zoom_delta != 1.0 {
-                modifier_wheel.y_ctrl = if zoom_delta > 1.0 { 1.0 } else { -1.0 };
+                modifier_wheel.y_ctrl =
+                    self.interpreted_wheel_delta(true, if zoom_delta > 1.0 { 1.0 } else { -1.0 });
             }
 
             let pan_vertical_steps = self.wheel_action_steps(&modifier_wheel, Action::PanUp)
@@ -280,14 +278,12 @@ impl ImageViewer {
                 && !slider_wheel_guard_active
             {
                 let raw_unmodified_wheel = ctx.input(|i| {
-                    Self::wheel_steps_from_input(i, WHEEL_MAX_STEPS_PER_EVENT, |unit, value| {
-                        match unit {
-                            // Zoom keeps its existing feel: one line notch counts as three
-                            // lines, Page passes through, Point is normalized per line.
-                            egui::MouseWheelUnit::Line => value / 3.0,
-                            egui::MouseWheelUnit::Page => value,
-                            egui::MouseWheelUnit::Point => value / WHEEL_POINTS_PER_LINE,
-                        }
+                    self.wheel_steps_from_input(i, |unit, value, points| match unit {
+                        // Zoom keeps its existing feel: one line notch counts as three
+                        // lines, Page passes through, Point is normalized per line.
+                        egui::MouseWheelUnit::Line => value / 3.0,
+                        egui::MouseWheelUnit::Page => value,
+                        egui::MouseWheelUnit::Point => value / points,
                     })
                 });
                 let raw_zoom_notches = self
@@ -296,8 +292,8 @@ impl ImageViewer {
                 let (smooth_y, smooth_x) =
                     ctx.input(|i| (i.smooth_scroll_delta.y, i.smooth_scroll_delta.x));
                 let smooth_wheel = WheelSteps {
-                    y: smooth_y,
-                    x: smooth_x,
+                    y: self.interpreted_wheel_delta(true, smooth_y),
+                    x: self.interpreted_wheel_delta(false, smooth_x),
                     ..WheelSteps::default()
                 };
                 let smooth_zoom_notches = self.wheel_action_steps(&smooth_wheel, Action::ZoomIn)

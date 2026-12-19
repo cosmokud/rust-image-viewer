@@ -88,13 +88,9 @@ impl Config {
             Self::resolve_active_preset_in_dir(presets_dir, state.active_preset.as_deref());
         let active_path = presets_dir.join(format!("{active}.ini"));
         if let Ok(content) = fs::read_to_string(&active_path) {
-            let (values, _warnings) = crate::settings_registry::parse_preset(&content);
-            let _ = crate::settings_registry::apply_values(&mut config, &values);
-            // Presets written before the reset rows existed have no `manga_reset_zoom`
-            // key and ship `reset_zoom =` empty: adopt the new double-click default once.
-            if !content.to_ascii_lowercase().contains("manga_reset_zoom") {
-                config.migrate_legacy_reset_zoom_default();
-            }
+            // Apply values and legacy migrations before repairing the file so the
+            // rewritten preset persists the migrated bindings and new keys.
+            let _ = config.apply_preset_content(&content);
             // Hand-edited files are repaired in place: only offending lines change.
             if !crate::settings_registry::is_builtin(&active) {
                 let (repaired, _) = crate::settings_registry::rewrite_preset(

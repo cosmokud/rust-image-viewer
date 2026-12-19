@@ -5,6 +5,7 @@
 ### Added
 
 - **Seamless next/previous loading in Floating and Solo Fullscreen**: the previous image stays on screen and a playing video keeps playing while the next/previous file loads; it swaps in the moment the next file is ready. Only after `solo_navigation_loading_delay_ms` (Settings → Appearance → Overlays, default 500 ms) does a subtle translucent spinner + `Loading next image...` / `Loading next video...` overlay appear over the previous frame, without replacing it with a black background. `solo_navigation_loading_overlay_opacity` (same card, 0–100%, default 33%) controls how transparent the overlay's scrim and pill are; 100% is the full-strength overlay, and the spinner and text stay opaque.
+- **Wheel scroll tuning** (Settings → Zoom & Scroll → Wheel scroll): per-axis controls for the vertical (scroll up/down) and horizontal (scroll left/right) wheel — power multiplier, per-event max steps, trackpad points per tick — plus **Flip scroll up / scroll down** and **Flip scroll left / scroll right** toggles. The flips only reverse how the app interprets wheel input (physical up behaves as down, left as right); mouse and Windows settings are untouched.
 
 ### Changed
 

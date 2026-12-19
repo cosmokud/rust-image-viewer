@@ -40,6 +40,14 @@ The settings live in the preset file `%APPDATA%\rust-image-viewer\presets\<name>
 | `ctrl_scroll_down_pan_speed_px_per_step`        | `20.0`     | Downward vertical pan distance in pixels per `Ctrl+scroll_down` step.                              |
 | `shift_scroll_up_pan_speed_px_per_step`         | `20.0`     | Horizontal pan speed for `Shift+scroll_up`, normalized to viewport width (`20.0` = 8% per step).   |
 | `shift_scroll_down_pan_speed_px_per_step`       | `20.0`     | Horizontal pan speed for `Shift+scroll_down`, normalized to viewport width (`20.0` = 8% per step). |
+| `scroll_vertical_power`                         | `1.0`      | Multiplier applied to every vertical (scroll up/down) wheel notch.                                 |
+| `scroll_horizontal_power`                       | `1.0`      | Multiplier applied to every horizontal (scroll left/right) wheel notch.                            |
+| `scroll_vertical_max_steps_per_event`           | `6`        | Per-event cap on normalized vertical wheel steps (1-25).                                           |
+| `scroll_horizontal_max_steps_per_event`         | `6`        | Per-event cap on normalized horizontal wheel steps (1-25).                                         |
+| `scroll_vertical_points_per_tick`               | `50`       | Trackpad point delta that counts as one vertical wheel tick (10-200).                              |
+| `scroll_horizontal_points_per_tick`             | `50`       | Trackpad point delta that counts as one horizontal wheel tick (10-200).                            |
+| `invert_vertical_scroll`                        | `false`    | Treat physical scroll up as scroll down and vice versa inside the app only.                        |
+| `invert_horizontal_scroll`                      | `false`    | Treat physical scroll left as scroll right and vice versa inside the app only.                     |
 | `max_zoom_percent`                              | `1000`     | Maximum zoom level as a percentage.                                                                |
 
 ## Long Strip and Masonry

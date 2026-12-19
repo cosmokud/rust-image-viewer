@@ -89,6 +89,23 @@ pub struct Config {
     /// Shift+wheel down pan speed (pixels per normalized wheel step).
     pub shift_scroll_down_pan_speed_px_per_step: f32,
 
+    /// Multiplier applied to each vertical (scroll up/down) wheel notch.
+    pub scroll_vertical_power: f32,
+    /// Multiplier applied to each horizontal (scroll left/right) wheel notch.
+    pub scroll_horizontal_power: f32,
+    /// Per-event clamp on normalized vertical wheel steps.
+    pub scroll_vertical_max_steps_per_event: f32,
+    /// Per-event clamp on normalized horizontal wheel steps.
+    pub scroll_horizontal_max_steps_per_event: f32,
+    /// Trackpad point delta that counts as one vertical wheel tick.
+    pub scroll_vertical_points_per_tick: f32,
+    /// Trackpad point delta that counts as one horizontal wheel tick.
+    pub scroll_horizontal_points_per_tick: f32,
+    /// Treat physical scroll up as scroll down and vice versa (app interpretation only).
+    pub invert_vertical_scroll: bool,
+    /// Treat physical scroll left as scroll right and vice versa (app interpretation only).
+    pub invert_horizontal_scroll: bool,
+
     /// Manga mode: drag pan speed multiplier (1.0 = 1:1 pointer delta)
     pub manga_drag_pan_speed: f32,
     /// Manga mode: wheel momentum injected per normalized scroll step (px/s).

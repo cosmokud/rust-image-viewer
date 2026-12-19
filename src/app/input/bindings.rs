@@ -508,6 +508,27 @@ mod tests {
         assert_eq!(viewer.current_index, 3);
         wheel_frame_x(&mut viewer, -1.0);
         assert_eq!(viewer.current_index, 2);
+        // Horizontal power multiplies ticks per physical notch.
+        viewer.config.scroll_horizontal_power = 2.0;
+        wheel_frame_x(&mut viewer, 1.0);
+        assert_eq!(viewer.current_index, 4);
+        // Flipping horizontal scroll treats physical right as scroll left.
+        viewer.config.scroll_horizontal_power = 1.0;
+        viewer.config.invert_horizontal_scroll = true;
+        wheel_frame_x(&mut viewer, 1.0);
+        assert_eq!(viewer.current_index, 3);
+        viewer.config.invert_horizontal_scroll = false;
+        // Flipping vertical scroll treats physical down as scroll up.
+        viewer
+            .config
+            .replace_action_bindings(Action::NextImage, &[InputBinding::ScrollDown]);
+        viewer
+            .config
+            .replace_action_bindings(Action::PreviousImage, &[InputBinding::ScrollUp]);
+        viewer.config.invert_vertical_scroll = true;
+        wheel_frame(&mut viewer, -1.0);
+        assert_eq!(viewer.current_index, 2);
+        viewer.config.invert_vertical_scroll = false;
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 

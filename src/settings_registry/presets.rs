@@ -136,12 +136,29 @@ pub fn parse_value(setting: &Setting, raw: &str) -> Result<SettingValue, String>
     }
 }
 
+/// Parse result plus the setting ids the file actually mentioned (comments ignored).
+pub(crate) struct ParsedPreset {
+    pub values: Vec<(usize, SettingValue)>,
+    pub warnings: Vec<String>,
+    present: Vec<bool>,
+}
+
+impl ParsedPreset {
+    pub(crate) fn has_key(&self, key: &str) -> bool {
+        setting_index_for_key(key)
+            .and_then(|id| self.present.get(id))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
 /// Accepts `key = value` lines anywhere, `;`/`#` comments and `[Section]` headers; unknown or
 /// unparsable keys come back as warnings so a partially broken preset still loads.
-pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) {
+pub(crate) fn parse_preset_detailed(content: &str) -> ParsedPreset {
     let content = content.trim_start_matches('\u{feff}');
     // Track `(id, value, is_alias)` so an explicit canonical key always beats a deprecated alias.
     let mut entries: Vec<(usize, SettingValue, bool)> = Vec::with_capacity(SETTINGS.len());
+    let mut present = vec![false; SETTINGS.len()];
     let mut warnings = Vec::new();
     for line in content.lines() {
         let line = line.trim();
@@ -160,6 +177,7 @@ pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) 
             warnings.push(format!("unknown key `{key}` ignored"));
             continue;
         };
+        present[id] = true;
         let value = match parse_value(&SETTINGS[id], raw) {
             Ok(value) => value,
             Err(warning) => {
@@ -203,7 +221,18 @@ pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) 
         .into_iter()
         .map(|(id, value, _)| (id, value))
         .collect();
-    (values, warnings)
+    ParsedPreset {
+        values,
+        warnings,
+        present,
+    }
+}
+
+/// Accepts `key = value` lines anywhere, `;`/`#` comments and `[Section]` headers; unknown or
+/// unparsable keys come back as warnings so a partially broken preset still loads.
+pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) {
+    let parsed = parse_preset_detailed(content);
+    (parsed.values, parsed.warnings)
 }
 
 pub(crate) fn split_line_ending(line: &str) -> (&str, &str) {

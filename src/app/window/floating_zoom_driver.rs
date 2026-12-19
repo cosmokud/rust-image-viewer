@@ -514,7 +514,7 @@ impl ImageViewer {
                 if raw_delta != 0 && capture_allowed {
                     self.handle_floating_wheel_zoom_stage_with_cursor(
                         ctx,
-                        raw_delta as f32 / 120.0,
+                        self.interpreted_wheel_delta(true, raw_delta as f32 / 120.0),
                         allow_ctrl_wheel,
                         wheel_cursor,
                     );
@@ -703,9 +703,8 @@ impl ImageViewer {
                     settled_since = None;
                     let cursor =
                         wheel_cursor.or_else(crate::windows_zoom_stage::cursor_screen_point);
-                    session
-                        .state
-                        .add_notches_at(raw_delta as f32 / 120.0, cursor);
+                    let notches = self.interpreted_wheel_delta(true, raw_delta as f32 / 120.0);
+                    session.state.add_notches_at(notches, cursor);
                 }
 
                 // Quiet settle grace after the spring reaches rest: stay in Travelling for 60ms
@@ -936,9 +935,9 @@ impl ImageViewer {
                                     }
                                     let cursor = wheel_cursor
                                         .or_else(crate::windows_zoom_stage::cursor_screen_point);
-                                    session
-                                        .state
-                                        .add_notches_at(raw_delta as f32 / 120.0, cursor);
+                                    let notches = self
+                                        .interpreted_wheel_delta(true, raw_delta as f32 / 120.0);
+                                    session.state.add_notches_at(notches, cursor);
                                     session.allow_ctrl_wheel = allow_ctrl_wheel;
                                     session.phase = FloatingZoomPhase::Travelling {
                                         last_tick: Instant::now(),

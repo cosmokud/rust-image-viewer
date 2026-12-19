@@ -130,6 +130,7 @@ pub fn capture(config: &Config) -> Vec<(usize, SettingValue)> {
 /// Applies what parsed, and returns one warning per rejected key instead of failing the load.
 /// Cross-setting guards run only after the full batch is applied so paired keys (such as
 /// `masonry_items_per_row` and `masonry_items_per_row_max`) cannot clamp each other in id order.
+/// Binding migrations live in `Config::apply_preset_content`, after all parsed values land.
 pub fn apply_values(config: &mut Config, values: &[(usize, SettingValue)]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut applied_keys = Vec::with_capacity(values.len());
@@ -146,7 +147,6 @@ pub fn apply_values(config: &mut Config, values: &[(usize, SettingValue)]) -> Ve
     for key in applied_keys {
         enforce_cross_guards(config, key);
     }
-    config.migrate_legacy_pan_bindings();
     warnings
 }
 

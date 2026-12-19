@@ -1185,8 +1185,132 @@ pub(crate) fn legacy_empty_reset_zoom_migrates_to_double_click_default() {
         legacy.get_bindings(Action::ResetZoom),
         vec![InputBinding::MouseLeftDouble]
     );
+    // Old custom reset_zoom bindings keep working and still gain the old double-click reset.
+    let custom = Config::parse_ini("[Shortcuts]\nreset_zoom = f9\n");
+    let custom_bindings = custom.get_bindings(Action::ResetZoom);
+    assert!(custom_bindings.contains(&InputBinding::Key(egui::Key::F9)));
+    assert!(custom_bindings.contains(&InputBinding::MouseLeftDouble));
     // Once the new reset keys exist, an explicit empty reset_zoom stays unbound.
     let modern =
         Config::parse_ini("[Shortcuts]\nmanga_reset_zoom = mouse_left_double\nreset_zoom =\n");
     assert!(modern.get_bindings(Action::ResetZoom).is_empty());
+    // Comments mentioning the new key do not count as a new-format preset.
+    let commented = Config::parse_ini("[Shortcuts]\n; manga_reset_zoom\nreset_zoom =\n");
+    assert_eq!(
+        commented.get_bindings(Action::ResetZoom),
+        vec![InputBinding::MouseLeftDouble]
+    );
+}
+
+#[test]
+pub(crate) fn legacy_preset_content_migrates_reset_zoom_and_respects_new_marker() {
+    let mut empty = Config::default();
+    let (warnings, migrated) = empty.apply_preset_content("[Shortcuts]\nreset_zoom =\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(migrated);
+    assert_eq!(
+        empty.get_bindings(Action::ResetZoom),
+        vec![InputBinding::MouseLeftDouble]
+    );
+
+    let mut custom = Config::default();
+    let (warnings, migrated) = custom.apply_preset_content("[Shortcuts]\nreset_zoom = f9\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(migrated);
+    let bindings = custom.get_bindings(Action::ResetZoom);
+    assert!(bindings.contains(&InputBinding::Key(egui::Key::F9)));
+    assert!(bindings.contains(&InputBinding::MouseLeftDouble));
+
+    // Comment text mentioning the marker does not suppress migration.
+    let mut commented = Config::default();
+    let (warnings, _) =
+        commented.apply_preset_content("[Shortcuts]\n; manga_reset_zoom\nreset_zoom =\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        commented.get_bindings(Action::ResetZoom),
+        vec![InputBinding::MouseLeftDouble]
+    );
+
+    // A new-format preset with an explicit empty reset_zoom stays unbound.
+    let mut modern = Config::default();
+    let (warnings, migrated) = modern
+        .apply_preset_content("[Shortcuts]\nmanga_reset_zoom = mouse_left_double\nreset_zoom =\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!migrated);
+    assert!(modern.get_bindings(Action::ResetZoom).is_empty());
+}
+
+#[test]
+pub(crate) fn preset_load_runs_fullscreen_and_modifier_wheel_migrations() {
+    let content = "[Shortcuts]\ntoggle_fullscreen = mouse_middle, f, f12, enter\nmanga_pan_up = up, ctrl+scroll_up\nmanga_pan_down = down, ctrl+scroll_down\nmanga_zoom_in =\nmanga_zoom_out =\n";
+    let mut config = Config::default();
+    let (warnings, migrated) = config.apply_preset_content(content);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(migrated);
+    assert_eq!(
+        config.get_bindings(Action::ToggleFullscreen),
+        vec![
+            InputBinding::Key(egui::Key::F),
+            InputBinding::Key(egui::Key::F11),
+            InputBinding::Key(egui::Key::F12),
+            InputBinding::Key(egui::Key::Enter),
+        ]
+    );
+    assert_eq!(
+        config.get_bindings(Action::MangaPanUp),
+        vec![InputBinding::Key(egui::Key::ArrowUp)]
+    );
+    assert_eq!(
+        config.get_bindings(Action::MangaPanDown),
+        vec![InputBinding::Key(egui::Key::ArrowDown)]
+    );
+    assert_eq!(
+        config.get_bindings(Action::MangaZoomIn),
+        vec![InputBinding::CtrlScrollUp]
+    );
+    assert_eq!(
+        config.get_bindings(Action::MangaZoomOut),
+        vec![InputBinding::CtrlScrollDown]
+    );
+}
+
+#[test]
+pub(crate) fn startup_load_migrates_legacy_reset_zoom_and_persists_once() {
+    let root = make_temp_test_dir("legacy-reset-zoom");
+    let config_dir = root.join("appdata");
+    let presets_dir = config_dir.join("presets");
+    std::fs::create_dir_all(&presets_dir).unwrap();
+    std::fs::write(
+        presets_dir.join("user.ini"),
+        "; manga_reset_zoom\n[Shortcuts]\nreset_zoom =\n",
+    )
+    .unwrap();
+
+    let first = Config::load_from_dirs(&config_dir, &presets_dir, None);
+    assert_eq!(first.active_preset.as_deref(), Some("user"));
+    assert_eq!(
+        first.get_bindings(Action::ResetZoom),
+        vec![InputBinding::MouseLeftDouble]
+    );
+    let rewritten = std::fs::read_to_string(presets_dir.join("user.ini")).unwrap();
+    assert!(
+        rewritten.contains("reset_zoom = mouse_left_double"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("manga_reset_zoom = mouse_left_double"),
+        "{rewritten}"
+    );
+
+    // A new-format preset with an explicit empty reset_zoom stays unbound across reloads.
+    std::fs::write(
+        presets_dir.join("user.ini"),
+        "[Shortcuts]\nmanga_reset_zoom = mouse_left_double\nreset_zoom =\n",
+    )
+    .unwrap();
+    let second = Config::load_from_dirs(&config_dir, &presets_dir, None);
+    assert!(second.get_bindings(Action::ResetZoom).is_empty());
+    let third = Config::load_from_dirs(&config_dir, &presets_dir, None);
+    assert!(third.get_bindings(Action::ResetZoom).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
 }

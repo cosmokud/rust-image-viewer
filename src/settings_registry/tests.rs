@@ -85,11 +85,11 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 192);
+        assert_eq!(SETTINGS.len(), 200);
         for (tab, expected) in [
             (SettingsTab::General, 6),
             (SettingsTab::Appearance, 8),
-            (SettingsTab::ZoomScroll, 8),
+            (SettingsTab::ZoomScroll, 16),
             (SettingsTab::Motion, 7),
             (SettingsTab::Autoscroll, 12),
             (SettingsTab::Window, 11),
@@ -791,10 +791,10 @@ mod tests {
         use crate::config::{Action, InputBinding};
         // A pre-split preset: one list per mode holding drag + wheel bindings.
         let content = "[Shortcuts]\npan = mouse_left, ctrl+scroll_up, ctrl+scroll_down, shift+scroll_up, shift+scroll_down\nmanga_pan = mouse_left, shift+scroll_up, shift+scroll_down\nmasonry_pan = mouse_left, shift+scroll_up, shift+scroll_down\n";
-        let (values, warnings) = parse_preset(content);
-        assert!(warnings.is_empty(), "{warnings:?}");
         let mut config = Config::default();
-        assert!(apply_values(&mut config, &values).is_empty());
+        let (warnings, migrated) = config.apply_preset_content(content);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(migrated);
         // Drag rows keep only the mouse button.
         assert_eq!(
             config.get_bindings(Action::Pan),
@@ -854,10 +854,10 @@ mod tests {
         // A customized new-format key wins over the migrated wheel binding.
         let content =
             "[Shortcuts]\npan = mouse_left, ctrl+scroll_up, ctrl+scroll_down\npan_up = alt+u\n";
-        let (values, warnings) = parse_preset(content);
-        assert!(warnings.is_empty(), "{warnings:?}");
         let mut config = Config::default();
-        assert!(apply_values(&mut config, &values).is_empty());
+        let (warnings, migrated) = config.apply_preset_content(content);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(migrated);
         assert_eq!(
             config.get_bindings(Action::PanUp),
             vec![InputBinding::KeyWithAlt(egui::Key::U)]
