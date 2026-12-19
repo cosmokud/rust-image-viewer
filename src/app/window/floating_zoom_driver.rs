@@ -209,7 +209,7 @@ impl ImageViewer {
     }
 
     #[cfg(target_os = "windows")]
-    fn has_renderable_solo_media(&self) -> bool {
+    pub(crate) fn has_renderable_solo_media(&self) -> bool {
         self.texture.is_some()
             || self.solo_video_gpu_surface.is_some()
             || self.video_texture.is_some()

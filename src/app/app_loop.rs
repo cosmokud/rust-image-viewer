@@ -401,10 +401,18 @@ impl ImageViewer {
             return;
         }
         // The window is erased with the background it is about to be painted with, and the
-        // picture standing over a resize is taken down once this frame has been painted.
+        // picture standing over a resize is taken down once this frame has been painted. A
+        // transition cloak counted the previous frame at its target, so it can be uncloaked
+        // here, before this frame paints: the counted frame is already presented.
         #[cfg(target_os = "windows")]
         {
             crate::windows_env::set_window_background(self.config.background_rgb);
+            crate::windows_env::step_transition_cloak(
+                self.resolved_main_hwnd(),
+                self.startup_window_cloaked
+                    || self.should_exit
+                    || self.floating_zoom_stage_active(),
+            );
             if self.startup_window_shown && !self.startup_window_cloaked {
                 crate::windows_env::step_resize_ghost();
             }
@@ -613,6 +621,14 @@ impl ImageViewer {
                         self.floating_transition_snapshot = None;
                         self.pending_media_layout = reset_floating_fit
                             && matches!(self.current_media_type, Some(MediaType::Video));
+                    }
+                    // Cloak at DWM until the first final floating frame at the deferred layout's
+                    // placement has been presented. Only a solo fullscreen exit to floating takes
+                    // this path (never fullscreen entry); startup and the floating zoom stage own
+                    // their own cloaks and the arm helper leaves those untouched.
+                    #[cfg(target_os = "windows")]
+                    if let Some(rect) = self.exit_transition_cloak_target(mode_before_toggle) {
+                        crate::windows_env::arm_transition_cloak(self.resolved_main_hwnd(), rect);
                     }
                 }
             }
@@ -1056,10 +1072,11 @@ impl ImageViewer {
             // Pace all active vertical-scroll views (Masonry, Gallery, Long Strip) 1:1 with VSync.
             repaint_reason = "animation-immediate";
             ctx.request_repaint();
-        } else if cross_monitor_cloak_active() {
-            // A cross-monitor chord hop or DPI change is cloaked until its first frame at the
-            // destination paints; an idle static image must not park here and stay hidden.
-            repaint_reason = "cross-monitor-cloak";
+        } else if transition_cloak_active() {
+            // A transition cloak (chord hop, DPI change, or cloaked mode exit) stays up until
+            // its final frame at the destination paints; an idle static image must not park
+            // here and stay hidden.
+            repaint_reason = "transition-cloak";
             ctx.request_repaint_after(Duration::from_millis(8));
         } else if resize_ghost_active() {
             // Keep frames coming while the resize ghost is up so `step_resize_ghost` can take it
@@ -1274,31 +1291,15 @@ impl ImageViewer {
         if self.pending_floating_layout.is_none() && !self.mode_state.pending_fullscreen_layout() {
             crate::windows_env::note_viewer_frame_painted();
         }
-        // A cross-monitor Win+Shift+arrow hop or DPI change is cloaked at DWM until a frame laid
-        // out for its destination rectangle has painted. A fullscreen frame only counts once
-        // `enforce_fullscreen_display` has refitted the camera to the display it landed on, so the
-        // very first uncloaked frame is already fitted and centered. Startup, exit and the
-        // floating zoom stage own their own cloaks and are never taken over or uncloaked here.
+        // A transition cloak (cross-monitor Win+Shift+arrow hop, DPI change, or cloaked
+        // fullscreen exit) is uncloaked at the start of the next frame once a frame laid out
+        // final at its target is counted here and presented. Startup, exit and the floating zoom
+        // stage own their own cloaks and are never taken over or uncloaked here.
         #[cfg(target_os = "windows")]
         {
             let hwnd = self.resolved_main_hwnd();
-            let external_cloak_owner = self.startup_window_cloaked
-                || self.should_exit
-                || self.floating_zoom_stage_active();
-            let fullscreen_frame_fitted = !self.mode().is_fullscreen() || {
-                !self.pending_display_refit
-                    && self.fullscreen_display_origin.is_some_and(|origin| {
-                        self.current_display_from_window_rect()
-                            .is_some_and(|display| {
-                                (display.monitor.left, display.monitor.top) == origin
-                            })
-                    })
-            };
-            crate::windows_env::step_cross_monitor_cloak(
-                hwnd,
-                fullscreen_frame_fitted,
-                external_cloak_owner,
-            );
+            let frame_ready = self.transition_cloak_frame_ready();
+            crate::windows_env::note_transition_cloak_frame(hwnd, frame_ready);
         }
         #[cfg(target_os = "windows")]
         self.note_floating_zoom_update_exit();
@@ -1337,12 +1338,12 @@ fn resize_ghost_active() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn cross_monitor_cloak_active() -> bool {
-    crate::windows_env::cross_monitor_cloak_active()
+fn transition_cloak_active() -> bool {
+    crate::windows_env::transition_cloak_active()
 }
 
 #[cfg(not(target_os = "windows"))]
-fn cross_monitor_cloak_active() -> bool {
+fn transition_cloak_active() -> bool {
     false
 }
 

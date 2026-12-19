@@ -1085,6 +1085,69 @@ pub(crate) fn floating_transition_snapshot_reset_fit_keeps_number_one_centre() {
     assert!(viewer.floating_zoom_settled_zoom.is_none());
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn solo_fullscreen_exit_arms_deferred_transition_until_final_floating_frame() {
+    let ctx = egui::Context::default();
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(
+        &mut viewer,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    viewer.config.fullscreen_reset_fit_on_mode_switch = true;
+    viewer.set_image_list_raw(vec![PathBuf::from("sample.png")]);
+    viewer.set_current_index_clamped(0);
+    viewer.retained_media_placeholder_visible = true;
+    viewer.image_texture_dims = Some((400, 300));
+    viewer.mode_state.set_pending_fullscreen_layout(false);
+    let mode_before_toggle = viewer.mode();
+    assert!(mode_before_toggle.is_solo_fullscreen());
+    assert!(viewer
+        .exit_transition_cloak_target(mode_before_toggle)
+        .is_none());
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(inner));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.mode_transition(ModeEvent::ExitFullscreen);
+        viewer.begin_deferred_floating_layout(ui.ctx(), true);
+    });
+    out.textures_delta.clear();
+
+    assert!(viewer.pending_floating_layout.is_some());
+    assert!(viewer.pending_viewer_rect.is_some());
+    assert_eq!(
+        viewer.exit_transition_cloak_target(mode_before_toggle),
+        viewer.pending_viewer_rect
+    );
+    assert!(
+        viewer
+            .exit_transition_cloak_target(Mode::FloatingSolo(MangaLayoutMode::LongStrip))
+            .is_none(),
+        "a floating-mode toggle never arms the exit transition cloak"
+    );
+    assert!(!viewer.transition_cloak_frame_ready());
+
+    // Clear the pending layout once the content rect reaches the floating target size.
+    let ctx2 = egui::Context::default();
+    run_with_screen_size(&ctx2, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    viewer.retained_media_placeholder_visible = false;
+    assert!(
+        !viewer.transition_cloak_frame_ready(),
+        "a solo view with a file but no renderable media must not count as ready"
+    );
+    viewer.texture = Some(ctx.load_texture(
+        "final_floating_frame",
+        egui::ColorImage::filled([4, 4], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    assert!(viewer.transition_cloak_frame_ready());
+}
+
 #[test]
 pub(crate) fn floating_transition_snapshot_restore_returns_exact_floating_state() {
     let mut viewer = floating_media_viewer(400, 300);

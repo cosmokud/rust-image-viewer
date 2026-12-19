@@ -2380,16 +2380,17 @@ fn chord_crosses_display(hwnd: HWND) -> bool {
     current != to
 }
 
-// ── Cross-monitor cloak ─────────────────────────────────────────────────────────────
+// ── Transition cloak ────────────────────────────────────────────────────────────────
 
-/// Hard cap on a cross-monitor cloak: even if no frame ever lands on the target rectangle, the
-/// cloak is released after this long so a chord that fails to move cannot leave the window hidden.
-const CROSS_MONITOR_CLOAK_CAP: std::time::Duration = std::time::Duration::from_millis(150);
+/// Hard cap on a transition cloak: even if no frame ever lands on the target rectangle, the
+/// cloak is released after this long so a transition that fails to land cannot leave the window
+/// hidden.
+const TRANSITION_CLOAK_CAP: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// The cross-monitor Win+Shift+arrow hop or DPI change waiting for its first frame on the
-/// destination rectangle.
+/// A cross-monitor Win+Shift+arrow hop, DPI change, or cloaked fullscreen exit waiting for its
+/// final frame on the destination rectangle.
 #[derive(Clone, Copy, Debug)]
-struct CrossMonitorCloakState {
+struct TransitionCloakState {
     active: bool,
     target: crate::window_geometry::Rect,
     armed_at: Option<std::time::Instant>,
@@ -2399,7 +2400,7 @@ struct CrossMonitorCloakState {
     owns_cloak: bool,
 }
 
-impl CrossMonitorCloakState {
+impl TransitionCloakState {
     const INACTIVE: Self = Self {
         active: false,
         target: crate::window_geometry::Rect {
@@ -2412,10 +2413,23 @@ impl CrossMonitorCloakState {
         painted_at_target: 0,
         owns_cloak: false,
     };
+
+    /// Counts the frame just laid out when it is final for the transition and its live window
+    /// rectangle has reached the target within 2px.
+    fn note_frame(&mut self, frame_ready: bool, rect_matches: bool) {
+        if transition_cloak_frame_counts(frame_ready, rect_matches) {
+            self.painted_at_target = self.painted_at_target.saturating_add(1);
+        }
+    }
 }
 
-static CROSS_MONITOR_CLOAK: std::sync::Mutex<CrossMonitorCloakState> =
-    std::sync::Mutex::new(CrossMonitorCloakState::INACTIVE);
+/// Whether a laid-out frame may count as painted at the transition cloak's target.
+fn transition_cloak_frame_counts(frame_ready: bool, rect_matches: bool) -> bool {
+    frame_ready && rect_matches
+}
+
+static TRANSITION_CLOAK: std::sync::Mutex<TransitionCloakState> =
+    std::sync::Mutex::new(TransitionCloakState::INACTIVE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CrossMonitorCloakArm {
@@ -2469,15 +2483,17 @@ fn cross_monitor_cloak_step_decision(
     }
 }
 
-/// Arms the cross-monitor cloak for a placement or DPI change landing on `target`.
+/// Arms the transition cloak for a placement or DPI change landing on `target`, and for a
+/// cloaked fullscreen exit whose final floating rectangle is `target`.
 ///
 /// An already-armed tracker just retargets and restarts its clock: rapid Win+Shift+Right then
-/// Win+Shift+Left spam keeps the window cloaked continuously until the last destination paints.
-fn arm_cross_monitor_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
+/// Win+Shift+Left spam keeps the window cloaked continuously until the last destination paints,
+/// and a new transition never inherits an older target's painted-frame count.
+pub fn arm_transition_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
     if hwnd.is_null() {
         return;
     }
-    let already_armed = CROSS_MONITOR_CLOAK
+    let already_armed = TRANSITION_CLOAK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .active;
@@ -2489,7 +2505,7 @@ fn arm_cross_monitor_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
         zoom_active,
     ) {
         CrossMonitorCloakArm::Retarget => {
-            let mut state = CROSS_MONITOR_CLOAK
+            let mut state = TRANSITION_CLOAK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.active {
@@ -2500,10 +2516,10 @@ fn arm_cross_monitor_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
         }
         CrossMonitorCloakArm::CloakAndArm => {
             if set_window_cloaked(hwnd, true) {
-                let mut state = CROSS_MONITOR_CLOAK
+                let mut state = TRANSITION_CLOAK
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *state = CrossMonitorCloakState {
+                *state = TransitionCloakState {
                     active: true,
                     target,
                     armed_at: Some(std::time::Instant::now()),
@@ -2516,36 +2532,48 @@ fn arm_cross_monitor_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
     }
 }
 
-/// True while a cross-monitor chord hop or DPI change is cloaked waiting for its first frame at
-/// the destination rectangle.
-pub fn cross_monitor_cloak_active() -> bool {
-    CROSS_MONITOR_CLOAK
+/// True while a transition cloak (chord hop, DPI change, or cloaked mode exit) is waiting for
+/// its final frame at the destination rectangle.
+pub fn transition_cloak_active() -> bool {
+    TRANSITION_CLOAK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .active
 }
 
-/// Steps the cross-monitor cloak after a frame has been laid out and painted.
+/// Counts the frame just laid out at the end of a frame when it is final for the transition and
+/// the live window rectangle has reached `target` within 2px.
 ///
-/// `frame_ready` is false while a fullscreen destination refit is still pending, so a frame laid
-/// out for the old display cannot count as painted at the target. `external_owner` is true while
-/// startup, exit, or the floating zoom stage owns the cloak: that ownership is never taken over.
-pub fn step_cross_monitor_cloak(hwnd: HWND, frame_ready: bool, external_owner: bool) {
+/// The counted frame is presented after this call; `step_transition_cloak` runs at the start of
+/// the next frame, so the cloak is never removed before the counted frame is on screen.
+pub fn note_transition_cloak_frame(hwnd: HWND, frame_ready: bool) {
+    let mut state = TRANSITION_CLOAK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !state.active {
+        return;
+    }
+    let rect_matches =
+        window_rect(hwnd).is_some_and(|rect| rect_matches_within(rect, state.target, 2));
+    state.note_frame(frame_ready, rect_matches);
+}
+
+/// Steps the transition cloak before a frame paints, after the previous frame was presented.
+///
+/// Once a counted frame has been presented at the target rectangle, or the hard cap expires, a
+/// cloak this tracker owns is flushed and removed. `external_owner` is true while startup, exit
+/// or the floating zoom stage owns the cloak: that tracker is released without uncloaking it.
+pub fn step_transition_cloak(hwnd: HWND, external_owner: bool) {
     let uncloak = {
-        let mut state = CROSS_MONITOR_CLOAK
+        let mut state = TRANSITION_CLOAK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !state.active {
             return;
         }
-        let matched = frame_ready
-            && window_rect(hwnd).is_some_and(|rect| rect_matches_within(rect, state.target, 2));
-        if matched {
-            state.painted_at_target = state.painted_at_target.saturating_add(1);
-        }
         let elapsed_cap = state
             .armed_at
-            .is_some_and(|at| at.elapsed() >= CROSS_MONITOR_CLOAK_CAP);
+            .is_some_and(|at| at.elapsed() >= TRANSITION_CLOAK_CAP);
         match cross_monitor_cloak_step_decision(
             state.painted_at_target,
             elapsed_cap,
@@ -2555,11 +2583,11 @@ pub fn step_cross_monitor_cloak(hwnd: HWND, frame_ready: bool, external_owner: b
         ) {
             CrossMonitorCloakStep::Wait => return,
             CrossMonitorCloakStep::Uncloak => {
-                *state = CrossMonitorCloakState::INACTIVE;
+                *state = TransitionCloakState::INACTIVE;
                 true
             }
             CrossMonitorCloakStep::ReleaseWithoutUncloak => {
-                *state = CrossMonitorCloakState::INACTIVE;
+                *state = TransitionCloakState::INACTIVE;
                 return;
             }
         }
@@ -2739,7 +2767,7 @@ unsafe fn redirect_chord_placement(hwnd: HWND, lparam: LPARAM) -> bool {
     // A cross-display hop is cloaked before its placement lands, so the destination frame is
     // never composed at the old rectangle or mid-flight.
     if chord_crosses_display(hwnd) {
-        arm_cross_monitor_cloak(hwnd, target);
+        arm_transition_cloak(hwnd, target);
     }
 
     let pos = lparam as *mut WINDOWPOS;
@@ -3671,7 +3699,7 @@ unsafe extern "system" fn scale_change_wndproc(
     // applies the final rect in one shot instead of 2x/4x with a monitor nudge.
     let target = compute_dpi_target(hwnd, suggested, live);
     if let Some(target) = target {
-        arm_cross_monitor_cloak(hwnd, target.rect);
+        arm_transition_cloak(hwnd, target.rect);
     }
 
     // Hold the geometry guard across the whole message, including the nested move/resize
@@ -4879,6 +4907,57 @@ mod dpi_change_tests {
             cross_monitor_cloak_step_decision(0, true, true, false, false),
             CrossMonitorCloakStep::ReleaseWithoutUncloak,
             "a hidden window (exit hid it) is released without uncloaking"
+        );
+    }
+
+    #[test]
+    fn transition_cloak_frame_only_counts_when_ready_and_at_target() {
+        assert!(!transition_cloak_frame_counts(false, true));
+        assert!(!transition_cloak_frame_counts(true, false));
+        assert!(transition_cloak_frame_counts(true, true));
+
+        let mut state = TransitionCloakState {
+            active: true,
+            target: Rect::new(4440, 400, 5440, 1200),
+            armed_at: Some(std::time::Instant::now()),
+            painted_at_target: 0,
+            owns_cloak: true,
+        };
+        state.note_frame(false, true);
+        state.note_frame(true, false);
+        assert_eq!(state.painted_at_target, 0);
+        state.note_frame(true, true);
+        assert_eq!(state.painted_at_target, 1);
+        assert_eq!(
+            cross_monitor_cloak_step_decision(
+                state.painted_at_target,
+                false,
+                state.owns_cloak,
+                false,
+                true
+            ),
+            CrossMonitorCloakStep::Uncloak,
+            "the counted frame paints before the step on the next frame can uncloak"
+        );
+    }
+
+    #[test]
+    fn transition_cloak_step_waits_for_paint_or_cap_and_respects_external_owner() {
+        assert_eq!(TRANSITION_CLOAK_CAP, std::time::Duration::from_millis(150));
+        assert_eq!(
+            cross_monitor_cloak_step_decision(0, false, true, false, true),
+            CrossMonitorCloakStep::Wait,
+            "no painted frame at target yet and no cap: keep waiting"
+        );
+        assert_eq!(
+            cross_monitor_cloak_step_decision(0, true, true, false, true),
+            CrossMonitorCloakStep::Uncloak,
+            "the 150ms cap forces the uncloak even with no painted frame"
+        );
+        assert_eq!(
+            cross_monitor_cloak_step_decision(1, false, true, true, true),
+            CrossMonitorCloakStep::ReleaseWithoutUncloak,
+            "another owner's cloak is released without uncloaking"
         );
     }
 

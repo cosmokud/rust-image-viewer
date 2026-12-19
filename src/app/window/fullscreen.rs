@@ -277,6 +277,52 @@ impl ImageViewer {
         }
     }
 
+    /// The rectangle a solo fullscreen exit to floating should cloak at DWM, when this
+    /// transition deferred its floating layout and has a pending placement to land on.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn exit_transition_cloak_target(
+        &self,
+        mode_before_toggle: Mode,
+    ) -> Option<crate::window_geometry::Rect> {
+        if mode_before_toggle.is_solo_fullscreen() && self.pending_floating_layout.is_some() {
+            self.pending_viewer_rect
+        } else {
+            None
+        }
+    }
+
+    /// Whether the frame just laid out may count as painted at the transition cloak's target.
+    ///
+    /// The floating layout must have been applied (its pending wait cleared), no fullscreen
+    /// layout refit may still be pending, a fullscreen destination must already be fitted, and
+    /// a solo view with media to show (and no error) must have renderable media or a retained
+    /// placeholder. Non-solo, manga, no-file and error views never stall the cloak.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn transition_cloak_frame_ready(&self) -> bool {
+        if self.pending_floating_layout.is_some() || self.mode_state.pending_fullscreen_layout() {
+            return false;
+        }
+        let fullscreen_frame_fitted = !self.mode().is_fullscreen() || {
+            !self.pending_display_refit
+                && self.fullscreen_display_origin.is_some_and(|origin| {
+                    self.current_display_from_window_rect()
+                        .is_some_and(|display| {
+                            (display.monitor.left, display.monitor.top) == origin
+                        })
+                })
+        };
+        if !fullscreen_frame_fitted {
+            return false;
+        }
+        !self.mode().is_solo()
+            || self.current_media_type.is_none()
+            || self.image_list.get(self.current_index).is_none()
+            || self.error_message.is_some()
+            || self.is_video_playback_unavailable_active()
+            || self.has_renderable_solo_media()
+            || self.retained_media_placeholder_visible
+    }
+
     /// The floating layout the current media wants: `(zoom, inner_size, outer_position)`.
     ///
     /// Does not change the zoom or place the window; the caller decides whether this is applied

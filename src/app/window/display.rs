@@ -133,6 +133,12 @@ impl ImageViewer {
 
     #[cfg(target_os = "windows")]
     pub(crate) fn reassert_position_after_restore(&mut self, ctx: &egui::Context) {
+        // A fullscreen exit's deferred floating layout places the window itself; an async
+        // OuterPosition command here could shift the hwnd off `pending_viewer_rect` and stall
+        // the transition cloak until its hard cap.
+        if self.pending_viewer_rect.is_some() || self.pending_floating_layout.is_some() {
+            return;
+        }
         let Some(anchor) = self.maximize_restore_anchor.take() else {
             return;
         };

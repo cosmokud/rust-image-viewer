@@ -109,10 +109,10 @@ impl ImageViewer {
         // pass has to come back by itself once the chord is over. A chord this app carried itself
         // is already over — the shell writes nothing more for it — and holding the keys down
         // there leaves the window at the old display's size for as long as they are held, so
-        // that one is fitted straight away. A cross-monitor cloak already standing on the
+        // that one is fitted straight away. A transition cloak already standing on the
         // destination target is the same case: refitting it now is what makes the first uncloaked
         // frame on the new display fitted and centered instead of waiting out the chord.
-        let cloak_on_destination = crate::windows_env::cross_monitor_cloak_active() && on_display;
+        let cloak_on_destination = crate::windows_env::transition_cloak_active() && on_display;
         if crate::windows_env::shell_owns_window_rect()
             && !crate::windows_env::chord_carried_recently(700)
             && !cloak_on_destination
