@@ -174,6 +174,7 @@ impl ImageViewer {
             || self.floating_zoom_stage_active()
             || self.pending_window_resize.is_some()
             || self.floating_drag_start_outer_pos.is_some()
+            || self.pending_floating_layout.is_some()
             || !self.startup_window_shown
             || self.startup_window_cloaked
             // The parked window is off the desktop: its rectangle is not the one to come back to.
@@ -537,6 +538,8 @@ impl ImageViewer {
                 && !crate::windows_env::is_window_cloaked(hwnd);
             if !window_visible {
                 self.transition_cover = None;
+                self.transition_cover_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 *self.pending_transition_screenshot.lock() = None;
                 self.transition_cover_waits = 0;
                 self.cover_next_placement = false;
@@ -546,10 +549,15 @@ impl ImageViewer {
                 return;
             }
             let (frame_w, frame_h) = self.frame_size_in_pixels(ctx);
-            let cover_is_current = self
-                .transition_cover
-                .as_ref()
-                .is_some_and(|(width, height, _)| *width == frame_w && *height == frame_h);
+            let current_generation = self
+                .transition_cover_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let cover_is_current = self.transition_cover.as_ref().is_some_and(|cover| {
+                cover.generation == current_generation
+                    && cover.rect == rect
+                    && cover.width == frame_w
+                    && cover.height == frame_h
+            });
             let touches_a_display = crate::windows_env::rect_covers_display(rect)
                 || crate::windows_env::window_covers_display(hwnd);
             let cover_wanted = touches_a_display || self.cover_next_placement;
@@ -558,10 +566,22 @@ impl ImageViewer {
                 self.transition_cover_waits += 1;
                 self.pending_viewer_rect = Some(rect);
                 let slot = Arc::clone(&self.pending_transition_screenshot);
+                let generation_counter = Arc::clone(&self.transition_cover_generation);
+                let generation =
+                    generation_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 *slot.lock() = None;
                 let repaint_ctx = ctx.clone();
                 ctx.request_screenshot(move |image| {
-                    *slot.lock() = Some(image);
+                    let mut delivered = slot.lock();
+                    if generation_counter.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    *delivered = Some(PendingTransitionScreenshot {
+                        generation,
+                        rect,
+                        image,
+                    });
+                    drop(delivered);
                     repaint_ctx.request_repaint();
                 });
                 ctx.request_repaint();
@@ -569,8 +589,16 @@ impl ImageViewer {
             }
             self.transition_cover_waits = 0;
             self.cover_next_placement = false;
-            if let Some((width, height, cover)) = self.transition_cover.as_ref() {
-                crate::windows_env::set_pending_cover(rect, *width, *height, cover);
+            if cover_is_current {
+                if let Some(cover) = self.transition_cover.take() {
+                    crate::windows_env::set_pending_cover(
+                        rect,
+                        cover.width,
+                        cover.height,
+                        &cover.pixels,
+                    );
+                }
+            } else {
                 self.transition_cover = None;
             }
             if crate::windows_env::post_window_rect(self.resolved_main_hwnd(), rect) {

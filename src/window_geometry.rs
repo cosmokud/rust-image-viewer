@@ -99,7 +99,7 @@ pub fn fullscreen_target(display: Display, uses_work_area: bool) -> Rect {
     if uses_work_area {
         display.work
     } else {
-        display.monitor
+        fullscreen_rect(display)
     }
 }
 

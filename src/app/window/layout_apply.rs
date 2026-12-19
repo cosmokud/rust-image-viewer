@@ -100,16 +100,7 @@ impl ImageViewer {
         // Get dimensions from either image or video
         if let Some((img_w, img_h)) = self.media_display_dimensions() {
             if img_w > 0 && img_h > 0 {
-                let viewport_bounds = ctx.content_rect().size().max(egui::vec2(1.0, 1.0));
-                let target_bounds = if self.fullscreen_layout_ready(ctx) {
-                    viewport_bounds
-                } else {
-                    let monitor = self.monitor_size_points(ctx);
-                    egui::vec2(
-                        monitor.x.max(viewport_bounds.x),
-                        monitor.y.max(viewport_bounds.y),
-                    )
-                };
+                let target_bounds = self.fullscreen_fit_target_bounds(ctx);
                 let z = self.fit_zoom_for_target_bounds(
                     target_bounds,
                     egui::vec2(img_w as f32, img_h as f32),
@@ -118,6 +109,34 @@ impl ImageViewer {
                 self.zoom_target = z;
             }
         }
+    }
+
+    /// The bounds a fullscreen fit is computed against, in points.
+    ///
+    /// A natively maximized window (native fullscreen transition or maximized floating entry)
+    /// is at the work area; otherwise the fit uses the actual fullscreen target rectangle of the
+    /// current display (the work area for windowed fullscreen with a visible taskbar, the whole
+    /// display for borderless fullscreen and for an auto-hide taskbar).
+    pub(crate) fn fullscreen_fit_target_bounds(&self, ctx: &egui::Context) -> egui::Vec2 {
+        #[cfg(target_os = "windows")]
+        if let Some(display) = self.current_display(ctx) {
+            let ppp = ctx.pixels_per_point();
+            if ppp.is_finite() && ppp > 0.01 {
+                let target = if self.current_window_is_maximized(ctx) {
+                    crate::window_geometry::maximized_rect(display)
+                } else {
+                    self.fullscreen_target_rect(display)
+                };
+                return egui::vec2(target.width() as f32 / ppp, target.height() as f32 / ppp);
+            }
+        }
+
+        let viewport_bounds = ctx.content_rect().size().max(egui::vec2(1.0, 1.0));
+        let monitor = self.monitor_size_points(ctx);
+        egui::vec2(
+            monitor.x.max(viewport_bounds.x),
+            monitor.y.max(viewport_bounds.y),
+        )
     }
 
     /// Fits the media to the display a Win+Shift+arrow carried the fullscreen window to.

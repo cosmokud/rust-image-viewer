@@ -465,12 +465,11 @@ const WM_GHOST_DOWN: UINT = 0x8000 + 0x4D53;
 /// Which cover the message that comes back belongs to, so a late one cannot take down a newer.
 static GHOST_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// How long the picture stands over the rectangle it was placed for.
+/// Hard-cap safety: a stalled app or an idle message loop can never leave the picture standing.
 ///
-/// The frame for the new rectangle is painted within a composition or two and presented with the
-/// one after it: this is those two, and no more, so the picture is not still standing at its old
-/// scale while the new one is on the screen.
-const GHOST_DOWN_DELAY: std::time::Duration = std::time::Duration::from_millis(16);
+/// `step_resize_ghost` normally takes the cover down once a frame for the new rectangle has been
+/// painted and flushed; this is only the fallback if that never happens.
+const GHOST_DOWN_SAFETY_DELAY: std::time::Duration = GHOST_LATEST;
 
 /// The rectangle a posted `WM_PLACE_RECT` carries.
 static POSTED_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
@@ -1001,28 +1000,14 @@ fn place_posted_rect(hwnd: HWND) {
         fs_trace("place", || "applied".to_string());
         if covered {
             note_cover_placed();
-            // On a thread of its own rather than on a window timer: a timer is given in
-            // milliseconds but fires on the system tick, which is over 15 ms wide, and the
-            // picture has to come down within a composition of the frame it stands over.
+            // `step_resize_ghost` takes the picture down once a frame for the new rectangle was
+            // painted and flushed; this thread is only the hard-cap safety for a stalled app or
+            // an idle message loop, so it waits the full `GHOST_LATEST` window instead of
+            // racing the frame that replaces the cover.
             let generation = GHOST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
             let window = hwnd as usize;
             std::thread::spawn(move || {
-                // The system tick is over 15 ms wide and a sleep is rounded up to it, which is
-                // enough to leave the picture standing when the frame it stands for is already
-                // on the screen: the last of the wait is spent watching the clock instead.
-                let deadline = std::time::Instant::now() + GHOST_DOWN_DELAY;
-                loop {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let left = deadline - now;
-                    if left > std::time::Duration::from_millis(3) {
-                        std::thread::sleep(left - std::time::Duration::from_millis(3));
-                    } else {
-                        std::thread::yield_now();
-                    }
-                }
+                std::thread::sleep(GHOST_DOWN_SAFETY_DELAY);
                 unsafe {
                     winapi::um::winuser::PostMessageW(
                         window as HWND,
@@ -1244,6 +1229,26 @@ pub fn window_covers_display(hwnd: HWND) -> bool {
     )
 }
 
+/// Destination rectangle `(left, top, width, height)` for a uniform aspect-preserving fit of a
+/// `source_w` x `source_h` frame inside a `target_w` x `target_h` surface, centred and filling
+/// the target up to its edges. `None` for any zero or degenerate dimension.
+fn aspect_fit_destination(
+    source_w: usize,
+    source_h: usize,
+    target_w: usize,
+    target_h: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    if source_w == 0 || source_h == 0 || target_w == 0 || target_h == 0 {
+        return None;
+    }
+    let scale = (target_w as f64 / source_w as f64).min(target_h as f64 / source_h as f64);
+    let width = ((source_w as f64 * scale).round() as i64).clamp(1, target_w as i64) as i32;
+    let height = ((source_h as f64 * scale).round() as i64).clamp(1, target_h as i64) as i32;
+    let left = ((target_w as i64 - width as i64) / 2) as i32;
+    let top = ((target_h as i64 - height as i64) / 2) as i32;
+    Some((left, top, width, height))
+}
+
 /// Draws the frame the viewer has just painted over `rect`, ready for the placement that takes it.
 ///
 /// A resize takes the window's composited surface with it: until the frame for the new size is
@@ -1261,8 +1266,8 @@ fn prepare_cover(
     words: &[u32],
 ) -> bool {
     use winapi::um::wingdi::{
-        CreateSolidBrush, DeleteDC, DeleteObject, SelectObject, SetStretchBltMode, StretchBlt,
-        HALFTONE, SRCCOPY,
+        CreateSolidBrush, DeleteDC, DeleteObject, SelectObject, SetBrushOrgEx, SetStretchBltMode,
+        StretchBlt, HALFTONE, SRCCOPY,
     };
     use winapi::um::winuser::{FillRect, GetDC, ReleaseDC};
 
@@ -1273,6 +1278,11 @@ fn prepare_cover(
     if words.len() < source_w * source_h {
         return false;
     }
+    let Some((dst_left, dst_top, dst_w, dst_h)) =
+        aspect_fit_destination(source_w, source_h, width as usize, height as usize)
+    else {
+        return false;
+    };
     if ghost_window().is_none() {
         return false;
     }
@@ -1302,8 +1312,8 @@ fn prepare_cover(
 
         // Both surfaces have to be selected into their contexts: a device context created for a
         // bitmap does not draw with it until it is, and one that is not holds a blank surface.
-        SelectObject(source_dc, source_bitmap as *mut _);
-        SelectObject(cover_dc, cover_bitmap as *mut _);
+        let previous_source = SelectObject(source_dc, source_bitmap as *mut _);
+        let previous_cover = SelectObject(cover_dc, cover_bitmap as *mut _);
         // The background stands where the picture does not reach: the cover is never a hole.
         let cover = RECT {
             left: 0,
@@ -1316,27 +1326,42 @@ fn prepare_cover(
             FillRect(cover_dc, &cover, brush);
             DeleteObject(brush as *mut _);
         }
-        // At its own size, and never scaled: the picture is what is on the screen now, and
-        // scaling it is a change the eye reads as a zoom — in on the way to fullscreen, out on
-        // the way back — before the frame for the new rectangle arrives. What the rectangle has
-        // that the frame does not is filled with the background, and what the frame has that the
-        // rectangle does not is cropped from the middle.
-        let picture_w = (source_w as i32).min(width);
-        let picture_h = (source_h as i32).min(height);
+        // Both DIBs are created top-down (`biHeight = -height`), so StretchBlt maps the source's
+        // top row to the destination's top row and the picture stays upright. Scale the frame
+        // uniformly to fit up to the target's edges: growing to fullscreen or shrinking back to
+        // floating shows the whole frame stretched, never a 1:1 crop or a tiny frame inside a
+        // background border. The remaining bars (when the aspects differ) stay the background.
         SetStretchBltMode(cover_dc, HALFTONE);
+        SetBrushOrgEx(cover_dc, 0, 0, std::ptr::null_mut());
         let stretched = StretchBlt(
             cover_dc,
-            (width - picture_w) / 2,
-            (height - picture_h) / 2,
-            picture_w,
-            picture_h,
+            dst_left,
+            dst_top,
+            dst_w,
+            dst_h,
             source_dc,
-            (source_w as i32 - picture_w) / 2,
-            (source_h as i32 - picture_h) / 2,
-            picture_w,
-            picture_h,
+            0,
+            0,
+            source_w as i32,
+            source_h as i32,
             SRCCOPY,
         );
+        if stretched == 0 {
+            // Never stand a blank background cover over the resize: without the picture the hole
+            // it stands in for is the lesser evil.
+            if !previous_source.is_null() {
+                SelectObject(source_dc, previous_source);
+            }
+            if !previous_cover.is_null() {
+                SelectObject(cover_dc, previous_cover);
+            }
+            DeleteObject(source_bitmap as *mut _);
+            DeleteDC(source_dc);
+            DeleteObject(cover_bitmap as *mut _);
+            DeleteDC(cover_dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            return false;
+        }
 
         let sample = words[(source_h / 2) * source_w + source_w / 2];
         let middle = (height / 2) as usize * width as usize + (width / 2) as usize;
@@ -1345,13 +1370,8 @@ fn prepare_cover(
         fs_trace("ghost", || {
             format!(
                 "prepared ({},{}) {width}x{height} from {source_w}x{source_h} \
-                 stretched={} sample={:06x} drawn={:06x},{:06x}",
-                rect.left,
-                rect.top,
-                stretched != 0,
-                sample,
-                drawn_pixel,
-                corner
+                 dst=({dst_left},{dst_top}) {dst_w}x{dst_h} sample={:06x} drawn={:06x},{:06x}",
+                rect.left, rect.top, sample, drawn_pixel, corner
             )
         });
 
@@ -1368,6 +1388,9 @@ fn prepare_cover(
             height,
         });
 
+        if !previous_source.is_null() {
+            SelectObject(source_dc, previous_source);
+        }
         DeleteObject(source_bitmap as *mut _);
         DeleteDC(source_dc);
         ReleaseDC(std::ptr::null_mut(), screen);
@@ -1416,7 +1439,15 @@ pub fn set_pending_cover(
     // The window is stood up before it is needed, so that creating it is not part of the
     // placement it is there to cover.
     let _ = ghost_window();
-    prepare_cover(rect, width, height, cover);
+    if prepare_cover(rect, width, height, cover) {
+        return;
+    }
+    // A cover that could not be drawn must not leave an earlier prepared frame behind: it may
+    // match this rectangle and would stand a stale picture over the placement.
+    let mut prepared = PREPARED_COVER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    drop_prepared_cover(prepared.take());
 }
 
 /// Shows the cover built for this rectangle, and gives its surface back.
@@ -1532,6 +1563,14 @@ pub fn note_viewer_frame_painted() {
             plan.painted = plan.painted.saturating_add(1);
         }
     }
+}
+
+/// True while a resize cover is waiting for the frame that replaces it.
+pub fn resize_ghost_active() -> bool {
+    GHOST_PLAN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
 }
 
 /// Takes the ghost down once the frame painted for its rectangle is up.
@@ -3938,6 +3977,47 @@ pub fn refresh_process_path_from_registry() {
 
     if merged != current {
         std::env::set_var("PATH", merged);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod cover_aspect_fit_tests {
+    use super::aspect_fit_destination;
+
+    #[test]
+    fn grow_from_floating_to_fullscreen_fills_the_height() {
+        // 16:9 floating frame into a 21:9 fullscreen target: width-limited bars on both sides,
+        // scaled up to fill the height instead of staying 1:1 in the middle.
+        assert_eq!(
+            aspect_fit_destination(1280, 720, 2560, 1080),
+            Some((320, 0, 1920, 1080))
+        );
+    }
+
+    #[test]
+    fn shrink_from_fullscreen_to_floating_fills_the_width() {
+        // 16:9 fullscreen frame back into a 4:3 floating target: scaled down to fill the width,
+        // centred vertically instead of center-cropped.
+        assert_eq!(
+            aspect_fit_destination(2560, 1440, 800, 600),
+            Some((0, 75, 800, 450))
+        );
+    }
+
+    #[test]
+    fn matching_aspect_uses_the_whole_target() {
+        assert_eq!(
+            aspect_fit_destination(1280, 720, 1280, 720),
+            Some((0, 0, 1280, 720))
+        );
+    }
+
+    #[test]
+    fn degenerate_dimensions_have_no_destination() {
+        assert_eq!(aspect_fit_destination(0, 720, 1280, 720), None);
+        assert_eq!(aspect_fit_destination(1280, 0, 1280, 720), None);
+        assert_eq!(aspect_fit_destination(1280, 720, 0, 720), None);
+        assert_eq!(aspect_fit_destination(1280, 720, 1280, 0), None);
     }
 }
 

@@ -150,6 +150,51 @@ pub(crate) struct FloatingResizePreDistortFrame {
     pub(crate) target_client_size_pt: egui::Vec2,
 }
 
+/// Tolerance in points for matching the content rectangle against a pending layout target.
+pub(crate) const FLOATING_LAYOUT_SIZE_TOLERANCE_PT: f32 = 2.0;
+/// Bounded fallback for `pending_floating_layout` when the target size never lands.
+pub(crate) const PENDING_FLOATING_LAYOUT_TIMEOUT: Duration = Duration::from_millis(200);
+/// Bounded fallback for `pending_fullscreen_layout` when the target rect never lands.
+pub(crate) const PENDING_FULLSCREEN_LAYOUT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// A floating layout waiting for the window to reach its target size before the zoom changes.
+///
+/// Leaving fullscreen keeps the fullscreen zoom/render while the window shrinks: only once the
+/// content rectangle matches the placement made for the floating layout (or the bounded fallback
+/// expires) does the zoom switch to the floating fit (or stay untouched when `reset_fit` is
+/// false, which is what `fullscreen_reset_fit_on_mode_switch = false` preserves).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingFloatingLayout {
+    /// Inner size in points the placement asked the window to take.
+    pub(crate) target_inner_size: egui::Vec2,
+    /// When the state was armed; the bounded fallback applies the zoom if the size never lands.
+    pub(crate) armed_at: Instant,
+    /// Reset the zoom to the floating fit; false leaves the current zoom/pan untouched.
+    pub(crate) reset_fit: bool,
+    /// Floating fit zoom applied when `reset_fit` is true.
+    pub(crate) target_zoom: f32,
+}
+
+/// One captured frame standing over a pending placement.
+#[derive(Debug)]
+pub(crate) struct TransitionCover {
+    /// Monotonic request generation this frame was captured for.
+    pub(crate) generation: u64,
+    /// Target rectangle the placement will take.
+    pub(crate) rect: crate::window_geometry::Rect,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pixels: Vec<u32>,
+}
+
+/// Screenshot delivered asynchronously by `egui::Context::request_screenshot`.
+#[cfg(target_os = "windows")]
+pub(crate) struct PendingTransitionScreenshot {
+    pub(crate) generation: u64,
+    pub(crate) rect: crate::window_geometry::Rect,
+    pub(crate) image: std::sync::Arc<egui::ColorImage>,
+}
+
 /// Application state
 pub(crate) struct ImageViewer {
     /// Current loaded image
@@ -409,6 +454,10 @@ pub(crate) struct ImageViewer {
     /// For videos, dimensions may be unknown until the first decoded frame.
     /// When true, we retry applying the appropriate layout once dimensions become available.
     pub(crate) pending_media_layout: bool,
+    /// When `pending_fullscreen_layout` was armed, for its bounded fallback.
+    pub(crate) pending_fullscreen_layout_armed_at: Option<Instant>,
+    /// A floating layout waiting for the window to reach its target size before the zoom changes.
+    pub(crate) pending_floating_layout: Option<PendingFloatingLayout>,
     /// The fullscreen window was carried to another display and its camera still belongs to the
     /// one it came from: fit it once the new rectangle has landed.
     pub(crate) pending_display_refit: bool,
@@ -482,11 +531,15 @@ pub(crate) struct ImageViewer {
     /// the compositor never scales a frame drawn for the old client.
     pub(crate) floating_resize_pre_distort_frame: Option<FloatingResizePreDistortFrame>,
     /// The frame the app painted last, kept to stand over a resize that covers a display.
-    pub(crate) transition_cover: Option<(usize, usize, Vec<u32>)>,
+    pub(crate) transition_cover: Option<TransitionCover>,
     /// Screenshot delivered asynchronously by `egui::Context::request_screenshot` for `transition_cover`.
     #[cfg(target_os = "windows")]
     pub(crate) pending_transition_screenshot:
-        std::sync::Arc<parking_lot::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
+        std::sync::Arc<parking_lot::Mutex<Option<PendingTransitionScreenshot>>>,
+    /// Monotonic generation of the latest transition screenshot request; deliveries whose
+    /// generation no longer matches are discarded.
+    #[cfg(target_os = "windows")]
+    pub(crate) transition_cover_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Frames spent waiting for that frame to arrive before the resize goes ahead without it.
     pub(crate) transition_cover_waits: u8,
     /// The next placement shows another mode, and is covered even if it stays inside the window's
@@ -1393,6 +1446,8 @@ impl ImageViewer {
             solo_error_copied_until: None,
             image_changed: false,
             pending_media_layout: false,
+            pending_fullscreen_layout_armed_at: None,
+            pending_floating_layout: None,
             pending_display_refit: false,
             fullscreen_display_origin: None,
             screen_size: egui::Vec2::new(1920.0, 1080.0),
@@ -1426,6 +1481,8 @@ impl ImageViewer {
             transition_cover: None,
             #[cfg(target_os = "windows")]
             pending_transition_screenshot: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(target_os = "windows")]
+            transition_cover_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             transition_cover_waits: 0,
             cover_next_placement: false,
             floating_size_cap: None,

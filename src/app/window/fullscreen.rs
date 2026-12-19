@@ -6,21 +6,29 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Arms or clears the fullscreen layout wait, stamping the bounded fallback when armed.
+    pub(crate) fn set_pending_fullscreen_layout(&mut self, pending: bool) {
+        self.mode_state.set_pending_fullscreen_layout(pending);
+        self.pending_fullscreen_layout_armed_at = pending.then(Instant::now);
+    }
+
     pub(crate) fn fullscreen_layout_ready(&self, ctx: &egui::Context) -> bool {
         let viewport = ctx.content_rect().size();
 
-        // Both targets of the fullscreen window are the *current* display's:
-        // native maximize gives the work area, borderless fullscreen the whole display.
+        // The window has to be the current display's actual target: the work area for a
+        // natively maximized window (native fullscreen transition / maximized floating layout),
+        // otherwise the borderless fullscreen rectangle its fullscreen mode asks for.
         #[cfg(target_os = "windows")]
         if let Some(display) = self.current_display(ctx) {
             let ppp = ctx.pixels_per_point();
             if ppp.is_finite() && ppp > 0.01 {
-                let matches = |rect: crate::window_geometry::Rect| {
-                    (viewport.x - rect.width() as f32 / ppp).abs() <= 2.0
-                        && (viewport.y - rect.height() as f32 / ppp).abs() <= 2.0
+                let expected = if self.current_window_is_maximized(ctx) {
+                    crate::window_geometry::maximized_rect(display)
+                } else {
+                    self.fullscreen_target_rect(display)
                 };
-                return matches(crate::window_geometry::maximized_rect(display))
-                    || matches(crate::window_geometry::fullscreen_rect(display));
+                return (viewport.x - expected.width() as f32 / ppp).abs() <= 2.0
+                    && (viewport.y - expected.height() as f32 / ppp).abs() <= 2.0;
             }
         }
 
@@ -221,6 +229,107 @@ impl ImageViewer {
         let _ = self.apply_floating_layout_for_current_image_inner(ctx);
     }
 
+    /// Applies a floating layout's zoom and pan reset without placing the window.
+    ///
+    /// Deferred floating layouts use this once the window has reached the placement's target
+    /// size: the window is already where it belongs, so only the view switches to floating fit.
+    pub(crate) fn apply_floating_zoom_only(&mut self, zoom: f32) {
+        self.offset = egui::Vec2::ZERO;
+        self.zoom = zoom;
+        self.zoom_target = zoom;
+        self.zoom_velocity = 0.0;
+    }
+
+    /// The floating layout the current media wants: `(zoom, inner_size, outer_position)`.
+    ///
+    /// Does not change the zoom or place the window; the caller decides whether this is applied
+    /// now or waits in `pending_floating_layout` for the window to reach its target size.
+    fn floating_layout_target_for_current_image(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(f32, egui::Vec2, egui::Pos2)> {
+        if self.viewer_window_hidden {
+            return None;
+        }
+        let Some((media_w_u, media_h_u)) = self.media_display_dimensions() else {
+            return None;
+        };
+        let media_w = media_w_u as f32;
+        let media_h = media_h_u as f32;
+        let monitor = self.monitor_size_points(ctx);
+
+        if !self.config.floating_mode_remember_position {
+            let (zoom, size) = self.floating_layout_size_for_media(media_w, media_h, monitor)?;
+            self.floating_size_cap = Some(egui::vec2(media_w, media_h));
+            let position = self.floating_centred_position(ctx, size);
+            return Some((zoom, size, position));
+        }
+
+        // The first file of the session sets the ceiling the next/previous steps may grow to;
+        // a manual resize replaces it (`adopt_floating_resize_cap`).
+        let cap = self
+            .floating_size_cap
+            .get_or_insert(egui::vec2(media_w, media_h));
+        let (zoom, size) =
+            Self::floating_layout_size_for_media_capped(media_w, media_h, monitor, *cap)?;
+        let position = match self.floating_window_position {
+            Some(position) => self.floating_position_for_inner(ctx, position, size),
+            None => self.floating_centred_position(ctx, size),
+        };
+        Some((zoom, size, position))
+    }
+
+    /// Starts a floating layout whose zoom change waits for the window to reach its target size.
+    ///
+    /// `reset_fit` true fits the media and places the window to the floating layout rectangle;
+    /// false preserves the current zoom/pan and autosizes the window at that zoom (the
+    /// `fullscreen_reset_fit_on_mode_switch = false` behavior). Until the content rectangle
+    /// matches the target (or the bounded fallback expires) the current render is kept.
+    pub(crate) fn begin_deferred_floating_layout(&mut self, ctx: &egui::Context, reset_fit: bool) {
+        if self.viewer_window_hidden {
+            return;
+        }
+        if self.restore_viewer_size_pending {
+            self.apply_floating_layout_for_current_image(ctx);
+            return;
+        }
+        if reset_fit {
+            let Some((zoom, size, position)) = self.floating_layout_target_for_current_image(ctx)
+            else {
+                return;
+            };
+            #[cfg(target_os = "windows")]
+            let previous_pending_rect = self.pending_viewer_rect;
+            self.place_viewer_window(ctx, size, position);
+            #[cfg(target_os = "windows")]
+            if self.pending_viewer_rect != previous_pending_rect {
+                self.cover_next_placement = true;
+            }
+            self.pending_floating_layout = Some(PendingFloatingLayout {
+                target_inner_size: size,
+                armed_at: Instant::now(),
+                reset_fit: true,
+                target_zoom: zoom,
+            });
+        } else {
+            #[cfg(target_os = "windows")]
+            let previous_pending_rect = self.pending_viewer_rect;
+            let Some(size) = self.request_floating_autosize_inner(ctx) else {
+                return;
+            };
+            #[cfg(target_os = "windows")]
+            if self.pending_viewer_rect != previous_pending_rect {
+                self.cover_next_placement = true;
+            }
+            self.pending_floating_layout = Some(PendingFloatingLayout {
+                target_inner_size: size,
+                armed_at: Instant::now(),
+                reset_fit: false,
+                target_zoom: self.zoom,
+            });
+        }
+    }
+
     /// Lays out a media swap (next/previous load or the first video frame). A client-size change
     /// arms the one-frame pre-distort placement in `arm_floating_resize_pre_distort`.
     pub(crate) fn apply_floating_layout_for_media_swap(&mut self, ctx: &egui::Context) {
@@ -247,7 +356,6 @@ impl ImageViewer {
         };
         let media_w = media_w_u as f32;
         let media_h = media_h_u as f32;
-        let monitor = self.monitor_size_points(ctx);
 
         // A viewer reopened from the Stash keeps the size it was closed at: the file is fitted
         // into that window instead of the window being resized to the file.
@@ -263,44 +371,45 @@ impl ImageViewer {
             }
         }
 
-        if !self.config.floating_mode_remember_position {
-            // Every file is laid out on its own, centred: no remembered rectangle survives.
-            let Some((zoom, size)) = self.floating_layout_size_for_media(media_w, media_h, monitor)
-            else {
-                return None;
-            };
-            self.zoom = zoom;
-            self.zoom_target = zoom;
-            self.floating_size_cap = Some(egui::vec2(media_w, media_h));
-            // Size and corner together: the reference point of this layout is the centred
-            // floating window, and writing it in two placements shows the desktop in between.
-            let position = self.floating_centred_position(ctx, size);
-            self.place_viewer_window(ctx, size, position);
-            return Some(size);
-        }
-
-        // The first file of the session sets the ceiling the next/previous steps may grow to;
-        // a manual resize replaces it (`adopt_floating_resize_cap`).
-        let cap = self
-            .floating_size_cap
-            .get_or_insert(egui::vec2(media_w, media_h));
-        let Some((zoom, size)) =
-            Self::floating_layout_size_for_media_capped(media_w, media_h, monitor, *cap)
-        else {
-            return None;
-        };
-
-        self.zoom = zoom;
-        self.zoom_target = zoom;
-        // Keep the window where it is: re-centring every file is what made it jump around while
-        // walking a folder. The remembered corner is only nudged back if it fell entirely off
-        // the display.
-        let position = match self.floating_window_position {
-            Some(position) => self.floating_position_for_inner(ctx, position, size),
-            None => self.floating_centred_position(ctx, size),
-        };
+        let (zoom, size, position) = self.floating_layout_target_for_current_image(ctx)?;
+        self.apply_floating_zoom_only(zoom);
         self.place_viewer_window(ctx, size, position);
         Some(size)
+    }
+
+    /// Arms a floating fit for a maximized floating window being restored from the titlebar.
+    ///
+    /// The OS restore returns the window to its pre-maximize rectangle, so the refit waits for
+    /// that restored size (derived from the maximize anchor) and fits the media into it without
+    /// re-placing the window.
+    pub(crate) fn arm_floating_refit_after_titlebar_restore(&mut self, ctx: &egui::Context) {
+        let Some((media_w, media_h)) = self.media_display_dimensions() else {
+            return;
+        };
+        let ppp = ctx.pixels_per_point();
+        if !ppp.is_finite() || ppp <= 0.01 {
+            return;
+        }
+        let Some(anchor) = self.maximize_restore_anchor else {
+            return;
+        };
+        let chrome = self.outer_size_for_inner(ctx, egui::Vec2::ZERO);
+        let target_inner_size = egui::vec2(
+            (anchor.width() as f32 / ppp - chrome.x).max(1.0),
+            (anchor.height() as f32 / ppp - chrome.y).max(1.0),
+        );
+        let target_zoom = self
+            .fit_zoom_for_target_bounds(
+                target_inner_size,
+                egui::vec2(media_w as f32, media_h as f32),
+            )
+            .min(1.0);
+        self.pending_floating_layout = Some(PendingFloatingLayout {
+            target_inner_size,
+            armed_at: Instant::now(),
+            reset_fit: true,
+            target_zoom,
+        });
     }
 
     /// The user finished dragging a window edge: that size is the new ceiling for next/previous.

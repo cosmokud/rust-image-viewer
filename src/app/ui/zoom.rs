@@ -52,9 +52,12 @@ impl ImageViewer {
             Some(MediaType::Image) => {
                 // Images must have decoded content, an uploaded texture and settled layout
                 // before the cloaked window is shown; 2s fallback keeps slow/corrupt images
-                // from staying hidden forever.
-                let ready =
-                    self.image.is_some() && self.texture.is_some() && !self.pending_media_layout;
+                // from staying hidden forever. A fullscreen entry also waits for its deferred
+                // layout so the window is never revealed at the floating zoom.
+                let ready = self.image.is_some()
+                    && self.texture.is_some()
+                    && !self.pending_media_layout
+                    && !self.mode_state.pending_fullscreen_layout();
                 ready || self.startup_hide_started_at.elapsed() > Duration::from_secs(2)
             }
             Some(MediaType::Video) => {
@@ -66,6 +69,7 @@ impl ImageViewer {
                 // Safety fallback: don't stay hidden forever.
                 let ready = self.media_display_dimensions().is_some()
                     && !self.pending_media_layout
+                    && !self.mode_state.pending_fullscreen_layout()
                     && self.has_solo_video_surface();
                 ready || self.startup_hide_started_at.elapsed() > Duration::from_secs(2)
             }
@@ -110,6 +114,8 @@ impl ImageViewer {
             // Each mode lays the window out for itself, and the resize that does it is a
             // transition like any other: the frame being left stands over it.
             self.cover_next_placement = true;
+            // A deferred floating layout belongs to the mode being left.
+            self.pending_floating_layout = None;
             self.latch_bottom_overlays_hidden();
         }
         after

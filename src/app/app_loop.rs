@@ -99,19 +99,43 @@ impl ImageViewer {
         // The frame the app painted last, kept to stand over a resize that covers a display.
         #[cfg(target_os = "windows")]
         if self.transition_cover.is_none() {
-            let painted = self.pending_transition_screenshot.lock().take();
-            if let Some(image) = painted {
-                let [width, height] = image.size;
-                // In the layout the copying needs, and off the placement's path: the frame is
-                // stretched over the resize between two messages, with a refresh to spare.
-                let mut cover = Vec::with_capacity(width * height);
-                for pixel in &image.pixels {
-                    cover.push(
-                        (pixel.r() as u32) << 16 | (pixel.g() as u32) << 8 | pixel.b() as u32,
-                    );
+            let current_generation = self
+                .transition_cover_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let delivered = {
+                let mut slot = self.pending_transition_screenshot.lock();
+                match slot.as_ref() {
+                    Some(pending) if pending.generation == current_generation => slot.take(),
+                    // A delivery for a request that was replaced: never promote it to a cover.
+                    Some(_) => {
+                        *slot = None;
+                        None
+                    }
+                    None => None,
                 }
-                self.transition_cover = Some((width, height, cover));
-                ctx.request_repaint();
+            };
+            if let Some(pending) = delivered {
+                // The rect can have changed since the request: the frame belongs to the
+                // placement it was captured for, not to whatever placement is current now.
+                if self.pending_viewer_rect == Some(pending.rect) {
+                    let [width, height] = pending.image.size;
+                    // In the layout the copying needs, and off the placement's path: the frame is
+                    // stretched over the resize between two messages, with a refresh to spare.
+                    let mut cover = Vec::with_capacity(width * height);
+                    for pixel in &pending.image.pixels {
+                        cover.push(
+                            (pixel.r() as u32) << 16 | (pixel.g() as u32) << 8 | pixel.b() as u32,
+                        );
+                    }
+                    self.transition_cover = Some(TransitionCover {
+                        generation: pending.generation,
+                        rect: pending.rect,
+                        width,
+                        height,
+                        pixels: cover,
+                    });
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -279,6 +303,7 @@ impl ImageViewer {
 
         // Apply layout changes after image changes.
         if self.image_changed {
+            self.pending_floating_layout = None;
             self.clear_zoom_stage_click_handoff_state();
             // If we're about to enter fullscreen (startup or user toggle), skip applying
             // a floating layout first to avoid a one-frame flash.
@@ -306,6 +331,7 @@ impl ImageViewer {
 
         // Apply layout changes after image rotation (resize window to match new dimensions)
         if self.image_rotated {
+            self.pending_floating_layout = None;
             if self.mode().is_fullscreen() {
                 // Fullscreen: fit vertically to screen, centered.
                 // Don't call apply_fullscreen_layout_for_current_image here because it would
@@ -348,8 +374,12 @@ impl ImageViewer {
                     self.mode_state.set_force_floating_layout_once(false);
                     self.pending_media_layout = false;
                 } else if self.mode().is_fullscreen() {
-                    self.apply_fullscreen_layout_for_current_image(ctx);
-                    self.pending_media_layout = false;
+                    if self.mode_state.pending_fullscreen_layout() {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    } else {
+                        self.apply_fullscreen_layout_for_current_image(ctx);
+                        self.pending_media_layout = false;
+                    }
                 } else if window_is_maximized {
                     self.apply_maximized_layout_for_current_image(ctx);
                     self.pending_media_layout = false;
@@ -380,6 +410,8 @@ impl ImageViewer {
         if self.toggle_fullscreen {
             self.cancel_floating_zoom_stage_immediately();
             self.stop_manga_autoscroll();
+            // A floating layout armed by a previous transition belongs to the mode being left.
+            self.pending_floating_layout = None;
             let entering_fullscreen = !self.mode().is_fullscreen();
             let toggled_from_titlebar = self.toggle_fullscreen_from_titlebar;
             let window_was_maximized = self.current_window_is_maximized(ctx);
@@ -454,21 +486,23 @@ impl ImageViewer {
 
                     if use_native_transition {
                         if window_was_maximized {
-                            self.mode_state.set_pending_fullscreen_layout(false);
+                            self.set_pending_fullscreen_layout(false);
                             if !entering_titlebar_strip {
                                 self.apply_fullscreen_layout_for_current_image(ctx);
                             }
                         } else {
-                            self.mode_state
-                                .set_pending_fullscreen_layout(!entering_titlebar_strip);
+                            self.set_pending_fullscreen_layout(!entering_titlebar_strip);
                             self.request_native_maximize = Some(true);
                         }
                     } else {
-                        self.mode_state.set_pending_fullscreen_layout(false);
-
-                        if !entering_titlebar_strip {
-                            // Floating -> fullscreen preserves zoom/pan; other fullscreen entries keep existing layout rules.
-                            self.apply_fullscreen_layout_for_current_image(ctx);
+                        if entering_titlebar_strip {
+                            self.set_pending_fullscreen_layout(false);
+                        } else {
+                            // Keep the floating zoom/render while the window takes the fullscreen
+                            // rect: switching to the fullscreen fit before the window is that size
+                            // crops the media inside the floating window. The layout applies in
+                            // the pending block once the content rect matches the target.
+                            self.set_pending_fullscreen_layout(true);
                         }
 
                         // Use borderless "pseudo-fullscreen" instead of OS fullscreen.
@@ -484,7 +518,7 @@ impl ImageViewer {
                     // The guard may take sides again: the fullscreen rect is no longer wanted.
                     #[cfg(target_os = "windows")]
                     crate::windows_env::set_fullscreen_guard(false);
-                    self.mode_state.set_pending_fullscreen_layout(false);
+                    self.set_pending_fullscreen_layout(false);
                     if !preserve_strip_return_context {
                         self.clear_strip_return_context();
                     }
@@ -550,19 +584,21 @@ impl ImageViewer {
                     self.mode_state
                         .set_force_floating_layout_once(!preserve_fullscreen_floating_view_state);
 
+                    let reset_floating_fit = !preserve_fullscreen_floating_view_state;
+                    let defer_floating_layout = self.media_display_dimensions().is_some();
                     if use_native_transition && window_was_maximized {
-                        self.pending_media_layout = !preserve_fullscreen_floating_view_state;
                         self.request_native_maximize = Some(false);
-                    } else if self.media_display_dimensions().is_some() {
-                        if preserve_fullscreen_floating_view_state {
-                            self.request_floating_autosize(ctx);
-                        } else {
-                            self.apply_floating_layout_for_current_image(ctx);
-                        }
+                    }
+                    if defer_floating_layout {
+                        // Keep the fullscreen zoom/render while the window shrinks: the floating
+                        // fit is deferred until the content rect matches the target size (or the
+                        // bounded fallback expires), so no small floating picture is painted
+                        // inside the still-fullscreen window.
+                        self.begin_deferred_floating_layout(ctx, reset_floating_fit);
                         self.mode_state.set_force_floating_layout_once(false);
                         self.pending_media_layout = false;
                     } else {
-                        self.pending_media_layout = !preserve_fullscreen_floating_view_state
+                        self.pending_media_layout = reset_floating_fit
                             && matches!(self.current_media_type, Some(MediaType::Video));
                     }
                 }
@@ -626,9 +662,29 @@ impl ImageViewer {
         }
 
         if self.mode_state.pending_fullscreen_layout() {
-            if self.fullscreen_layout_ready(ctx) {
+            let timed_out = self
+                .pending_fullscreen_layout_armed_at
+                .is_some_and(|armed| armed.elapsed() >= PENDING_FULLSCREEN_LAYOUT_TIMEOUT);
+            if self.fullscreen_layout_ready(ctx) || timed_out {
                 self.apply_fullscreen_layout_for_current_image(ctx);
-                self.mode_state.set_pending_fullscreen_layout(false);
+                self.set_pending_fullscreen_layout(false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
+
+        if let Some(pending) = self.pending_floating_layout {
+            let viewport = ctx.content_rect().size();
+            let size_matches = (viewport.x - pending.target_inner_size.x).abs()
+                <= FLOATING_LAYOUT_SIZE_TOLERANCE_PT
+                && (viewport.y - pending.target_inner_size.y).abs()
+                    <= FLOATING_LAYOUT_SIZE_TOLERANCE_PT;
+            let timed_out = pending.armed_at.elapsed() >= PENDING_FLOATING_LAYOUT_TIMEOUT;
+            if size_matches || timed_out {
+                if pending.reset_fit {
+                    self.apply_floating_zoom_only(pending.target_zoom);
+                }
+                self.pending_floating_layout = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
@@ -999,6 +1055,12 @@ impl ImageViewer {
             // Pace all active vertical-scroll views (Masonry, Gallery, Long Strip) 1:1 with VSync.
             repaint_reason = "animation-immediate";
             ctx.request_repaint();
+        } else if resize_ghost_active() {
+            // Keep frames coming while the resize ghost is up so `step_resize_ghost` can take it
+            // down once a frame for the new rectangle was painted and flushed. `GHOST_LATEST`
+            // bounds the wait even if the app stalls.
+            repaint_reason = "resize-ghost";
+            ctx.request_repaint_after(Duration::from_millis(8));
         } else if let Some(grace_remaining) = floating_zoom_settle_grace {
             // Quiet settle grace after spring rest: sleep cheaply without spinning CPU/DWM;
             // any wheel tick, click, or key wakes immediately via `request_repaint()`.
@@ -1199,9 +1261,13 @@ impl ImageViewer {
         self.apply_pending_viewer_rect(ctx);
 
         // The frame laid out here is the one painted next, so the picture standing over a resize
-        // can come down with it.
+        // can come down with it. A frame whose layout switch is still waiting for the window to
+        // reach its target rectangle is not that frame yet: keep the cover up until the first
+        // frame laid out for the new size has been painted (the hard cap still bounds the wait).
         #[cfg(target_os = "windows")]
-        crate::windows_env::note_viewer_frame_painted();
+        if self.pending_floating_layout.is_none() && !self.mode_state.pending_fullscreen_layout() {
+            crate::windows_env::note_viewer_frame_painted();
+        }
         #[cfg(target_os = "windows")]
         self.note_floating_zoom_update_exit();
 
@@ -1226,6 +1292,16 @@ impl ImageViewer {
             crate::diag::frame(&stats);
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn resize_ghost_active() -> bool {
+    crate::windows_env::resize_ghost_active()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resize_ghost_active() -> bool {
+    false
 }
 
 impl ImageViewer {

@@ -251,6 +251,8 @@ impl ImageViewer {
         self.pending_window_resize = None;
         self.image_changed = false;
         self.pending_media_layout = false;
+        self.pending_floating_layout = None;
+        self.pending_fullscreen_layout_armed_at = None;
         self.saved_fullscreen_entry_index = None;
         self.fullscreen_view_states.clear();
         self.current_fullscreen_view_has_memory = false;
