@@ -1277,6 +1277,18 @@ pub(crate) struct PendingSoloVideoHandoff {
     pub(crate) needs_full_res_upgrade: bool,
 }
 
+/// In-flight async scan for a folder jump in the grid layouts.
+///
+/// The current folder/list/index/scroll stay untouched until the scan resolves, so cancelling
+/// from the loading modal is a no-op on the view state and cancels only this request.
+pub(crate) struct PendingFolderNavigation {
+    pub(crate) directory: PathBuf,
+    pub(crate) receiver: crossbeam_channel::Receiver<DirectoryScanResult>,
+    pub(crate) history_navigation: FolderHistoryNavigationKind,
+    pub(crate) history_target_index: Option<usize>,
+    pub(crate) started_at: Instant,
+}
+
 /// Live playhead the solo (LQ) player shares with its background HQ upgrade worker.
 ///
 /// Lock-free: the UI thread stores once per frame, the worker reads it off-thread while it picks

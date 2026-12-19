@@ -222,6 +222,28 @@ impl ImageViewer {
             return;
         }
 
+        // Esc cancels a pending folder jump even before the delayed modal appears; once
+        // the modal is visible, Back/Esc are the only input that may cancel it.
+        if self.pending_folder_navigation.is_some()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.cancel_pending_folder_navigation();
+            ctx.request_repaint();
+            self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
+            self.solo_scroll_tick_accumulator = 0.0;
+            self.solo_scroll_tick_accumulator_x = 0.0;
+            return;
+        }
+
+        // Once the modal is visible it owns all viewer input: only its Back button may
+        // cancel the pending jump.
+        if self.folder_loading_overlay_visible() {
+            self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
+            self.solo_scroll_tick_accumulator = 0.0;
+            self.solo_scroll_tick_accumulator_x = 0.0;
+            return;
+        }
+
         if !self.window_allows_keyboard_shortcuts(ctx) {
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
             return;

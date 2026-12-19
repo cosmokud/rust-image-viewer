@@ -196,6 +196,8 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_media_directory_scan_kind: Option<PendingMediaDirectoryScanKind>,
     /// Start time for the in-flight async directory scan.
     pub(crate) pending_media_directory_started_at: Option<Instant>,
+    /// Pending async folder jump from a folder card/breadcrumb in Gallery or Masonry.
+    pub(crate) pending_folder_navigation: Option<PendingFolderNavigation>,
     /// Next/previous/first/last navigation requested before the initial directory list has
     /// resolved; replayed as soon as the scan applies so startup input never gets dropped.
     pub(crate) pending_solo_navigation: Option<SoloPendingNavigation>,
@@ -1298,6 +1300,7 @@ impl ImageViewer {
             pending_media_directory_target: None,
             pending_media_directory_scan_kind: None,
             pending_media_directory_started_at: None,
+            pending_folder_navigation: None,
             pending_solo_navigation: None,
             next_media_load_request_id: 1,
             media_load_coordinator: MediaLoadCoordinator::new(),

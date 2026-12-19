@@ -77,15 +77,14 @@ impl MediaDirectoryIndex {
         }
     }
 
-    pub fn try_cached_media_for_path(&mut self, path: &Path) -> Option<Vec<PathBuf>> {
-        let parent = match path.parent() {
-            Some(parent) => parent.to_path_buf(),
-            None => return Some(vec![path.to_path_buf()]),
-        };
-
+    /// Fresh cached listing for `directory`, if one exists.
+    ///
+    /// Used by folder navigation to jump into a recently scanned folder without a
+    /// background round trip. A cache miss leaves the caller to start an async scan.
+    pub fn cached_media_for_directory(&mut self, directory: &Path) -> Option<Vec<PathBuf>> {
         // Fast path for rapid navigation in the same directory: avoid a filesystem
         // metadata syscall on every single next/prev action.
-        if let Some(entry) = self.cache.get(&parent) {
+        if let Some(entry) = self.cache.get(directory) {
             if entry.modified_at.is_some()
                 && entry.scanned_at.elapsed() < KNOWN_MTIME_REVALIDATE_INTERVAL
             {
@@ -94,8 +93,8 @@ impl MediaDirectoryIndex {
             }
         }
 
-        let modified_at = directory_modified_time(&parent);
-        if let Some(entry) = self.cache.get_mut(&parent) {
+        let modified_at = directory_modified_time(directory);
+        if let Some(entry) = self.cache.get_mut(directory) {
             if is_entry_fresh(entry, &modified_at) {
                 if entry.modified_at.is_some() {
                     entry.scanned_at = Instant::now();
@@ -108,35 +107,51 @@ impl MediaDirectoryIndex {
         None
     }
 
-    pub fn request_media_scan_for_path(
-        &mut self,
-        path: &Path,
-    ) -> Option<crossbeam_channel::Receiver<DirectoryScanResult>> {
-        let directory = match path.parent() {
+    pub fn try_cached_media_for_path(&mut self, path: &Path) -> Option<Vec<PathBuf>> {
+        let parent = match path.parent() {
             Some(parent) => parent.to_path_buf(),
-            None => return None,
+            None => return Some(vec![path.to_path_buf()]),
         };
 
+        self.cached_media_for_directory(&parent)
+    }
+
+    /// Start an async scan of `directory` itself and return its one-shot receiver.
+    ///
+    /// This is the folder-card/breadcrumb path (the target is always a directory), unlike
+    /// `request_media_scan_for_path` which anchors the scan to a file's parent directory.
+    pub fn request_media_scan_for_directory(
+        &mut self,
+        directory: &Path,
+    ) -> Option<crossbeam_channel::Receiver<DirectoryScanResult>> {
         self.stats.misses = self.stats.misses.saturating_add(1);
         self.stats.scans = self.stats.scans.saturating_add(1);
 
-        let scan_directory = directory.clone();
+        let scan_directory = directory.to_path_buf();
         let (tx, rx) = crossbeam_channel::bounded::<DirectoryScanResult>(1);
 
         crate::async_runtime::spawn_blocking_or_thread("media-directory-scan", move || {
-            // Always scan the containing directory key we cache under.
-            // This avoids accidentally scanning a child folder when `path`
-            // itself is a folder-navigation entry.
             let files = get_media_in_directory(&scan_directory);
-            let modified_at = directory_modified_time(&directory);
+            let modified_at = directory_modified_time(&scan_directory);
             let _ = tx.send(DirectoryScanResult {
-                directory,
+                directory: scan_directory,
                 files,
                 modified_at,
             });
         });
 
         Some(rx)
+    }
+
+    pub fn request_media_scan_for_path(
+        &mut self,
+        path: &Path,
+    ) -> Option<crossbeam_channel::Receiver<DirectoryScanResult>> {
+        let directory = path.parent()?.to_path_buf();
+        // Always scan the containing directory key we cache under.
+        // This avoids accidentally scanning a child folder when `path`
+        // itself is a folder-navigation entry.
+        self.request_media_scan_for_directory(&directory)
     }
 
     pub fn apply_directory_scan_result(&mut self, result: DirectoryScanResult) -> Vec<PathBuf> {

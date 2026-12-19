@@ -37,6 +37,8 @@ impl ImageViewer {
             self.set_solo_preload_momentum(SoloPreloadMomentum::Neutral);
         }
         self.pending_solo_navigation = None;
+        // An explicit media open supersedes a folder card/breadcrumb jump still scanning.
+        self.cancel_pending_folder_navigation();
 
         if self.mode().is_solo()
             && self.mode().layout() == MangaLayoutMode::Masonry

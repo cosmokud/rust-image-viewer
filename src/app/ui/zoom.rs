@@ -100,6 +100,9 @@ impl ImageViewer {
         let before = self.mode();
         let after = self.mode_state.transition(event);
         if after != before {
+            // A pending folder jump belongs to the grid layout it was started in; leaving
+            // that mode supersedes the scan so its stale result cannot land in another view.
+            self.cancel_pending_folder_navigation();
             // Each mode lays the window out for itself, and the resize that does it is a
             // transition like any other: the frame being left stands over it.
             self.cover_next_placement = true;
