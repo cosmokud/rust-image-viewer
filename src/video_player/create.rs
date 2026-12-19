@@ -304,6 +304,9 @@ where
     for decoder in memoized_silent_decoders(path) {
         demote_decoder(decoder);
     }
+    // The container's keyframe index is the same for every decoder attempt: parse it once
+    // here rather than once per retry.
+    let seek_keyframes_ns = load_seek_keyframes_ns(path);
     let mut silent_decoders: Vec<&'static str> = Vec::new();
     let mut attempts: usize = 0;
     // A file this process already failed on goes straight to the opaque path.
@@ -328,6 +331,7 @@ where
                 source_dimensions,
                 output_dimensions,
                 initial_suburi,
+                Arc::clone(&seek_keyframes_ns),
                 start.clone(),
                 &mut alpha_error,
             )

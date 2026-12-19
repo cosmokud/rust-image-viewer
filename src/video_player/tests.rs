@@ -28,6 +28,14 @@ mod tests {
     use super::*;
 
     #[test]
+    pub(crate) fn load_seek_keyframes_ns_is_empty_for_unsupported_or_missing_sources() {
+        // Unsupported container extensions and a missing file fall back to an empty index
+        // rather than an error; a shared load is what keeps retries from re-parsing it.
+        assert!(load_seek_keyframes_ns(Path::new("sample.avi")).is_empty());
+        assert!(load_seek_keyframes_ns(Path::new("sample.mp4")).is_empty());
+    }
+
+    #[test]
     pub(crate) fn software_fallback_comes_from_installed_decoders_only() {
         let nothing = |_: &str| false;
         // Hardware-only bundle: the demotion has no fallback and must be refused.
@@ -345,7 +353,454 @@ mod tests {
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
+            seek_keyframes_ns: Arc::new(Vec::new()),
+            seek_generation: AtomicU64::new(0),
+            eos_seen: AtomicBool::new(false),
+            pending_resume_after_seek: AtomicBool::new(false),
+            seek_decode_gate_attached: false,
+            seek_decode_gate: Mutex::new(SeekDecodeGate::default()),
         }
+    }
+
+    #[test]
+    pub(crate) fn seek_decode_gate_arms_disarms_and_ignores_stale_generations() {
+        let mut gate = SeekDecodeGate::default();
+        assert!(!gate.active);
+        gate.arm(7, 5_000_000_000);
+        assert!(gate.active);
+        assert_eq!(gate.generation, 7);
+        assert_eq!(gate.target_ns, 5_000_000_000);
+        assert!(gate.video_drop_active);
+        assert!(gate.audio_drop_active);
+        assert!(!gate.video_seg_rewritten);
+        assert!(!gate.audio_seg_rewritten);
+
+        // A stale generation never disarms a newer arm.
+        gate.disarm_if_generation(6);
+        assert!(gate.active, "stale generation wiped the armed gate");
+        gate.disarm_if_generation(7);
+        assert!(!gate.active);
+
+        gate.arm(8, 9_000_000_000);
+        gate.disarm();
+        assert!(!gate.active);
+        assert_eq!(gate.generation, 8);
+    }
+
+    #[test]
+    pub(crate) fn decode_through_segment_rewrite_preserves_fields_and_clamps_to_stop() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        let start = gst::ClockTime::from_seconds(10);
+        let stop = gst::ClockTime::from_seconds(30);
+        let time = gst::ClockTime::from_seconds(12);
+        let base = gst::ClockTime::from_seconds(5);
+        let offset = gst::ClockTime::from_nseconds(7);
+        let position = gst::ClockTime::from_seconds(11);
+        let rate = 1.5;
+        let flags = gst::SegmentFlags::RESET | gst::SegmentFlags::SEGMENT;
+        let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        segment.set_start(start);
+        segment.set_stop(stop);
+        segment.set_time(time);
+        segment.set_base(base);
+        segment.set_offset(offset);
+        segment.set_rate(rate);
+        segment.set_flags(flags);
+        segment.set_position(position);
+
+        let seqnum = gst::Seqnum::next();
+        let event = gst::event::Segment::builder(&segment)
+            .seqnum(seqnum)
+            .build();
+        let target_ns = 17_000_000_000u64;
+        let rewritten_event = rewrite_segment_event_for_target(&event, target_ns)
+            .expect("target after start rewrites");
+        assert_eq!(rewritten_event.seqnum(), seqnum, "event seqnum preserved");
+        let gst::EventView::Segment(segment_event) = rewritten_event.view() else {
+            panic!("rewritten event is still a segment");
+        };
+        let rewritten = segment_event
+            .segment()
+            .downcast_ref::<gst::ClockTime>()
+            .expect("time segment");
+        assert_eq!(
+            rewritten.start(),
+            Some(gst::ClockTime::from_nseconds(target_ns))
+        );
+        assert_eq!(
+            rewritten.time(),
+            Some(gst::ClockTime::from_nseconds(
+                time.nseconds() + (target_ns - start.nseconds())
+            ))
+        );
+        assert_eq!(rewritten.stop(), Some(stop));
+        assert_eq!(rewritten.base(), Some(base));
+        assert_eq!(rewritten.offset(), Some(offset));
+        assert_eq!(rewritten.rate(), rate);
+        assert_eq!(rewritten.flags(), flags);
+        assert_eq!(rewritten.position(), Some(position));
+
+        // Target at or before start: nothing to rewrite.
+        assert!(rewrite_segment_event_for_target(&event, 10_000_000_000).is_none());
+        assert!(rewrite_segment_event_for_target(&event, 5_000_000_000).is_none());
+
+        // Past EOF: clamped to stop so start never exceeds stop; time shifts by stop - start.
+        let clamped_ns = 40_000_000_000u64;
+        assert_eq!(
+            effective_seek_target_ns(clamped_ns, Some(stop.nseconds())),
+            stop.nseconds()
+        );
+        assert_eq!(effective_seek_target_ns(clamped_ns, None), clamped_ns);
+        let clamped_event = rewrite_segment_event_for_target(&event, clamped_ns)
+            .expect("past-EOF target clamps to stop and still rewrites");
+        let gst::EventView::Segment(segment_event) = clamped_event.view() else {
+            panic!("clamped event is still a segment");
+        };
+        let clamped = segment_event
+            .segment()
+            .downcast_ref::<gst::ClockTime>()
+            .expect("time segment");
+        assert_eq!(clamped.start(), Some(stop));
+        assert_eq!(clamped.stop(), Some(stop));
+        assert!(clamped.start() <= clamped.stop());
+        assert_eq!(
+            clamped.time(),
+            Some(gst::ClockTime::from_nseconds(
+                time.nseconds() + (stop.nseconds() - start.nseconds())
+            ))
+        );
+        assert_eq!(clamped_event.seqnum(), seqnum);
+
+        // A segment that is already empty at its stop (`start == stop`) needs no rewrite.
+        let mut empty = gst::FormattedSegment::<gst::ClockTime>::new();
+        empty.set_start(stop);
+        empty.set_stop(stop);
+        assert!(rewrite_segment_for_target(&empty, clamped_ns).is_none());
+    }
+
+    #[test]
+    pub(crate) fn decode_through_segment_position_maps_stream_target_through_offset() {
+        if VideoPlayer::ensure_init().is_err() {
+            return;
+        }
+        // Matroska-style segment: start == time -> identity.
+        let mut identity = gst::FormattedSegment::<gst::ClockTime>::new();
+        identity.set_start(gst::ClockTime::from_seconds(10));
+        identity.set_time(gst::ClockTime::from_seconds(10));
+        identity.set_stop(gst::ClockTime::from_seconds(30));
+        assert_eq!(
+            segment_position_target_ns(&identity, 17_000_000_000),
+            17_000_000_000
+        );
+
+        // MP4-style shifted segment: start 1.526s, time 0, stop 41.624s.
+        let start_ns = 1_526_000_000u64;
+        let stop_ns = 41_624_000_000u64;
+        let mut shifted = gst::FormattedSegment::<gst::ClockTime>::new();
+        shifted.set_start(gst::ClockTime::from_nseconds(start_ns));
+        shifted.set_time(gst::ClockTime::from_nseconds(0));
+        shifted.set_stop(gst::ClockTime::from_nseconds(stop_ns));
+        let target_ns = 1_064_250_000u64;
+        assert_eq!(
+            segment_position_target_ns(&shifted, target_ns),
+            target_ns + start_ns
+        );
+        // Past-EOF target clamps to stop.
+        assert_eq!(
+            segment_position_target_ns(&shifted, 45_000_000_000),
+            stop_ns
+        );
+        // The rewrite starts at the shifted raw position and keeps the stream time at the
+        // target equal to the target itself.
+        let rewritten = rewrite_segment_for_target(&shifted, target_ns + start_ns)
+            .expect("shifted target rewrites");
+        assert_eq!(
+            rewritten.start(),
+            Some(gst::ClockTime::from_nseconds(target_ns + start_ns))
+        );
+        assert_eq!(
+            rewritten.time(),
+            Some(gst::ClockTime::from_nseconds(target_ns))
+        );
+        assert_eq!(
+            rewritten.to_stream_time(gst::ClockTime::from_nseconds(target_ns + start_ns)),
+            Some(gst::ClockTime::from_nseconds(target_ns))
+        );
+    }
+
+    #[test]
+    pub(crate) fn seek_decode_gate_drops_pre_target_and_disarms_on_keep() {
+        let target = 10_000_000_000u64;
+        let mut gate = SeekDecodeGate::default();
+        gate.arm(3, target);
+        // Video drops until the first frame at/after the target, then disarms.
+        assert!(gate.drop_buffer(true, Some(target - 40_000_000), Some(40_000_000)));
+        assert!(gate.video_drop_active);
+        assert!(!gate.drop_buffer(true, Some(target + 10_000_000), Some(40_000_000)));
+        assert!(
+            !gate.video_drop_active,
+            "first kept video frame disarms video drops"
+        );
+        assert!(!gate.drop_buffer(true, Some(target - 40_000_000), Some(40_000_000)));
+
+        // Audio drops buffers ending at/before the target, keeps the spanning buffer,
+        // then disarms.
+        assert!(gate.drop_buffer(false, Some(target - 60_000_000), Some(20_000_000)));
+        assert!(gate.audio_drop_active);
+        assert!(!gate.drop_buffer(false, Some(target - 20_000_000), Some(40_000_000)));
+        assert!(
+            !gate.audio_drop_active,
+            "first kept audio buffer disarms audio drops"
+        );
+        assert!(!gate.drop_buffer(false, Some(target - 100_000_000), Some(20_000_000)));
+    }
+
+    #[test]
+    pub(crate) fn decode_through_drop_decisions_keep_the_target_buffer() {
+        let target = 10_000_000_000u64;
+        assert!(should_drop_video_buffer(Some(target - 40_000_000), target));
+        assert!(!should_drop_video_buffer(Some(target), target));
+        assert!(!should_drop_video_buffer(Some(target + 40_000_000), target));
+        assert!(!should_drop_video_buffer(None, target));
+
+        assert!(should_drop_audio_buffer(
+            Some(target - 40_000_000),
+            Some(20_000_000),
+            target
+        ));
+        assert!(should_drop_audio_buffer(
+            Some(target - 20_000_000),
+            Some(20_000_000),
+            target
+        ));
+        // A buffer spanning the target is kept so audioresample trims to the exact time.
+        assert!(!should_drop_audio_buffer(
+            Some(target - 20_000_000),
+            Some(40_000_000),
+            target
+        ));
+        assert!(!should_drop_audio_buffer(
+            Some(target),
+            Some(20_000_000),
+            target
+        ));
+        // Without a duration, fall back to comparing the PTS.
+        assert!(should_drop_audio_buffer(Some(target - 1), None, target));
+        assert!(!should_drop_audio_buffer(Some(target), None, target));
+        assert!(!should_drop_audio_buffer(None, None, target));
+    }
+
+    #[test]
+    pub(crate) fn control_seek_plan_uses_decode_through_only_for_accurate_video() {
+        let target = gst::ClockTime::from_seconds(25);
+        let keyframes = vec![0u64, 10_000_000_000, 20_000_000_000];
+        assert_eq!(
+            plan_control_seek(target, VideoSeekMode::Accurate, true, &keyframes),
+            SeekExecution::DecodeThrough {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: gst::ClockTime::from_seconds(20),
+                target_ns: 25_000_000_000,
+            }
+        );
+        // No container index: let the demuxer snap to the preceding keyframe.
+        assert_eq!(
+            plan_control_seek(target, VideoSeekMode::Accurate, true, &[]),
+            SeekExecution::DecodeThrough {
+                flags: gst::SeekFlags::FLUSH
+                    | gst::SeekFlags::KEY_UNIT
+                    | gst::SeekFlags::SNAP_BEFORE,
+                position: target,
+                target_ns: 25_000_000_000,
+            }
+        );
+        // Indexed drag previews seek straight to the preceding indexed keyframe: the
+        // demuxer's KEY_UNIT snap starts mid-GOP on open-GOP containers.
+        assert_eq!(
+            plan_control_seek(target, VideoSeekMode::Keyframe, true, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: gst::ClockTime::from_seconds(20),
+            }
+        );
+        // Without an index the drag preview falls back to the demuxer keyframe snap.
+        assert_eq!(
+            plan_control_seek(target, VideoSeekMode::Keyframe, true, &[]),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH
+                    | gst::SeekFlags::KEY_UNIT
+                    | gst::SeekFlags::SNAP_BEFORE,
+                position: target,
+            }
+        );
+        // Audio-only files keep the plain accurate seek.
+        assert_eq!(
+            plan_control_seek(target, VideoSeekMode::Accurate, false, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: target,
+            }
+        );
+    }
+
+    #[test]
+    pub(crate) fn sync_seek_plan_requires_video_and_gate() {
+        let target = gst::ClockTime::from_seconds(25);
+        let keyframes = vec![0u64, 10_000_000_000, 20_000_000_000];
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, false, true, &keyframes),
+            SeekExecution::DecodeThrough {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: gst::ClockTime::from_seconds(20),
+                target_ns: 25_000_000_000,
+            }
+        );
+        // Without the sink-bin probe the gate could never pass a target buffer.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, false, false, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: target,
+            }
+        );
+        // Audio-only stays plain accurate even if a gate is attached.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, true, true, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: target,
+            }
+        );
+        // Indexed drag previews seek to the preceding indexed keyframe even here.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Keyframe, false, true, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: gst::ClockTime::from_seconds(20),
+            }
+        );
+        // Unindexed drag previews keep the demuxer keyframe snap.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Keyframe, false, true, &[]),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH
+                    | gst::SeekFlags::KEY_UNIT
+                    | gst::SeekFlags::SNAP_BEFORE,
+                position: target,
+            }
+        );
+        // No container index: decode-through still applies, snapping in the demuxer.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, false, true, &[]),
+            SeekExecution::DecodeThrough {
+                flags: gst::SeekFlags::FLUSH
+                    | gst::SeekFlags::KEY_UNIT
+                    | gst::SeekFlags::SNAP_BEFORE,
+                position: target,
+                target_ns: 25_000_000_000,
+            }
+        );
+    }
+
+    #[test]
+    pub(crate) fn pending_resume_survives_track_switch_but_not_explicit_state_or_paused_seek() {
+        let state = test_video_state();
+        assert!(!state.has_pending_resume_after_seek());
+        state.set_pending_resume_after_seek(true);
+        assert!(state.has_pending_resume_after_seek());
+        state.clear_pending_resume_after_seek();
+        assert!(!state.has_pending_resume_after_seek());
+
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let queue = test_control_queue(wake_tx);
+
+        // A track switch supersedes a playing seek and keeps pending resume for the control
+        // thread's post-switch restore.
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(queued_subtitle(0)));
+        assert!(queue.state.has_pending_resume_after_seek());
+        assert!(queue.send(ControlCommand::SetAudio(Box::new(AudioSwitch {
+            index: 0,
+            streams: None,
+        }))));
+        assert!(queue.state.has_pending_resume_after_seek());
+
+        // Explicit play/pause/restart and paused seeks clear it so a user pause always wins.
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Pause));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Play));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Restart));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Seek {
+            target: gst::ClockTime::from_seconds(3),
+            mode: VideoSeekMode::Accurate,
+            paused: true,
+            has_video: true,
+            gen: 0,
+        }));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        // A playing seek leaves the resume pending until it runs and completes.
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Seek {
+            target: gst::ClockTime::from_seconds(4),
+            mode: VideoSeekMode::Accurate,
+            paused: false,
+            has_video: true,
+            gen: 0,
+        }));
+        assert!(queue.state.has_pending_resume_after_seek());
+    }
+
+    #[test]
+    pub(crate) fn control_queue_assigns_and_bumps_seek_generation() {
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let queue = test_control_queue(wake_tx);
+        assert_eq!(queue.state.seek_generation(), 0);
+
+        assert!(queue.send(queued_seek(1)));
+        let first = queue.state.seek_generation();
+        assert_eq!(first, 1);
+        {
+            let queued = queue.commands.lock();
+            assert!(matches!(
+                queued.front(),
+                Some(ControlCommand::Seek { gen, .. }) if *gen == first
+            ));
+        }
+
+        // A superseding seek bumps the generation and replaces the queued one.
+        assert!(queue.send(queued_seek(2)));
+        let second = queue.state.seek_generation();
+        assert_eq!(second, first + 1);
+        {
+            let queued = queue.commands.lock();
+            assert_eq!(queued.len(), 1);
+            assert!(matches!(
+                queued.front(),
+                Some(ControlCommand::Seek { target, gen, .. })
+                    if *gen == second && *target == gst::ClockTime::from_seconds(2)
+            ));
+        }
+
+        // State changes (Play/Pause) do not supersede or bump a seek.
+        assert!(queue.send(ControlCommand::Play));
+        assert_eq!(queue.state.seek_generation(), second);
+
+        // A restart or track switch supersedes an in-flight seek right away.
+        assert!(queue.send(ControlCommand::Restart));
+        assert_eq!(queue.state.seek_generation(), second + 1);
+        assert!(queue.send(queued_subtitle(0)));
+        assert_eq!(queue.state.seek_generation(), second + 2);
     }
 
     #[test]
@@ -2344,6 +2799,8 @@ mod tests {
             target: gst::ClockTime::from_seconds(seconds),
             mode: VideoSeekMode::Keyframe,
             paused: true,
+            has_video: true,
+            gen: 0,
         }
     }
 

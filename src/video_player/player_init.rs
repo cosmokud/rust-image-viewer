@@ -207,6 +207,25 @@ fn try_build_zero_copy_video_bin(
     Some((bin, upload))
 }
 
+/// Keyframe index for decode-through seeks: Matroska Cues / MP4 `stss` name every keyframe and
+/// parse in milliseconds. Unsupported containers or unreadable indices fall back to an empty
+/// index instead of failing playback.
+pub(crate) fn load_seek_keyframes_ns(path: &Path) -> Arc<Vec<u64>> {
+    Arc::new(match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("mkv") || ext.eq_ignore_ascii_case("webm") => {
+            matroska_video_keyframe_times_ns(path)
+        }
+        Some(ext)
+            if ext.eq_ignore_ascii_case("mp4")
+                || ext.eq_ignore_ascii_case("m4v")
+                || ext.eq_ignore_ascii_case("mov") =>
+        {
+            mp4_video_keyframe_times_ns(path)
+        }
+        _ => Vec::new(),
+    })
+}
+
 impl VideoPlayer {
     pub(crate) fn ensure_init() -> Result<(), String> {
         if !gstreamer_runtime_available() {
@@ -452,6 +471,7 @@ impl VideoPlayer {
     /// `playbin` is never given a `suburi` (see [`subtitles`]). An unreadable sidecar is logged
     /// and left unselected instead of failing the video.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         path: &Path,
         muted: bool,
@@ -463,6 +483,37 @@ impl VideoPlayer {
         source_dimensions: Option<(u32, u32)>,
         output_dimensions: Option<(u32, u32)>,
         initial_suburi: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::new_with_keyframes(
+            path,
+            muted,
+            initial_volume,
+            prefer_hardware_decode,
+            disable_hardware_decode,
+            enable_d3d12_decode,
+            prefer_zero_copy_gpu,
+            source_dimensions,
+            output_dimensions,
+            initial_suburi,
+            load_seek_keyframes_ns(path),
+        )
+    }
+
+    /// [`VideoPlayer::new`] with the container's keyframe index supplied by the caller, so a
+    /// decoder-fallback retry loop parses it once instead of once per attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_keyframes(
+        path: &Path,
+        muted: bool,
+        initial_volume: f64,
+        prefer_hardware_decode: bool,
+        disable_hardware_decode: bool,
+        enable_d3d12_decode: bool,
+        prefer_zero_copy_gpu: bool,
+        source_dimensions: Option<(u32, u32)>,
+        output_dimensions: Option<(u32, u32)>,
+        initial_suburi: Option<&Path>,
+        seek_keyframes_ns: Arc<Vec<u64>>,
     ) -> Result<Self, String> {
         // Deeply nested boxes overflow qtdemux's streaming-thread stack before
         // a bus error can be delivered, so refuse the file before any pipeline exists.
@@ -548,6 +599,30 @@ Ensure your GStreamer installation includes the playback elements (usually from 
         let pipeline = playbin
             .downcast::<gst::Pipeline>()
             .map_err(|_| "Failed to cast to Pipeline")?;
+
+        let state = Arc::new(VideoState {
+            frame_queue: Mutex::new(VecDeque::with_capacity(DEFAULT_FRAME_QUEUE_CAPACITY)),
+            frame_queue_capacity: AtomicUsize::new(DEFAULT_FRAME_QUEUE_CAPACITY),
+            buffer_pool: ArrayQueue::new(FRAME_BUFFER_POOL_CAPACITY),
+            video_width: AtomicU32::new(0),
+            video_height: AtomicU32::new(0),
+            wedged: AtomicBool::new(false),
+            sync_seek_in_progress: AtomicUsize::new(0),
+            control_seek_active: AtomicBool::new(false),
+            control_track_switch_active: AtomicBool::new(false),
+            queued_seek: AtomicBool::new(false),
+            queued_track_switch: AtomicBool::new(false),
+            seek_frame_primed: AtomicBool::new(false),
+            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+            samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
+            seek_keyframes_ns,
+            seek_generation: AtomicU64::new(0),
+            eos_seen: AtomicBool::new(false),
+            pending_resume_after_seek: AtomicBool::new(false),
+            seek_decode_gate_attached: true,
+            seek_decode_gate: Mutex::new(SeekDecodeGate::default()),
+        });
 
         // Create appsink for video frames.
         // On Windows DX12 `wgpu` when `output_dimensions == None`, prefer D3D12 (or D3D11)
@@ -636,6 +711,9 @@ Ensure your GStreamer installation includes the playback elements (usually from 
         video_bin
             .add_pad(&ghost_pad)
             .map_err(|e| format!("Failed to add ghost pad: {}", e))?;
+        // Downstream-only decode-through seek gate: rewrite the segment and drop pre-target
+        // buffers before the video bin's converter/appsink ever see them.
+        attach_seek_decode_probe(ghost_pad.upcast_ref::<gst::Pad>(), Arc::clone(&state), true);
 
         pipeline.set_property("video-sink", &video_bin);
 
@@ -674,27 +752,14 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             audio_bin
                 .add_pad(&audio_ghost_pad)
                 .map_err(|e| format!("Failed to add audio ghost pad: {}", e))?;
+            attach_seek_decode_probe(
+                audio_ghost_pad.upcast_ref::<gst::Pad>(),
+                Arc::clone(&state),
+                false,
+            );
 
             pipeline.set_property("audio-sink", &audio_bin);
         }
-
-        let state = Arc::new(VideoState {
-            frame_queue: Mutex::new(VecDeque::with_capacity(DEFAULT_FRAME_QUEUE_CAPACITY)),
-            frame_queue_capacity: AtomicUsize::new(DEFAULT_FRAME_QUEUE_CAPACITY),
-            buffer_pool: ArrayQueue::new(FRAME_BUFFER_POOL_CAPACITY),
-            video_width: AtomicU32::new(0),
-            video_height: AtomicU32::new(0),
-            wedged: AtomicBool::new(false),
-            sync_seek_in_progress: AtomicUsize::new(0),
-            control_seek_active: AtomicBool::new(false),
-            control_track_switch_active: AtomicBool::new(false),
-            queued_seek: AtomicBool::new(false),
-            queued_track_switch: AtomicBool::new(false),
-            seek_frame_primed: AtomicBool::new(false),
-            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
-            samples: AtomicU64::new(0),
-            d3d11_sync_fence: Mutex::new(None),
-        });
 
         // Set up appsink callbacks.
         // NOTE: In PAUSED state (e.g. when the user pauses or when seeking while paused),
@@ -716,6 +781,11 @@ Ensure your GStreamer installation includes the playback elements (usually from 
                     // frame is pulled with `try_pull_preroll` (see `prime_post_seek_frame_parts`).
                     if let Ok(sample) = sink.pull_preroll() {
                         process_video_sample(sample, state_clone_preroll.as_ref());
+                        if state_clone_preroll.seek_in_progress() {
+                            // The seek already pushed its clean target frame: the UI must
+                            // repaint now, even if a later poll sees the seek finished.
+                            state_clone_preroll.note_seek_frame_primed();
+                        }
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })

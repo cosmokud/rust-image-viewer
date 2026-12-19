@@ -23,6 +23,92 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// How one queued seek is executed on the control thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeekExecution {
+    /// Plain flushing seek with no downstream gate: audio-only files, keyframe drag
+    /// previews, and pipelines without the sink-bin decode-through probe.
+    Plain {
+        flags: gst::SeekFlags,
+        position: gst::ClockTime,
+    },
+    /// Downstream-only decode-through: pause, arm the gate at `target_ns`, seek to
+    /// `position` (the preceding keyframe when the container has an index), wait for the
+    /// paused target preroll, then resume if playback was active.
+    DecodeThrough {
+        flags: gst::SeekFlags,
+        position: gst::ClockTime,
+        target_ns: u64,
+    },
+}
+
+/// Decide how a queued seek should run.
+///
+/// Accurate video seeks use the downstream-only decode-through path: from the preceding
+/// keyframe when the container's index names one, or with demuxer keyframe snapping when
+/// the container has no index (WebM/AVI/TS/Cues-less MKV). Keyframe drag previews use the
+/// preceding indexed keyframe directly when the container has an index, falling back to the
+/// demuxer's keyframe snap without one; audio-only files keep the plain flushing seek.
+pub(crate) fn plan_control_seek(
+    target: gst::ClockTime,
+    mode: VideoSeekMode,
+    has_video: bool,
+    keyframes: &[u64],
+) -> SeekExecution {
+    if !has_video {
+        return SeekExecution::Plain {
+            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
+            position: target,
+        };
+    }
+    let target_ns = target.nseconds();
+    match preceding_keyframe_ns(keyframes, target_ns) {
+        Some(keyframe_ns) => {
+            if mode == VideoSeekMode::Keyframe {
+                // The demuxer's KEY_UNIT snap starts mid-GOP on open-GOP Matroska (no
+                // reference frame, DELTA_UNIT buffers), so indexed containers seek straight
+                // to the preceding indexed keyframe instead.
+                return SeekExecution::Plain {
+                    flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
+                    position: gst::ClockTime::from_nseconds(keyframe_ns),
+                };
+            }
+            SeekExecution::DecodeThrough {
+                flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
+                position: gst::ClockTime::from_nseconds(keyframe_ns),
+                target_ns,
+            }
+        }
+        None => {
+            if mode == VideoSeekMode::Keyframe {
+                return SeekExecution::Plain {
+                    flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
+                    position: target,
+                };
+            }
+            SeekExecution::DecodeThrough {
+                flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
+                position: target,
+                target_ns,
+            }
+        }
+    }
+}
+
+/// Decide how a seek that runs on the calling (off-UI) thread should run.
+///
+/// Decode-through needs both a video stream and the sink-bin probe that enforces
+/// [`SeekDecodeGate`]; keyframe drags and audio-only files keep the plain flushing seek.
+pub(crate) fn plan_sync_seek(
+    target: gst::ClockTime,
+    mode: VideoSeekMode,
+    audio_only: bool,
+    gate_attached: bool,
+    keyframes: &[u64],
+) -> SeekExecution {
+    plan_control_seek(target, mode, !audio_only && gate_attached, keyframes)
+}
+
 impl VideoPlayer {
     pub(crate) fn seek_flags_for_mode(mode: VideoSeekMode) -> gst::SeekFlags {
         match mode {
@@ -56,6 +142,19 @@ impl VideoPlayer {
         target: gst::ClockTime,
         mode: VideoSeekMode,
     ) -> Result<(), String> {
+        // Clamp a past-EOF target to the known duration: the decode-through segment rewrite
+        // must not be asked to seek past the stream end.
+        let target = match self.duration {
+            Some(duration) => {
+                let max_ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+                if target.nseconds() != u64::MAX && target.nseconds() > max_ns {
+                    gst::ClockTime::from_nseconds(max_ns)
+                } else {
+                    target
+                }
+            }
+            None => target,
+        };
         // Remember the target before either path runs: position queries answer
         // 0/nothing while the seek flushes and prerolls (see `seek_target`).
         if target.nseconds() != u64::MAX {
@@ -75,12 +174,15 @@ impl VideoPlayer {
             self.last_position.set(None);
             self.last_frame_pts = None;
             self.eos_seen = false;
+            self.state.clear_eos_seen();
             self.last_frame_at.set(None);
             self.play_started_at.set(Some(Instant::now()));
             let command = ControlCommand::Seek {
                 target,
                 mode,
                 paused: !self.is_playing,
+                has_video: !self.is_audio_only(),
+                gen: 0,
             };
             let sent = self
                 .control_queue
@@ -96,10 +198,15 @@ impl VideoPlayer {
         // Not on the UI thread (or no control queue): this seek runs here, so its window is a
         // matched pair around the blocking call, never a count a coalesced command could leak.
         self.state.begin_sync_seek();
+        // Supersede any in-flight decode-through seek and take ownership of the generation
+        // this seek's gate belongs to.
+        let generation = self.state.next_seek_generation();
+        self.state.disarm_seek_decode_gate();
         self.state.clear_frames();
         self.last_position.set(None);
         self.last_frame_pts = None;
         self.eos_seen = false;
+        self.state.clear_eos_seen();
         self.last_frame_at.set(None);
 
         // FIX: Wait for the pipeline to finish any pending state changes
@@ -107,28 +214,94 @@ impl VideoPlayer {
         // If it's already playing/paused, this returns instantly so scrubbing stays smooth!
         let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
 
-        let pipeline = self.pipeline.clone();
-        let seek_result = run_gst_with_timeout("seek", SEEK_TIMEOUT, move || {
-            pipeline.seek_simple(Self::seek_flags_for_mode(mode), target)
-        });
-        let seek_result = match seek_result {
-            Some(result) => result.map_err(|e| format!("Failed to seek: {}", e)),
-            None => {
-                self.state.mark_wedged();
-                // The decoder that hung the seek would be autoplugged again on the reload:
-                // demote the ones this pipeline uses so the retry actually decodes.
-                demote_active_decoders(&self.pipeline);
-                Err(
-                    "Timed out while seeking: the video pipeline is unresponsive (a hardware \
-                     decoder hang)."
-                        .to_string(),
-                )
+        let plan = plan_sync_seek(
+            target,
+            mode,
+            self.is_audio_only(),
+            self.state.seek_decode_gate_attached,
+            &self.state.seek_keyframes_ns,
+        );
+        let mut prime_after_seek = true;
+        let seek_result = match plan {
+            SeekExecution::DecodeThrough {
+                flags,
+                position,
+                target_ns,
+            } => {
+                let report = execute_decode_through_seek(
+                    &self.pipeline,
+                    &self.state,
+                    generation,
+                    DecodeThroughRequest {
+                        flags,
+                        position,
+                        target_ns,
+                        should_play: self.is_playing,
+                    },
+                );
+                match report.outcome {
+                    DecodeThroughOutcome::Reached | DecodeThroughOutcome::Eos => {
+                        if !self.is_playing {
+                            Ok(())
+                        } else {
+                            match resume_pipeline_playing(&self.pipeline, &self.state) {
+                                Ok(()) => Ok(()),
+                                Err(StateChangeFailure::Failed(err)) => {
+                                    Err(format!("Failed to resume playback: {}", err))
+                                }
+                                Err(StateChangeFailure::Wedged) => {
+                                    Err("Timed out while resuming playback: the video pipeline is \
+                                     unresponsive (a hardware decoder hang)."
+                                        .to_string())
+                                }
+                            }
+                        }
+                    }
+                    DecodeThroughOutcome::Superseded => {
+                        prime_after_seek = false;
+                        Ok(())
+                    }
+                    DecodeThroughOutcome::Wedged | DecodeThroughOutcome::TimedOut => {
+                        self.state.mark_wedged();
+                        // The decoder that hung the seek would be autoplugged again on the
+                        // reload: demote the ones this pipeline uses so the retry actually
+                        // decodes.
+                        demote_active_decoders(&self.pipeline);
+                        Err(
+                            "Timed out while seeking: the video pipeline is unresponsive (a \
+                             hardware decoder hang)."
+                                .to_string(),
+                        )
+                    }
+                    DecodeThroughOutcome::Failed(err) => Err(format!("Failed to seek: {}", err)),
+                }
+            }
+            SeekExecution::Plain { flags, position } => {
+                let pipeline = self.pipeline.clone();
+                let seek_result = run_gst_with_timeout("seek", SEEK_TIMEOUT, move || {
+                    pipeline.seek_simple(flags, position)
+                });
+                match seek_result {
+                    Some(result) => result.map_err(|e| format!("Failed to seek: {}", e)),
+                    None => {
+                        self.state.mark_wedged();
+                        // The decoder that hung the seek would be autoplugged again on the
+                        // reload: demote the ones this pipeline uses so the retry actually
+                        // decodes.
+                        demote_active_decoders(&self.pipeline);
+                        Err(
+                            "Timed out while seeking: the video pipeline is unresponsive (a \
+                             hardware decoder hang)."
+                                .to_string(),
+                        )
+                    }
+                }
             }
         };
 
         self.state.end_sync_seek();
 
-        if seek_result.is_ok() {
+        if seek_result.is_ok() && prime_after_seek {
             self.prime_post_seek_frame(mode);
         }
 

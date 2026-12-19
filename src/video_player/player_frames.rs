@@ -168,6 +168,12 @@ impl VideoPlayer {
             needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
             samples: AtomicU64::new(0),
             d3d11_sync_fence: Mutex::new(None),
+            seek_keyframes_ns: Arc::new(Vec::new()),
+            seek_generation: AtomicU64::new(0),
+            eos_seen: AtomicBool::new(false),
+            pending_resume_after_seek: AtomicBool::new(false),
+            seek_decode_gate_attached: false,
+            seek_decode_gate: Mutex::new(SeekDecodeGate::default()),
         });
         Some(Self {
             pipeline,
@@ -377,6 +383,7 @@ impl VideoPlayer {
         self.seek_target.set(Some((Duration::ZERO, Instant::now())));
         self.last_frame_pts = None;
         self.eos_seen = false;
+        self.state.clear_eos_seen();
         self.last_frame_at.set(None);
         self.is_playing = true;
         self.buffering_paused = false;

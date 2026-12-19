@@ -115,6 +115,11 @@ pub(crate) fn spawn_control_thread(
                 };
                 match command {
                     ControlCommand::Restart => {
+                        // Any gate from an aborted decode-through seek must not survive into
+                        // the restart; clear the shared EOS flag before the flush seek.
+                        worker_state.disarm_seek_decode_gate();
+                        worker_state.clear_pending_resume_after_seek();
+                        worker_state.clear_eos_seen();
                         // Nothing to do if the state transition is still pending (initial load).
                         let _ = pipeline.state(gst::ClockTime::from_mseconds(500));
 
@@ -192,33 +197,46 @@ pub(crate) fn spawn_control_thread(
                             SEEK_TIMEOUT,
                             move || apply_subtitle_switch(&switch_pipeline, &switch_state, &switch),
                         );
+                        let outcome = outcome.unwrap_or(CommandOutcome::Wedged);
+                        // A superseded playing seek left the pipeline PAUSED: restore the
+                        // playback the track switch interrupted unless a Pause won already.
+                        restore_pending_seek_playback(&pipeline, &worker_state, &event_tx);
                         worker_state.set_control_track_switch_active(false);
-                        report_command(
-                            &event_tx,
-                            outcome.unwrap_or(CommandOutcome::Wedged),
-                            WEDGE_SUBTITLE_SWITCH,
-                        );
+                        report_command(&event_tx, outcome, WEDGE_SUBTITLE_SWITCH);
                     }
                     ControlCommand::SetAudio(switch) => {
                         let switch_pipeline = pipeline.clone();
+                        let switch_state = Arc::clone(&worker_state);
                         let outcome = run_control_gst(
                             &worker_state,
                             "control-audio-switch",
                             STATE_CHANGE_TIMEOUT,
-                            move || apply_audio_switch(&switch_pipeline, &switch),
+                            move || apply_audio_switch(&switch_pipeline, &switch_state, &switch),
                         );
+                        let outcome = outcome.unwrap_or(CommandOutcome::Wedged);
+                        restore_pending_seek_playback(&pipeline, &worker_state, &event_tx);
                         worker_state.set_control_track_switch_active(false);
-                        report_command(
-                            &event_tx,
-                            outcome.unwrap_or(CommandOutcome::Wedged),
-                            WEDGE_AUDIO_SWITCH,
-                        );
+                        report_command(&event_tx, outcome, WEDGE_AUDIO_SWITCH);
                     }
                     ControlCommand::Seek {
                         target,
                         mode,
                         paused,
+                        has_video,
+                        gen,
                     } => {
+                        // A newer position-affecting command was enqueued after this one:
+                        // skip it completely without touching the pipeline or gate.
+                        if worker_state.seek_generation() != gen {
+                            worker_state.set_control_seek_active(false);
+                            continue;
+                        }
+                        let plan = plan_control_seek(
+                            target,
+                            mode,
+                            has_video,
+                            &worker_state.seek_keyframes_ns,
+                        );
                         // A flush seek waits on whatever state change is still pending (the
                         // initial preroll), briefly.
                         let state_pipeline = pipeline.clone();
@@ -227,40 +245,134 @@ pub(crate) fn spawn_control_thread(
                             Duration::from_millis(500),
                             move || state_pipeline.state(gst::ClockTime::from_mseconds(500)),
                         );
-
-                        let seek_pipeline = pipeline.clone();
-                        let seek =
-                            run_seek_gst(&worker_state, &pipeline, "control-seek", move || {
-                                seek_pipeline
-                                    .seek_simple(VideoPlayer::seek_flags_for_mode(mode), target)
-                            });
-                        match seek {
-                            Some(Ok(())) => {
-                                if paused {
-                                    // A paused pipeline shows the frame at the new position.
-                                    prime_post_seek_frame_parts(
-                                        &pipeline,
-                                        &video_sink,
-                                        &worker_state,
-                                        mode,
-                                    );
+                        if worker_state.seek_generation() != gen {
+                            worker_state.set_control_seek_active(false);
+                            continue;
+                        }
+                        match plan {
+                            SeekExecution::Plain { flags, position } => {
+                                // Keyframe previews and audio-only files use the plain flush
+                                // seek; no downstream gate may stay armed from an older seek.
+                                worker_state.disarm_seek_decode_gate();
+                                let resume_after_plain =
+                                    !paused && worker_state.has_pending_resume_after_seek();
+                                let seek_pipeline = pipeline.clone();
+                                let seek = run_seek_gst(
+                                    &worker_state,
+                                    &pipeline,
+                                    "control-seek",
+                                    move || seek_pipeline.seek_simple(flags, position),
+                                );
+                                match seek {
+                                    Some(Ok(())) => {
+                                        if paused {
+                                            worker_state.clear_pending_resume_after_seek();
+                                            if worker_state.seek_generation() == gen {
+                                                // A paused pipeline shows the frame at the new position.
+                                                prime_post_seek_frame_parts(
+                                                    &pipeline,
+                                                    &video_sink,
+                                                    &worker_state,
+                                                    mode,
+                                                );
+                                            }
+                                        } else if resume_after_plain
+                                            && worker_state.seek_generation() == gen
+                                        {
+                                            // A playing decode-through seek paused the pipeline
+                                            // before this keyframe preview superseded it.
+                                            apply_queued_state_change(
+                                                &pipeline,
+                                                &worker_state,
+                                                StateTarget::Playing,
+                                                &event_tx,
+                                            );
+                                        }
+                                    }
+                                    Some(Err(err)) => {
+                                        // Not fatal: playback survives a failed seek, so this is a
+                                        // transient notice, never a player teardown.
+                                        let _ = event_tx.try_send(ControlEvent::SeekFailed(
+                                            format!("Seek failed: {}", err),
+                                        ));
+                                    }
+                                    None => {
+                                        let _ =
+                                            event_tx.try_send(ControlEvent::Wedged("control-seek"));
+                                    }
+                                }
+                                // Only after the primed frame landed: the UI must not read the
+                                // pipeline while the seek's post-processing still runs.
+                                worker_state.set_control_seek_active(false);
+                            }
+                            SeekExecution::DecodeThrough {
+                                flags,
+                                position,
+                                target_ns,
+                            } => {
+                                let report = execute_decode_through_seek(
+                                    &pipeline,
+                                    &worker_state,
+                                    gen,
+                                    DecodeThroughRequest {
+                                        flags,
+                                        position,
+                                        target_ns,
+                                        should_play: !paused,
+                                    },
+                                );
+                                match report.outcome {
+                                    DecodeThroughOutcome::Superseded => {
+                                        worker_state.set_control_seek_active(false);
+                                        continue;
+                                    }
+                                    DecodeThroughOutcome::Wedged
+                                    | DecodeThroughOutcome::TimedOut => {
+                                        let _ =
+                                            event_tx.try_send(ControlEvent::Wedged("control-seek"));
+                                        worker_state.set_control_seek_active(false);
+                                        continue;
+                                    }
+                                    DecodeThroughOutcome::Failed(err) => {
+                                        let _ = event_tx.try_send(ControlEvent::SeekFailed(
+                                            format!("Seek failed: {}", err),
+                                        ));
+                                        worker_state.set_control_seek_active(false);
+                                        continue;
+                                    }
+                                    DecodeThroughOutcome::Reached | DecodeThroughOutcome::Eos => {
+                                        if paused {
+                                            if worker_state.samples.load(Ordering::Relaxed)
+                                                != report.samples_before
+                                            {
+                                                // `new_preroll` already pushed the clean
+                                                // target frame into `state`.
+                                                worker_state.note_seek_frame_primed();
+                                            } else if report.outcome
+                                                == DecodeThroughOutcome::Reached
+                                            {
+                                                // No preroll callback delivered a frame: pull it.
+                                                prime_post_seek_frame_parts(
+                                                    &pipeline,
+                                                    &video_sink,
+                                                    &worker_state,
+                                                    mode,
+                                                );
+                                            }
+                                        }
+                                        if !paused && worker_state.seek_generation() == gen {
+                                            apply_queued_state_change(
+                                                &pipeline,
+                                                &worker_state,
+                                                StateTarget::Playing,
+                                                &event_tx,
+                                            );
+                                        }
+                                        worker_state.set_control_seek_active(false);
+                                    }
                                 }
                             }
-                            Some(Err(err)) => {
-                                // Not fatal: playback survives a failed seek, so this is a
-                                // transient notice, never a player teardown.
-                                let _ = event_tx.try_send(ControlEvent::SeekFailed(format!(
-                                    "Seek failed: {}",
-                                    err
-                                )));
-                            }
-                            None => {
-                                let _ = event_tx.try_send(ControlEvent::Wedged("control-seek"));
-                            }
                         }
-                        // Only after the primed frame landed: the UI must not read the
-                        // pipeline while the seek's post-processing still runs.
-                        worker_state.set_control_seek_active(false);
                     }
                 }
             }
@@ -281,23 +393,108 @@ pub(crate) fn spawn_control_thread(
 /// One flush seek, on whatever thread the caller already holds `playbin` from. The caller's
 /// command flags (a track switch, or a synchronous seek) keep the UI off the pipeline; this
 /// marks the seek itself too, so the frame path drops the samples the flush discards.
+///
+/// Video reloads use the PAUSED decode-through path so the target frame is the clean decoded
+/// frame, preserving whether playback was active; audio-only reloads keep the plain
+/// `FLUSH | ACCURATE` seek.
 pub(crate) fn apply_flush_seek(
     pipeline: &gst::Pipeline,
     state: &VideoState,
     target: gst::ClockTime,
 ) -> CommandOutcome {
     state.set_control_seek_active(true);
+    state.disarm_seek_decode_gate();
+    state.clear_eos_seen();
+    let outcome = if state.seek_decode_gate_attached
+        && pipeline_has_video_for_decode_through(pipeline, state)
+    {
+        apply_decode_through_flush_seek(pipeline, state, target)
+    } else {
+        apply_plain_flush_seek(pipeline, state, target)
+    };
+    state.set_control_seek_active(false);
+    outcome
+}
+
+fn apply_plain_flush_seek(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    target: gst::ClockTime,
+) -> CommandOutcome {
     let seek_pipeline = pipeline.clone();
     let seek = run_seek_gst(state, pipeline, "control-flush-seek", move || {
         seek_pipeline.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)
     });
-    state.set_control_seek_active(false);
     match seek {
         Some(Ok(())) => CommandOutcome::Done,
         Some(Err(err)) => {
             CommandOutcome::Failed(format!("Failed to reload the current position: {}", err))
         }
         None => CommandOutcome::Wedged,
+    }
+}
+
+fn apply_decode_through_flush_seek(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    target: gst::ClockTime,
+) -> CommandOutcome {
+    let was_playing = state.has_pending_resume_after_seek() || pipeline_is_playing(pipeline);
+    let generation = state.seek_generation();
+    let SeekExecution::DecodeThrough {
+        flags,
+        position,
+        target_ns,
+    } = plan_control_seek(
+        target,
+        VideoSeekMode::Accurate,
+        true,
+        &state.seek_keyframes_ns,
+    )
+    else {
+        return apply_plain_flush_seek(pipeline, state, target);
+    };
+    let report = execute_decode_through_seek(
+        pipeline,
+        state,
+        generation,
+        DecodeThroughRequest {
+            flags,
+            position,
+            target_ns,
+            should_play: was_playing,
+        },
+    );
+    match report.outcome {
+        DecodeThroughOutcome::Reached | DecodeThroughOutcome::Eos => {
+            if !was_playing {
+                return CommandOutcome::Done;
+            }
+            match resume_pipeline_playing(pipeline, state) {
+                Ok(()) => CommandOutcome::Done,
+                Err(StateChangeFailure::Failed(err)) => {
+                    CommandOutcome::Failed(format!("Failed to resume playback: {}", err))
+                }
+                Err(StateChangeFailure::Wedged) => CommandOutcome::Wedged,
+            }
+        }
+        DecodeThroughOutcome::Superseded => CommandOutcome::Done,
+        DecodeThroughOutcome::Failed(err) => {
+            CommandOutcome::Failed(format!("Failed to reload the current position: {}", err))
+        }
+        DecodeThroughOutcome::Wedged | DecodeThroughOutcome::TimedOut => CommandOutcome::Wedged,
+    }
+}
+
+fn pipeline_is_playing(pipeline: &gst::Pipeline) -> bool {
+    let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+    matches!(current, gst::State::Playing) || matches!(pending, gst::State::Playing)
+}
+
+fn pipeline_has_video_for_decode_through(pipeline: &gst::Pipeline, state: &VideoState) -> bool {
+    match get_optional_i32_or_u32_property(pipeline.upcast_ref(), "n-video") {
+        Some(count) => count > 0,
+        None => state.samples.load(Ordering::Relaxed) > 0,
     }
 }
 
@@ -361,6 +558,234 @@ pub(crate) fn run_seek_gst<T: Send + 'static>(
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeSeekOutcome {
+    Reached,
+    Eos,
+    Superseded,
+    Wedged,
+    TimedOut,
+}
+
+/// Wait for the paused decode-through preroll, giving up the moment the seek is superseded,
+/// the bus reports EOS, the pipeline wedges, or `timeout` elapses.
+fn wait_for_decode_through_preroll(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    generation: u64,
+    timeout: Duration,
+) -> DecodeSeekOutcome {
+    let started = Instant::now();
+    loop {
+        if state.seek_generation() != generation {
+            return DecodeSeekOutcome::Superseded;
+        }
+        let (result, current, pending) = pipeline.state(gst::ClockTime::from_mseconds(5));
+        // A paused pipeline reports `Paused`/`VoidPending` for a moment right after a flush
+        // seek is issued (before the new preroll cycle starts), so only accept that state once
+        // the gate actually passed a video buffer at/after the target.
+        let video_target_seen = state.seek_decode_gate.lock().video_target_seen();
+        if matches!(result, Ok(gst::StateChangeSuccess::Success))
+            && current == gst::State::Paused
+            && pending == gst::State::VoidPending
+            && video_target_seen
+        {
+            return DecodeSeekOutcome::Reached;
+        }
+        if state.is_wedged() {
+            return DecodeSeekOutcome::Wedged;
+        }
+        if state.eos_seen.load(Ordering::Acquire) {
+            return DecodeSeekOutcome::Eos;
+        }
+        if started.elapsed() >= timeout {
+            return DecodeSeekOutcome::TimedOut;
+        }
+    }
+}
+
+/// One PAUSED decode-through seek: the plan [`plan_control_seek`] picked plus the play state
+/// the caller wants after the paused target preroll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeThroughRequest {
+    pub(crate) flags: gst::SeekFlags,
+    pub(crate) position: gst::ClockTime,
+    pub(crate) target_ns: u64,
+    /// `true` resumes `Playing` after the paused preroll (the caller does the state change);
+    /// `false` leaves the pipeline PAUSED with the target frame primed.
+    pub(crate) should_play: bool,
+}
+
+/// How one PAUSED decode-through seek ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeThroughOutcome {
+    /// The downstream gate passed a buffer at/after the target and the paused preroll settled.
+    Reached,
+    /// The stream reached EOS before the target (a past-EOF seek).
+    Eos,
+    /// A newer position-affecting command bumped the seek generation.
+    Superseded,
+    /// The pipeline stopped answering.
+    Wedged,
+    /// The paused preroll did not land within `SEEK_TIMEOUT`.
+    TimedOut,
+    /// Pausing or issuing the seek returned a GStreamer error.
+    Failed(String),
+}
+
+/// What one decode-through seek did, for callers that need to prime a paused frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeThroughReport {
+    pub(crate) outcome: DecodeThroughOutcome,
+    /// Sample count just before the seek was issued; a change means the preroll callback
+    /// delivered the target frame.
+    pub(crate) samples_before: u64,
+}
+
+/// Run one PAUSED decode-through seek: pause, arm the downstream [`SeekDecodeGate`] at the
+/// target, flush-seek to the plan's position, wait for the paused target preroll, and disarm
+/// the gate. Leaves the pipeline PAUSED; `should_play` records the pending resume used by
+/// [`restore_pending_seek_playback`] when a superseding track switch runs next.
+pub(crate) fn execute_decode_through_seek(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    generation: u64,
+    request: DecodeThroughRequest,
+) -> DecodeThroughReport {
+    let DecodeThroughRequest {
+        flags,
+        position,
+        target_ns,
+        should_play,
+    } = request;
+    let mut report = DecodeThroughReport {
+        outcome: DecodeThroughOutcome::Wedged,
+        samples_before: state.samples.load(Ordering::Relaxed),
+    };
+    // Decode-through runs from PAUSED: the pause preroll is what delivers the clean target
+    // frame before playback resumes.
+    let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+    if current != gst::State::Paused || pending != gst::State::VoidPending {
+        let pause_pipeline = pipeline.clone();
+        let pause = run_control_gst(
+            state,
+            "control-seek-paused",
+            STATE_CHANGE_TIMEOUT,
+            move || pause_pipeline.set_state(gst::State::Paused),
+        );
+        match pause {
+            Some(Ok(_)) => {}
+            Some(Err(err)) => {
+                state.disarm_seek_decode_gate_if_generation(generation);
+                report.outcome = DecodeThroughOutcome::Failed(format!("{}", err));
+                return report;
+            }
+            None => {
+                state.disarm_seek_decode_gate_if_generation(generation);
+                report.outcome = DecodeThroughOutcome::Wedged;
+                return report;
+            }
+        }
+    }
+    if state.seek_generation() != generation {
+        report.outcome = DecodeThroughOutcome::Superseded;
+        return report;
+    }
+    // Paused a playing pipeline: record the resume a superseding command owes playback.
+    state.set_pending_resume_after_seek(should_play);
+    // Clear EOS before issuing the seek: a stale EOS from before must not abort the wait; a
+    // seek at the end posts a fresh one.
+    state.clear_eos_seen();
+    state.arm_seek_decode_gate(generation, target_ns);
+    report.samples_before = state.samples.load(Ordering::Relaxed);
+    let seek_pipeline = pipeline.clone();
+    let seek = run_seek_gst(state, pipeline, "control-seek", move || {
+        seek_pipeline.seek_simple(flags, position)
+    });
+    match seek {
+        Some(Ok(())) => {}
+        Some(Err(err)) => {
+            state.disarm_seek_decode_gate_if_generation(generation);
+            report.outcome = DecodeThroughOutcome::Failed(format!("{}", err));
+            return report;
+        }
+        None => {
+            state.disarm_seek_decode_gate_if_generation(generation);
+            report.outcome = DecodeThroughOutcome::Wedged;
+            return report;
+        }
+    }
+    report.outcome =
+        match wait_for_decode_through_preroll(pipeline, state, generation, SEEK_TIMEOUT) {
+            DecodeSeekOutcome::Reached => {
+                state.disarm_seek_decode_gate_if_generation(generation);
+                DecodeThroughOutcome::Reached
+            }
+            DecodeSeekOutcome::Eos => {
+                state.disarm_seek_decode_gate_if_generation(generation);
+                DecodeThroughOutcome::Eos
+            }
+            DecodeSeekOutcome::Superseded => {
+                state.disarm_seek_decode_gate_if_generation(generation);
+                DecodeThroughOutcome::Superseded
+            }
+            DecodeSeekOutcome::Wedged => {
+                state.disarm_seek_decode_gate_if_generation(generation);
+                DecodeThroughOutcome::Wedged
+            }
+            DecodeSeekOutcome::TimedOut => {
+                state.disarm_seek_decode_gate_if_generation(generation);
+                state.mark_wedged();
+                demote_active_decoders(pipeline);
+                DecodeThroughOutcome::TimedOut
+            }
+        };
+    report
+}
+
+/// Failure of one bounded pipeline state change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StateChangeFailure {
+    Failed(String),
+    Wedged,
+}
+
+/// Resume `Playing` after a paused decode-through seek, bounded by the state-change timeout,
+/// and clear the pending-resume flag once the attempt is made.
+pub(crate) fn resume_pipeline_playing(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+) -> Result<(), StateChangeFailure> {
+    let resume_pipeline = pipeline.clone();
+    let result = run_control_gst(
+        state,
+        "control-state-playing",
+        STATE_CHANGE_TIMEOUT,
+        move || resume_pipeline.set_state(gst::State::Playing),
+    );
+    state.clear_pending_resume_after_seek();
+    match result {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(err)) => Err(StateChangeFailure::Failed(format!("{}", err))),
+        None => Err(StateChangeFailure::Wedged),
+    }
+}
+
+/// Restore `Playing` after a track switch superseded a decode-through playing seek: the
+/// aborted seek paused the pipeline and left its pending resume set. Explicit `Pause` clears
+/// the flag before it runs, so a user pause still wins.
+pub(crate) fn restore_pending_seek_playback(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    event_tx: &crossbeam_channel::Sender<ControlEvent>,
+) {
+    if state.is_wedged() || !state.has_pending_resume_after_seek() {
+        return;
+    }
+    state.clear_pending_resume_after_seek();
+    apply_queued_state_change(pipeline, state, StateTarget::Playing, event_tx);
+}
+
 /// One queued `play`/`pause`: the wait lives here, the UI thread only enqueued it.
 pub(crate) fn apply_queued_state_change(
     pipeline: &gst::Pipeline,
@@ -368,6 +793,7 @@ pub(crate) fn apply_queued_state_change(
     target: StateTarget,
     event_tx: &crossbeam_channel::Sender<ControlEvent>,
 ) {
+    state.clear_pending_resume_after_seek();
     let (name, gst_state, verb) = match target {
         StateTarget::Playing => ("control-state-playing", gst::State::Playing, "resume"),
         StateTarget::Paused => ("control-state-paused", gst::State::Paused, "pause"),

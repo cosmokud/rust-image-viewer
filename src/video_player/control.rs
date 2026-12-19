@@ -43,11 +43,15 @@ pub(crate) enum ControlCommand {
     SetAudio(Box<AudioSwitch>),
     /// A position request, run on the control thread like every other blocking `playbin` call.
     /// `paused` is the play state the UI saw when it enqueued the seek: a paused pipeline gets
-    /// its post-seek frame primed once the seek succeeds.
+    /// its post-seek frame primed once the seek succeeds. `has_video` selects the plain
+    /// audio-only seek instead of the video decode-through path. `gen` is assigned by
+    /// [`ControlQueue::send`] so the control thread can abort a superseded seek immediately.
     Seek {
         target: gst::ClockTime,
         mode: VideoSeekMode,
         paused: bool,
+        has_video: bool,
+        gen: u64,
     },
 }
 
@@ -121,6 +125,19 @@ impl ControlCommand {
         )
     }
 
+    /// Whether enqueuing this command supersedes any in-flight decode-through seek: a new
+    /// position request, a restart, or a track switch must abort the old seek before it can
+    /// finish into the new command.
+    pub(crate) fn bumps_seek_generation(&self) -> bool {
+        matches!(
+            self,
+            ControlCommand::Seek { .. }
+                | ControlCommand::Restart
+                | ControlCommand::SetSubtitle(_)
+                | ControlCommand::SetAudio(_)
+        )
+    }
+
     /// Queued state changes supersede each other (latest wins). A `Seek` is a position request,
     /// not a state: a newer one supersedes an older one (latest-wins scrubbing), but it never
     /// coalesces with a state change or a track switch.
@@ -178,7 +195,21 @@ pub(crate) struct ControlQueue {
 
 impl ControlQueue {
     /// Non-blocking. `false` only when the control thread is gone: the caller retries next frame.
-    pub(crate) fn send(&self, command: ControlCommand) -> bool {
+    pub(crate) fn send(&self, mut command: ControlCommand) -> bool {
+        // Bump before the command is even queued: an in-flight seek sees the new generation
+        // on its next poll and aborts without touching the gate of what comes next.
+        if command.bumps_seek_generation() {
+            let generation = self.state.next_seek_generation();
+            if let ControlCommand::Seek { gen, .. } = &mut command {
+                *gen = generation;
+            }
+        }
+        // An explicit play/pause/restart or paused seek decides the intended play state now;
+        // a track switch must not auto-resume a pause the user just asked for.
+        if command.is_state_change() || matches!(command, ControlCommand::Seek { paused: true, .. })
+        {
+            self.state.clear_pending_resume_after_seek();
+        }
         {
             let mut queued = self.commands.lock();
             if command.is_state_change() {
