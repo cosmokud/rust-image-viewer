@@ -1913,6 +1913,10 @@ static IN_NATIVE_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
 /// path, so the end of the move loop owes egui the `WM_LBUTTONUP` winit would otherwise post.
 static NATIVE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Set when a `WM_SIZE` arrives inside the current native move loop: a real resize (or a
+/// `WM_DPICHANGED` rect change) needs frames again, so `WM_PAINT` forwarding resumes at once.
+static NATIVE_MOVE_SAW_SIZE: AtomicBool = AtomicBool::new(false);
+
 /// True while Windows' modal move/size loop owns the window's rectangle.
 pub fn is_native_size_move_active() -> bool {
     IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) || NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
@@ -1938,6 +1942,16 @@ fn should_suppress_moved_during_native_drag(in_native_size_move: bool, flags: u3
     in_native_size_move && (flags & winapi::um::winuser::SWP_NOSIZE) != 0
 }
 
+/// Whether a `WM_PAINT` (or `WM_ERASEBKGND`) this proc sees belongs to a pure native move:
+/// inside the OS move loop and no `WM_SIZE` seen yet, so the window is only being translated.
+/// The retained DX12 swapchain surface moves with the window; forwarding the paint would run
+/// a full app frame per OS step and cap the drag at the app's frame rate instead of the
+/// display's refresh rate.
+#[inline]
+fn should_suppress_paint_during_native_drag(in_native_size_move: bool, saw_size: bool) -> bool {
+    in_native_size_move && !saw_size
+}
+
 /// Most distinct `WM_WINDOWPOSCHANGED` flag combinations kept in a drag's diag summary.
 const NATIVE_DRAG_FLAG_CAP: usize = 8;
 
@@ -1958,6 +1972,7 @@ struct NativeDragStats {
     wm_size: u32,
     wm_mousemove: u32,
     wm_paint: u32,
+    wm_paint_suppressed: u32,
     flags: Vec<DragFlagSample>,
 }
 
@@ -1971,6 +1986,7 @@ impl NativeDragStats {
             wm_size: 0,
             wm_mousemove: 0,
             wm_paint: 0,
+            wm_paint_suppressed: 0,
             flags: Vec::with_capacity(NATIVE_DRAG_FLAG_CAP),
         }
     }
@@ -2928,15 +2944,15 @@ unsafe extern "system" fn scale_change_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     use winapi::um::winuser::{
-        CallWindowProcW, GetAsyncKeyState, GetKeyState, GWL_STYLE, HTCAPTION, SC_MAXIMIZE,
-        STYLESTRUCT, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
-        VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE,
-        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
-        WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING,
-        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-        WM_XBUTTONDOWN,
+        CallWindowProcW, GetAsyncKeyState, GetKeyState, ValidateRect, GWL_STYLE, HTCAPTION,
+        SC_MAXIMIZE, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSIZE,
+        SWP_NOZORDER, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT, WA_INACTIVE, WINDOWPOS,
+        WM_ACTIVATE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+        WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+        WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE,
+        WM_STYLECHANGING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
+        WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
     };
 
     let previous = PREVIOUS_WNDPROC.load(Ordering::SeqCst);
@@ -2971,6 +2987,21 @@ unsafe extern "system" fn scale_change_wndproc(
 
     if msg == WM_PAINT && crate::diag::enabled() && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) {
         note_native_drag(|stats| stats.wm_paint += 1);
+    }
+
+    if msg == WM_PAINT
+        && should_suppress_paint_during_native_drag(
+            IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire),
+            NATIVE_MOVE_SAW_SIZE.load(Ordering::Acquire),
+        )
+    {
+        if crate::diag::enabled() {
+            note_native_drag(|stats| stats.wm_paint_suppressed += 1);
+        }
+        // Validate the update region so Windows stops re-posting `WM_PAINT`; the DX12 flip-model
+        // swapchain keeps its presented surface independently of the invalid region.
+        unsafe { ValidateRect(hwnd, std::ptr::null()) };
+        return 0;
     }
 
     if msg == WM_MOUSEMOVE && crate::diag::enabled() && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire)
@@ -3062,6 +3093,12 @@ unsafe extern "system" fn scale_change_wndproc(
 
     // Filled with the viewer's background rather than left to the desktop.
     if msg == WM_ERASEBKGND {
+        if should_suppress_paint_during_native_drag(
+            IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire),
+            NATIVE_MOVE_SAW_SIZE.load(Ordering::Acquire),
+        ) {
+            return 1;
+        }
         if erase_window_background(hwnd, wparam as winapi::shared::windef::HDC) {
             return 1;
         }
@@ -3072,6 +3109,7 @@ unsafe extern "system" fn scale_change_wndproc(
     // moved by the compositor, not by app frames. Mark it so per-step `Moved` notifications
     // are suppressed and the app's geometry passes stand aside for the duration.
     if msg == WM_ENTERSIZEMOVE {
+        NATIVE_MOVE_SAW_SIZE.store(false, Ordering::Release);
         IN_NATIVE_SIZE_MOVE.store(true, Ordering::Release);
         if crate::diag::enabled() {
             *NATIVE_DRAG_STATS
@@ -3098,6 +3136,7 @@ unsafe extern "system" fn scale_change_wndproc(
         if NATIVE_DRAG_ACTIVE.swap(false, Ordering::AcqRel) {
             // The modal loop ended without `WM_EXITSIZEMOVE` ever firing.
             crate::diag::trace("drag", "cancel no_exitsizemove");
+            NATIVE_MOVE_SAW_SIZE.store(false, Ordering::Release);
             IN_NATIVE_SIZE_MOVE.store(false, Ordering::Release);
             if (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 {
                 post_left_button_up_at_cursor(hwnd);
@@ -3107,6 +3146,7 @@ unsafe extern "system" fn scale_change_wndproc(
     }
 
     if msg == WM_EXITSIZEMOVE {
+        NATIVE_MOVE_SAW_SIZE.store(false, Ordering::Release);
         IN_NATIVE_SIZE_MOVE.store(false, Ordering::Release);
         if crate::diag::enabled() {
             let stats = NATIVE_DRAG_STATS
@@ -3136,13 +3176,14 @@ unsafe extern "system" fn scale_change_wndproc(
                 crate::diag::trace(
                     "drag",
                     &format!(
-                        "exit dur_ms={ms:.1} wpc_suppressed={} wpc_forwarded={} wpc_per_s={wpc_per_s:.1} wm_move={} wm_size={} wm_mousemove={} wm_paint={} flags=[{flags}]",
+                        "exit dur_ms={ms:.1} wpc_suppressed={} wpc_forwarded={} wpc_per_s={wpc_per_s:.1} wm_move={} wm_size={} wm_mousemove={} wm_paint={} wm_paint_suppressed={} flags=[{flags}]",
                         stats.wpc_suppressed,
                         stats.wpc_forwarded,
                         stats.wm_move,
                         stats.wm_size,
                         stats.wm_mousemove,
                         stats.wm_paint,
+                        stats.wm_paint_suppressed,
                     ),
                 );
             }
@@ -3260,8 +3301,12 @@ unsafe extern "system" fn scale_change_wndproc(
             // the OS move loop would take the mutex per pixel for a rectangle that is not final.
             return result;
         }
-        if msg == WM_SIZE && crate::diag::enabled() && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) {
-            note_native_drag(|stats| stats.wm_size += 1);
+        if msg == WM_SIZE && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) {
+            // Any real size change inside the move loop resumes normal `WM_PAINT` forwarding.
+            NATIVE_MOVE_SAW_SIZE.store(true, Ordering::Release);
+            if crate::diag::enabled() {
+                note_native_drag(|stats| stats.wm_size += 1);
+            }
         }
         if msg == WM_SIZE && size_change_crosses_a_display(hwnd) {
             // The window has nothing drawn yet for the size it just took: with no background brush
@@ -4107,6 +4152,14 @@ mod native_drag_tests {
     }
 
     #[test]
+    fn paint_is_suppressed_only_during_a_pure_native_move() {
+        assert!(should_suppress_paint_during_native_drag(true, false));
+        assert!(!should_suppress_paint_during_native_drag(true, true));
+        assert!(!should_suppress_paint_during_native_drag(false, false));
+        assert!(!should_suppress_paint_during_native_drag(false, true));
+    }
+
+    #[test]
     fn moved_is_suppressed_only_inside_a_native_move_without_a_size_change() {
         use winapi::um::winuser::{SWP_NOMOVE, SWP_NOSIZE};
 
@@ -4162,5 +4215,6 @@ mod native_drag_tests {
         assert_eq!(stats.wm_size, 0);
         assert_eq!(stats.wm_mousemove, 0);
         assert_eq!(stats.wm_paint, 0);
+        assert_eq!(stats.wm_paint_suppressed, 0);
     }
 }
