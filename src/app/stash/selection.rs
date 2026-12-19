@@ -138,7 +138,7 @@ impl ImageViewer {
     }
 
     /// Menu: Select All stays reachable with an empty selection; the rest needs one. The open
-    /// actions sit in their own group between Delete from Stash and the clipboard actions.
+    /// actions sit in their own group between Remove from Stash and the clipboard actions.
     pub(crate) fn stash_menu_entries(&self) -> Vec<StashMenuEntry> {
         let mut entries = vec![StashMenuEntry::Action(StashAction::SelectAll)];
         if !self.stash_selection_active() {

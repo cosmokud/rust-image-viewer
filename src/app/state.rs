@@ -688,7 +688,7 @@ impl StashAction {
         match self {
             Self::SelectAll => "Select All",
             Self::DeselectAll => "Deselect All",
-            Self::DeleteFromStash => "Delete from Stash",
+            Self::DeleteFromStash => "Remove from Stash",
             Self::OpenFileLocation => "Open File Location",
             Self::OpenInDefaultApp => "Open in Default App",
             Self::OpenWith => "Open With...",
