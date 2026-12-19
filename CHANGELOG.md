@@ -2,6 +2,10 @@
 
 ## [0.5.7] - Unreleased
 
+### Added
+
+- **Seamless next/previous loading in Floating and Solo Fullscreen**: the previous image stays on screen and a playing video keeps playing while the next/previous file loads; it swaps in the moment the next file is ready. Only after `solo_navigation_loading_delay_ms` (Settings → Appearance → Overlays, default 500 ms) does a subtle translucent spinner + `Loading next image...` / `Loading next video...` overlay appear over the previous frame, without replacing it with a black background. `solo_navigation_loading_overlay_opacity` (same card, 0–100%, default 33%) controls how transparent the overlay's scrim and pill are; 100% is the full-strength overlay, and the spinner and text stay opaque.
+
 ### Changed
 
 - **Legacy no-GStreamer installer renamed**: releases from 0.5.7 ship it as `rust-image-viewer_<version>_x64-setup-legacy-no-gstreamer.exe` (was `-setup-no-gstreamer-legacy.exe`), so the legacy installers sort together. Older releases keep the old name; the in-app updater falls back to it for this variant.

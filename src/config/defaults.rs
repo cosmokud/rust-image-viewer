@@ -124,6 +124,8 @@ impl Config {
             manga_mipmap_video_thumbnails: true,
             manga_mipmap_min_side: 128,
             show_loading_spinners: true,
+            solo_navigation_loading_delay_ms: 500,
+            solo_navigation_loading_overlay_opacity: 33,
             anim_hover_delay_ms: 0,
             metadata_exif: true,
             metadata_iptc: false,

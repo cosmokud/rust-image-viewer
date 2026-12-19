@@ -522,12 +522,12 @@ pub(crate) fn floating_size_cap_keeps_a_media_larger_than_the_display_fitted() {
 }
 
 #[test]
-pub(crate) fn image_navigation_does_not_retain_previous_texture_placeholder() {
-    assert!(!ImageViewer::retain_visible_media_placeholder_for_swap(
+pub(crate) fn navigation_retains_previous_media_for_every_supported_target() {
+    assert!(ImageViewer::retain_visible_media_placeholder_for_swap(
         false,
         Some(MediaType::Image)
     ));
-    assert!(!ImageViewer::retain_visible_media_placeholder_for_swap(
+    assert!(ImageViewer::retain_visible_media_placeholder_for_swap(
         true,
         Some(MediaType::Image)
     ));
@@ -535,6 +535,70 @@ pub(crate) fn image_navigation_does_not_retain_previous_texture_placeholder() {
         false,
         Some(MediaType::Video)
     ));
+    assert!(!ImageViewer::retain_visible_media_placeholder_for_swap(
+        false, None
+    ));
+}
+
+#[test]
+pub(crate) fn solo_navigation_keeps_previous_image_visible_until_next_ready() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from("image_a.png");
+    let image_b = PathBuf::from("image_b.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_a.clone(),
+        ImageFrame::from_rgba(vec![255, 0, 0, 255], 4, 4, 0),
+        4,
+        4,
+    ));
+    viewer.texture = Some(ctx.load_texture(
+        "previous_image_frame",
+        egui::ColorImage::filled([4, 4], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    viewer.image_texture_dims = Some((4, 4));
+    viewer.zoom = 2.0;
+    viewer.zoom_target = 2.0;
+
+    viewer.set_current_index_clamped(1);
+    viewer.load_media_internal(&image_b, true);
+
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(
+        viewer.texture.is_some(),
+        "previous image texture must stay on screen while the next image loads"
+    );
+    assert!(viewer.image.is_none());
+    assert_eq!(viewer.image_texture_dims, Some((4, 4)));
+    assert!(viewer.defer_media_view_reset);
+    assert_eq!(viewer.zoom, 2.0);
+    assert!(viewer.pending_media_load.is_some());
+    assert!(
+        !viewer.pending_media_layout,
+        "floating layout must stay on the retained image until the swap"
+    );
+    assert_eq!(
+        ImageViewer::solo_loading_overlay_text(
+            viewer.pending_media_load.as_ref().unwrap().kind,
+            viewer.retained_media_placeholder_visible,
+        ),
+        "Loading next image..."
+    );
+    let threshold = Duration::from_millis(viewer.config.solo_navigation_loading_delay_ms as u64);
+    assert_eq!(
+        ImageViewer::solo_pending_load_overlay_state(
+            true,
+            Some(Duration::ZERO),
+            viewer.retained_media_placeholder_visible,
+            threshold,
+        ),
+        (false, Some(threshold))
+    );
 }
 
 #[test]
@@ -3621,34 +3685,56 @@ pub(crate) fn manga_placeholder_spinner_wake_schedules_300ms_threshold_and_respe
 }
 
 #[test]
-pub(crate) fn solo_pending_load_spinner_appears_after_threshold_on_retained_placeholder() {
-    let threshold = ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER;
+pub(crate) fn solo_pending_load_overlay_waits_for_threshold_on_retained_media() {
+    let threshold = Duration::from_millis(500);
     let repaint = ImageViewer::MANGA_PLACEHOLDER_SPINNER_REPAINT;
 
-    // Disabled in config -> hidden, no repaint.
-    assert_eq!(
-        ImageViewer::solo_pending_load_spinner_state(false, Some(Duration::from_secs(5)), false),
-        (false, None)
-    );
     // No pending load -> hidden, no repaint.
     assert_eq!(
-        ImageViewer::solo_pending_load_spinner_state(true, None, false),
+        ImageViewer::solo_pending_load_overlay_state(true, None, false, threshold),
         (false, None)
     );
-    // Non-retained placeholder -> spinner shows immediately at 16ms cadence.
+    // Non-retained placeholder (cold open) -> overlay shows immediately at 16ms cadence.
     assert_eq!(
-        ImageViewer::solo_pending_load_spinner_state(true, Some(Duration::from_millis(5)), false),
+        ImageViewer::solo_pending_load_overlay_state(
+            true,
+            Some(Duration::from_millis(5)),
+            false,
+            threshold
+        ),
         (true, Some(repaint))
     );
-    // Retained placeholder below 300ms -> no flash yet, but schedules wake at 300ms.
+    // Retained previous frame below 500ms -> untouched, schedules wake at the threshold.
     assert_eq!(
-        ImageViewer::solo_pending_load_spinner_state(true, Some(Duration::from_millis(100)), true),
+        ImageViewer::solo_pending_load_overlay_state(
+            true,
+            Some(Duration::from_millis(100)),
+            true,
+            threshold
+        ),
         (false, Some(threshold - Duration::from_millis(100)))
     );
-    // Retained placeholder at/past 300ms -> spinner appears and animates at 16ms.
+    // Retained previous frame at/past 500ms -> overlay appears and animates at 16ms.
     assert_eq!(
-        ImageViewer::solo_pending_load_spinner_state(true, Some(threshold), true),
+        ImageViewer::solo_pending_load_overlay_state(true, Some(threshold), true, threshold),
         (true, Some(repaint))
+    );
+    // Spinner disabled still shows the text overlay after the threshold, without animation wake.
+    assert_eq!(
+        ImageViewer::solo_pending_load_overlay_state(false, Some(threshold), true, threshold),
+        (true, None)
+    );
+    assert_eq!(
+        ImageViewer::solo_loading_overlay_text(PendingMediaLoadKind::Image, true),
+        "Loading next image..."
+    );
+    assert_eq!(
+        ImageViewer::solo_loading_overlay_text(PendingMediaLoadKind::Video, true),
+        "Loading next video..."
+    );
+    assert_eq!(
+        ImageViewer::solo_loading_overlay_text(PendingMediaLoadKind::Image, false),
+        "Loading image..."
     );
 }
 
@@ -6442,7 +6528,7 @@ pub(crate) fn install_manga_video_texture_clears_opposite_storage_and_updates_lr
 }
 
 #[test]
-pub(crate) fn solo_to_solo_navigation_preserves_outgoing_video_surface_when_not_pinned() {
+pub(crate) fn solo_to_solo_navigation_keeps_previous_video_playing_while_next_loads() {
     let mut viewer = ImageViewer::default();
     let video_b = PathBuf::from("video_b.mp4");
     let image_c = PathBuf::from("image_c.png");
@@ -6468,15 +6554,22 @@ pub(crate) fn solo_to_solo_navigation_preserves_outgoing_video_surface_when_not_
     viewer.video_texture_source_path = Some(video_b.clone());
     viewer.video_texture_dims = Some((1920, 1080));
 
-    // Navigate Solo Video B -> Image C (no Solo GPU placeholder pinned): moves Solo -> Manga(1).
+    // Navigate Solo Video B -> Image C: Video B keeps playing on the Solo surface while the
+    // replacement loads, so the surface must NOT be stolen into the manga tile cache.
     viewer.load_media_internal(&image_c, true);
 
     assert_eq!(
-        viewer.manga_video_gpu_surfaces.get(&1),
-        Some(&(crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080)),
-        "outgoing Video B GPU surface must be preserved in manga_video_gpu_surfaces when not pinned"
+        viewer.solo_video_gpu_surface,
+        Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080)),
+        "previous Video B surface must stay live on Solo while Image C loads"
     );
-    assert_eq!(viewer.manga_video_texture_paths.get(&1), Some(&video_b));
+    assert!(
+        viewer.video_player.is_some(),
+        "previous Video B player must keep playing while Image C loads"
+    );
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(!viewer.manga_video_gpu_surfaces.contains_key(&1));
+    assert_eq!(viewer.manga_video_texture_paths.get(&1), None);
     assert_eq!(
         viewer.manga_video_preview_resume_by_path.get(&video_b),
         Some(&21.0),
@@ -6484,7 +6577,7 @@ pub(crate) fn solo_to_solo_navigation_preserves_outgoing_video_surface_when_not_
     );
 
     // Now test Solo Video B -> Video A with retain_visible_media_until_ready=true (GPU placeholder pinned):
-    // VideoSurfaceKey::Solo MUST remain pinned for transition_placeholder (not stolen).
+    // VideoSurfaceKey::Solo MUST remain pinned for the retained previous video (not stolen).
     viewer.set_image_list_raw(vec![video_a.clone(), video_b.clone(), image_c]);
     viewer.set_current_index_clamped(1);
     viewer.clear_manga_video_textures();

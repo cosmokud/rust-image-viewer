@@ -267,6 +267,12 @@ pub struct Config {
     pub manga_mipmap_min_side: u32,
     /// Animate a spinner on tiles that have been waiting for their texture.
     pub show_loading_spinners: bool,
+    /// Delay (ms) before the loading overlay appears over the previous media while navigating
+    /// next/previous in Floating or Solo Fullscreen. 0 shows it immediately.
+    pub solo_navigation_loading_delay_ms: u32,
+    /// Opacity (%) of the navigation loading overlay's scrim and pill (0-100). 100 draws the
+    /// full-strength overlay; the spinner and loading text stay opaque at every value.
+    pub solo_navigation_loading_overlay_opacity: u8,
     /// Delay (ms) before a newly focused animated tile starts preparing/streaming.
     /// 0 (the default) starts immediately on hover/center, including mid-scroll; higher
     /// values debounce focus churn while scrolling so passed-over tiles never decode.

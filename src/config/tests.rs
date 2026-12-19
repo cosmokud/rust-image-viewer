@@ -268,6 +268,49 @@ pub(crate) fn decode_limits_in_config_ini_are_not_limited_to_the_slider_range() 
 }
 
 #[test]
+pub(crate) fn solo_navigation_loading_overlay_opacity_defaults_to_33_and_parses() {
+    assert_eq!(
+        Config::parse_ini("").solo_navigation_loading_overlay_opacity,
+        33
+    );
+    assert_eq!(
+        Config::parse_ini("[Performance]\nsolo_navigation_loading_overlay_opacity = 25\n")
+            .solo_navigation_loading_overlay_opacity,
+        25
+    );
+    assert_eq!(
+        Config::parse_ini("[Performance]\nloading_overlay_opacity = 80\n")
+            .solo_navigation_loading_overlay_opacity,
+        80
+    );
+    assert_eq!(
+        Config::parse_ini("[Performance]\nloading_overlay_opacity = 500\n")
+            .solo_navigation_loading_overlay_opacity,
+        100
+    );
+}
+
+#[test]
+pub(crate) fn solo_navigation_loading_delay_defaults_to_500_ms_and_parses() {
+    assert_eq!(Config::parse_ini("").solo_navigation_loading_delay_ms, 500);
+    assert_eq!(
+        Config::parse_ini("[Performance]\nsolo_navigation_loading_delay_ms = 750\n")
+            .solo_navigation_loading_delay_ms,
+        750
+    );
+    assert_eq!(
+        Config::parse_ini("[Performance]\nloading_overlay_delay_ms = 120\n")
+            .solo_navigation_loading_delay_ms,
+        120
+    );
+    assert_eq!(
+        Config::parse_ini("[Performance]\nnavigation_loading_delay_ms = 0\n")
+            .solo_navigation_loading_delay_ms,
+        0
+    );
+}
+
+#[test]
 pub(crate) fn anim_hover_delay_defaults_to_zero_and_parses() {
     assert_eq!(Config::parse_ini("").anim_hover_delay_ms, 0);
     assert_eq!(

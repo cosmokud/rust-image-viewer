@@ -98,6 +98,16 @@ impl ImageViewer {
                 self.video_texture_dims
                     .or_else(|| self.solo_video_gpu_surface.map(|(_, w, h)| (w, h)))
             }
+        } else if self.retained_media_placeholder_visible {
+            // The visible frame belongs to the previous media while the next file loads, so
+            // its texture dimensions (not the incoming target's header dimensions) drive
+            // drawing/hit-testing/zoom math during the wait.
+            if let Some(dims) = self.image_texture_dims {
+                Some(dims)
+            } else {
+                self.video_texture_dims
+                    .or_else(|| self.solo_video_gpu_surface.map(|(_, w, h)| (w, h)))
+            }
         } else if matches!(self.current_media_type, Some(MediaType::Image)) {
             Self::pending_image_display_dimensions(
                 self.retained_media_placeholder_visible,

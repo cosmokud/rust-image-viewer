@@ -25,83 +25,59 @@ impl ImageViewer {
         _is_fullscreen: bool,
         target_media_type: Option<MediaType>,
     ) -> bool {
-        matches!(target_media_type, Some(MediaType::Video))
+        target_media_type.is_some()
     }
 
-    pub(crate) fn capture_current_media_placeholder(
-        &self,
-        target_media_type: Option<MediaType>,
-    ) -> Option<ModeSwitchPlaceholder> {
-        match target_media_type? {
-            MediaType::Image => {
-                let texture = self.texture.as_ref()?.clone();
-                let dims = self
-                    .image_texture_dims
-                    .or_else(|| self.image.as_ref().map(|img| img.display_dimensions()))?;
-
-                Some(ModeSwitchPlaceholder {
-                    payload: ModeSwitchPlaceholderPayload::Texture(texture),
-                    dims,
-                    media_type: MediaType::Image,
+    /// Captures whatever is visibly on screen right now (image frame or video frame/surface),
+    /// independent of the media type being loaded next. Used to keep the previous file visible
+    /// while next/previous navigation loads the replacement in the background.
+    pub(crate) fn capture_current_media_placeholder(&self) -> Option<ModeSwitchPlaceholder> {
+        if let Some(tex) = self.video_texture.as_ref() {
+            let dims = self.video_texture_dims.or_else(|| {
+                self.video_player.as_ref().and_then(|player| {
+                    let dims = player.dimensions();
+                    (dims.0 > 0 && dims.1 > 0).then_some(dims)
                 })
-            }
-            MediaType::Video => {
-                // FIX: If we have an active fullscreen video texture/surface, use it.
-                // OTHERWISE, if we are in manga/masonry mode, pull the active hovered video!
-                let (payload, dims) = if let Some(tex) = self.video_texture.as_ref() {
-                    let d = self.video_texture_dims.or_else(|| {
-                        self.video_player.as_ref().and_then(|player| {
-                            let dims = player.dimensions();
-                            (dims.0 > 0 && dims.1 > 0).then_some(dims)
-                        })
-                    })?;
-                    (ModeSwitchPlaceholderPayload::Texture(tex.clone()), d)
-                } else if let Some((surface_kind, w, h)) = self.solo_video_gpu_surface {
-                    let d = self
-                        .video_texture_dims
-                        .or_else(|| {
-                            self.video_player.as_ref().and_then(|player| {
-                                let dims = player.dimensions();
-                                (dims.0 > 0 && dims.1 > 0).then_some(dims)
-                            })
-                        })
-                        .unwrap_or((w, h));
-                    (
-                        ModeSwitchPlaceholderPayload::GpuVideoSurface {
-                            kind: surface_kind,
-                            key: crate::wgpu_shaders::VideoSurfaceKey::Solo,
-                        },
-                        d,
-                    )
-                } else if self.mode().is_manga() {
-                    if let Some((tex, w, h)) = self.manga_video_textures.get(&self.current_index) {
-                        (ModeSwitchPlaceholderPayload::Texture(tex.clone()), (*w, *h))
-                    } else if let Some(&(surface_kind, w, h)) =
-                        self.manga_video_gpu_surfaces.get(&self.current_index)
-                    {
-                        (
-                            ModeSwitchPlaceholderPayload::GpuVideoSurface {
-                                kind: surface_kind,
-                                key: crate::wgpu_shaders::VideoSurfaceKey::Manga(
-                                    self.current_index,
-                                ),
-                            },
-                            (w, h),
-                        )
-                    } else {
-                        return None;
-                    }
-                } else {
-                    return None;
-                };
-
-                Some(ModeSwitchPlaceholder {
-                    payload,
-                    dims,
-                    media_type: MediaType::Video,
-                })
-            }
+            })?;
+            return Some(ModeSwitchPlaceholder {
+                payload: ModeSwitchPlaceholderPayload::Texture(tex.clone()),
+                dims,
+                media_type: MediaType::Video,
+            });
         }
+
+        if let Some((surface_kind, w, h)) = self.solo_video_gpu_surface {
+            let dims = self
+                .video_texture_dims
+                .or_else(|| {
+                    self.video_player.as_ref().and_then(|player| {
+                        let dims = player.dimensions();
+                        (dims.0 > 0 && dims.1 > 0).then_some(dims)
+                    })
+                })
+                .unwrap_or((w, h));
+            return Some(ModeSwitchPlaceholder {
+                payload: ModeSwitchPlaceholderPayload::GpuVideoSurface {
+                    kind: surface_kind,
+                    key: crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                },
+                dims,
+                media_type: MediaType::Video,
+            });
+        }
+
+        if let Some(texture) = self.texture.as_ref() {
+            let dims = self
+                .image_texture_dims
+                .or_else(|| self.image.as_ref().map(|img| img.display_dimensions()))?;
+            return Some(ModeSwitchPlaceholder {
+                payload: ModeSwitchPlaceholderPayload::Texture(texture.clone()),
+                dims,
+                media_type: MediaType::Image,
+            });
+        }
+
+        None
     }
 
     pub(crate) fn drop_retained_media_placeholder(&mut self) {
@@ -119,6 +95,35 @@ impl ImageViewer {
             self.clear_solo_video_surface();
             self.last_video_frame = None;
         }
+    }
+
+    /// Deals with a previous solo video kept playing while the next file loads when the
+    /// replacement is an image: stop the old player and drop its frame so the new image can
+    /// take over cleanly.
+    pub(crate) fn clear_retained_solo_video_for_image_swap(&mut self) {
+        if self.video_player.is_some()
+            || self.video_texture.is_some()
+            || self.solo_video_gpu_surface.is_some()
+            || self.current_video_path.is_some()
+        {
+            self.stop_fullscreen_video_playback();
+            self.last_video_frame = None;
+            self.solo_video_frame_pts = None;
+            self.clear_solo_video_surface();
+            self.current_video_path = None;
+        }
+    }
+
+    /// Drops the retained previous image/video and its loading state when the replacement load
+    /// fails, so the error panel is never hidden behind a stale frame.
+    pub(crate) fn discard_retained_solo_media_on_failure(&mut self) {
+        self.clear_retained_solo_video_for_image_swap();
+        if self.image.is_none() {
+            self.clear_current_image_texture_upload();
+        }
+        self.retained_media_placeholder_visible = false;
+        self.defer_media_view_reset = false;
+        self.pending_media_layout = false;
     }
 
     pub(crate) fn freeze_current_media_view(&mut self) {
