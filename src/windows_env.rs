@@ -1901,6 +1901,100 @@ pub fn set_fullscreen_guard(active: bool) {
 
 static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
+// ── Native move/resize loop ─────────────────────────────────────────────────────────────
+
+/// Set while Windows is running its modal move/size loop (`WM_ENTERSIZEMOVE` until
+/// `WM_EXITSIZEMOVE`): the OS owns the window rectangle, so the app's geometry passes stand
+/// aside and intermediate move notifications are kept from the app until the drop.
+static IN_NATIVE_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
+
+/// Set from the moment this app posts the `WM_NCLBUTTONDOWN(HTCAPTION)` that starts a native
+/// window drag until its `WM_EXITSIZEMOVE`. winit's own `dragging` marker stays false on this
+/// path, so the end of the move loop owes egui the `WM_LBUTTONUP` winit would otherwise post.
+static NATIVE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// True while Windows' modal move/size loop owns the window's rectangle.
+pub fn is_native_size_move_active() -> bool {
+    IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) || NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Packs two signed coordinates into the `POINTS` layout `WM_NCLBUTTONDOWN` expects in its
+/// `lparam`: `x` in the low signed word, `y` in the high signed word. Unlike a pointer to a
+/// stack `POINTS` (which goes stale before a posted message is dispatched), the value travels
+/// with the message, and negative multi-monitor coordinates survive the round trip.
+#[inline]
+fn pack_points_lparam(x: i32, y: i32) -> LPARAM {
+    let x = x as i16 as u16 as isize;
+    let y = y as i16 as u16 as isize;
+    (x | (y << 16)) as LPARAM
+}
+
+/// Whether a `WM_WINDOWPOSCHANGED` this proc sees belongs to an active native move loop and
+/// changes only the position (`SWP_NOSIZE` set). Those are the per-step notifications the app
+/// suppresses so the compositor can move the window at the display's refresh rate without the
+/// render loop painting a frame per OS step; size changes (e.g. DPI-driven) still reach winit.
+#[inline]
+fn should_suppress_moved_during_native_drag(in_native_size_move: bool, flags: u32) -> bool {
+    in_native_size_move && (flags & winapi::um::winuser::SWP_NOSIZE) != 0
+}
+
+/// Starts a native window drag through Windows' modal move loop (`WM_NCLBUTTONDOWN` with
+/// `HTCAPTION`), which lets the compositor move the window at the display's refresh rate
+/// instead of one app frame at a time. Returns `false` without posting anything when the
+/// window cannot be dragged now; a second call while a drag this app started is already pending
+/// returns `true` without posting again.
+pub fn start_native_window_drag(hwnd: HWND) -> bool {
+    use winapi::shared::windef::POINT;
+    use winapi::um::winuser::{
+        GetAsyncKeyState, GetCursorPos, IsIconic, PostMessageW, ReleaseCapture, HTCAPTION,
+        VK_LBUTTON, WM_NCLBUTTONDOWN,
+    };
+
+    if hwnd.is_null() || unsafe { IsIconic(hwnd) } != 0 {
+        return false;
+    }
+    if unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 } {
+        return false;
+    }
+    if NATIVE_DRAG_ACTIVE.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    let posted = unsafe {
+        GetCursorPos(&mut pt) != 0 && {
+            ReleaseCapture();
+            PostMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                HTCAPTION as WPARAM,
+                pack_points_lparam(pt.x, pt.y),
+            ) != 0
+        }
+    };
+    if !posted {
+        NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// Posts the `WM_LBUTTONUP` egui expects at the end of a native move loop this app started:
+/// winit only posts it from `WM_EXITSIZEMOVE` when its own `dragging` flag is set, which
+/// `StartDrag` sets and this path does not. The coordinates are the cursor's client position so
+/// the release lands where the pointer actually is after the window stopped moving.
+unsafe fn post_left_button_up_at_cursor(hwnd: HWND) {
+    use winapi::shared::windef::POINT;
+    use winapi::um::winuser::{GetCursorPos, PostMessageW, ScreenToClient, WM_LBUTTONUP};
+
+    let mut pt = POINT { x: 0, y: 0 };
+    let lparam = if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+        pack_client_lparam(pt.x, pt.y)
+    } else {
+        0
+    };
+    PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
+}
+
 // ── Win+arrow chords ───────────────────────────────────────────────────────────────────
 
 /// The clock every chord stamp shares: milliseconds since the first query.
@@ -2736,10 +2830,12 @@ unsafe extern "system" fn scale_change_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     use winapi::um::winuser::{
-        CallWindowProcW, GetKeyState, SC_MAXIMIZE, VK_CONTROL, VK_MENU, VK_SHIFT, WA_INACTIVE,
-        WM_ACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
-        WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_RBUTTONDOWN,
+        CallWindowProcW, GetAsyncKeyState, GetKeyState, HTCAPTION, SC_MAXIMIZE, SWP_NOACTIVATE,
+        SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, VK_CONTROL, VK_LBUTTON, VK_MENU,
+        VK_SHIFT, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSELEAVE,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN,
         WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
         WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
     };
@@ -2840,6 +2936,69 @@ unsafe extern "system" fn scale_change_wndproc(
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
 
+    // Windows runs its own modal move/size loop between these two messages: the window is
+    // moved by the compositor, not by app frames. Mark it so per-step `Moved` notifications
+    // are suppressed and the app's geometry passes stand aside for the duration.
+    if msg == WM_ENTERSIZEMOVE {
+        IN_NATIVE_SIZE_MOVE.store(true, Ordering::Release);
+        return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_NCLBUTTONDOWN && wparam == HTCAPTION as WPARAM {
+        if NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
+            && (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0
+        {
+            // The button came up between the post and this dispatch: never enter the move loop
+            // with no button held. The real release already reached the window, so egui sees it.
+            NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
+            return 0;
+        }
+        let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+        if NATIVE_DRAG_ACTIVE.swap(false, Ordering::AcqRel) {
+            // The modal loop ended without `WM_EXITSIZEMOVE` ever firing.
+            IN_NATIVE_SIZE_MOVE.store(false, Ordering::Release);
+            if (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 {
+                post_left_button_up_at_cursor(hwnd);
+            }
+        }
+        return result;
+    }
+
+    if msg == WM_EXITSIZEMOVE {
+        IN_NATIVE_SIZE_MOVE.store(false, Ordering::Release);
+        if win_key_down() {
+            settle_window_rect(hwnd);
+        } else {
+            record_settled_rect(hwnd);
+        }
+        let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+        if NATIVE_DRAG_ACTIVE.swap(false, Ordering::AcqRel) {
+            post_left_button_up_at_cursor(hwnd);
+        }
+        // Suppressed `WM_WINDOWPOSCHANGED` messages left winit's `outer_rect` at its pre-drag
+        // value: deliver one final Moved from the live rectangle so egui, position saving and
+        // the display clamp all see where the window actually came to rest.
+        if let Some(rect) = window_rect(hwnd) {
+            let pos = WINDOWPOS {
+                hwnd,
+                hwndInsertAfter: std::ptr::null_mut(),
+                x: rect.left,
+                y: rect.top,
+                cx: rect.right - rect.left,
+                cy: rect.bottom - rect.top,
+                flags: SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+            };
+            CallWindowProcW(
+                previous,
+                hwnd,
+                WM_WINDOWPOSCHANGED,
+                0,
+                &pos as *const WINDOWPOS as LPARAM,
+            );
+        }
+        return result;
+    }
+
     // A rectangle written while a Windows key is held is the shell's, from a chord the app never
     // asked for: stamping it is what tells the geometry passes to leave it alone.
     if msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED {
@@ -2852,6 +3011,21 @@ unsafe extern "system" fn scale_change_wndproc(
             }
             redirect_chord_placement(hwnd, lparam);
             return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+        }
+        // During a native move loop, winit turns every position step into `Moved`, which
+        // egui-winit 0.37 answers with a repaint request: a full CPU/GPU frame per OS move
+        // step. Forwarding straight to the default proc keeps the compositor moving the window
+        // alone; winit is told once on `WM_EXITSIZEMOVE`.
+        if lparam != 0
+            && should_suppress_moved_during_native_drag(
+                IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire),
+                (*(lparam as *const WINDOWPOS)).flags,
+            )
+        {
+            let result = def_proc(hwnd, msg, wparam, lparam);
+            settle_window_rect(hwnd);
+            hold_chord_rect(hwnd);
+            return result;
         }
         // The last moment before the window is painted: a placement that got past the refusal is
         // written back here, in the same message pass, so its new rectangle is never drawn.
@@ -2884,6 +3058,11 @@ unsafe extern "system" fn scale_change_wndproc(
     // step.
     if msg == WM_MOVE || msg == WM_SIZE {
         let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+        if msg == WM_MOVE && IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) {
+            // Recorded once on `WM_EXITSIZEMOVE`: writing the settled rectangle on every step of
+            // the OS move loop would take the mutex per pixel for a rectangle that is not final.
+            return result;
+        }
         if msg == WM_SIZE && size_change_crosses_a_display(hwnd) {
             // The window has nothing drawn yet for the size it just took: with no background brush
             // the compositor shows the desktop there until the next frame is swapped. Filled here,
@@ -3687,5 +3866,45 @@ mod frame_theme_tests {
         assert_eq!(rgb(0x12, 0x34, 0x56), 0x0056_3412);
         assert_eq!(rgb(255, 0, 0), 0x0000_00FF);
         assert_eq!(rgb(0, 0, 255), 0x00FF_0000);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod native_drag_tests {
+    use super::*;
+
+    fn unpack_points(lparam: LPARAM) -> (i32, i32) {
+        let x = (lparam & 0xFFFF) as i16 as i32;
+        let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        (x, y)
+    }
+
+    #[test]
+    fn pack_points_lparam_round_trips_signed_monitor_coordinates() {
+        assert_eq!(unpack_points(pack_points_lparam(640, 480)), (640, 480));
+        assert_eq!(
+            unpack_points(pack_points_lparam(-1920, -1080)),
+            (-1920, -1080)
+        );
+        assert_eq!(unpack_points(pack_points_lparam(3840, 1440)), (3840, 1440));
+        assert_eq!(unpack_points(pack_points_lparam(-1, -1)), (-1, -1));
+        assert_eq!(
+            unpack_points(pack_points_lparam(i16::MIN as i32, i16::MAX as i32)),
+            (i16::MIN as i32, i16::MAX as i32)
+        );
+    }
+
+    #[test]
+    fn moved_is_suppressed_only_inside_a_native_move_without_a_size_change() {
+        use winapi::um::winuser::{SWP_NOMOVE, SWP_NOSIZE};
+
+        assert!(should_suppress_moved_during_native_drag(true, SWP_NOSIZE));
+        assert!(should_suppress_moved_during_native_drag(
+            true,
+            SWP_NOSIZE | SWP_NOMOVE
+        ));
+        assert!(!should_suppress_moved_during_native_drag(false, SWP_NOSIZE));
+        assert!(!should_suppress_moved_during_native_drag(true, 0));
+        assert!(!should_suppress_moved_during_native_drag(false, 0));
     }
 }

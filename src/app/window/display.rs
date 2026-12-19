@@ -185,7 +185,9 @@ impl ImageViewer {
         // one from before that move: remembering it would send the next file layout back to the
         // display the window just left.
         #[cfg(target_os = "windows")]
-        if crate::windows_env::shell_owns_window_rect() {
+        if crate::windows_env::shell_owns_window_rect()
+            || crate::windows_env::is_native_size_move_active()
+        {
             return;
         }
 
@@ -365,6 +367,7 @@ impl ImageViewer {
                 || !self.startup_window_shown
                 || self.startup_window_cloaked
                 || crate::windows_env::shell_owns_window_rect()
+                || crate::windows_env::is_native_size_move_active()
             {
                 return;
             }

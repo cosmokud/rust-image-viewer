@@ -162,6 +162,7 @@ impl ImageViewer {
             && !self.startup_window_cloaked
             && !self.viewer_window_hidden
             && !crate::windows_env::shell_owns_window_rect()
+            && !crate::windows_env::is_native_size_move_active()
             && self.current_precise_rotation_angle_degrees().abs() < 0.01
             && self.has_floating_zoom_source_pixels()
     }

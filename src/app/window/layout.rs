@@ -59,6 +59,11 @@ impl ImageViewer {
                 return;
             }
 
+            // The OS's modal move loop owns the window while it runs: clamping would fight it.
+            if crate::windows_env::is_native_size_move_active() {
+                return;
+            }
+
             // A Win chord moves the window from outside the app. Mid-move the display holding
             // its centre is still the one it is leaving, so this clamp would drag it straight
             // back: Win+Shift+Left/Right would never arrive anywhere.
