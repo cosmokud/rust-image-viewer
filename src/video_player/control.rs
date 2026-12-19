@@ -204,6 +204,12 @@ impl ControlQueue {
                 *gen = generation;
             }
         }
+        // An explicit play/pause/restart or paused seek decides the intended play state now;
+        // a track switch must not auto-resume a pause the user just asked for.
+        if command.is_state_change() || matches!(command, ControlCommand::Seek { paused: true, .. })
+        {
+            self.state.clear_pending_resume_after_seek();
+        }
         {
             let mut queued = self.commands.lock();
             if command.is_state_change() {

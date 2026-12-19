@@ -348,6 +348,8 @@ mod tests {
             seek_keyframes_ns: Arc::new(Vec::new()),
             seek_generation: AtomicU64::new(0),
             eos_seen: AtomicBool::new(false),
+            pending_resume_after_seek: AtomicBool::new(false),
+            seek_decode_gate_attached: false,
             seek_decode_gate: Mutex::new(SeekDecodeGate::default()),
         }
     }
@@ -623,6 +625,115 @@ mod tests {
                 position: target,
             }
         );
+    }
+
+    #[test]
+    pub(crate) fn sync_seek_plan_requires_video_and_gate() {
+        let target = gst::ClockTime::from_seconds(25);
+        let keyframes = vec![0u64, 10_000_000_000, 20_000_000_000];
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, false, true, &keyframes),
+            SeekExecution::DecodeThrough {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: gst::ClockTime::from_seconds(20),
+                target_ns: 25_000_000_000,
+            }
+        );
+        // Without the sink-bin probe the gate could never pass a target buffer.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, false, false, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: target,
+            }
+        );
+        // Audio-only stays plain accurate even if a gate is attached.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, true, true, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: target,
+            }
+        );
+        // Drag previews stay plain keyframe.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Keyframe, false, true, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH
+                    | gst::SeekFlags::KEY_UNIT
+                    | gst::SeekFlags::SNAP_BEFORE,
+                position: target,
+            }
+        );
+        // No container index: decode-through still applies, snapping in the demuxer.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Accurate, false, true, &[]),
+            SeekExecution::DecodeThrough {
+                flags: gst::SeekFlags::FLUSH
+                    | gst::SeekFlags::KEY_UNIT
+                    | gst::SeekFlags::SNAP_BEFORE,
+                position: target,
+                target_ns: 25_000_000_000,
+            }
+        );
+    }
+
+    #[test]
+    pub(crate) fn pending_resume_survives_track_switch_but_not_explicit_state_or_paused_seek() {
+        let state = test_video_state();
+        assert!(!state.has_pending_resume_after_seek());
+        state.set_pending_resume_after_seek(true);
+        assert!(state.has_pending_resume_after_seek());
+        state.clear_pending_resume_after_seek();
+        assert!(!state.has_pending_resume_after_seek());
+
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let queue = test_control_queue(wake_tx);
+
+        // A track switch supersedes a playing seek and keeps pending resume for the control
+        // thread's post-switch restore.
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(queued_subtitle(0)));
+        assert!(queue.state.has_pending_resume_after_seek());
+        assert!(queue.send(ControlCommand::SetAudio(Box::new(AudioSwitch {
+            index: 0,
+            streams: None,
+        }))));
+        assert!(queue.state.has_pending_resume_after_seek());
+
+        // Explicit play/pause/restart and paused seeks clear it so a user pause always wins.
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Pause));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Play));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Restart));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Seek {
+            target: gst::ClockTime::from_seconds(3),
+            mode: VideoSeekMode::Accurate,
+            paused: true,
+            has_video: true,
+            gen: 0,
+        }));
+        assert!(!queue.state.has_pending_resume_after_seek());
+
+        // A playing seek leaves the resume pending until it runs and completes.
+        queue.state.set_pending_resume_after_seek(true);
+        assert!(queue.send(ControlCommand::Seek {
+            target: gst::ClockTime::from_seconds(4),
+            mode: VideoSeekMode::Accurate,
+            paused: false,
+            has_video: true,
+            gen: 0,
+        }));
+        assert!(queue.state.has_pending_resume_after_seek());
     }
 
     #[test]

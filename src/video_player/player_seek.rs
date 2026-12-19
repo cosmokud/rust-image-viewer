@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SeekExecution {
     /// Plain flushing seek with no downstream gate: audio-only files, keyframe drag
-    /// previews, and any seek whose caller has no control thread.
+    /// previews, and pipelines without the sink-bin decode-through probe.
     Plain {
         flags: gst::SeekFlags,
         position: gst::ClockTime,
@@ -79,6 +79,20 @@ pub(crate) fn plan_control_seek(
             target_ns,
         },
     }
+}
+
+/// Decide how a seek that runs on the calling (off-UI) thread should run.
+///
+/// Decode-through needs both a video stream and the sink-bin probe that enforces
+/// [`SeekDecodeGate`]; keyframe drags and audio-only files keep the plain flushing seek.
+pub(crate) fn plan_sync_seek(
+    target: gst::ClockTime,
+    mode: VideoSeekMode,
+    audio_only: bool,
+    gate_attached: bool,
+    keyframes: &[u64],
+) -> SeekExecution {
+    plan_control_seek(target, mode, !audio_only && gate_attached, keyframes)
 }
 
 impl VideoPlayer {
@@ -170,9 +184,9 @@ impl VideoPlayer {
         // Not on the UI thread (or no control queue): this seek runs here, so its window is a
         // matched pair around the blocking call, never a count a coalesced command could leak.
         self.state.begin_sync_seek();
-        // A synchronous seek is a plain flushing seek with no gate: supersede any in-flight
-        // decode-through seek and make sure no stale gate stays armed.
-        self.state.next_seek_generation();
+        // Supersede any in-flight decode-through seek and take ownership of the generation
+        // this seek's gate belongs to.
+        let generation = self.state.next_seek_generation();
         self.state.disarm_seek_decode_gate();
         self.state.clear_frames();
         self.last_position.set(None);
@@ -186,28 +200,94 @@ impl VideoPlayer {
         // If it's already playing/paused, this returns instantly so scrubbing stays smooth!
         let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
 
-        let pipeline = self.pipeline.clone();
-        let seek_result = run_gst_with_timeout("seek", SEEK_TIMEOUT, move || {
-            pipeline.seek_simple(Self::seek_flags_for_mode(mode), target)
-        });
-        let seek_result = match seek_result {
-            Some(result) => result.map_err(|e| format!("Failed to seek: {}", e)),
-            None => {
-                self.state.mark_wedged();
-                // The decoder that hung the seek would be autoplugged again on the reload:
-                // demote the ones this pipeline uses so the retry actually decodes.
-                demote_active_decoders(&self.pipeline);
-                Err(
-                    "Timed out while seeking: the video pipeline is unresponsive (a hardware \
-                     decoder hang)."
-                        .to_string(),
-                )
+        let plan = plan_sync_seek(
+            target,
+            mode,
+            self.is_audio_only(),
+            self.state.seek_decode_gate_attached,
+            &self.state.seek_keyframes_ns,
+        );
+        let mut prime_after_seek = true;
+        let seek_result = match plan {
+            SeekExecution::DecodeThrough {
+                flags,
+                position,
+                target_ns,
+            } => {
+                let report = execute_decode_through_seek(
+                    &self.pipeline,
+                    &self.state,
+                    generation,
+                    DecodeThroughRequest {
+                        flags,
+                        position,
+                        target_ns,
+                        should_play: self.is_playing,
+                    },
+                );
+                match report.outcome {
+                    DecodeThroughOutcome::Reached | DecodeThroughOutcome::Eos => {
+                        if !self.is_playing {
+                            Ok(())
+                        } else {
+                            match resume_pipeline_playing(&self.pipeline, &self.state) {
+                                Ok(()) => Ok(()),
+                                Err(StateChangeFailure::Failed(err)) => {
+                                    Err(format!("Failed to resume playback: {}", err))
+                                }
+                                Err(StateChangeFailure::Wedged) => {
+                                    Err("Timed out while resuming playback: the video pipeline is \
+                                     unresponsive (a hardware decoder hang)."
+                                        .to_string())
+                                }
+                            }
+                        }
+                    }
+                    DecodeThroughOutcome::Superseded => {
+                        prime_after_seek = false;
+                        Ok(())
+                    }
+                    DecodeThroughOutcome::Wedged | DecodeThroughOutcome::TimedOut => {
+                        self.state.mark_wedged();
+                        // The decoder that hung the seek would be autoplugged again on the
+                        // reload: demote the ones this pipeline uses so the retry actually
+                        // decodes.
+                        demote_active_decoders(&self.pipeline);
+                        Err(
+                            "Timed out while seeking: the video pipeline is unresponsive (a \
+                             hardware decoder hang)."
+                                .to_string(),
+                        )
+                    }
+                    DecodeThroughOutcome::Failed(err) => Err(format!("Failed to seek: {}", err)),
+                }
+            }
+            SeekExecution::Plain { flags, position } => {
+                let pipeline = self.pipeline.clone();
+                let seek_result = run_gst_with_timeout("seek", SEEK_TIMEOUT, move || {
+                    pipeline.seek_simple(flags, position)
+                });
+                match seek_result {
+                    Some(result) => result.map_err(|e| format!("Failed to seek: {}", e)),
+                    None => {
+                        self.state.mark_wedged();
+                        // The decoder that hung the seek would be autoplugged again on the
+                        // reload: demote the ones this pipeline uses so the retry actually
+                        // decodes.
+                        demote_active_decoders(&self.pipeline);
+                        Err(
+                            "Timed out while seeking: the video pipeline is unresponsive (a \
+                             hardware decoder hang)."
+                                .to_string(),
+                        )
+                    }
+                }
             }
         };
 
         self.state.end_sync_seek();
 
-        if seek_result.is_ok() {
+        if seek_result.is_ok() && prime_after_seek {
             self.prime_post_seek_frame(mode);
         }
 

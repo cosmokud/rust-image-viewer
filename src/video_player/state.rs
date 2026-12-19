@@ -66,6 +66,13 @@ pub(crate) struct VideoState {
     /// End-of-stream seen on the bus, shared with the control thread's decode-through
     /// seek wait so it can stop waiting without draining the bus.
     pub(crate) eos_seen: AtomicBool,
+    /// A decode-through seek paused a playing pipeline and intended to resume it. A track
+    /// switch or plain seek that supersedes the seek restores `Playing` while this holds;
+    /// explicit state changes clear it so an explicit `Pause` still wins.
+    pub(crate) pending_resume_after_seek: AtomicBool,
+    /// Whether the sink-bin ghost pads carry the decode-through probe that enforces
+    /// [`SeekDecodeGate`]. Off for test pipelines without a real video sink bin.
+    pub(crate) seek_decode_gate_attached: bool,
     /// Downstream-only decode-through seek gate, read by the sink-bin ghost pad probes.
     pub(crate) seek_decode_gate: Mutex<SeekDecodeGate>,
 }
@@ -438,6 +445,22 @@ impl VideoState {
     /// Record that the bus delivered EOS while a decode-through seek is waiting.
     pub(crate) fn note_eos_seen(&self) {
         self.eos_seen.store(true, Ordering::Release);
+    }
+
+    /// Whether a decode-through seek paused a playing pipeline that still needs resuming.
+    pub(crate) fn has_pending_resume_after_seek(&self) -> bool {
+        self.pending_resume_after_seek.load(Ordering::Acquire)
+    }
+
+    /// Record whether an in-flight/superseded decode-through seek owes playback a resume.
+    pub(crate) fn set_pending_resume_after_seek(&self, pending: bool) {
+        self.pending_resume_after_seek
+            .store(pending, Ordering::Release);
+    }
+
+    /// Drop any pending resume (explicit state change, pause, or completed resume).
+    pub(crate) fn clear_pending_resume_after_seek(&self) {
+        self.set_pending_resume_after_seek(false);
     }
 }
 

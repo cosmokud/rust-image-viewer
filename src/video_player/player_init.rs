@@ -585,6 +585,8 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             seek_keyframes_ns,
             seek_generation: AtomicU64::new(0),
             eos_seen: AtomicBool::new(false),
+            pending_resume_after_seek: AtomicBool::new(false),
+            seek_decode_gate_attached: true,
             seek_decode_gate: Mutex::new(SeekDecodeGate::default()),
         });
 
