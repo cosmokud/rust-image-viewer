@@ -40,7 +40,17 @@ impl ImageViewer {
         (start_outer_physical + (current_cursor_physical - start_cursor_physical)) / ppp
     }
 
-    pub(crate) fn drag_floating_window_without_native_snap(&mut self, ctx: &egui::Context) {
+    /// Drives an app-managed floating-window drag. Returns `true` when the drag has been handed
+    /// to the OS native move loop (the caller must drop its own drag state and must not ask for
+    /// more repaints); `false` while the app still drives the window itself.
+    pub(crate) fn drag_floating_window_without_native_snap(&mut self, ctx: &egui::Context) -> bool {
+        // While Windows' modal move loop is running, the OS owns the window: do not fall back
+        // into the manual per-frame drag, which would fight it and keep the render loop hot.
+        #[cfg(target_os = "windows")]
+        if crate::windows_env::is_native_size_move_active() {
+            return true;
+        }
+
         if self.floating_zoom_inside_window_active(ctx) {
             self.floating_zoom_inside_window_locked = true;
         }
@@ -56,7 +66,7 @@ impl ImageViewer {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 ctx.request_repaint();
             }
-            return;
+            return false;
         };
 
         let (start_outer_physical, start_cursor_physical) = match (
@@ -76,7 +86,7 @@ impl ImageViewer {
                 // cursor at its own cadence instead of egui's event cadence: that is what
                 // keeps the window glued to the cursor when it overshoots the window.
                 ctx.request_repaint();
-                return;
+                return false;
             }
         };
 
@@ -85,9 +95,18 @@ impl ImageViewer {
             let deadzone_px = (4.0 * ppp).max(4.0);
             if (current_cursor_physical - start_cursor_physical).length() < deadzone_px {
                 ctx.request_repaint();
-                return;
+                return false;
             }
             self.floating_drag_threshold_crossed = true;
+        }
+
+        #[cfg(target_os = "windows")]
+        if self.pan_drag_button == Some(egui::PointerButton::Primary)
+            && crate::windows_env::start_native_window_drag(self.resolved_main_hwnd())
+        {
+            // Windows' modal move loop owns the move from here: the compositor moves the window
+            // at the display's refresh rate and the app stays idle until the drop.
+            return true;
         }
 
         let new_pos = Self::floating_drag_target_outer_pos(
@@ -101,6 +120,7 @@ impl ImageViewer {
         // cursor moves that no longer arrive once the cursor sits outside the window),
         // so keep the loop hot while the drag is alive: each frame re-samples the cursor.
         ctx.request_repaint();
+        false
     }
 
     pub(crate) fn apply_manga_pan_step_with_dt(

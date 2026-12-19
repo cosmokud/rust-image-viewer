@@ -724,6 +724,7 @@ impl ImageViewer {
                     && !self.manga_autoscroll_active
                     && !primary_consumed_for_autoscroll
                     && !(over_title_bar && self.mouse_over_title_text);
+                let mut native_drag_handed_off = false;
                 if drag_continues || drag_can_start {
                     self.manga_shift_wheel_pan_velocity_x = 0.0;
 
@@ -776,9 +777,20 @@ impl ImageViewer {
                         }
                     } else if self.pan_drag_moves_window {
                         self.pan_last_cursor_phys = None;
-                        // In floating mode, bypass native StartDrag to avoid Win11 top-edge snap.
-                        self.drag_floating_window_without_native_snap(ctx);
-                        if let Some(cursor) = cursor_points {
+                        // In floating mode, bypass native StartDrag to avoid Win11 top-edge snap;
+                        // on Windows a primary-button drag hands off to the OS native move loop
+                        // once the deadzone is crossed.
+                        if self.drag_floating_window_without_native_snap(ctx) {
+                            // The OS owns the move from here: drop the app drag state and skip
+                            // Grabbing/repaint below so the render loop goes idle while the
+                            // compositor moves the window at the display's refresh rate.
+                            self.is_panning = false;
+                            self.pan_last_cursor_phys = None;
+                            self.pan_drag_button = None;
+                            self.pan_drag_moves_window = false;
+                            self.reset_floating_window_drag_anchor();
+                            native_drag_handed_off = true;
+                        } else if let Some(cursor) = cursor_points {
                             self.last_mouse_pos = Some(cursor);
                         }
                     } else {
@@ -806,10 +818,13 @@ impl ImageViewer {
                         }
                     }
 
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                    // Keep the loop hot for the lifetime of the drag: the window must follow
-                    // the cursor even when egui stops receiving move events (cursor outside).
-                    ctx.request_repaint();
+                    if !native_drag_handed_off {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        // Keep the loop hot for the lifetime of the drag: the window must follow
+                        // the cursor even when egui stops receiving move events (cursor
+                        // outside).
+                        ctx.request_repaint();
+                    }
                 } else {
                     if self.is_panning {
                         self.is_panning = false;

@@ -309,11 +309,13 @@ impl ImageViewer {
             self.floating_zoom_settled_zoom = None;
         }
 
-        // A Win chord moves the window from outside the app. The rectangle egui still holds is
-        // the one from before that move, so sizing the window from it here would undo the chord
-        // one frame after the shell performed it.
+        // A Win chord or the OS's modal move loop moves the window from outside the app. The
+        // rectangle egui still holds is the one from before that move, so sizing the window
+        // from it here would undo the move one frame after the OS performed it.
         #[cfg(target_os = "windows")]
-        if crate::windows_env::shell_owns_window_rect() {
+        if crate::windows_env::shell_owns_window_rect()
+            || crate::windows_env::is_native_size_move_active()
+        {
             return;
         }
 
