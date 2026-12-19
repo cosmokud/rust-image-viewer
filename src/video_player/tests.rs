@@ -607,9 +607,18 @@ mod tests {
                 target_ns: 25_000_000_000,
             }
         );
-        // Drag previews stay plain keyframe seeks.
+        // Indexed drag previews seek straight to the preceding indexed keyframe: the
+        // demuxer's KEY_UNIT snap starts mid-GOP on open-GOP containers.
         assert_eq!(
             plan_control_seek(target, VideoSeekMode::Keyframe, true, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: gst::ClockTime::from_seconds(20),
+            }
+        );
+        // Without an index the drag preview falls back to the demuxer keyframe snap.
+        assert_eq!(
+            plan_control_seek(target, VideoSeekMode::Keyframe, true, &[]),
             SeekExecution::Plain {
                 flags: gst::SeekFlags::FLUSH
                     | gst::SeekFlags::KEY_UNIT
@@ -655,9 +664,17 @@ mod tests {
                 position: target,
             }
         );
-        // Drag previews stay plain keyframe.
+        // Indexed drag previews seek to the preceding indexed keyframe even here.
         assert_eq!(
             plan_sync_seek(target, VideoSeekMode::Keyframe, false, true, &keyframes),
+            SeekExecution::Plain {
+                flags: gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                position: gst::ClockTime::from_seconds(20),
+            }
+        );
+        // Unindexed drag previews keep the demuxer keyframe snap.
+        assert_eq!(
+            plan_sync_seek(target, VideoSeekMode::Keyframe, false, true, &[]),
             SeekExecution::Plain {
                 flags: gst::SeekFlags::FLUSH
                     | gst::SeekFlags::KEY_UNIT

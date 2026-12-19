@@ -46,8 +46,9 @@ pub(crate) enum SeekExecution {
 ///
 /// Accurate video seeks use the downstream-only decode-through path: from the preceding
 /// keyframe when the container's index names one, or with demuxer keyframe snapping when
-/// the container has no index (WebM/AVI/TS/Cues-less MKV). Keyframe drag previews and
-/// audio-only files keep the plain flushing seek.
+/// the container has no index (WebM/AVI/TS/Cues-less MKV). Keyframe drag previews use the
+/// preceding indexed keyframe directly when the container has an index, falling back to the
+/// demuxer's keyframe snap without one; audio-only files keep the plain flushing seek.
 pub(crate) fn plan_control_seek(
     target: gst::ClockTime,
     mode: VideoSeekMode,
@@ -60,24 +61,37 @@ pub(crate) fn plan_control_seek(
             position: target,
         };
     }
-    if mode == VideoSeekMode::Keyframe {
-        return SeekExecution::Plain {
-            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
-            position: target,
-        };
-    }
     let target_ns = target.nseconds();
     match preceding_keyframe_ns(keyframes, target_ns) {
-        Some(keyframe_ns) => SeekExecution::DecodeThrough {
-            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
-            position: gst::ClockTime::from_nseconds(keyframe_ns),
-            target_ns,
-        },
-        None => SeekExecution::DecodeThrough {
-            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
-            position: target,
-            target_ns,
-        },
+        Some(keyframe_ns) => {
+            if mode == VideoSeekMode::Keyframe {
+                // The demuxer's KEY_UNIT snap starts mid-GOP on open-GOP Matroska (no
+                // reference frame, DELTA_UNIT buffers), so indexed containers seek straight
+                // to the preceding indexed keyframe instead.
+                return SeekExecution::Plain {
+                    flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
+                    position: gst::ClockTime::from_nseconds(keyframe_ns),
+                };
+            }
+            SeekExecution::DecodeThrough {
+                flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
+                position: gst::ClockTime::from_nseconds(keyframe_ns),
+                target_ns,
+            }
+        }
+        None => {
+            if mode == VideoSeekMode::Keyframe {
+                return SeekExecution::Plain {
+                    flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
+                    position: target,
+                };
+            }
+            SeekExecution::DecodeThrough {
+                flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
+                position: target,
+                target_ns,
+            }
+        }
     }
 }
 
