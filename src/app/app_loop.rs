@@ -143,8 +143,8 @@ impl ImageViewer {
         // answer to the move across displays.
         self.assert_viewer_placement(ctx);
 
-        // Safety net for scaled displays and monitor changes: keep the floating window where
-        // its title-bar buttons stay clickable.
+        // Safety net for scaled displays and monitor changes: pull the floating window back
+        // only when it lies entirely off its display.
         self.enforce_floating_window_buttons_on_display(ctx);
 
         // Where the floating window stands, for the next file's layout to keep it there.

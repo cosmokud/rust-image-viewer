@@ -293,7 +293,8 @@ impl ImageViewer {
         self.zoom = zoom;
         self.zoom_target = zoom;
         // Keep the window where it is: re-centring every file is what made it jump around while
-        // walking a folder. The remembered corner is only nudged back inside the display.
+        // walking a folder. The remembered corner is only nudged back if it fell entirely off
+        // the display.
         let position = match self.floating_window_position {
             Some(position) => self.floating_position_for_inner(ctx, position, size),
             None => self.floating_centred_position(ctx, size),

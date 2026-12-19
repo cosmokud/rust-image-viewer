@@ -27,12 +27,11 @@ impl ImageViewer {
         }
     }
 
-    /// Keep the floating window's title-bar buttons (menu/minimize/maximize/close) reachable.
+    /// Keep the floating window reachable when it ends up entirely off its display.
     ///
-    /// On a scaled display (125%/150%/200%) or after a monitor change the floating window can end
-    /// up wider than its monitor or hanging past its right edge, which hides the button cluster
-    /// and makes Close unclickable. Only the position is corrected, never the size, and only the
-    /// two edges the buttons live on are pulled back (top and right).
+    /// A window may overhang any screen border while dragged or zoomed; only one that lies
+    /// completely outside the work area is pulled back. Only the position is corrected, never the
+    /// size.
     pub(crate) fn enforce_floating_window_buttons_on_display(&mut self, ctx: &egui::Context) {
         if self.mode().is_fullscreen()
             || self.is_resizing
@@ -97,11 +96,14 @@ impl ImageViewer {
             };
 
             let mut corrected = outer.min;
-            if corrected.y < work.min.y {
+            if corrected.y + outer.height() <= work.min.y {
                 corrected.y = work.min.y;
+            } else if corrected.y >= work.max.y {
+                corrected.y = work.max.y - outer.height();
             }
-            let right = corrected.x + outer.width();
-            if right > work.max.x {
+            if corrected.x + outer.width() <= work.min.x {
+                corrected.x = work.min.x;
+            } else if corrected.x >= work.max.x {
                 corrected.x = work.max.x - outer.width();
             }
 
