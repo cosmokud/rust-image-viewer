@@ -268,10 +268,10 @@ pub(crate) fn decode_limits_in_config_ini_are_not_limited_to_the_slider_range() 
 }
 
 #[test]
-pub(crate) fn solo_navigation_loading_overlay_opacity_defaults_to_50_and_parses() {
+pub(crate) fn solo_navigation_loading_overlay_opacity_defaults_to_33_and_parses() {
     assert_eq!(
         Config::parse_ini("").solo_navigation_loading_overlay_opacity,
-        50
+        33
     );
     assert_eq!(
         Config::parse_ini("[Performance]\nsolo_navigation_loading_overlay_opacity = 25\n")
