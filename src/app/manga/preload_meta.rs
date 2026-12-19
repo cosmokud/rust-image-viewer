@@ -341,7 +341,7 @@ impl ImageViewer {
         }
     }
 
-    /// Cancel masonry layout generation and continue in Gallery instead.
+    /// Cancel masonry layout generation and continue in Gallery mode instead.
     ///
     /// Probing is paused, not discarded: `pause_masonry_metadata_preload` keeps the
     /// preload total/loaded/cursor for the current list, and the partial dimensions are
@@ -409,13 +409,13 @@ impl ImageViewer {
                 ui.painter().text(
                     egui::pos2(panel_rect.center().x, panel_rect.min.y + 100.0),
                     egui::Align2::CENTER_CENTER,
-                    "Progress is kept — close to continue in Gallery.",
+                    "Progress is kept — close to continue in Gallery mode.",
                     egui::FontId::proportional(12.0),
                     chrome.preload_muted,
                 );
 
                 // Window controls: minimize keeps the warmup running in the background;
-                // close cancels into Gallery without losing probed progress.
+                // close cancels into Gallery mode without losing probed progress.
                 let button_size = egui::vec2(30.0, 30.0);
                 let close_rect = egui::Rect::from_min_size(
                     egui::pos2(panel_rect.max.x - 38.0, panel_rect.min.y + 8.0),
@@ -449,7 +449,7 @@ impl ImageViewer {
                 if ui
                     .put(close_rect, corner_button)
                     .on_hover_text(
-                        "Close — continue in Gallery; layout progress is kept and resumes later",
+                        "Close — continue in Gallery mode; layout progress is kept and resumes later",
                     )
                     .clicked()
                 {

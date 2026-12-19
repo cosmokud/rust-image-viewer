@@ -19,6 +19,7 @@ impl ImageViewer {
             image_rect
         };
         let gallery_mode = self.mode().is_gallery();
+        let play_button_opacity = self.config.manga_play_button_opacity;
         let gallery_fit_rect = |rect: egui::Rect, width: u32, height: u32| -> egui::Rect {
             if width == 0 || height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
                 return rect;
@@ -263,7 +264,7 @@ impl ImageViewer {
                             block.label(),
                         );
                     } else {
-                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect, play_button_opacity);
                     }
                 }
 
@@ -379,7 +380,7 @@ impl ImageViewer {
                         );
                     } else if !video_spinner_here {
                         // Transparent monochrome play glyph: the tile is a video, not a button.
-                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect, play_button_opacity);
                     }
                 }
 
@@ -509,7 +510,7 @@ impl ImageViewer {
                             .is_some_and(|img| img.is_animated());
 
                     if !is_actively_animating && !painted_anim_spinner {
-                        Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                        Self::paint_tile_play_glyph(ui.painter(), image_rect, play_button_opacity);
                     }
                 }
 
@@ -614,7 +615,7 @@ impl ImageViewer {
                 let painted_spinner = self.manga_paint_placeholder_spinner(ui, idx, image_rect);
 
                 if is_animated_image && !painted_spinner {
-                    Self::paint_tile_play_glyph(ui.painter(), image_rect);
+                    Self::paint_tile_play_glyph(ui.painter(), image_rect, play_button_opacity);
                 }
 
                 self.manga_mark_placeholder_visible(idx);

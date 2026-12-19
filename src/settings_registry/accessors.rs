@@ -246,6 +246,7 @@ pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
         191 => SettingValue::Text(config.action_bindings_csv(Action::MarkedFileDelete)),
         198 => SettingValue::Bool(config.invert_vertical_scroll),
         199 => SettingValue::Bool(config.invert_horizontal_scroll),
+        200 => SettingValue::Num(config.manga_play_button_opacity as f64),
         _ => SettingValue::Num(0.0),
     }
 }
@@ -350,6 +351,7 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
         164 => config.anim_hover_delay_ms = value.max(0.0) as u32,
         165 => config.solo_navigation_loading_delay_ms = value.max(0.0) as u32,
         166 => config.solo_navigation_loading_overlay_opacity = value.clamp(0.0, 100.0) as u8,
+        200 => config.manga_play_button_opacity = value.clamp(0.0, 100.0) as u8,
         _ => {}
     }
 }

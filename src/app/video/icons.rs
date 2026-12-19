@@ -76,15 +76,21 @@ impl ImageViewer {
     }
 
     /// Transparent monochrome play glyph for a video or animated-image tile: the transport
-    /// triangle alone, with no disc, tint or chrome behind it.
-    pub(crate) fn paint_tile_play_glyph(painter: &egui::Painter, rect: egui::Rect) {
+    /// triangle alone, with no disc, tint or chrome behind it. `opacity_percent` (0-100) fades
+    /// the white glyph; the tile's own image is untouched.
+    pub(crate) fn paint_tile_play_glyph(
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        opacity_percent: u8,
+    ) {
         let side = (rect.width().min(rect.height()) * 0.28).clamp(32.0, 72.0);
         let glyph = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
+        let alpha = (opacity_percent.min(100) as u32 * 255 + 50) / 100;
         Self::draw_video_control_vector_icon(
             painter,
             VideoControlIcon::Play,
             glyph,
-            egui::Color32::from_white_alpha(235),
+            egui::Color32::from_white_alpha(alpha as u8),
         );
     }
 

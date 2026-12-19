@@ -282,6 +282,9 @@ pub struct Config {
     pub manga_mipmap_video_thumbnails: bool,
     /// Minimum texture side length required before mipmaps are enabled.
     pub manga_mipmap_min_side: u32,
+    /// Opacity (%) of the white play button drawn over video and animated-image placeholders
+    /// in Long Strip, Masonry and Gallery tiles (0-100).
+    pub manga_play_button_opacity: u8,
     /// Animate a spinner on tiles that have been waiting for their texture.
     pub show_loading_spinners: bool,
     /// Delay (ms) before the loading overlay appears over the previous media while navigating

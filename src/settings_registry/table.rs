@@ -2518,4 +2518,21 @@ pub const SETTINGS: &[Setting] = &[
         unused: false,
         action: None,
     },
+    Setting {
+        id: 200,
+        key: "manga_play_button_opacity",
+        tab: SettingsTab::Appearance,
+        label: "Play button opacity",
+        group: "Play button",
+        help: "Opacity of the white play button drawn over video and animated-image placeholders in Long Strip, Masonry, and Gallery tiles, in percent (0-100%, default 33%). 0% hides the glyph entirely; 100% is fully opaque.",
+        kind: SettingKind::Int {
+            min: 0,
+            max: 100,
+            slider_only: false,
+            hard_min: 0,
+        },
+        applies: Applies::Live,
+        unused: false,
+        action: None,
+    },
 ];

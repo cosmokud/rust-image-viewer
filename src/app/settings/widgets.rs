@@ -175,7 +175,8 @@ impl ImageViewer {
             | "subtitle_text_opacity"
             | "subtitle_bg_opacity"
             | "subtitle_bottom_margin_percent"
-            | "solo_navigation_loading_overlay_opacity" => "%",
+            | "solo_navigation_loading_overlay_opacity"
+            | "manga_play_button_opacity" => "%",
             _ => "",
         };
         let drag_response = ui

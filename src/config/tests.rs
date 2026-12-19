@@ -291,6 +291,24 @@ pub(crate) fn solo_navigation_loading_overlay_opacity_defaults_to_33_and_parses(
 }
 
 #[test]
+pub(crate) fn manga_play_button_opacity_defaults_to_33_and_parses() {
+    assert_eq!(Config::parse_ini("").manga_play_button_opacity, 33);
+    assert_eq!(
+        Config::parse_ini("[Settings]\nmanga_play_button_opacity = 60\n").manga_play_button_opacity,
+        60
+    );
+    assert_eq!(
+        Config::parse_ini("[Settings]\nplay_button_opacity = 80\n").manga_play_button_opacity,
+        80
+    );
+    assert_eq!(
+        Config::parse_ini("[Settings]\nmanga_play_button_opacity = 500\n")
+            .manga_play_button_opacity,
+        100
+    );
+}
+
+#[test]
 pub(crate) fn solo_navigation_loading_delay_defaults_to_500_ms_and_parses() {
     assert_eq!(Config::parse_ini("").solo_navigation_loading_delay_ms, 500);
     assert_eq!(

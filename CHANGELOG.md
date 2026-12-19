@@ -2,6 +2,14 @@
 
 ## [0.5.8] - Unreleased
 
+### Added
+
+- **Tile play button opacity** (Settings → Appearance → Play button, 0–100%, default 33%): controls how opaque the white play glyph is on video and animated-image placeholders in Long Strip, Masonry, and Gallery.
+
+### Changed
+
+- The masonry layout warmup overlay now says `close to continue in Gallery mode`.
+
 ## [0.5.7] - 2026-12-19
 
 ### Added

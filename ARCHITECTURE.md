@@ -1554,6 +1554,8 @@ bindings.
   and are unaffected.
 - Loading spinners take priority over tile play glyphs, including while an async animation
   prep is in flight (`manga_anim_preps` counts as loading in `src/app/manga/draw_item.rs`).
+  Tile play glyphs fade with `manga_play_button_opacity` (Settings → Appearance → Play button,
+  default 33%).
   The animated-image play/pause transport reuses the video transport icon
   (`video_control_icon_button`), Solo and strip alike.
 - Solo Fullscreen / Floating Solo failure view (`src/app/ui/draw_image.rs::draw_solo_media_error`):

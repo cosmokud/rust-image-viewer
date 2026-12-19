@@ -63,6 +63,7 @@ The settings live in the preset file `%APPDATA%\rust-image-viewer\presets\<name>
 | `manga_arrow_scroll_speed`                     | `140`           | Base arrow-key pan distance.                                           |
 | `masonry_items_per_row`                        | `5`             | Number of columns in Masonry (capped by `masonry_items_per_row_max`).  |
 | `masonry_items_per_row_max`                    | `10`            | Upper limit for `masonry_items_per_row` (2-100).                       |
+| `manga_play_button_opacity`                    | `33`            | Opacity in percent (`0`-`100`) of the white play button drawn over video and animated-image placeholders in Long Strip, Masonry, and Gallery tiles. `0` hides the glyph; `100` is fully opaque. |
 | `manga_virtualization_backend`                 | `rtree`         | Viewport spatial index backend: `auto`, `linear`, or `rtree`.          |
 | `manga_autoscroll_dead_zone_px`                | `14.0`          | Freehand autoscroll dead zone around the anchor.                       |
 | `manga_autoscroll_base_speed_multiplier`       | `5.0`           | Base autoscroll speed multiplier.                                      |
