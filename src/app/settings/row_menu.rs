@@ -368,6 +368,7 @@ impl ImageViewer {
             pending_click: None,
             mouse_area_rect: None,
             prev_macro_mask: Self::capture_macro_key_mask(),
+            armed_at: None,
         });
     }
 
@@ -594,6 +595,27 @@ impl ImageViewer {
             shift: input.modifiers.shift,
             alt: input.modifiers.alt,
         });
+        let now = ctx.input(|input| input.time);
+        // Grace window on the opening frames: the click that picked "Capture Input"
+        // from the row menu is still in this frame's events and must never count as
+        // a click inside the Mouse Area when the cursor happens to land there.
+        let armed_at = *capture.armed_at.get_or_insert(now);
+        let within_start_grace = now - armed_at < CAPTURE_START_GRACE_SECS;
+        let live = capture.captured.is_some()
+            || capture.pending.is_some()
+            || !modifiers.is_empty()
+            || capture.pending_click.is_some();
+        // One status string drives both the hint above the Mouse Area and the text
+        // painted inside it, so the inner text never vanishes while the outer one stays.
+        let status_text = match &capture.captured {
+            Some(captured) => captured.clone(),
+            None => capture_live_hint(
+                control,
+                capture.pending.as_deref(),
+                modifiers,
+                capture.pending_click.as_ref(),
+            ),
+        };
         // Backdrop: dims the whole dialog and sinks clicks so rows underneath
         // cannot be edited or misclicked while capture is armed.
         egui::Area::new(egui::Id::unique("settings_capture_backdrop"))
@@ -656,18 +678,15 @@ impl ImageViewer {
                                             );
                                         }
                                         None => {
-                                            let hint = capture_live_hint(
-                                                control,
-                                                capture.pending.as_deref(),
-                                                modifiers,
-                                                capture.pending_click.as_ref(),
+                                            ui.label(
+                                                egui::RichText::new(status_text.clone())
+                                                    .size(12.5)
+                                                    .color(if live {
+                                                        palette.text
+                                                    } else {
+                                                        palette.text_dim
+                                                    }),
                                             );
-                                            let live = capture.pending.is_some()
-                                                || !modifiers.is_empty()
-                                                || capture.pending_click.is_some();
-                                            ui.label(egui::RichText::new(hint).size(12.5).color(
-                                                if live { palette.text } else { palette.text_dim },
-                                            ));
                                         }
                                     }
                                     ui.add_space(12.0);
@@ -709,42 +728,42 @@ impl ImageViewer {
                                             egui::FontId::proportional(15.0),
                                             title_color,
                                         );
-                                        if let Some(pending_click) = capture.pending_click.as_ref()
-                                        {
-                                            let progress = painter.layout_no_wrap(
-                                                mouse_click_progress_label(pending_click),
-                                                egui::FontId::proportional(12.0),
-                                                palette.text_strong,
-                                            );
-                                            let gap = 6.0;
-                                            let title_size = title.size();
-                                            let progress_size = progress.size();
-                                            let block = title_size.y + gap + progress_size.y;
-                                            let top = area.center().y - block * 0.5;
-                                            painter.galley(
-                                                egui::pos2(
-                                                    area.center().x - title_size.x * 0.5,
-                                                    top,
-                                                ),
-                                                title,
-                                                title_color,
-                                            );
-                                            painter.galley(
-                                                egui::pos2(
-                                                    area.center().x - progress_size.x * 0.5,
-                                                    top + title_size.y + gap,
-                                                ),
-                                                progress,
-                                                palette.text_strong,
-                                            );
+                                        let status_color = if capture.captured.is_some() {
+                                            palette.text_strong
+                                        } else if live {
+                                            palette.text
                                         } else {
-                                            let title_size = title.size();
-                                            painter.galley(
-                                                area.center() - title_size * 0.5,
-                                                title,
-                                                title_color,
-                                            );
-                                        }
+                                            palette.text_dim
+                                        };
+                                        let status_font = if capture.captured.is_some() {
+                                            egui::FontId::monospace(14.0)
+                                        } else {
+                                            egui::FontId::proportional(12.0)
+                                        };
+                                        let status = painter.layout(
+                                            status_text.clone(),
+                                            status_font,
+                                            status_color,
+                                            (area.width() - 32.0).max(80.0),
+                                        );
+                                        let gap = 8.0;
+                                        let title_size = title.size();
+                                        let status_size = status.size();
+                                        let block = title_size.y + gap + status_size.y;
+                                        let top = area.center().y - block * 0.5;
+                                        painter.galley(
+                                            egui::pos2(area.center().x - title_size.x * 0.5, top),
+                                            title,
+                                            title_color,
+                                        );
+                                        painter.galley(
+                                            egui::pos2(
+                                                area.center().x - status_size.x * 0.5,
+                                                top + title_size.y + gap,
+                                            ),
+                                            status,
+                                            status_color,
+                                        );
                                     }
                                     ui.add_space(16.0);
                                     ui.horizontal(|ui| {
@@ -842,7 +861,6 @@ impl ImageViewer {
             self.settings.capture = Some(capture);
             return;
         }
-        let now = ctx.input(|input| input.time);
         // Modifier rows record on release; other rows record a key chord with its
         // modifiers and wait for every ctrl/shift/alt to be released before locking it in.
         if matches!(control, crate::settings_registry::RowControl::ModifierText) {
@@ -857,9 +875,14 @@ impl ImageViewer {
         } else {
             // A waiting click settles into single/double once its delay lapses;
             // a new click extends the sequence (a third click locks in triple at once).
-            let mut binding = expire_pending_mouse_click(&mut capture, now);
-            if binding.is_none() {
-                binding = poll_mouse_area_click(ctx, &mut capture, mouse_area_rect, now, modifiers);
+            // Clicks are ignored during the opening grace window.
+            let mut binding = None;
+            if !within_start_grace {
+                binding = expire_pending_mouse_click(&mut capture, now);
+                if binding.is_none() {
+                    binding =
+                        poll_mouse_area_click(ctx, &mut capture, mouse_area_rect, now, modifiers);
+                }
             }
             if let Some(binding) = binding {
                 capture.pending_click = None;
@@ -899,6 +922,9 @@ impl ImageViewer {
 /// Matches egui's default double-click threshold (300 ms, 6 px) so a captured
 /// multi-click triggers as the same gesture once bound.
 pub(crate) const CAPTURE_MULTI_CLICK_DELAY_SECS: f64 = 0.30;
+/// Ignore mouse clicks for this long after the modal opens, so the click that chose
+/// "Capture Input" in the row menu cannot be recorded in the Mouse Area.
+pub(crate) const CAPTURE_START_GRACE_SECS: f64 = 0.25;
 const CAPTURE_CLICK_MAX_DIST: f32 = 6.0;
 
 /// The binding a mouse click sequence records, with any held modifiers folded in.
@@ -1034,35 +1060,6 @@ fn poll_mouse_area_click(
         }
     }
     None
-}
-
-/// Live progress label inside the Mouse Area while a click sequence settles.
-fn mouse_click_progress_label(click: &PendingMouseClick) -> String {
-    let button = match click.button {
-        CaptureMouseButton::Left => "Left",
-        CaptureMouseButton::Right => "Right",
-        CaptureMouseButton::Middle => "Middle",
-    };
-    let click_label = if click.count <= 1 {
-        format!("{button} click")
-    } else {
-        format!("Double {button} click")
-    };
-    if click.modifiers.is_empty() {
-        click_label
-    } else {
-        let mut parts: Vec<&str> = Vec::new();
-        if click.modifiers.ctrl {
-            parts.push("Ctrl");
-        }
-        if click.modifiers.shift {
-            parts.push("Shift");
-        }
-        if click.modifiers.alt {
-            parts.push("Alt");
-        }
-        format!("{} + {click_label}", parts.join(" + "))
-    }
 }
 
 /// Whether a capture row accepts only a single key or full modifier/mouse/wheel combos.
@@ -1317,6 +1314,55 @@ mod tests {
             assert_eq!(capture.captured.as_deref(), Some(triple));
             assert!(capture.pending_click.is_none());
         }
+    }
+
+    #[test]
+    fn capture_ignores_mouse_clicks_during_opening_grace() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let pos = capture_mouse_area_center(&mut viewer, &ctx, 0.0);
+
+        // Re-arm and deliver a click in the very first frame (the click that picked
+        // "Capture Input" from the row menu): it must not count even though the
+        // cursor is right on top of the Mouse Area.
+        viewer.begin_settings_capture(&ctx, id);
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw(pos, 0.05, egui::PointerButton::Primary),
+        );
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert!(armed.captured.is_none());
+        assert!(armed.pending.is_none());
+        assert!(armed.pending_click.is_none());
+
+        // Another click still inside the grace window is ignored too.
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw(pos, 0.10, egui::PointerButton::Primary),
+        );
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert!(armed.pending_click.is_none());
+
+        // After the grace window elapses, clicks are captured normally.
+        let click_time = 0.05 + CAPTURE_START_GRACE_SECS + 0.15;
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            click_raw(pos, click_time, egui::PointerButton::Primary),
+        );
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.pending_click.expect("click pending").count, 1);
+        run_capture_frame(
+            &mut viewer,
+            &ctx,
+            empty_raw(click_time + CAPTURE_MULTI_CLICK_DELAY_SECS + 0.01),
+        );
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(capture.captured.as_deref(), Some("mouse_left"));
     }
 
     #[test]
@@ -1866,7 +1912,6 @@ mod tests {
             Some(&pending)
         )
         .contains("Double left click"));
-        assert_eq!(mouse_click_progress_label(&pending), "Double Left click");
     }
 
     fn viewport_close_requested(out: &egui::FullOutput) -> bool {
@@ -2044,6 +2089,7 @@ mod tests {
                 egui::vec2(10.0, 10.0),
             )),
             prev_macro_mask: 0,
+            armed_at: Some(1.0),
         };
         capture.reset_for_retry(0x5);
         assert_eq!(capture.captured, None);
@@ -2051,5 +2097,6 @@ mod tests {
         assert_eq!(capture.held_modifiers, None);
         assert!(capture.pending_click.is_none());
         assert_eq!(capture.prev_macro_mask, 0x5);
+        assert_eq!(capture.armed_at, None);
     }
 }

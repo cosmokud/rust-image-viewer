@@ -318,6 +318,10 @@ pub(crate) struct SettingsCapture {
     pub(crate) pending_click: Option<PendingMouseClick>,
     pub(crate) mouse_area_rect: Option<egui::Rect>,
     pub(crate) prev_macro_mask: u32,
+    /// egui time of the first drawn frame after arming: mouse clicks are ignored
+    /// until `CAPTURE_START_GRACE_SECS` passes, so the click that opened the modal
+    /// cannot be recorded as a Mouse Area click when the cursor lands on it.
+    pub(crate) armed_at: Option<f64>,
 }
 
 /// Which mouse button a captured click sequence is counting.
@@ -360,6 +364,7 @@ impl SettingsCapture {
         self.held_modifiers = None;
         self.pending_click = None;
         self.prev_macro_mask = macro_mask;
+        self.armed_at = None;
     }
 }
 
