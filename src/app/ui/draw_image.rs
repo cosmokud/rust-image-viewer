@@ -926,20 +926,31 @@ impl ImageViewer {
             // Called after resize handling to avoid fighting with resize on first click frame.
             self.request_floating_autosize(ctx);
 
-            // Handle double-click to fit media to screen (fullscreen) or reset zoom (floating).
-            // Suppress egui's matching release double-click when the native Win32/split tracker
-            // already fired on click 2 press so a single double-click never double-fires.
-            let egui_double_clicked = !capture_armed
-                && ctx.input(|i| {
-                    i.pointer
-                        .button_double_clicked(egui::PointerButton::Primary)
-                })
+            // Reset view (zoom/pan/rotation) through the configured reset_zoom binding
+            // (default mouse_left_double). Suppress egui's matching release double-click
+            // when the native Win32/split tracker already fired on click 2 press so a
+            // single double-click never double-fires.
+            let reset_action_triggered = !capture_armed
+                && ctx.input(|input| {
+                    let ctrl = input.modifiers.ctrl;
+                    let shift = input.modifiers.shift;
+                    let alt = input.modifiers.alt;
+                    self.action_binding_triggered(Action::ResetZoom, input, ctrl, shift, alt)
+                });
+            let primary_double_click = ctx.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            });
+            let reset_via_primary_double = reset_action_triggered && primary_double_click;
+            let egui_double_clicked = reset_via_primary_double
                 && !title_ui_blocking
                 && !pointer_over_shortcut_ui
                 && !over_title_bar_buttons
                 && !over_video_controls
                 && !current_item_is_folder_card;
-            let double_clicked = if split_double_click_triggered {
+            let reset_mouse_double_bound =
+                self.action_uses_binding(Action::ResetZoom, InputBinding::MouseLeftDouble);
+            let double_clicked = if split_double_click_triggered && reset_mouse_double_bound {
                 true
             } else if egui_double_clicked {
                 self.floating_primary_double_click
@@ -947,7 +958,8 @@ impl ImageViewer {
             } else {
                 false
             };
-            if double_clicked {
+            let reset_via_other_binding = reset_action_triggered && !reset_via_primary_double;
+            if double_clicked || reset_via_other_binding {
                 self.reset_view_on_double_click(ctx, screen_rect);
             }
         }

@@ -92,6 +92,8 @@ impl ImageViewer {
             }
             Action::NextImage => self.next_image(),
             Action::PreviousImage => self.prev_image(),
+            Action::FirstImage => self.first_image(),
+            Action::LastImage => self.last_image(),
             Action::RotateClockwise => {
                 if let Some(ref mut img) = self.image {
                     img.rotate_clockwise();
@@ -125,6 +127,9 @@ impl ImageViewer {
             Action::FlipVertically => self.toggle_media_flip(false, true),
             Action::FlipHorizontally => self.toggle_media_flip(true, false),
             Action::ResetZoom => {
+                // Kept as a fallback for direct callers; solo/floating and strip draw
+                // paths handle the configured reset bindings themselves (reset_view /
+                // manga reset) so double-click resets match the configured action.
                 self.offset = egui::Vec2::ZERO;
                 self.zoom_target = 1.0;
                 self.zoom_velocity = 0.0;

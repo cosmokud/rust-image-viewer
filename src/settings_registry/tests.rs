@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     pub(crate) fn registry_covers_every_tab() {
-        assert_eq!(SETTINGS.len(), 165);
+        assert_eq!(SETTINGS.len(), 190);
         for (tab, expected) in [
             (SettingsTab::General, 6),
             (SettingsTab::Appearance, 6),
@@ -97,7 +97,7 @@ mod tests {
             (SettingsTab::Image, 8),
             (SettingsTab::Video, 23),
             (SettingsTab::Performance, 22),
-            (SettingsTab::Shortcuts, 59),
+            (SettingsTab::Shortcuts, 84),
         ] {
             assert_eq!(tab_count(tab), expected, "{tab:?}");
         }
@@ -630,7 +630,10 @@ mod tests {
             "{rewritten}"
         );
         assert!(rewritten.contains("\n[Shortcuts]\n"), "{rewritten}");
-        assert!(rewritten.contains("\nvideo_play_pause =\n"), "{rewritten}");
+        assert!(
+            rewritten.contains("\nvideo_play_pause = space\n"),
+            "{rewritten}"
+        );
         // Re-running the rewriter on its own output is a no-op.
         let (again, warnings) = rewrite_preset(&rewritten, &capture(&config));
         assert!(warnings.is_empty(), "{warnings:?}");

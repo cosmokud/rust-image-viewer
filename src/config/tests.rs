@@ -1068,3 +1068,82 @@ pub(crate) fn image_section_legacy_keys_parse_into_config() {
     assert!(parsed.metadata_icc);
     assert!(!parsed.metadata_iptc);
 }
+
+#[test]
+pub(crate) fn default_shortcuts_cover_reset_navigation_and_actions() {
+    let config = Config::default();
+    let contains = |action, binding: InputBinding| config.get_bindings(action).contains(&binding);
+    // Double-click reset rows for every mode.
+    assert!(contains(Action::ResetZoom, InputBinding::MouseLeftDouble));
+    assert!(contains(
+        Action::MangaResetZoom,
+        InputBinding::MouseLeftDouble
+    ));
+    assert!(contains(
+        Action::MasonryResetZoom,
+        InputBinding::MouseLeftDouble
+    ));
+    // Home/End navigation and Ctrl+Z/Y file history.
+    assert!(contains(
+        Action::FirstImage,
+        InputBinding::Key(egui::Key::Home)
+    ));
+    assert!(contains(
+        Action::LastImage,
+        InputBinding::Key(egui::Key::End)
+    ));
+    assert!(contains(
+        Action::UndoFileAction,
+        InputBinding::KeyWithCtrl(egui::Key::Z)
+    ));
+    assert!(contains(
+        Action::RedoFileAction,
+        InputBinding::KeyWithCtrl(egui::Key::Y)
+    ));
+    // Video play/pause row reflects the Space default (priority binding also Space).
+    assert!(contains(
+        Action::VideoPlayPause,
+        InputBinding::Key(egui::Key::Space)
+    ));
+    // Stash navigation and marked-file clipboard actions.
+    assert!(contains(
+        Action::StashNavigateLeft,
+        InputBinding::Key(egui::Key::ArrowLeft)
+    ));
+    assert!(contains(
+        Action::StashDeleteFiles,
+        InputBinding::KeyWithShift(egui::Key::Delete)
+    ));
+    assert!(contains(
+        Action::StashClearSelection,
+        InputBinding::KeyWithModifiers(
+            egui::Key::A,
+            ShortcutModifier {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+        )
+    ));
+    assert!(contains(
+        Action::MarkedFileCopy,
+        InputBinding::KeyWithCtrl(egui::Key::C)
+    ));
+    assert!(contains(
+        Action::MarkedFilePaste,
+        InputBinding::KeyWithCtrl(egui::Key::V)
+    ));
+}
+
+#[test]
+pub(crate) fn legacy_empty_reset_zoom_migrates_to_double_click_default() {
+    let legacy = Config::parse_ini("[Shortcuts]\nreset_zoom =\n");
+    assert_eq!(
+        legacy.get_bindings(Action::ResetZoom),
+        vec![InputBinding::MouseLeftDouble]
+    );
+    // Once the new reset keys exist, an explicit empty reset_zoom stays unbound.
+    let modern =
+        Config::parse_ini("[Shortcuts]\nmanga_reset_zoom = mouse_left_double\nreset_zoom =\n");
+    assert!(modern.get_bindings(Action::ResetZoom).is_empty());
+}

@@ -1079,7 +1079,9 @@ impl ImageViewer {
             ));
             self.floating_primary_double_click
                 .note_direct_zoom_stage_double_click(Instant::now(), dbl_interval);
-            self.reset_view_on_double_click(ctx, local_rect);
+            if self.action_uses_binding(Action::ResetZoom, InputBinding::MouseLeftDouble) {
+                self.reset_view_on_double_click(ctx, local_rect);
+            }
             return;
         }
 

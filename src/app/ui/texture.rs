@@ -148,6 +148,8 @@ impl ImageViewer {
                         | Action::Close
                         | Action::NextImage
                         | Action::PreviousImage
+                        | Action::FirstImage
+                        | Action::LastImage
                         | Action::RotateClockwise
                         | Action::RotateCounterClockwise
                         | Action::FlipVertically
@@ -451,6 +453,11 @@ impl ImageViewer {
                         | Action::MasonryPan
                         | Action::MasonryGotoFile
                         | Action::MasonryFreehandAutoscroll
+                        | Action::ResetZoom
+                        | Action::MangaResetZoom
+                        | Action::MasonryResetZoom
+                        | Action::UndoFileAction
+                        | Action::RedoFileAction
                         | Action::MasonryPanUp
                         | Action::MasonryPanDown
                         | Action::MasonryPanLeft
@@ -470,7 +477,8 @@ impl ImageViewer {
                     Action::ToggleFullscreen
                     | Action::GotoFile
                     | Action::Exit
-                    | Action::ResetZoom
+                    | Action::FirstImage
+                    | Action::LastImage
                     | Action::Minimize
                     | Action::Close => true,
                     Action::NextImage
@@ -758,9 +766,6 @@ impl ImageViewer {
                         self.action_mouse_binding_down(Action::MangaNextImage, input),
                     )
                 });
-            let home = ctx.input(|i| self.main_key_pressed(egui::Key::Home, i));
-            let end = ctx.input(|i| self.main_key_pressed(egui::Key::End, i));
-
             if masonry_fullscreen {
                 self.manga_prev_image_mouse_repeat_at = None;
                 self.manga_next_image_mouse_repeat_at = None;
@@ -917,13 +922,6 @@ impl ImageViewer {
                     self.manga_page_down();
                 }
             }
-
-            if home {
-                self.manga_go_to_start();
-            }
-            if end {
-                self.manga_go_to_end();
-            }
         } else {
             self.manga_arrow_left_was_down = false;
             self.manga_arrow_right_was_down = false;
@@ -954,21 +952,12 @@ impl ImageViewer {
 
             let page_up = ctx.input(|i| self.main_key_pressed(egui::Key::PageUp, i));
             let page_down = ctx.input(|i| self.main_key_pressed(egui::Key::PageDown, i));
-            let home = ctx.input(|i| self.main_key_pressed(egui::Key::Home, i));
-            let end = ctx.input(|i| self.main_key_pressed(egui::Key::End, i));
-
             let page_up_bound = self
                 .config
                 .action_uses_binding(Action::PreviousImage, &InputBinding::Key(egui::Key::PageUp));
             let page_down_bound = self
                 .config
                 .action_uses_binding(Action::NextImage, &InputBinding::Key(egui::Key::PageDown));
-            let home_bound = self
-                .config
-                .any_action_uses_binding(&InputBinding::Key(egui::Key::Home));
-            let end_bound = self
-                .config
-                .any_action_uses_binding(&InputBinding::Key(egui::Key::End));
 
             if page_up && !page_up_bound {
                 if self.video_navigation_mode_active() {
@@ -989,12 +978,6 @@ impl ImageViewer {
             }
             if next_mouse_repeat {
                 self.next_image();
-            }
-            if home && !home_bound {
-                self.first_image();
-            }
-            if end && !end_bound {
-                self.last_image();
             }
         }
     }

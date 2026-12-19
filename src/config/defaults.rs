@@ -160,6 +160,16 @@ impl Config {
         );
         self.add_binding(InputBinding::KeyWithCtrl(egui::Key::W), Action::Exit);
         self.add_binding(InputBinding::Key(egui::Key::Escape), Action::Exit);
+        self.add_binding(InputBinding::Key(egui::Key::Home), Action::FirstImage);
+        self.add_binding(InputBinding::Key(egui::Key::End), Action::LastImage);
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::Z),
+            Action::UndoFileAction,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::Y),
+            Action::RedoFileAction,
+        );
 
         // Floating + fullscreen shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::Pan);
@@ -210,8 +220,10 @@ impl Config {
         // Zoom
         self.add_binding(InputBinding::ScrollUp, Action::ZoomIn);
         self.add_binding(InputBinding::ScrollDown, Action::ZoomOut);
+        self.add_binding(InputBinding::MouseLeftDouble, Action::ResetZoom);
 
         // Video controls
+        self.add_binding(InputBinding::Key(egui::Key::Space), Action::VideoPlayPause);
         self.add_binding(InputBinding::Key(egui::Key::M), Action::VideoMute);
 
         // Long strip shortcuts
@@ -247,6 +259,7 @@ impl Config {
         self.add_binding(InputBinding::ScrollDown, Action::MangaScrollDown);
         self.add_binding(InputBinding::CtrlScrollUp, Action::MangaZoomIn);
         self.add_binding(InputBinding::CtrlScrollDown, Action::MangaZoomOut);
+        self.add_binding(InputBinding::MouseLeftDouble, Action::MangaResetZoom);
 
         // Masonry shortcuts
         self.add_binding(InputBinding::MouseLeft, Action::MasonryPan);
@@ -278,6 +291,82 @@ impl Config {
         self.add_binding(InputBinding::ScrollDown, Action::MasonryScrollDown);
         self.add_binding(InputBinding::CtrlScrollUp, Action::MasonryZoomIn);
         self.add_binding(InputBinding::CtrlScrollDown, Action::MasonryZoomOut);
+        self.add_binding(InputBinding::MouseLeftDouble, Action::MasonryResetZoom);
+
+        // Stash window keyboard navigation
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowLeft),
+            Action::StashNavigateLeft,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowRight),
+            Action::StashNavigateRight,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowUp),
+            Action::StashNavigateUp,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::ArrowDown),
+            Action::StashNavigateDown,
+        );
+        self.add_binding(InputBinding::Key(egui::Key::PageUp), Action::StashPageUp);
+        self.add_binding(
+            InputBinding::Key(egui::Key::PageDown),
+            Action::StashPageDown,
+        );
+        self.add_binding(InputBinding::Key(egui::Key::Home), Action::StashFirst);
+        self.add_binding(InputBinding::Key(egui::Key::End), Action::StashLast);
+        self.add_binding(InputBinding::Key(egui::Key::Enter), Action::StashOpen);
+        self.add_binding(InputBinding::Key(egui::Key::Delete), Action::StashRemove);
+        self.add_binding(
+            InputBinding::KeyWithShift(egui::Key::Delete),
+            Action::StashDeleteFiles,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::A),
+            Action::StashSelectAll,
+        );
+        self.add_binding(
+            InputBinding::KeyWithModifiers(
+                egui::Key::A,
+                ShortcutModifier {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                },
+            ),
+            Action::StashClearSelection,
+        );
+        self.add_binding(InputBinding::KeyWithCtrl(egui::Key::C), Action::StashCopy);
+        self.add_binding(InputBinding::KeyWithCtrl(egui::Key::X), Action::StashCut);
+
+        // Marked-file keyboard actions in the viewer
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::C),
+            Action::MarkedFileCopy,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::X),
+            Action::MarkedFileCut,
+        );
+        self.add_binding(
+            InputBinding::KeyWithCtrl(egui::Key::V),
+            Action::MarkedFilePaste,
+        );
+        self.add_binding(
+            InputBinding::Key(egui::Key::Delete),
+            Action::MarkedFileDelete,
+        );
+    }
+
+    /// Presets written before the reset bindings existed shipped `reset_zoom =`
+    /// (unbound) while double-click still reset the view. Upgrade that old default
+    /// to the double-click binding once; later explicit empty values stay unbound.
+    pub(crate) fn migrate_legacy_reset_zoom_default(&mut self) {
+        if self.action_bindings_match_exact(Action::ResetZoom, &[]) {
+            self.replace_action_bindings(Action::ResetZoom, &[InputBinding::MouseLeftDouble]);
+        }
     }
 
     /// Add a binding

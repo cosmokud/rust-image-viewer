@@ -32,7 +32,7 @@ Bindings are context-aware — the same key can do different things in different
 | Flip horizontally                  | `ctrl+right`                                                                        |
 | Zoom in                            | `scroll_up`                                                                         |
 | Zoom out                           | `scroll_down`                                                                       |
-| Reset zoom                         | *(unbound by default; configurable via `reset_zoom`)*                               |
+| Reset zoom                         | `mouse_left_double`                                                                 |
 | Jump to first / last               | `home` / `end`                                                                      |
 
 ## Long Strip
@@ -50,6 +50,7 @@ Bindings are context-aware — the same key can do different things in different
 | Fit-aware next / previous page       | `right`, `left`                                     |
 | Jump to next / previous item         | `pagedown`, `mouse5` / `pageup`, `mouse4`           |
 | Zoom in / out                        | `ctrl+scroll_up`, `ctrl+scroll_down`                |
+| Reset zoom                           | `mouse_left_double`                                 |
 | Jump to start / end                  | `home`, `end`                                       |
 
 ## Masonry (and Gallery)
@@ -67,6 +68,7 @@ Bindings are context-aware — the same key can do different things in different
 | Faster pan                           | `left`, `right`                                     |
 | Jump pan                             | `pageup`, `pagedown`, `mouse4`, `mouse5`            |
 | Zoom in / out                        | `ctrl+scroll_up`, `ctrl+scroll_down`                |
+| Reset zoom                           | `mouse_left_double`                                 |
 
 ## Video
 
@@ -80,10 +82,24 @@ Bindings are context-aware — the same key can do different things in different
 | Action             | Default                       |
 | ------------------ | ----------------------------- |
 | Navigate items     | `left`, `right`, `up`, `down` |
+| Page up / down     | `pageup`, `pagedown`          |
+| Jump to first / last | `home`, `end`               |
 | Open selected item | `enter`                       |
 | Remove from stash  | `delete`                      |
+| Delete files       | `shift+delete`                |
 | Select all         | `ctrl+a`                      |
+| Clear selection    | `ctrl+shift+a`                |
+| Copy / Cut         | `ctrl+c`, `ctrl+x`            |
 | Deselect / Close   | `escape`                      |
+
+## Marked files (viewer)
+
+| Action             | Default  |
+| ------------------ | -------- |
+| Copy marked files  | `ctrl+c` |
+| Cut marked files   | `ctrl+x` |
+| Paste marked files | `ctrl+v` |
+| Delete marked files| `delete` |
 
 ## Custom shortcuts
 

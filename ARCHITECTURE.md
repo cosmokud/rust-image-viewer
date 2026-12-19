@@ -1340,7 +1340,7 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 ### 12.3 Settings (`src/settings_registry/`)
 
-- `table.rs`: `SETTINGS` — 165 entries (including 59 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
+- `table.rs`: `SETTINGS` — 190 entries (including 84 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
   applies, unused, action }`. This is the single declaration of every editable value; `id` equals the
   table index (a new entry renumbers the tail, so `api.rs` ids must move with it) and `group` is the
   card the row is drawn under (e.g. Performance holds `Hardware`, `Decode limits`, `Image scaling`,

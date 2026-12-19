@@ -362,6 +362,9 @@ impl Config {
         config.migrate_legacy_toggle_fullscreen_binding();
         config.migrate_legacy_modifier_wheel_defaults();
         config.migrate_legacy_pan_bindings();
+        if !content.to_ascii_lowercase().contains("manga_reset_zoom") {
+            config.migrate_legacy_reset_zoom_default();
+        }
 
         config
     }

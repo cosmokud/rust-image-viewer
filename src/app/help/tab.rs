@@ -111,6 +111,26 @@ impl ImageViewer {
                 "Move to the previous file in the current directory list.",
             ),
             (
+                Action::FirstImage,
+                "Jump to first file",
+                "Jump to the first file (or the start of the strip/grid in Long Strip and Masonry).",
+            ),
+            (
+                Action::LastImage,
+                "Jump to last file",
+                "Jump to the last file (or the end of the strip/grid in Long Strip and Masonry).",
+            ),
+            (
+                Action::UndoFileAction,
+                "Undo file action",
+                "Undo the last file rename, delete, copy, or cut action.",
+            ),
+            (
+                Action::RedoFileAction,
+                "Redo file action",
+                "Redo the last undone file action.",
+            ),
+            (
                 Action::RotateClockwise,
                 "Rotate clockwise",
                 "Rotate current media by 90 degrees clockwise.",
@@ -149,6 +169,11 @@ impl ImageViewer {
                 Action::ZoomOut,
                 "Zoom out",
                 "Zoom current media in floating/fullscreen mode.",
+            ),
+            (
+                Action::ResetZoom,
+                "Reset zoom",
+                "Reset zoom, pan, and rotation to the fitted view in floating/fullscreen mode (default: double-click).",
             ),
             (
                 Action::VideoMute,
@@ -238,6 +263,11 @@ impl ImageViewer {
                 "Long Strip zoom out",
                 "Zoom Long Strip layout out.",
             ),
+            (
+                Action::MangaResetZoom,
+                "Long Strip reset zoom",
+                "Reset Long Strip zoom and pan to the baseline view (default: double-click).",
+            ),
         ];
 
         let masonry_rows: &[(Action, &'static str, &'static str)] = &[
@@ -315,6 +345,11 @@ impl ImageViewer {
                 Action::MasonryZoomOut,
                 "Masonry zoom out",
                 "Zoom Masonry thumbnails/layout out.",
+            ),
+            (
+                Action::MasonryResetZoom,
+                "Masonry reset zoom",
+                "Reset Masonry zoom and pan to the baseline view (default: double-click).",
             ),
         ];
 

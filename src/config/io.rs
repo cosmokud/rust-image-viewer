@@ -90,6 +90,11 @@ impl Config {
         if let Ok(content) = fs::read_to_string(&active_path) {
             let (values, _warnings) = crate::settings_registry::parse_preset(&content);
             let _ = crate::settings_registry::apply_values(&mut config, &values);
+            // Presets written before the reset rows existed have no `manga_reset_zoom`
+            // key and ship `reset_zoom =` empty: adopt the new double-click default once.
+            if !content.to_ascii_lowercase().contains("manga_reset_zoom") {
+                config.migrate_legacy_reset_zoom_default();
+            }
             // Hand-edited files are repaired in place: only offending lines change.
             if !crate::settings_registry::is_builtin(&active) {
                 let (repaired, _) = crate::settings_registry::rewrite_preset(
@@ -437,12 +442,6 @@ impl Config {
 
     pub fn action_uses_binding(&self, action: Action, binding: &InputBinding) -> bool {
         self.is_action(binding, action)
-    }
-
-    pub fn any_action_uses_binding(&self, binding: &InputBinding) -> bool {
-        self.action_bindings
-            .values()
-            .any(|bindings| bindings.contains(binding))
     }
 
     pub fn update_video_state(&mut self, muted: bool, volume: f64) {

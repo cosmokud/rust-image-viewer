@@ -133,6 +133,18 @@ impl ImageViewer {
                 i.pointer
                     .button_double_clicked(egui::PointerButton::Primary)
             });
+        let reset_action = if self.mode().is_masonry() {
+            Action::MasonryResetZoom
+        } else {
+            Action::MangaResetZoom
+        };
+        let reset_view_triggered = !input_blocked
+            && ctx.input(|input| {
+                let ctrl = input.modifiers.ctrl;
+                let shift = input.modifiers.shift;
+                let alt = input.modifiers.alt;
+                self.action_binding_triggered(reset_action, input, ctrl, shift, alt)
+            });
         let pointer_delta = if input_blocked {
             egui::Vec2::ZERO
         } else {
@@ -676,9 +688,10 @@ impl ImageViewer {
             }
         }
 
-        // Double-click: reset manga view (zoom + pan + inertia) to a stable baseline.
-        // IMPORTANT: This should work even if the zoom is already at the baseline, so we always clear pan/inertia.
-        if primary_double_clicked
+        // Reset view (default mouse_left_double) resets manga zoom + pan + inertia to a
+        // stable baseline; it works even if the zoom is already at baseline so pan/inertia
+        // are always cleared.
+        if reset_view_triggered
             && !over_scrollbar
             && !title_ui_blocking
             && !pointer_over_shortcut_ui

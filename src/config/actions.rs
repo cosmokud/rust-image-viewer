@@ -66,6 +66,10 @@ pub enum Action {
     GotoFile,
     NextImage,
     PreviousImage,
+    FirstImage,
+    LastImage,
+    UndoFileAction,
+    RedoFileAction,
     RotateClockwise,
     RotateCounterClockwise,
     PreciseRotationClockwise,
@@ -103,6 +107,7 @@ pub enum Action {
     MangaScrollDown,
     MangaZoomIn,
     MangaZoomOut,
+    MangaResetZoom,
     // Masonry mode
     MasonryPan,
     MasonryGotoFile,
@@ -119,6 +124,28 @@ pub enum Action {
     MasonryScrollDown,
     MasonryZoomIn,
     MasonryZoomOut,
+    MasonryResetZoom,
+    // Stash window navigation
+    StashNavigateLeft,
+    StashNavigateRight,
+    StashNavigateUp,
+    StashNavigateDown,
+    StashPageUp,
+    StashPageDown,
+    StashFirst,
+    StashLast,
+    StashOpen,
+    StashRemove,
+    StashDeleteFiles,
+    StashSelectAll,
+    StashClearSelection,
+    StashCopy,
+    StashCut,
+    // Marked-file keyboard actions in the viewer
+    MarkedFileCopy,
+    MarkedFileCut,
+    MarkedFilePaste,
+    MarkedFileDelete,
 }
 
 impl Action {
@@ -128,6 +155,10 @@ impl Action {
             "goto_file" | "go_to_file" => Some(Action::GotoFile),
             "next_image" | "next" => Some(Action::NextImage),
             "previous_image" | "previous" | "prev" => Some(Action::PreviousImage),
+            "first_image" | "first_file" | "jump_to_first" => Some(Action::FirstImage),
+            "last_image" | "last_file" | "jump_to_last" => Some(Action::LastImage),
+            "undo_file_action" | "undo" => Some(Action::UndoFileAction),
+            "redo_file_action" | "redo" => Some(Action::RedoFileAction),
             "rotate_clockwise" | "rotate_cw" => Some(Action::RotateClockwise),
             "rotate_counterclockwise" | "rotate_ccw" => Some(Action::RotateCounterClockwise),
             "precise_rotation_clockwise" | "precise_rotate_clockwise" | "precise_rotate_cw" => {
@@ -168,6 +199,7 @@ impl Action {
             "manga_scroll_down" => Some(Action::MangaScrollDown),
             "manga_zoom_in" | "manga_zoomin" => Some(Action::MangaZoomIn),
             "manga_zoom_out" | "manga_zoomout" => Some(Action::MangaZoomOut),
+            "manga_reset_zoom" | "manga_reset" => Some(Action::MangaResetZoom),
             "masonry_pan" | "gallery_pan" => Some(Action::MasonryPan),
             "masonry_goto_file" | "masonry_go_to_file" | "gallery_goto_file"
             | "gallery_go_to_file" => Some(Action::MasonryGotoFile),
@@ -188,6 +220,28 @@ impl Action {
             "masonry_zoom_out" | "masony_zoom_out" | "gallery_zoom_out" => {
                 Some(Action::MasonryZoomOut)
             }
+            "masonry_reset_zoom" | "masony_reset_zoom" | "gallery_reset_zoom" | "masonry_reset" => {
+                Some(Action::MasonryResetZoom)
+            }
+            "stash_navigate_left" | "stash_left" => Some(Action::StashNavigateLeft),
+            "stash_navigate_right" | "stash_right" => Some(Action::StashNavigateRight),
+            "stash_navigate_up" | "stash_up" => Some(Action::StashNavigateUp),
+            "stash_navigate_down" | "stash_down" => Some(Action::StashNavigateDown),
+            "stash_page_up" => Some(Action::StashPageUp),
+            "stash_page_down" => Some(Action::StashPageDown),
+            "stash_first" => Some(Action::StashFirst),
+            "stash_last" => Some(Action::StashLast),
+            "stash_open" => Some(Action::StashOpen),
+            "stash_remove" => Some(Action::StashRemove),
+            "stash_delete_files" => Some(Action::StashDeleteFiles),
+            "stash_select_all" => Some(Action::StashSelectAll),
+            "stash_clear_selection" => Some(Action::StashClearSelection),
+            "stash_copy" => Some(Action::StashCopy),
+            "stash_cut" => Some(Action::StashCut),
+            "marked_file_copy" | "mark_copy" => Some(Action::MarkedFileCopy),
+            "marked_file_cut" | "mark_cut" => Some(Action::MarkedFileCut),
+            "marked_file_paste" | "mark_paste" => Some(Action::MarkedFilePaste),
+            "marked_file_delete" | "mark_delete" => Some(Action::MarkedFileDelete),
             _ => None,
         }
     }
