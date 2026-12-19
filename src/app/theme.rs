@@ -420,7 +420,9 @@ pub(crate) fn text_field_layouter(
     }
 }
 
-/// Character range of the word around `index`, using egui's own notion of a word character.
+/// Character range of the word around `index`: ASCII alphanumeric/underscore run.
+/// A double-click selects this word (`shift` in `shift+scroll_down`), matching
+/// Notepad/Windows edit double-click behavior.
 pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
@@ -437,7 +439,6 @@ pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
         (None, Some(a)) => is_word(a),
         (None, None) => return (0, 0),
     };
-
     let mut start = index;
     while 0 < start && is_word(chars[start - 1]) == word {
         start -= 1;
@@ -447,43 +448,6 @@ pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
         end += 1;
     }
     (start, end)
-}
-
-/// Character range of the binding token around `index`: contiguous non-whitespace,
-/// non-comma characters (`shift+delete`, `ctrl+shift+a`, ...). Used on the second
-/// double-click of the click-expansion cycle.
-pub(crate) fn token_range_at(text: &str, index: usize) -> (usize, usize) {
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    let index = index.min(len);
-    if len == 0 {
-        return (0, 0);
-    }
-    let is_token = |c: char| !c.is_whitespace() && c != ',';
-    let expand = |pos: usize| {
-        let mut start = pos;
-        let mut end = pos + 1;
-        while start > 0 && is_token(chars[start - 1]) {
-            start -= 1;
-        }
-        while end < len && is_token(chars[end]) {
-            end += 1;
-        }
-        (start, end)
-    };
-    if index > 0 && is_token(chars[index - 1]) {
-        return expand(index - 1);
-    }
-    if index < len && is_token(chars[index]) {
-        return expand(index);
-    }
-    if let Some(pos) = (index..len).find(|&i| is_token(chars[i])) {
-        return expand(pos);
-    }
-    if let Some(pos) = (0..index).rev().find(|&i| is_token(chars[i])) {
-        return expand(pos);
-    }
-    (index, index)
 }
 
 /// Character range of the line containing `index` (for single-line fields, the whole text).
@@ -502,13 +466,14 @@ pub(crate) fn line_range_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Selection range for one rapid-click streak step: (2,3) selects the word
-/// (`shift`), (4,5) the whole binding token (`shift+delete`), and 6+ the whole line.
+/// Selection range for one rapid-click streak step, matching Notepad/Windows edit
+/// click counting: double-click (2) selects the word (`shift`), triple-click (3+)
+/// selects the whole line. A single click returns `None` so egui places the caret
+/// normally.
 fn click_cycle_range_at(text: &str, index: usize, streak: u32) -> Option<(usize, usize)> {
     match streak {
-        2 | 3 => Some(word_range_at(text, index)),
-        4 | 5 => Some(token_range_at(text, index)),
-        6.. => Some(line_range_at(text, index)),
+        2 => Some(word_range_at(text, index)),
+        3.. => Some(line_range_at(text, index)),
         _ => None,
     }
 }
@@ -520,12 +485,10 @@ struct ClickCycleState {
     last_pos: Option<egui::Pos2>,
 }
 
-/// egui tracks triple clicks (and counts any later rapid click as a triple again),
-/// which made a second/third double-click flicker between the whole line and the
-/// clicked word. Track the rapid-click streak ourselves and pick a stable range for
-/// each completed double-click: word (`shift`) → binding token (`shift+delete`) →
-/// whole line. A single click to place the caret followed by a double-click still
-/// selects the word (streaks 2 and 3), matching a normal text editor.
+/// Standard Notepad/Windows edit click selection: double-click selects the word
+/// (`shift` in `shift+scroll_down`), triple-click selects the whole line. Track the
+/// rapid-click streak per field so both the press and release frames of a gesture
+/// apply the same range instead of egui's triple-click selection flashing.
 pub(crate) fn tame_triple_click(
     ui: &egui::Ui,
     output: &mut egui::widgets::text_edit::TextEditOutput,
@@ -557,7 +520,7 @@ pub(crate) fn tame_triple_click(
                 now - state.last_time <= max_delay && last_pos.distance(pos) <= max_dist
             });
             state.streak = if continues {
-                (state.streak + 1).min(7)
+                (state.streak + 1).min(3)
             } else {
                 1
             };
@@ -1533,9 +1496,7 @@ mod tests {
 
 #[cfg(test)]
 mod selection_range_tests {
-    use super::{
-        click_cycle_range_at, line_range_at, tame_triple_click, token_range_at, word_range_at,
-    };
+    use super::{click_cycle_range_at, line_range_at, tame_triple_click, word_range_at};
 
     fn run_text_frame(
         ctx: &egui::Context,
@@ -1585,9 +1546,9 @@ mod selection_range_tests {
     }
 
     #[test]
-    fn repeated_double_clicks_expand_word_token_line_without_flicker() {
+    fn double_click_selects_word_and_triple_click_selects_line() {
         let ctx = egui::Context::default();
-        let mut text = "shift+delete, ctrl+w".to_string();
+        let mut text = "shift+scroll_down, shift+scroll_up".to_string();
         let mut id = None;
         let mut pos = egui::Pos2::ZERO;
         run_text_frame(&ctx, &mut text, &mut id, &mut pos, 0.9, None);
@@ -1597,39 +1558,26 @@ mod selection_range_tests {
             run_text_frame(&ctx, &mut text, &mut id_state, &mut pos, time, Some(press));
             selected_text(&ctx, id, &text)
         };
-        // click 1: caret; click 2: first double-click selects the word.
+        // click 1: caret; click 2 completes the double-click: the word only.
         assert_eq!(click(1.0, true), "");
         assert_eq!(click(1.05, false), "");
         assert_eq!(click(1.1, true), "shift");
         assert_eq!(click(1.15, false), "shift");
-        // click 3 (first click of the second double-click) must not flash the line.
-        assert_eq!(click(1.2, true), "shift");
-        assert_eq!(click(1.25, false), "shift");
-        // click 4 completes the second double-click: the whole binding token.
-        assert_eq!(click(1.3, true), "shift+delete");
-        assert_eq!(click(1.35, false), "shift+delete");
-        // clicks 5-6 complete the third double-click: the whole line.
-        assert_eq!(click(1.4, true), "shift+delete");
-        assert_eq!(click(1.45, false), "shift+delete");
-        assert_eq!(click(1.5, true), "shift+delete, ctrl+w");
-        assert_eq!(click(1.55, false), "shift+delete, ctrl+w");
+        // click 3 completes the triple-click: whole line, stable on press and release.
+        assert_eq!(click(1.2, true), "shift+scroll_down, shift+scroll_up");
+        assert_eq!(click(1.25, false), "shift+scroll_down, shift+scroll_up");
+        // Further rapid clicks keep the line selected.
+        assert_eq!(click(1.3, true), "shift+scroll_down, shift+scroll_up");
+        assert_eq!(click(1.35, false), "shift+scroll_down, shift+scroll_up");
     }
 
     #[test]
-    fn click_cycle_expands_word_then_binding_token_then_line() {
-        let text = "shift+delete";
+    fn click_cycle_ranges_match_notepad() {
+        let text = "shift+scroll_down, shift+scroll_up";
         assert_eq!(click_cycle_range_at(text, 2, 1), None);
         assert_eq!(click_cycle_range_at(text, 2, 2), Some((0, 5)));
-        assert_eq!(click_cycle_range_at(text, 2, 3), Some((0, 5)));
-        assert_eq!(click_cycle_range_at(text, 2, 4), Some((0, 12)));
-        assert_eq!(click_cycle_range_at(text, 2, 5), Some((0, 12)));
-        assert_eq!(click_cycle_range_at(text, 2, 6), Some((0, 12)));
+        assert_eq!(click_cycle_range_at(text, 2, 3), Some((0, 34)));
         assert_eq!(word_range_at(text, 2), (0, 5));
-        assert_eq!(token_range_at(text, 2), (0, 12));
-        // Comma/space delimit tokens in binding lists.
-        assert_eq!(token_range_at("r, ctrl+0", 5), (3, 9));
-        assert_eq!(token_range_at("mouse_left, ctrl+shift+a", 14), (12, 24));
-        // Line selection covers the line under the cursor.
         assert_eq!(line_range_at("one\ntwo\nthree", 5), (4, 7));
     }
 }
