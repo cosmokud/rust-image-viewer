@@ -291,6 +291,23 @@ impl ImageViewer {
         }
     }
 
+    /// The rectangle a solo floating-to-fullscreen toggle should cloak at DWM, when this
+    /// transition deferred its fullscreen layout and has a pending placement to land on.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn entry_transition_cloak_target(
+        &self,
+        mode_before_toggle: Mode,
+    ) -> Option<crate::window_geometry::Rect> {
+        if !mode_before_toggle.is_fullscreen()
+            && mode_before_toggle.is_solo()
+            && self.mode_state.pending_fullscreen_layout()
+        {
+            self.pending_viewer_rect
+        } else {
+            None
+        }
+    }
+
     /// Whether the frame just laid out may count as painted at the transition cloak's target.
     ///
     /// The floating layout must have been applied (its pending wait cleared), no fullscreen

@@ -1148,6 +1148,41 @@ pub(crate) fn solo_fullscreen_exit_arms_deferred_transition_until_final_floating
     assert!(viewer.transition_cloak_frame_ready());
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn solo_fullscreen_entry_arms_transition_until_final_fullscreen_frame() {
+    let mut viewer = floating_media_viewer(400, 300);
+    let floating_mode = Mode::FloatingSolo(MangaLayoutMode::LongStrip);
+    set_test_mode(&mut viewer, floating_mode);
+    viewer.pending_viewer_rect = Some(crate::window_geometry::Rect::new(0, 0, 1920, 1080));
+    viewer.set_pending_fullscreen_layout(false);
+    assert!(viewer
+        .entry_transition_cloak_target(floating_mode)
+        .is_none());
+
+    viewer.set_pending_fullscreen_layout(true);
+    assert_eq!(
+        viewer.entry_transition_cloak_target(floating_mode),
+        viewer.pending_viewer_rect
+    );
+    assert!(
+        viewer
+            .entry_transition_cloak_target(Mode::Strip(MangaLayoutMode::LongStrip))
+            .is_none(),
+        "a strip toggle never arms the entry transition cloak"
+    );
+    assert!(
+        viewer
+            .entry_transition_cloak_target(Mode::FullscreenSolo(MangaLayoutMode::LongStrip))
+            .is_none(),
+        "a fullscreen toggle never arms the entry transition cloak"
+    );
+    assert!(!viewer.transition_cloak_frame_ready());
+
+    viewer.set_pending_fullscreen_layout(false);
+    assert!(viewer.transition_cloak_frame_ready());
+}
+
 #[test]
 pub(crate) fn floating_transition_snapshot_restore_returns_exact_floating_state() {
     let mut viewer = floating_media_viewer(400, 300);

@@ -158,7 +158,10 @@ pub(crate) const FLOATING_LAYOUT_SIZE_TOLERANCE_PT: f32 = 2.0;
 /// floating fit before the cloak can drop.
 pub(crate) const PENDING_FLOATING_LAYOUT_TIMEOUT: Duration = Duration::from_millis(120);
 /// Bounded fallback for `pending_fullscreen_layout` when the target rect never lands.
-pub(crate) const PENDING_FULLSCREEN_LAYOUT_TIMEOUT: Duration = Duration::from_millis(250);
+///
+/// Kept below the 150ms transition-cloak cap so a timeout reveal has already applied the
+/// fullscreen fit before the cloak can drop.
+pub(crate) const PENDING_FULLSCREEN_LAYOUT_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// A floating layout waiting for the window to reach its target size before the zoom changes.
 ///

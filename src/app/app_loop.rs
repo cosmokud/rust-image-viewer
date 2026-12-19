@@ -530,6 +530,17 @@ impl ImageViewer {
                         // The rect comes from the display the window is on, in physical pixels, so a
                         // window moved to monitor 2 fills monitor 2 with no scale-derived gap.
                         self.request_borderless_fullscreen_rect(ctx);
+                        // Cloak at DWM until the first final fullscreen frame at the deferred
+                        // layout's placement has been presented. Only a solo floating-to-fullscreen
+                        // toggle takes this path (never fullscreen exit); startup and the floating
+                        // zoom stage own their own cloaks and the arm helper leaves those untouched.
+                        #[cfg(target_os = "windows")]
+                        if let Some(rect) = self.entry_transition_cloak_target(mode_before_toggle) {
+                            crate::windows_env::arm_transition_cloak(
+                                self.resolved_main_hwnd(),
+                                rect,
+                            );
+                        }
                     }
                 } else {
                     // Exiting fullscreen - use delayed resize to prevent flash
