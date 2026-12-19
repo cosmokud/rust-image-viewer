@@ -522,6 +522,23 @@ pub(crate) fn floating_size_cap_keeps_a_media_larger_than_the_display_fitted() {
 }
 
 #[test]
+pub(crate) fn floating_center_stable_placement_keeps_window_center_when_resized() {
+    let old_inner = egui::Rect::from_min_size(egui::pos2(420.0, 260.0), egui::vec2(1000.0, 700.0));
+    let old_outer = egui::Rect::from_min_size(egui::pos2(412.0, 230.0), egui::vec2(1016.0, 730.0));
+    for new_size in [
+        egui::vec2(608.0, 1080.0),
+        egui::vec2(1280.0, 720.0),
+        egui::vec2(1000.0, 700.0),
+    ] {
+        let outer_pos =
+            ImageViewer::floating_center_stable_outer_pos(old_inner, old_outer, new_size);
+        let inner_offset = old_inner.min - old_outer.min;
+        let new_inner_center = outer_pos + inner_offset + new_size * 0.5;
+        assert_eq!(new_inner_center, old_inner.center());
+    }
+}
+
+#[test]
 pub(crate) fn floating_resize_pre_distort_accepts_aspect_preserving_targets_only() {
     assert!(ImageViewer::floating_pre_distort_target_matches_media(
         egui::vec2(1920.0, 1080.0),

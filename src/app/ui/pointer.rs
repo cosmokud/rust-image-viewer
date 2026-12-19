@@ -425,9 +425,9 @@ impl ImageViewer {
                 (Some(inner_rect), Some(outer_rect)) => {
                     // Keep the window center stable while changing inner size so zoom-resize
                     // expands/contracts from center instead of top-left.
-                    let inner_to_outer_offset = inner_rect.min - outer_rect.min;
-                    let target_inner_min = inner_rect.center() - desired * 0.5;
-                    Some(target_inner_min - inner_to_outer_offset)
+                    Some(Self::floating_center_stable_outer_pos(
+                        inner_rect, outer_rect, desired,
+                    ))
                 }
                 _ => None,
             };

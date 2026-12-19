@@ -322,6 +322,20 @@ impl ImageViewer {
             && (target_aspect / media_aspect - 1.0).abs() <= 0.005
     }
 
+    /// The outer position that gives a floating window a new inner size while keeping its
+    /// current centre: resizing next/previous files expands/contracts around the window's
+    /// centre, not its top-left corner, and a window that was never moved stays centred on the
+    /// display. `old_inner`/`old_outer` are the current viewport rects in points.
+    pub(crate) fn floating_center_stable_outer_pos(
+        old_inner: egui::Rect,
+        old_outer: egui::Rect,
+        new_inner_size: egui::Vec2,
+    ) -> egui::Pos2 {
+        let inner_to_outer_offset = old_inner.min - old_outer.min;
+        let target_inner_min = old_inner.center() - new_inner_size * 0.5;
+        target_inner_min - inner_to_outer_offset
+    }
+
     /// Arms the single pre-distort frame for a floating media swap when the new client is a
     /// different size and its aspect is the media's own shape (the normal floating layout).
     ///
@@ -357,11 +371,10 @@ impl ImageViewer {
             let Some(rect) = self.pending_viewer_rect else {
                 return;
             };
-            let Some(old_client_size_pt) =
-                ctx.input(|i| i.raw.viewport().inner_rect.map(|rect| rect.size()))
-            else {
+            let Some(old_inner_rect) = ctx.input(|i| i.raw.viewport().inner_rect) else {
                 return;
             };
+            let old_client_size_pt = old_inner_rect.size();
             let Some((media_w, media_h)) = self.media_display_dimensions() else {
                 return;
             };
@@ -408,6 +421,28 @@ impl ImageViewer {
             }
             if rect.width() <= 0 || rect.height() <= 0 {
                 return;
+            }
+            // Match the final placement `request_floating_autosize` would have made on this
+            // frame (it is skipped on the pre-distort frame): the window keeps its current
+            // centre instead of anchoring the new size at the old top-left corner.
+            let old_outer_rect = ctx.input(|i| i.raw.viewport().outer_rect);
+            if let Some(old_outer_rect) = old_outer_rect {
+                let outer_pos = Self::floating_center_stable_outer_pos(
+                    old_inner_rect,
+                    old_outer_rect,
+                    target_client_size_pt,
+                );
+                let outer = self.outer_size_for_inner(ctx, target_client_size_pt);
+                let width = (outer.x * ppp).round() as i32;
+                let height = (outer.y * ppp).round() as i32;
+                let left = (outer_pos.x * ppp).round() as i32;
+                let top = (outer_pos.y * ppp).round() as i32;
+                self.pending_viewer_rect = Some(crate::window_geometry::Rect::new(
+                    left,
+                    top,
+                    left + width,
+                    top + height,
+                ));
             }
             self.transition_cover = None;
             self.transition_cover_waits = 0;
