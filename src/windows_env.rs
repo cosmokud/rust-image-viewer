@@ -1973,6 +1973,9 @@ pub fn start_native_window_drag(hwnd: HWND) -> bool {
     };
     if !posted {
         NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
+        if unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 } {
+            unsafe { post_left_button_up_at_cursor(hwnd) };
+        }
         return false;
     }
     true
@@ -2949,8 +2952,10 @@ unsafe extern "system" fn scale_change_wndproc(
             && (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0
         {
             // The button came up between the post and this dispatch: never enter the move loop
-            // with no button held. The real release already reached the window, so egui sees it.
+            // with no button held. Capture was released, so the real release may have gone to
+            // another window: hand egui the release itself at the cursor position.
             NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
+            post_left_button_up_at_cursor(hwnd);
             return 0;
         }
         let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
