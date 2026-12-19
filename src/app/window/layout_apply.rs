@@ -182,9 +182,11 @@ impl ImageViewer {
             return false;
         }
 
-        // While resizing or driving the layered zoom stage, do not mutate zoom via spring
-        // (except during a 1-frame keyboard-interrupt handoff where the keyboard action owns `zoom_target`).
+        // While resizing, waiting for a deferred floating layout or driving the layered zoom
+        // stage, do not mutate zoom via spring (except during a 1-frame keyboard-interrupt
+        // handoff where the keyboard action owns `zoom_target`).
         if self.is_resizing
+            || self.pending_floating_layout.is_some()
             || (self.floating_zoom_stage_active() && !self.floating_zoom_key_interrupt_pending())
         {
             self.zoom_target = self.zoom;

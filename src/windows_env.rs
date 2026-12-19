@@ -1291,13 +1291,48 @@ fn clamp_cover_source_crop(
     Some((left as i32, top as i32, clamped_w as i32, clamped_h as i32))
 }
 
+/// Source rectangle `(x, y, width, height)` of a centre-crop of `crop` that matches the target
+/// aspect ratio as closely as whole source pixels allow, filling the target along both axes.
+///
+/// The crop is kept whole on the axis where its aspect is tighter than the target and centred on
+/// the axis where it is wider, so the result never leaves the supplied crop.
+fn aspect_fill_source_crop(
+    crop: (i32, i32, i32, i32),
+    target_w: usize,
+    target_h: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    let (crop_x, crop_y, crop_w, crop_h) = crop;
+    let crop_w = i64::from(crop_w);
+    let crop_h = i64::from(crop_h);
+    if crop_w <= 0 || crop_h <= 0 || target_w == 0 || target_h == 0 {
+        return None;
+    }
+    let target_w = target_w as i64;
+    let target_h = target_h as i64;
+    // Compare `crop_w / crop_h` against `target_w / target_h` without rounding.
+    let (src_w, src_h) = if crop_w * target_h > target_w * crop_h {
+        // Wider than the target: keep the full height and centre-crop the width.
+        let width = (2 * crop_h * target_w + target_h) / (2 * target_h);
+        (width.clamp(1, crop_w), crop_h)
+    } else {
+        // Taller than the target (or the same aspect): keep the full width and centre-crop the
+        // height.
+        let height = (2 * crop_w * target_h + target_w) / (2 * target_w);
+        (crop_w, height.clamp(1, crop_h))
+    };
+    let src_x = i64::from(crop_x) + (crop_w - src_w) / 2;
+    let src_y = i64::from(crop_y) + (crop_h - src_h) / 2;
+    Some((src_x as i32, src_y as i32, src_w as i32, src_h as i32))
+}
+
 /// Source and destination rectangles `(x, y, width, height)` for the cover blit.
 ///
-/// With a `source_crop` the cropped part of the frame is aspect-fit into the target: a
+/// With a `source_crop` the cropped part of the frame is aspect-filled into the target: a
 /// Fullscreen → Floating cover shows the solo media quad alone, without the fullscreen
-/// background bars around it, and fills the floating rectangle edge to edge. Without one (all
-/// other placements, Floating → Fullscreen included) the whole frame is aspect-fit exactly as
-/// before.
+/// background bars around it, centre-cropped to the target's aspect so the floating rectangle is
+/// filled edge to edge with media pixels and no background bars show in the cover. Without one
+/// (all other placements, Floating → Fullscreen included) the whole frame is aspect-fit exactly
+/// as before.
 fn cover_blit_geometry(
     source_w: usize,
     source_h: usize,
@@ -1305,16 +1340,17 @@ fn cover_blit_geometry(
     target_h: usize,
     source_crop: Option<(i32, i32, i32, i32)>,
 ) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
-    let (src_x, src_y, src_w, src_h) = match source_crop {
-        Some(crop) => clamp_cover_source_crop(crop, source_w, source_h)?,
-        None => (0, 0, source_w as i32, source_h as i32),
-    };
-    let (dst_left, dst_top, dst_w, dst_h) =
-        aspect_fit_destination(src_w as usize, src_h as usize, target_w, target_h)?;
-    Some((
-        (src_x, src_y, src_w, src_h),
-        (dst_left, dst_top, dst_w, dst_h),
-    ))
+    match source_crop {
+        Some(crop) => {
+            let crop = clamp_cover_source_crop(crop, source_w, source_h)?;
+            let source = aspect_fill_source_crop(crop, target_w, target_h)?;
+            Some((source, (0, 0, target_w as i32, target_h as i32)))
+        }
+        None => {
+            let destination = aspect_fit_destination(source_w, source_h, target_w, target_h)?;
+            Some(((0, 0, source_w as i32, source_h as i32), destination))
+        }
+    }
 }
 
 /// Draws the frame the viewer has just painted over `rect`, ready for the placement that takes it.
@@ -1403,11 +1439,12 @@ fn prepare_cover(
         }
         // Both DIBs are created top-down (`biHeight = -height`), so StretchBlt maps the source's
         // top row to the destination's top row and the picture stays upright. With a source crop
-        // (Fullscreen → Floating) only the solo media quad is scaled to the floating target, so
-        // the fullscreen bars around it never enter the cover; otherwise the whole frame is scaled
-        // uniformly to fit up to the target's edges: growing to fullscreen or shrinking back to
-        // floating shows the whole frame stretched, never a 1:1 crop or a tiny frame inside a
-        // background border. The remaining bars (when the aspects differ) stay the background.
+        // (Fullscreen → Floating) only the solo media quad is scaled to fill the floating target
+        // edge to edge, centre-cropped to its aspect, so the fullscreen bars around it never
+        // enter the cover; otherwise the whole frame is scaled uniformly to fit up to the
+        // target's edges: growing to fullscreen or shrinking back to floating shows the whole
+        // frame stretched, never a 1:1 crop or a tiny frame inside a background border. The
+        // remaining bars (when the aspects differ) stay the background.
         SetStretchBltMode(cover_dc, HALFTONE);
         SetBrushOrgEx(cover_dc, 0, 0, std::ptr::null_mut());
         let stretched = StretchBlt(
@@ -4545,12 +4582,76 @@ mod cover_aspect_fit_tests {
     }
 
     #[test]
-    fn cropped_cover_geometry_fits_the_crop_aspect_not_the_whole_frame() {
-        // The 16:9 crop fills the 4:3 target's height; the uncropped 21:9 frame letterboxes it
-        // into a thin strip, which is why cropping the source bars matters.
+    fn cropped_cover_geometry_aspect_fills_the_target_without_bars() {
+        // The 16:9 crop into a 4:3 target keeps the full height and centre-crops the width to
+        // 1920 at x=760, filling the target instead of letterboxing it into a 450px band.
         let cropped = cover_blit_geometry(3440, 1440, 800, 600, Some((440, 0, 2560, 1440)));
-        assert_eq!(cropped, Some(((440, 0, 2560, 1440), (0, 75, 800, 450))));
+        assert_eq!(cropped, Some(((760, 0, 1920, 1440), (0, 0, 800, 600))));
         assert_ne!(cropped, cover_blit_geometry(3440, 1440, 800, 600, None));
+    }
+
+    #[test]
+    fn zoomed_fullscreen_to_floating_cover_fills_the_target_without_bars() {
+        // Zoomed-in fullscreen clamps the solo crop to the whole 3440x1440 (21:9) frame. Into a
+        // 1920x1080 (16:9) floating target the aspect fit left 138px background bars top and
+        // bottom; aspect-fill keeps the height and centre-crops the width to 2560 at x=440.
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1920, 1080, Some((0, 0, 3440, 1440))),
+            Some(((440, 0, 2560, 1440), (0, 0, 1920, 1080)))
+        );
+    }
+
+    #[test]
+    fn panned_fullscreen_crop_fills_the_target_within_the_crop_bounds() {
+        // Panned fullscreen crop (2560x1340 at x=0, y=50) is wider than 16:9: the centre-cropped
+        // source stays inside the supplied crop instead of sampling the fullscreen background.
+        let geometry = cover_blit_geometry(3440, 1440, 1920, 1080, Some((0, 50, 2560, 1340)));
+        assert_eq!(geometry, Some(((89, 50, 2382, 1340), (0, 0, 1920, 1080))));
+        let ((src_x, src_y, src_w, src_h), _) = geometry.expect("cover geometry");
+        assert!(src_x >= 0 && src_y >= 50);
+        assert!(src_x + src_w <= 2560 && src_y + src_h <= 50 + 1340);
+    }
+
+    #[test]
+    fn tall_crop_aspect_fills_wide_target_by_cropping_the_height() {
+        // 9:16 crop into a 16:9 target keeps the full width and centre-crops the height to 456
+        // at y=492 instead of barring the sides.
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1920, 1080, Some((1315, 0, 810, 1440))),
+            Some(((1315, 492, 810, 456), (0, 0, 1920, 1080)))
+        );
+    }
+
+    #[test]
+    fn exact_crop_aspect_fills_the_target_without_cropping() {
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1920, 1080, Some((440, 0, 2560, 1440))),
+            Some(((440, 0, 2560, 1440), (0, 0, 1920, 1080)))
+        );
+    }
+
+    #[test]
+    fn degenerate_cover_dimensions_have_no_geometry() {
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 0, 1080, Some((0, 0, 3440, 1440))),
+            None
+        );
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1920, 0, Some((0, 0, 3440, 1440))),
+            None
+        );
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1920, 1080, Some((10, 10, 0, 100))),
+            None
+        );
+        assert_eq!(
+            cover_blit_geometry(3440, 1440, 1920, 1080, Some((10, 10, 100, -5))),
+            None
+        );
+        assert_eq!(cover_blit_geometry(0, 1440, 1920, 1080, None), None);
+        assert_eq!(cover_blit_geometry(3440, 0, 1920, 1080, None), None);
+        assert_eq!(cover_blit_geometry(3440, 1440, 0, 1080, None), None);
+        assert_eq!(cover_blit_geometry(3440, 1440, 1920, 0, None), None);
     }
 
     #[test]

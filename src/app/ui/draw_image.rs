@@ -152,7 +152,10 @@ impl ImageViewer {
 
         // Floating mode: when the image fits the window, ease any residual offset back to center.
         // (No bounce, no fade; just a smooth settle.) Skip during resize/seeking to avoid fighting.
+        // A pending floating layout keeps the frame frozen until the window reaches its target
+        // size, so the transition screenshot matches the frame it was cropped from.
         if !self.mode().is_fullscreen()
+            && self.pending_floating_layout.is_none()
             && !self.is_panning
             && !self.is_resizing
             && !self.is_seeking

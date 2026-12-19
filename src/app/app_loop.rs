@@ -766,8 +766,11 @@ impl ImageViewer {
 
         // The one frame a floating media swap changes the client size is painted media-only for
         // the new rectangle; chrome is laid out for the client the window still has, so skip it
-        // for this frame and let it return at the new size on the next.
-        let skip_transition_chrome = self.floating_resize_pre_distort_frame.is_some();
+        // for this frame and let it return at the new size on the next. A floating layout waiting
+        // for the window to reach its target size keeps painting the previous fullscreen-sized
+        // frame, so its chrome is skipped too rather than baked into the transition cover.
+        let skip_transition_chrome = self.floating_resize_pre_distort_frame.is_some()
+            || self.pending_floating_layout.is_some();
 
         // Draw controls overlay (top bar for title/buttons) BEFORE the main view.
         // This ensures title-bar hover/selection state is available to suppress gestures
