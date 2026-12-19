@@ -870,7 +870,7 @@ fn paint_loading_spinner_arc(painter: &egui::Painter, center: egui::Pos2, radius
     );
 }
 
-fn paint_loading_spinner_ring(
+pub(crate) fn paint_loading_spinner_ring(
     painter: &egui::Painter,
     center: egui::Pos2,
     radius: f32,

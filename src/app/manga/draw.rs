@@ -59,8 +59,8 @@ impl ImageViewer {
         let mut masonry_scrollbar_moved_this_frame = false;
         let mut masonry_autoscroll_moved_this_frame = false;
         let mut masonry_scroll_animation_moved_this_frame = false;
-        let masonry_preload_input_blocked =
-            self.mode().is_masonry() && self.masonry_metadata_preload_active;
+        let masonry_preload_input_blocked = self.mode().is_masonry()
+            && (self.masonry_metadata_preload_active || self.folder_loading_overlay_visible());
         // A Shortcuts capture modal owns the keyboard/mouse app-wide: freeze every pointer,
         // wheel, drag, and scrollbar interaction in the strip/masonry viewport while it is armed.
         let input_blocked = masonry_preload_input_blocked || self.input_capture_active();

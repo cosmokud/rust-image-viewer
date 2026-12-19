@@ -2,6 +2,10 @@
 
 ## [0.5.8] - Unreleased
 
+### Added
+
+- **Large folder loading overlay in Gallery/Masonry**: jumping into a folder no longer scans its listing on the UI thread. The previous folder stays fully rendered while the scan runs on a worker; after `solo_navigation_loading_delay_ms` (`Navigation loading overlay delay`, default 500 ms) a dimmed full-screen card with a spinner, `Loading folder...`, the folder name, and a **Back** button appears. Back (or Esc) cancels the pending jump and leaves the previous folder, list, selection, scroll position, and breadcrumb history exactly as they were; a late scan result is discarded.
+
 ## [0.5.7] - 2026-12-19
 
 ### Added

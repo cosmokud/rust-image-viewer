@@ -2094,7 +2094,7 @@ pub const SETTINGS: &[Setting] = &[
         tab: SettingsTab::Appearance,
         label: "Navigation loading overlay delay (ms)",
         group: "Overlays",
-        help: "How long a next/previous file load in Floating or Solo Fullscreen may take before a subtle loading overlay appears over the previous frame, in milliseconds (0-5000, default 500). The previous image or video keeps playing while the next file loads and swaps in as soon as it is ready; set to 0 to show the overlay immediately.",
+        help: "How long a next/previous file load in Floating or Solo Fullscreen, or a folder jump in Gallery or Masonry, may take before a loading overlay appears, in milliseconds (0-5000, default 500). The previous image/video or folder stays on screen while the next item scans; a folder jump then shows a cancellable full-screen loading card. Set to 0 to show the overlay immediately.",
         kind: SettingKind::Int {
             min: 0,
             max: 5000,

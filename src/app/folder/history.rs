@@ -94,15 +94,11 @@ impl ImageViewer {
             return false;
         };
 
-        if self.navigate_to_breadcrumb_directory_internal(
+        self.navigate_to_breadcrumb_directory_internal(
             target_directory.as_path(),
             FolderHistoryNavigationKind::FromHistory,
-        ) {
-            self.folder_navigation_history_index = Some(target_index);
-            true
-        } else {
-            false
-        }
+            Some(target_index),
+        )
     }
 
     pub(crate) fn folder_navigation_back_history_items(
@@ -191,14 +187,51 @@ impl ImageViewer {
         let _ = self.navigate_to_breadcrumb_directory_internal(
             directory,
             FolderHistoryNavigationKind::Record,
+            None,
         );
     }
 
+    /// Resolve a folder jump in the Gallery/Masonry layouts off the UI thread.
+    ///
+    /// The current folder view is left untouched until the scan resolves. A fresh cache hit
+    /// still applies synchronously; a cache miss starts a background scan and returns true
+    /// while [`PendingFolderNavigation`] waits (and paints the delayed loading modal).
     pub(crate) fn navigate_to_breadcrumb_directory_internal(
         &mut self,
         directory: &Path,
         history_navigation: FolderHistoryNavigationKind,
+        history_target_index: Option<usize>,
     ) -> bool {
+        self.navigate_to_breadcrumb_directory_impl(
+            directory,
+            history_navigation,
+            history_target_index,
+            true,
+        )
+    }
+
+    /// Synchronous folder jump for an address-bar file open: the file's parent list must be
+    /// resolved in this call so the requested file can be selected/opened immediately.
+    pub(crate) fn navigate_to_breadcrumb_directory_sync(&mut self, directory: &Path) -> bool {
+        self.navigate_to_breadcrumb_directory_impl(
+            directory,
+            FolderHistoryNavigationKind::Record,
+            None,
+            false,
+        )
+    }
+
+    fn navigate_to_breadcrumb_directory_impl(
+        &mut self,
+        directory: &Path,
+        history_navigation: FolderHistoryNavigationKind,
+        history_target_index: Option<usize>,
+        allow_async: bool,
+    ) -> bool {
+        // Any new folder jump supersedes an in-flight scan: dropping its receiver makes a
+        // late result inert instead of landing after this navigation.
+        self.pending_folder_navigation = None;
+
         if !directory.exists() || !directory.is_dir() {
             self.error_message = Some(format!("Folder does not exist: {}", directory.display()));
             return false;
@@ -211,7 +244,44 @@ impl ImageViewer {
         // Persist the current folder viewport state before any folder-travel jump.
         self.store_folder_travel_position_for_current_folder();
 
-        let mut files = get_media_in_directory(directory);
+        // A recently scanned folder is already in RAM: apply it immediately.
+        if let Some(files) = self
+            .media_directory_index
+            .cached_media_for_directory(directory)
+        {
+            return self.apply_folder_navigation_files(
+                directory,
+                files,
+                history_navigation,
+                history_target_index,
+            );
+        }
+
+        if allow_async && self.mode().is_masonry() {
+            let Some(receiver) = self
+                .media_directory_index
+                .request_media_scan_for_directory(directory)
+            else {
+                self.error_message = Some(format!(
+                    "No supported media files found in folder: {}",
+                    directory.display()
+                ));
+                return false;
+            };
+
+            self.pending_folder_navigation = Some(PendingFolderNavigation {
+                directory: directory.to_path_buf(),
+                receiver,
+                history_navigation,
+                history_target_index,
+                started_at: Instant::now(),
+            });
+            return true;
+        }
+
+        // Non-grid layouts keep the synchronous path: folder cards and breadcrumbs are a
+        // fullscreen grid affordance, and solo/address opens need the list ready immediately.
+        let files = get_media_in_directory(directory);
         if files.is_empty() {
             self.error_message = Some(format!(
                 "No supported media files found in folder: {}",
@@ -223,14 +293,28 @@ impl ImageViewer {
         let modified_at = std::fs::metadata(directory)
             .ok()
             .and_then(|metadata| metadata.modified().ok());
-        files = self
+        let files = self
             .media_directory_index
             .apply_directory_scan_result(DirectoryScanResult {
                 directory: directory.to_path_buf(),
                 files,
                 modified_at,
             });
+        self.apply_folder_navigation_files(
+            directory,
+            files,
+            history_navigation,
+            history_target_index,
+        )
+    }
 
+    pub(crate) fn apply_folder_navigation_files(
+        &mut self,
+        directory: &Path,
+        files: Vec<PathBuf>,
+        history_navigation: FolderHistoryNavigationKind,
+        history_target_index: Option<usize>,
+    ) -> bool {
         if files.is_empty() {
             self.error_message = Some(format!(
                 "No supported media files found in folder: {}",
@@ -241,6 +325,11 @@ impl ImageViewer {
 
         if history_navigation == FolderHistoryNavigationKind::Record {
             self.record_folder_navigation_to_directory(directory);
+        }
+        if let Some(target_index) = history_target_index {
+            if self.folder_navigation_history.get(target_index) == Some(&directory.to_path_buf()) {
+                self.folder_navigation_history_index = Some(target_index);
+            }
         }
 
         let current_path = self.current_media_path();

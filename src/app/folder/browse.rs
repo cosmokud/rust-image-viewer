@@ -78,7 +78,7 @@ impl ImageViewer {
         }
 
         if let Some(directory) = path.parent().map(Path::to_path_buf) {
-            self.navigate_to_breadcrumb_directory(directory.as_path());
+            self.navigate_to_breadcrumb_directory_sync(directory.as_path());
         }
 
         let index = self

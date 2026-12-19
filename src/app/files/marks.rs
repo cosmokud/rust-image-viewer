@@ -109,6 +109,7 @@ impl ImageViewer {
             || self.history_confirm.is_some()
             || self.metadata_viewer.is_some()
             || self.update_dialog_open
+            || self.folder_loading_overlay_visible()
     }
 
     /// Marks and the stash survive an exit, so nothing here asks the user to confirm.

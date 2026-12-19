@@ -349,6 +349,118 @@ pub(crate) fn floating_startup_starts_directory_scan_immediately() {
 }
 
 #[test]
+pub(crate) fn grid_folder_jump_scans_async_without_mutating_current_folder_until_ready() {
+    let root = std::env::temp_dir().join(format!("riv-folder-jump-async-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let target = root.join("target-folder");
+    std::fs::create_dir_all(&target).unwrap();
+    let target_image = target.join("sample.png");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"),
+        &target_image,
+    )
+    .unwrap();
+    let previous_image = root.join("previous.png");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"),
+        &previous_image,
+    )
+    .unwrap();
+
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Gallery));
+    viewer.screen_size = egui::vec2(1280.0, 720.0);
+    viewer.set_image_list_raw(vec![previous_image.clone()]);
+    viewer.current_index = 0;
+    viewer.manga_scroll_offset = 37.5;
+
+    assert!(viewer.navigate_to_breadcrumb_directory_internal(
+        target.as_path(),
+        FolderHistoryNavigationKind::Record,
+        None,
+    ));
+    assert!(
+        viewer.pending_folder_navigation.is_some(),
+        "a cache-miss folder jump in Gallery must start a background scan"
+    );
+    assert_eq!(
+        viewer.image_list,
+        vec![previous_image.clone()],
+        "the current folder must stay visible while the target scan runs"
+    );
+    assert_eq!(viewer.current_index, 0);
+    assert_eq!(viewer.manga_scroll_offset, 37.5);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while viewer.pending_folder_navigation.is_some() && Instant::now() < deadline {
+        viewer.poll_pending_folder_navigation(&egui::Context::default());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        viewer.pending_folder_navigation.is_none(),
+        "the folder scan must resolve"
+    );
+    assert!(viewer.image_list.iter().any(|path| path == &target_image));
+    assert_eq!(viewer.folder_navigation_history.last(), Some(&target));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn folder_loading_modal_waits_for_threshold_and_cancel_restores_state() {
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.config.solo_navigation_loading_delay_ms = 800;
+    let previous_image = PathBuf::from("previous-folder/a.png");
+    viewer.set_image_list_raw(vec![previous_image.clone()]);
+    viewer.current_index = 0;
+    viewer.manga_scroll_offset = 64.0;
+
+    let target = PathBuf::from("huge-folder");
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    viewer.pending_folder_navigation = Some(PendingFolderNavigation {
+        directory: target.clone(),
+        receiver: rx,
+        history_navigation: FolderHistoryNavigationKind::Record,
+        history_target_index: None,
+        started_at: Instant::now(),
+    });
+    assert!(
+        !viewer.folder_loading_overlay_visible(),
+        "the modal must stay hidden before the configured delay"
+    );
+    viewer
+        .pending_folder_navigation
+        .as_mut()
+        .unwrap()
+        .started_at = Instant::now() - Duration::from_millis(801);
+    assert!(
+        viewer.folder_loading_overlay_visible(),
+        "the modal must appear once the configured delay elapses"
+    );
+
+    assert!(viewer.cancel_pending_folder_navigation());
+    assert!(viewer.pending_folder_navigation.is_none());
+    assert_eq!(
+        viewer.image_list,
+        vec![previous_image],
+        "cancelling the folder jump must leave the previous list untouched"
+    );
+    assert_eq!(viewer.current_index, 0);
+    assert_eq!(viewer.manga_scroll_offset, 64.0);
+
+    // A late result from the cancelled scan is inert: nothing is listening and state is intact.
+    let _ = tx.send(DirectoryScanResult {
+        directory: target,
+        files: vec![PathBuf::from("huge-folder/b.png")],
+        modified_at: None,
+    });
+    viewer.poll_pending_folder_navigation(&egui::Context::default());
+    assert_eq!(viewer.image_list.len(), 1);
+    assert_eq!(viewer.image_list[0], PathBuf::from("previous-folder/a.png"));
+}
+
+#[test]
 pub(crate) fn floating_solo_preloads_both_lookback_and_lookfront_neighbors() {
     let dir = std::env::temp_dir().join(format!("riv-startup-nav-preload-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -116,6 +116,7 @@ impl ImageViewer {
         }
 
         self.poll_pending_media_directory_scan(ctx);
+        self.poll_pending_folder_navigation(ctx);
         self.poll_pending_solo_probe(ctx);
         self.preload_cached_solo_image_textures_for_current_neighbors(ctx);
         self.poll_pending_media_load(ctx);
@@ -743,6 +744,9 @@ impl ImageViewer {
             self.draw_chrome_text_menu(ctx);
             self.draw_update_dialog(ctx);
         }
+        if !skip_drawing {
+            self.draw_folder_loading_overlay(ctx);
+        }
         let detached_modals_after = (
             self.settings_modal_open(),
             self.stash.open,
@@ -1034,6 +1038,7 @@ impl ImageViewer {
             repaint_reason = "video-control-work";
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.pending_media_directory_scan.is_some()
+            || self.pending_folder_navigation.is_some()
             || self.solo_probe_reschedule_pending
             || self.solo_probe_coordinator.has_pending_work()
         {
