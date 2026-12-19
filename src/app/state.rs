@@ -1438,6 +1438,14 @@ pub(crate) enum SoloPreloadMomentum {
     Backward,
 }
 
+/// A navigation request made while the startup directory listing is still resolving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SoloPendingNavigation {
+    Steps(i32),
+    First,
+    Last,
+}
+
 pub(crate) type SoloProbeOffsets = SmallVec<[isize; 16]>;
 
 pub(crate) enum SoloProbeResult {
@@ -1523,6 +1531,8 @@ pub(crate) struct SoloProbeCoordinator {
     pub(crate) latest_batch: Arc<Mutex<Option<Vec<SoloProbeRequest>>>>,
     pub(crate) wake_tx: crossbeam_channel::Sender<()>,
     pub(crate) result_rx: crossbeam_channel::Receiver<SoloProbeResult>,
+    /// True while the worker still owns a batch or a result is waiting in the channel.
+    pub(crate) busy: Arc<AtomicBool>,
 }
 
 impl MediaLoadCoordinator {
@@ -1571,39 +1581,56 @@ impl SoloProbeCoordinator {
         let latest_batch: Arc<Mutex<Option<Vec<SoloProbeRequest>>>> = Arc::new(Mutex::new(None));
         let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
         let (result_tx, result_rx) = crossbeam_channel::bounded::<SoloProbeResult>(16);
+        let busy = Arc::new(AtomicBool::new(false));
 
         let latest_batch_worker = Arc::clone(&latest_batch);
+        let busy_worker = Arc::clone(&busy);
         crate::async_runtime::spawn_blocking_or_thread("solo-probe-coordinator", move || {
-            run_solo_probe_coordinator(latest_batch_worker, wake_rx, result_tx);
+            run_solo_probe_coordinator(latest_batch_worker, busy_worker, wake_rx, result_tx);
         });
 
         Self {
             latest_batch,
             wake_tx,
             result_rx,
+            busy,
         }
     }
 
     pub(crate) fn submit_batch(&self, batch: Vec<SoloProbeRequest>) {
-        *self.latest_batch.lock() = Some(batch);
+        let mut latest = self.latest_batch.lock();
+        *latest = Some(batch);
+        self.busy.store(true, Ordering::Release);
+        drop(latest);
         let _ = self.wake_tx.try_send(());
     }
 
     /// Adds to the batch already waiting instead of replacing it: a cheap dimension probe
     /// must not be dropped by the next window pass, nor the window by it.
     pub(crate) fn append_batch(&self, batch: Vec<SoloProbeRequest>) {
+        if batch.is_empty() {
+            return;
+        }
         let mut latest = self.latest_batch.lock();
         if let Some(existing) = latest.as_mut() {
             existing.extend(batch);
         } else {
             *latest = Some(batch);
         }
+        self.busy.store(true, Ordering::Release);
         drop(latest);
         let _ = self.wake_tx.try_send(());
     }
 
     pub(crate) fn cancel_pending(&self) {
         *self.latest_batch.lock() = None;
+    }
+
+    /// Whether a probe batch is still running or a finished result is waiting to be polled.
+    /// The result-channel check closes the race where a worker finishes between the frame's
+    /// poll and its repaint-scheduling decision.
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.busy.load(Ordering::Acquire) || !self.result_rx.is_empty()
     }
 
     pub(crate) fn try_recv(&self) -> Result<SoloProbeResult, crossbeam_channel::TryRecvError> {

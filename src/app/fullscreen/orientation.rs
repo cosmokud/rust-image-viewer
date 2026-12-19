@@ -106,6 +106,13 @@ impl ImageViewer {
             return;
         }
 
+        if self.queue_solo_navigation_for_pending_directory(SoloPendingNavigation::Steps(1)) {
+            return;
+        }
+        if self.image_list.len() <= 1 {
+            return;
+        }
+
         // Save current view state before navigating (fullscreen only)
         self.save_current_fullscreen_view_state();
         self.set_solo_preload_momentum(SoloPreloadMomentum::Forward);

@@ -57,8 +57,26 @@ impl ImageViewer {
                     .iter()
                     .position(|candidate| candidate == &target_path)
                     .unwrap_or(0);
-                self.set_current_index_clamped(resolved_index);
-                if !self.defer_directory_work_for_fast_startup() {
+                let pending_navigation = self.pending_solo_navigation.take();
+                let target_index = pending_navigation
+                    .map(|navigation| navigation.resolve(resolved_index, self.image_list.len()))
+                    .unwrap_or(resolved_index);
+                let target_after = self.image_list.get(target_index).cloned();
+
+                if let Some(momentum) = pending_navigation.and_then(SoloPendingNavigation::momentum)
+                {
+                    self.set_solo_preload_momentum(momentum);
+                }
+
+                if target_after.as_ref() != Some(&target_path) {
+                    self.save_current_fullscreen_view_state();
+                    self.set_current_index_clamped(target_index);
+                    if let Some(path) = target_after {
+                        self.pending_window_title = Some(self.compute_window_title_for_path(&path));
+                        self.load_image_retaining_visible_media(&path);
+                    }
+                } else {
+                    self.set_current_index_clamped(resolved_index);
                     self.schedule_solo_probe_window(&target_path, self.current_media_type);
                 }
                 ctx.request_repaint();

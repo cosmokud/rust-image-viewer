@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- **Next/previous navigation works immediately after opening a file (Floating and Solo Fullscreen)**: the directory listing now always starts on open instead of being deferred, queued next/previous/first/last presses replay when the initial scan resolves instead of wrapping onto the open file, and the reactive loop keeps polling while a scan or solo probe is in flight so results never wait for input. Solo lookback/lookfront preloading now runs in Floating too with the same symmetric window as Fullscreen, requests both immediate neighbors first, pipelines dimension probes into image probes instead of dropping them, and keeps momentum in Floating — so the first next/previous press swaps synchronously from the decoded cache and a ready GPU texture.
 - **Volume thumb follows the cursor immediately when dragged**: the volume sliders gated on egui's `dragged()`, which is withheld until the pointer moves ~6 px or is held ~0.8 s, so the thumb sat still then jumped to catch up (clicking the bar was instant because `clicked()` has no such gate). The sliders now apply the pointer position on button-down — like the seekbars already did — before painting, in both Solo and manga video controls.
 
 ## [0.5.6] - 2026-12-10

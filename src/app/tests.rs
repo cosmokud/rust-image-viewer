@@ -238,8 +238,207 @@ pub(crate) fn solo_probe_offsets_bias_toward_navigation_momentum() {
     let forward = ImageViewer::build_solo_probe_offsets(SoloPreloadMomentum::Forward, 5, 3);
     let backward = ImageViewer::build_solo_probe_offsets(SoloPreloadMomentum::Backward, 5, 3);
 
-    assert_eq!(forward.as_slice(), &[1, 2, -1, 3, 4, -2, 5, -3]);
-    assert_eq!(backward.as_slice(), &[-1, -2, 1, -3, 2, 3, 4, 5]);
+    // Immediate next AND previous are both first; momentum biases only the deeper window.
+    assert_eq!(forward.as_slice(), &[1, -1, 2, 3, -2, 4, 5, -3]);
+    assert_eq!(backward.as_slice(), &[-1, 1, -2, -3, 2, 3, 4, 5]);
+}
+
+#[test]
+pub(crate) fn solo_pending_navigation_resolves_wrapped_steps_edges_and_empty_list() {
+    assert_eq!(SoloPendingNavigation::Steps(1).resolve(2, 5), 3);
+    assert_eq!(SoloPendingNavigation::Steps(-3).resolve(2, 5), 4);
+    assert_eq!(SoloPendingNavigation::Steps(0).resolve(2, 5), 2);
+    assert_eq!(SoloPendingNavigation::Steps(5).resolve(2, 5), 2);
+    assert_eq!(SoloPendingNavigation::First.resolve(3, 5), 0);
+    assert_eq!(SoloPendingNavigation::Last.resolve(1, 5), 4);
+    assert_eq!(SoloPendingNavigation::Steps(7).resolve(0, 0), 0);
+}
+
+#[test]
+pub(crate) fn solo_momentum_survives_in_floating_and_clears_in_strip() {
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    viewer.set_solo_preload_momentum(SoloPreloadMomentum::Forward);
+    assert_eq!(
+        viewer.current_solo_preload_momentum(),
+        SoloPreloadMomentum::Forward,
+        "Floating Solo uses the same directional preload bias as Fullscreen Solo"
+    );
+
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::LongStrip));
+    assert_eq!(
+        viewer.current_solo_preload_momentum(),
+        SoloPreloadMomentum::Neutral,
+        "a strip scroll direction must not leak into solo preload momentum"
+    );
+}
+
+#[test]
+pub(crate) fn solo_navigation_queues_while_initial_directory_scan_is_pending() {
+    let mut viewer = ImageViewer::default();
+    let target = PathBuf::from("pending-nav/b.png");
+    let next = PathBuf::from("pending-nav/c.png");
+    viewer.image_list = vec![target.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    viewer.pending_media_directory_scan = Some(rx);
+    viewer.pending_media_directory_target = Some(target.clone());
+    viewer.pending_media_directory_scan_kind = Some(PendingMediaDirectoryScanKind::InitialLoad);
+
+    // The first keypress lands before the directory scan has returned: it must queue, not
+    // silently wrap onto the already-open file or reload it.
+    viewer.next_image();
+    assert_eq!(
+        viewer.pending_solo_navigation,
+        Some(SoloPendingNavigation::Steps(1))
+    );
+    assert!(
+        viewer.pending_media_load.is_none(),
+        "queued navigation must not start a load for the wrong target"
+    );
+    assert_eq!(viewer.current_index, 0);
+
+    // The scan resolves: the queued step applies to the resolved list and loads the next file.
+    tx.send(DirectoryScanResult {
+        directory: PathBuf::from("pending-nav"),
+        files: vec![
+            PathBuf::from("pending-nav/a.png"),
+            target.clone(),
+            next.clone(),
+        ],
+        modified_at: None,
+    })
+    .unwrap();
+    viewer.poll_pending_media_directory_scan(&egui::Context::default());
+
+    assert_eq!(viewer.current_index, 2);
+    assert_eq!(viewer.current_media_path(), Some(next.clone()));
+    assert_eq!(viewer.pending_solo_navigation, None);
+    let pending = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("queued navigation must start loading its resolved target");
+    assert_eq!(pending.path, next);
+}
+
+#[test]
+pub(crate) fn floating_startup_starts_directory_scan_immediately() {
+    let dir = std::env::temp_dir().join(format!("riv-startup-nav-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sample.png");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"),
+        &path,
+    )
+    .unwrap();
+
+    let mut viewer = ImageViewer::default();
+    assert_eq!(
+        viewer.config.startup_window_mode,
+        StartupWindowMode::Floating
+    );
+    viewer.load_media_internal(&path, false);
+    assert!(
+        viewer.pending_media_directory_scan.is_some(),
+        "Floating fast startup must still launch the directory scan immediately"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn floating_solo_preloads_both_lookback_and_lookfront_neighbors() {
+    let dir = std::env::temp_dir().join(format!("riv-startup-nav-preload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<PathBuf> = (0..5)
+        .map(|index| {
+            let path = dir.join(format!("sample-{index}.png"));
+            std::fs::copy(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"),
+                &path,
+            )
+            .unwrap();
+            path
+        })
+        .collect();
+
+    let mut viewer = ImageViewer::default();
+    viewer.max_texture_side = 4096;
+    viewer.screen_size = egui::vec2(1280.0, 720.0);
+    viewer.last_known_monitor_size = viewer.screen_size;
+    let directory_modified_at = std::fs::metadata(&dir)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
+    viewer.set_image_list_raw(paths.clone());
+    viewer
+        .media_directory_index
+        .apply_directory_scan_result(DirectoryScanResult {
+            directory: dir.clone(),
+            files: paths.clone(),
+            modified_at: directory_modified_at,
+        });
+    viewer.current_index = 2;
+    viewer.current_media_type = Some(MediaType::Image);
+
+    viewer.schedule_solo_probe_window(&paths[2], Some(MediaType::Image));
+
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let all_neighbors_decoded = loop {
+        viewer.poll_pending_solo_probe(&ctx);
+        let all_decoded = paths.iter().enumerate().all(|(index, path)| {
+            if index == 2 {
+                return true;
+            }
+            let Some(dims) = viewer.solo_known_media_dimensions_cached(path, MediaType::Image)
+            else {
+                return false;
+            };
+            let side = viewer.solo_target_texture_side_for_dims(Some(dims), path);
+            let key = crate::cache_key::key(path, crate::cache_key::KeyScope::TextureSide(side))
+                .unwrap_or_default();
+            viewer.decoded_image_cache.get(&key).is_some()
+        });
+        if all_decoded || Instant::now() >= deadline {
+            break all_decoded;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    };
+
+    assert!(
+        all_neighbors_decoded,
+        "Floating Solo must preload lookback and lookfront decoded neighbors"
+    );
+    assert!(
+        viewer.solo_image_texture_cache.len() >= 2,
+        "immediate lookback and lookfront neighbors must also have ready GPU textures"
+    );
+
+    // The promise of the preload window: next_image swaps synchronously from the prepared
+    // decoded frame + texture with no async load and no loading overlay.
+    viewer.next_image();
+    assert_eq!(viewer.current_index, 3);
+    assert!(
+        viewer.pending_media_load.is_none(),
+        "a prefetched neighbor must navigate without starting an async load"
+    );
+    assert!(viewer.pending_media_directory_scan.is_none());
+    assert!(
+        viewer
+            .image
+            .as_ref()
+            .is_some_and(|image| image.path == paths[3]),
+        "the prefetched next image must be installed immediately"
+    );
+    assert!(
+        viewer.texture.is_some(),
+        "its GPU texture must be ready too"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

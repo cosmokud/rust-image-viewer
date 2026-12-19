@@ -330,30 +330,40 @@ fn log_solo_upgrade_prep(
 
 pub(crate) fn run_solo_probe_coordinator(
     latest_batch: Arc<Mutex<Option<Vec<SoloProbeRequest>>>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
     wake_rx: crossbeam_channel::Receiver<()>,
     result_tx: crossbeam_channel::Sender<SoloProbeResult>,
 ) {
+    use std::sync::atomic::Ordering;
+
     while wake_rx.recv().is_ok() {
-        'drain: loop {
+        loop {
             while wake_rx.try_recv().is_ok() {}
 
-            let Some(batch) = latest_batch.lock().take() else {
-                break;
+            let batch = {
+                let mut latest = latest_batch.lock();
+                match latest.take() {
+                    Some(batch) => batch,
+                    None => {
+                        // Clear under the same lock `submit_batch`/`append_batch` use, so a
+                        // batch queued right after this can never be left with busy=false.
+                        busy.store(false, Ordering::Release);
+                        break;
+                    }
+                }
             };
 
             for request in batch {
                 let result = process_solo_probe_request(request);
                 if result_tx.send(result).is_err() {
+                    busy.store(false, Ordering::Release);
                     return;
                 }
 
                 if latest_batch.lock().is_some() {
-                    continue 'drain;
+                    // A newer window superseded the rest of this batch.
+                    break;
                 }
-            }
-
-            if latest_batch.lock().is_none() {
-                break;
             }
         }
     }

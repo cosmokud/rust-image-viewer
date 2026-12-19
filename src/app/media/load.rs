@@ -22,11 +22,21 @@ impl ImageViewer {
         retain_visible_media_until_ready: bool,
     ) {
         let load_media_start = Instant::now();
-        // An explicit open is the retry the failure memo exists to allow.
-        self.forget_solo_path_memos(path);
+        // An explicit open is the retry the failure memo exists to allow. Navigation loads
+        // (next/previous) keep the dimension memo so the prefetched neighbor's computed
+        // texture side and cache key stay a pure RAM lookup instead of re-probing the header.
+        self.clear_solo_decode_failure(path);
         if !retain_visible_media_until_ready {
+            let options_mask = self.metadata_options().options_mask();
+            self.solo_dim_memo
+                .borrow_mut()
+                .remove(&(path.clone(), options_mask));
+            self.solo_dim_pending
+                .borrow_mut()
+                .remove(&(path.clone(), options_mask));
             self.set_solo_preload_momentum(SoloPreloadMomentum::Neutral);
         }
+        self.pending_solo_navigation = None;
 
         if self.mode().is_solo()
             && self.mode().layout() == MangaLayoutMode::Masonry
@@ -271,17 +281,15 @@ impl ImageViewer {
         self.pending_media_directory_scan_kind = None;
         self.pending_media_directory_started_at = None;
 
-        if defer_directory_work_for_fast_startup {
-            self.set_image_list(vec![path.clone()]);
+        if let Some(files) = self.media_directory_index.try_cached_media_for_path(path) {
+            self.set_image_list(files);
         } else {
-            if let Some(files) = self.media_directory_index.try_cached_media_for_path(path) {
-                self.set_image_list(files);
-            } else {
-                // Keep current media navigable immediately while the full directory scan runs in background.
-                self.set_image_list(vec![path.clone()]);
-                let _ = self
-                    .begin_media_directory_scan(path, PendingMediaDirectoryScanKind::InitialLoad);
-            }
+            // Keep the open file visible while the directory list resolves in the background.
+            // The scan always starts immediately (even during Floating fast startup) and the
+            // UI polls while it is pending, so next/previous is never blocked on this fallback.
+            self.set_image_list(vec![path.clone()]);
+            let _ =
+                self.begin_media_directory_scan(path, PendingMediaDirectoryScanKind::InitialLoad);
         }
 
         if self.image_list.is_empty() {
@@ -409,18 +417,14 @@ impl ImageViewer {
                 // + live stream) moves over untouched, so Solo continues at the parked
                 // frame with no re-decode pause, like the video player handoff.
                 if self.try_install_solo_anim_handoff(path, max_tex, false) {
-                    if !defer_directory_work_for_fast_startup {
-                        self.schedule_solo_probe_window(path, media_type);
-                    }
+                    self.schedule_solo_probe_window(path, media_type);
                     self.perf_metrics
                         .record(Metric::LoadMediaPrepareMs, load_media_start.elapsed());
                     return;
                 }
 
                 if self.try_load_image_from_decoded_cache(path, max_tex, gif_filter, false) {
-                    if !defer_directory_work_for_fast_startup {
-                        self.schedule_solo_probe_window(path, media_type);
-                    }
+                    self.schedule_solo_probe_window(path, media_type);
                     self.perf_metrics
                         .record(Metric::LoadMediaPrepareMs, load_media_start.elapsed());
                     return;
@@ -437,11 +441,9 @@ impl ImageViewer {
             }
         }
 
-        if media_type.is_some()
-            && !is_folder_entry
-            && !defer_directory_work_for_fast_startup
-            && self.pending_media_load.is_none()
-        {
+        if media_type.is_some() && !is_folder_entry {
+            // Start neighbour lookback/lookfront probing as soon as the target is chosen, even
+            // while this file is still decoding, so repeated next/previous presses stay instant.
             self.schedule_solo_probe_window(path, media_type);
         }
 
