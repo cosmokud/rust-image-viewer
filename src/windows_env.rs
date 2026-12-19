@@ -1637,13 +1637,26 @@ pub fn set_window_rect(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
 /// and the display under the point is one question with one answer.
 pub fn monitor_info_at(x: i32, y: i32) -> Option<MonitorBox> {
     use winapi::shared::windef::POINT;
+    use winapi::um::winuser::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    monitor_info(monitor)
+}
+
+/// The display whose area has the largest intersection with `rect`, nearest when none does.
+fn monitor_info_for_rect(rect: RECT) -> Option<MonitorBox> {
+    use winapi::um::winuser::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
+
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    monitor_info(monitor)
+}
+
+/// A display's rectangles and effective scale.
+fn monitor_info(monitor: winapi::shared::windef::HMONITOR) -> Option<MonitorBox> {
     use winapi::um::shellscalingapi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use winapi::um::winuser::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
+    use winapi::um::winuser::{GetMonitorInfoW, MONITORINFO};
 
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         if monitor.is_null() {
             return None;
         }
@@ -1668,6 +1681,30 @@ pub fn monitor_info_at(x: i32, y: i32) -> Option<MonitorBox> {
             dpi_x,
         })
     }
+}
+
+/// The fullscreen target rect for a display the window has just moved to.
+fn fullscreen_target_for(info: MonitorBox, uses_work_area: bool) -> crate::window_geometry::Rect {
+    use crate::window_geometry::{fullscreen_target, Display, Rect};
+
+    fullscreen_target(
+        Display {
+            monitor: Rect::new(
+                info.monitor.left,
+                info.monitor.top,
+                info.monitor.right,
+                info.monitor.bottom,
+            ),
+            work: Rect::new(
+                info.work.left,
+                info.work.top,
+                info.work.right,
+                info.work.bottom,
+            ),
+            dpi: info.dpi_x,
+        },
+        uses_work_area,
+    )
 }
 
 /// Is the shell's taskbar set to auto-hide?
@@ -1895,8 +1932,56 @@ static SCALE_RESTORED: AtomicBool = AtomicBool::new(false);
 /// must then leave the OS's resize alone, because the app writes the full display rect itself.
 static FULLSCREEN_TARGET: AtomicBool = AtomicBool::new(false);
 
+/// Whether that borderless fullscreen target covers only the display's work area (windowed
+/// fullscreen with a visible taskbar) instead of the whole display. Kept in step with
+/// `fullscreen_target_rect` so the DPI handler places the same rect the normal request does.
+static FULLSCREEN_USES_WORK_AREA: AtomicBool = AtomicBool::new(false);
+
 pub fn set_fullscreen_guard(active: bool) {
     FULLSCREEN_TARGET.store(active, Ordering::SeqCst);
+    if !active {
+        FULLSCREEN_USES_WORK_AREA.store(false, Ordering::SeqCst);
+    }
+}
+
+/// True while the app holds the viewer in borderless fullscreen with an explicit target rect.
+pub fn fullscreen_target_active() -> bool {
+    FULLSCREEN_TARGET.load(Ordering::SeqCst)
+}
+
+pub fn set_fullscreen_uses_work_area(uses_work_area: bool) {
+    FULLSCREEN_USES_WORK_AREA.store(uses_work_area, Ordering::SeqCst);
+}
+
+/// True while `scale_change_wndproc` handles a `WM_DPICHANGED` message, including the nested
+/// move/resize messages the OS-scaled `CallWindowProcW` and the guard's own placement cause.
+///
+/// The chord geometry helpers leave the rectangle alone while it is set: the DPI handler writes
+/// the final rect once, and adopting or reverting the OS-scaled rect in between put the old-size
+/// or centre-cropped window back on screen.
+static IN_DPI_CHANGE: AtomicBool = AtomicBool::new(false);
+
+fn in_dpi_change() -> bool {
+    IN_DPI_CHANGE.load(Ordering::SeqCst)
+}
+
+/// Marks a `WM_DPICHANGED` handler in flight and restores the previous state on every exit path.
+struct DpiChangeGuard {
+    was_active: bool,
+}
+
+impl DpiChangeGuard {
+    fn enter() -> Self {
+        Self {
+            was_active: IN_DPI_CHANGE.swap(true, Ordering::SeqCst),
+        }
+    }
+}
+
+impl Drop for DpiChangeGuard {
+    fn drop(&mut self) {
+        IN_DPI_CHANGE.store(self.was_active, Ordering::SeqCst);
+    }
 }
 
 static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -2060,7 +2145,9 @@ fn chord_target_position(hwnd: HWND) -> Option<(i32, i32)> {
 unsafe fn redirect_chord_placement(hwnd: HWND, lparam: LPARAM) -> bool {
     use winapi::um::winuser::WINDOWPOS;
 
-    if lparam == 0 {
+    // The DPI handler writes the whole rect itself once the window is rescaled; a nested
+    // placement it generates must not move the window somewhere else on the way.
+    if lparam == 0 || in_dpi_change() {
         return false;
     }
     let Some((x, y)) = chord_target_position(hwnd) else {
@@ -2856,8 +2943,10 @@ unsafe extern "system" fn scale_change_wndproc(
         // The last moment before the window is painted: a placement that got past the refusal is
         // written back here, in the same message pass, so its new rectangle is never drawn.
         let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
-        settle_window_rect(hwnd);
-        hold_chord_rect(hwnd);
+        if !in_dpi_change() {
+            settle_window_rect(hwnd);
+            hold_chord_rect(hwnd);
+        }
         return result;
     }
 
@@ -2884,6 +2973,12 @@ unsafe extern "system" fn scale_change_wndproc(
     // step.
     if msg == WM_MOVE || msg == WM_SIZE {
         let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+        // The OS-scaled rectangle winit applies inside a DPI change is only the intermediate
+        // answer: the DPI handler writes the final rect itself in the same message pass, so it
+        // must not be recorded as settled or covered with a GDI fill first.
+        if in_dpi_change() {
+            return result;
+        }
         if msg == WM_SIZE && size_change_crosses_a_display(hwnd) {
             // The window has nothing drawn yet for the size it just took: with no background brush
             // the compositor shows the desktop there until the next frame is swapped. Filled here,
@@ -2947,15 +3042,73 @@ unsafe extern "system" fn scale_change_wndproc(
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
 
-    // Snapshot before the OS resize: after `CallWindowProcW` the rect is the rescaled one.
+    // Hold the geometry guard across the whole message, including the nested move/resize
+    // messages winit's and this handler's own `SetWindowPos` generate: the final rect is written
+    // here, so the nested passes must neither adopt nor revert the OS-scaled one.
+    let _dpi_change_guard = DpiChangeGuard::enter();
+
+    // Snapshot before the OS resize: after `CallWindowProcW` the rect is the rescaled one. The
+    // OS's suggested rect is placed on the destination display, so its monitor says where the
+    // window landed; remember it before winit rewrites the rectangle.
+    let suggested = if lparam != 0 {
+        Some(*(lparam as *const RECT))
+    } else {
+        None
+    };
     let before = window_rect(hwnd);
+
     let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
 
     // The shell asks for larger icons on the display the window moved to; the handles loaded at
     // the previous scale would be rescaled from there.
     install_app_icons(hwnd);
 
-    if FULLSCREEN_TARGET.load(Ordering::SeqCst) || is_window_maximized(hwnd) {
+    if FULLSCREEN_TARGET.load(Ordering::SeqCst) {
+        // Borderless fullscreen names its own rectangle: place the destination display's target
+        // synchronously, so the OS-scaled frame or the old display's rect is never shown.
+        if !is_window_maximized(hwnd) {
+            let destination = suggested
+                .and_then(monitor_info_for_rect)
+                .or_else(|| window_rect(hwnd).and_then(monitor_info_for_rect))
+                .or_else(|| before.and_then(monitor_info_for_rect));
+            if let Some(display) = destination {
+                let target = fullscreen_target_for(
+                    display,
+                    FULLSCREEN_USES_WORK_AREA.load(Ordering::SeqCst),
+                );
+                let already = window_rect(hwnd).is_some_and(|now| {
+                    now.left == target.left
+                        && now.top == target.top
+                        && now.right - now.left == target.width()
+                        && now.bottom - now.top == target.height()
+                });
+                let placed = already || {
+                    let _restore = RestoreWriteGuard::enter();
+                    set_window_rect(
+                        hwnd,
+                        target.left,
+                        target.top,
+                        target.width(),
+                        target.height(),
+                    )
+                };
+                crate::diag::trace(
+                    "rect",
+                    &format!(
+                        "dpi fullscreen target=({},{},{},{}) placed={placed}",
+                        target.left, target.top, target.right, target.bottom,
+                    ),
+                );
+                if placed {
+                    SCALE_RESTORED.store(true, Ordering::SeqCst);
+                    record_settled_rect(hwnd);
+                }
+            }
+        }
+        return result;
+    }
+
+    if is_window_maximized(hwnd) {
         return result;
     }
 
@@ -3015,13 +3168,25 @@ unsafe extern "system" fn scale_change_wndproc(
 
     if after.right - after.left != width || after.bottom - after.top != height {
         RESTORE_IN_FLIGHT.store(true, Ordering::SeqCst);
-        let restored = set_window_rect(hwnd, left, top, width, height);
+        let restored = {
+            let _restore = RestoreWriteGuard::enter();
+            set_window_rect(hwnd, left, top, width, height)
+        };
         RESTORE_IN_FLIGHT.store(false, Ordering::SeqCst);
         if restored {
             SCALE_RESTORED.store(true, Ordering::SeqCst);
+            record_settled_rect(hwnd);
         }
     } else if left != after.left || top != after.top {
-        set_window_rect(hwnd, left, top, width, height);
+        let placed = {
+            let _restore = RestoreWriteGuard::enter();
+            set_window_rect(hwnd, left, top, width, height)
+        };
+        if placed {
+            record_settled_rect(hwnd);
+        }
+    } else {
+        record_settled_rect(hwnd);
     }
 
     result
@@ -3150,6 +3315,26 @@ pub fn take_numpad_input_state() -> crate::app::NumpadInputState {
 
 /// Set while the chord guard is writing the rectangle itself, so its own writes are not refused.
 static RESTORE_WRITE: AtomicBool = AtomicBool::new(false);
+
+/// Holds `RESTORE_WRITE` for one placement of the guard's own, restoring the previous value so
+/// a nested placement cannot clear an outer guard's exemption early.
+struct RestoreWriteGuard {
+    was_active: bool,
+}
+
+impl RestoreWriteGuard {
+    fn enter() -> Self {
+        Self {
+            was_active: RESTORE_WRITE.swap(true, Ordering::SeqCst),
+        }
+    }
+}
+
+impl Drop for RestoreWriteGuard {
+    fn drop(&mut self) {
+        RESTORE_WRITE.store(self.was_active, Ordering::SeqCst);
+    }
+}
 
 /// Whether the window was maximised when the current chord began.
 static ANCHOR_ZOOMED: AtomicBool = AtomicBool::new(false);
@@ -3523,7 +3708,11 @@ fn rect_display(rect: RECT) -> Option<crate::window_geometry::Rect> {
 unsafe fn settle_window_rect(hwnd: HWND) {
     use winapi::um::winuser::IsIconic;
 
-    if RESTORE_WRITE.load(Ordering::SeqCst) || !win_key_down() || IsIconic(hwnd) != 0 {
+    if in_dpi_change()
+        || RESTORE_WRITE.load(Ordering::SeqCst)
+        || !win_key_down()
+        || IsIconic(hwnd) != 0
+    {
         return;
     }
     let Some(rect) = window_rect(hwnd) else {
@@ -3566,7 +3755,11 @@ unsafe fn settle_window_rect(hwnd: HWND) {
 /// Puts a window back on the rectangle its chord started from, in the same message pass as the
 /// move that took it away, so the moved rectangle is never painted.
 unsafe fn hold_chord_rect(hwnd: HWND) {
-    if RESTORE_WRITE.load(Ordering::SeqCst) || !win_key_down() || shift_key_down() {
+    if in_dpi_change()
+        || RESTORE_WRITE.load(Ordering::SeqCst)
+        || !win_key_down()
+        || shift_key_down()
+    {
         return;
     }
     let Some(anchor) = chord_anchor() else {
@@ -3760,5 +3953,58 @@ mod frame_theme_tests {
         assert_eq!(rgb(0x12, 0x34, 0x56), 0x0056_3412);
         assert_eq!(rgb(255, 0, 0), 0x0000_00FF);
         assert_eq!(rgb(0, 0, 255), 0x00FF_0000);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod dpi_change_tests {
+    use super::*;
+
+    #[test]
+    fn dpi_change_guard_restores_the_previous_state_when_nested() {
+        assert!(!in_dpi_change());
+        {
+            let _outer = DpiChangeGuard::enter();
+            assert!(in_dpi_change());
+            {
+                let _inner = DpiChangeGuard::enter();
+                assert!(in_dpi_change());
+            }
+            assert!(
+                in_dpi_change(),
+                "a nested handler must not clear the outer guard"
+            );
+        }
+        assert!(!in_dpi_change());
+    }
+
+    #[test]
+    fn fullscreen_target_follows_the_stored_work_area_mode() {
+        let info = MonitorBox {
+            monitor: RECT {
+                left: 3440,
+                top: 0,
+                right: 7280,
+                bottom: 2160,
+            },
+            work: RECT {
+                left: 3440,
+                top: 0,
+                right: 7280,
+                bottom: 2112,
+            },
+            dpi_x: 192,
+        };
+
+        let full = fullscreen_target_for(info, false);
+        assert_eq!(
+            (full.left, full.top, full.width(), full.height()),
+            (3440, 0, 3840, 2160)
+        );
+        let work = fullscreen_target_for(info, true);
+        assert_eq!(
+            (work.left, work.top, work.width(), work.height()),
+            (3440, 0, 3840, 2112)
+        );
     }
 }

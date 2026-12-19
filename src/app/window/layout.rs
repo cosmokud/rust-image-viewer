@@ -160,23 +160,34 @@ impl ImageViewer {
             ),
         );
 
-        if !restored {
-            // The window's own size was not restored by the guard (maximized, fullscreen, or a
-            // size the app asked for), so nothing of the window geometry is re-based.
-            self.scale_restore_in_flight = false;
-            return;
-        }
-        self.scale_restore_in_flight = true;
+        if restored {
+            self.scale_restore_in_flight = true;
 
-        // The locked in-window zoom was measured against the old point size.
-        self.floating_zoom_inside_window_locked = false;
-        self.pending_media_layout = false;
+            // The locked in-window zoom was measured against the old point size.
+            self.floating_zoom_inside_window_locked = false;
+            self.pending_media_layout = false;
+        } else {
+            // The window's own size was not restored by the guard (maximized, or a size the app
+            // asked for), so nothing of the window geometry is re-based.
+            self.scale_restore_in_flight = false;
+        }
 
         // A scale change while borderless fullscreen re-targets the display that now holds the
         // window centre: the old rect is in the old display's pixels and would leave a gap or
-        // overflow on the new one.
+        // overflow on the new one. Even when the DPI handler already placed the destination rect,
+        // or when it could not restore one, the rect on screen is checked against the current
+        // display's target rather than trusted.
         #[cfg(target_os = "windows")]
-        if self.mode().is_fullscreen() {
+        if self.mode().is_fullscreen()
+            && crate::windows_env::fullscreen_target_active()
+            && !self.toggle_fullscreen
+            && !self.is_resizing
+            && self.pending_window_resize.is_none()
+            && self.viewer_place_frames == 0
+            && !self.viewer_window_hidden
+            && !self.current_window_is_maximized(ctx)
+            && !self.fullscreen_window_on_target(ctx)
+        {
             self.request_borderless_fullscreen_rect(ctx);
         }
     }

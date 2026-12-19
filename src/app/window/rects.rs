@@ -6,23 +6,44 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// The rectangle the fullscreen viewer takes on `display`.
+    /// Whether the fullscreen viewer covers only the display's work area.
     ///
     /// `windowed` fullscreen covers the work area instead of the display, so a taskbar that is
     /// not set to auto-hide keeps its strip visible. An auto-hide taskbar reserves nothing, which
     /// makes the work area the whole display: the same rect as borderless.
     #[cfg(target_os = "windows")]
+    pub(crate) fn fullscreen_target_uses_work_area(&self) -> bool {
+        self.config.fullscreen_mode == crate::config::FullscreenMode::Windowed
+            && !crate::windows_env::taskbar_is_autohide()
+    }
+
+    /// The rectangle the fullscreen viewer takes on `display`.
+    #[cfg(target_os = "windows")]
     pub(crate) fn fullscreen_target_rect(
         &self,
         display: crate::window_geometry::Display,
     ) -> crate::window_geometry::Rect {
-        if self.config.fullscreen_mode == crate::config::FullscreenMode::Windowed
-            && !crate::windows_env::taskbar_is_autohide()
-        {
-            crate::window_geometry::maximized_rect(display)
-        } else {
-            crate::window_geometry::fullscreen_rect(display)
-        }
+        let uses_work_area = self.fullscreen_target_uses_work_area();
+        // Keep the DPI handler's copy in step with the rect computed here: it places a borderless
+        // fullscreen window on the destination display before the next frame runs.
+        crate::windows_env::set_fullscreen_uses_work_area(uses_work_area);
+        crate::window_geometry::fullscreen_target(display, uses_work_area)
+    }
+
+    /// Is the fullscreen window already on the exact rectangle its current display asks for?
+    #[cfg(target_os = "windows")]
+    pub(crate) fn fullscreen_window_on_target(&self, ctx: &egui::Context) -> bool {
+        let Some(display) = self.current_display(ctx) else {
+            return false;
+        };
+        let Some(outer) = self.main_window_rect_physical(ctx) else {
+            return false;
+        };
+        let target = self.fullscreen_target_rect(display);
+        (outer.left - target.left).abs() <= 2
+            && (outer.top - target.top).abs() <= 2
+            && (outer.width() - target.width()).abs() <= 2
+            && (outer.height() - target.height()).abs() <= 2
     }
 
     /// Borderless fullscreen: the whole display the window is on, in physical pixels, as one

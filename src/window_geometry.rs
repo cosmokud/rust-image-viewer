@@ -93,6 +93,16 @@ pub fn maximized_rect(display: Display) -> Rect {
     display.work
 }
 
+/// The rectangle borderless fullscreen takes on a display: the work area for windowed fullscreen
+/// when a taskbar that is not set to auto-hide reserves a strip, the whole display otherwise.
+pub fn fullscreen_target(display: Display, uses_work_area: bool) -> Rect {
+    if uses_work_area {
+        display.work
+    } else {
+        display.monitor
+    }
+}
+
 /// A maximized window's `ptMaxPosition`/`ptMaxSize`, as `(x, y, width, height)`: the work area
 /// expressed against the display's `rcMonitor` origin, which is what `WM_GETMINMAXINFO` wants.
 /// All physical pixels; a PMv2 process needs no scale conversion here.
@@ -262,6 +272,20 @@ mod tests {
         // Neither is the primary's rectangle, which starts at the origin.
         assert_ne!(fullscreen_rect(display).left, 0);
         assert_ne!(maximized_rect(display).left, 0);
+    }
+
+    #[test]
+    fn fullscreen_target_follows_the_fullscreen_style() {
+        let display = mon2();
+
+        // Borderless fullscreen (and windowed fullscreen with an auto-hide taskbar) covers the
+        // whole display; windowed fullscreen with a visible taskbar keeps the work area.
+        assert_eq!(fullscreen_target(display, false), display.monitor);
+        assert_eq!(fullscreen_target(display, true), display.work);
+        assert_ne!(
+            fullscreen_target(display, true),
+            fullscreen_target(display, false)
+        );
     }
 
     #[test]
