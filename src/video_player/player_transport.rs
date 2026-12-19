@@ -55,6 +55,7 @@ impl VideoPlayer {
         self.buffering_paused = false;
         self.buffering_pause_suppressed_until = None;
         self.eos_seen = false;
+        self.state.clear_eos_seen();
         self.last_frame_at.set(None);
         self.play_started_at.set(Some(Instant::now()));
 
@@ -167,6 +168,7 @@ impl VideoPlayer {
         self.buffering_paused = false;
         self.buffering_pause_suppressed_until = None;
         self.eos_seen = false;
+        self.state.clear_eos_seen();
         self.last_frame_at.set(None);
         self.play_started_at.set(Some(Instant::now()));
         true

@@ -2786,7 +2786,7 @@ mod tests {
         data.extend_from_slice(&cues);
 
         let mut reader = std::io::Cursor::new(data);
-        let times = matroska_video_keyframe_times_inner(&mut reader).unwrap();
+        let times = matroska_video_keyframe_times_ns_from_reader(&mut reader);
         assert_eq!(times, vec![295_000_000_000, 600_000_000_000]);
     }
 

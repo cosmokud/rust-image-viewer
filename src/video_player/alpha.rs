@@ -288,6 +288,9 @@ impl Drop for VideoPlayer {
         // Close the control queue first: the worker holds pipeline/state clones and must not start
         // a new state change while the teardown below moves the pipeline to NULL.
         self.control_queue = None;
+        // Closing supersedes any in-flight decode-through seek and leaves no gate armed.
+        self.state.next_seek_generation();
+        self.state.disarm_seek_decode_gate();
         // If this player froze while playing, demote its own decoders NOW so the
         // next navigation does not have to wait for a state-change timeout. Covers the
         // race where the user navigates before the per-frame stall detection fired.

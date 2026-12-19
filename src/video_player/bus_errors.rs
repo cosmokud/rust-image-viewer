@@ -78,6 +78,7 @@ impl VideoPlayer {
         match view {
             gst::MessageView::Eos(_) => {
                 self.eos_seen = true;
+                self.state.note_eos_seen();
                 DrainedBusMessage::EndOfStream
             }
             gst::MessageView::Error(err) => {

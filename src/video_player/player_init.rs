@@ -566,6 +566,28 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             .downcast::<gst::Pipeline>()
             .map_err(|_| "Failed to cast to Pipeline")?;
 
+        let state = Arc::new(VideoState {
+            frame_queue: Mutex::new(VecDeque::with_capacity(DEFAULT_FRAME_QUEUE_CAPACITY)),
+            frame_queue_capacity: AtomicUsize::new(DEFAULT_FRAME_QUEUE_CAPACITY),
+            buffer_pool: ArrayQueue::new(FRAME_BUFFER_POOL_CAPACITY),
+            video_width: AtomicU32::new(0),
+            video_height: AtomicU32::new(0),
+            wedged: AtomicBool::new(false),
+            sync_seek_in_progress: AtomicUsize::new(0),
+            control_seek_active: AtomicBool::new(false),
+            control_track_switch_active: AtomicBool::new(false),
+            queued_seek: AtomicBool::new(false),
+            queued_track_switch: AtomicBool::new(false),
+            seek_frame_primed: AtomicBool::new(false),
+            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
+            samples: AtomicU64::new(0),
+            d3d11_sync_fence: Mutex::new(None),
+            seek_keyframes_ns,
+            seek_generation: AtomicU64::new(0),
+            eos_seen: AtomicBool::new(false),
+            seek_decode_gate: Mutex::new(SeekDecodeGate::default()),
+        });
+
         // Create appsink for video frames.
         // On Windows DX12 `wgpu` when `output_dimensions == None`, prefer D3D12 (or D3D11)
         // zero-copy GPU BGRA frames; otherwise fall back cleanly to `videoconvert` (`NV12; RGBA`).
@@ -653,6 +675,9 @@ Ensure your GStreamer installation includes the playback elements (usually from 
         video_bin
             .add_pad(&ghost_pad)
             .map_err(|e| format!("Failed to add ghost pad: {}", e))?;
+        // Downstream-only decode-through seek gate: rewrite the segment and drop pre-target
+        // buffers before the video bin's converter/appsink ever see them.
+        attach_seek_decode_probe(ghost_pad.upcast_ref::<gst::Pad>(), Arc::clone(&state), true);
 
         pipeline.set_property("video-sink", &video_bin);
 
@@ -691,28 +716,14 @@ Ensure your GStreamer installation includes the playback elements (usually from 
             audio_bin
                 .add_pad(&audio_ghost_pad)
                 .map_err(|e| format!("Failed to add audio ghost pad: {}", e))?;
+            attach_seek_decode_probe(
+                audio_ghost_pad.upcast_ref::<gst::Pad>(),
+                Arc::clone(&state),
+                false,
+            );
 
             pipeline.set_property("audio-sink", &audio_bin);
         }
-
-        let state = Arc::new(VideoState {
-            frame_queue: Mutex::new(VecDeque::with_capacity(DEFAULT_FRAME_QUEUE_CAPACITY)),
-            frame_queue_capacity: AtomicUsize::new(DEFAULT_FRAME_QUEUE_CAPACITY),
-            buffer_pool: ArrayQueue::new(FRAME_BUFFER_POOL_CAPACITY),
-            video_width: AtomicU32::new(0),
-            video_height: AtomicU32::new(0),
-            wedged: AtomicBool::new(false),
-            sync_seek_in_progress: AtomicUsize::new(0),
-            control_seek_active: AtomicBool::new(false),
-            control_track_switch_active: AtomicBool::new(false),
-            queued_seek: AtomicBool::new(false),
-            queued_track_switch: AtomicBool::new(false),
-            seek_frame_primed: AtomicBool::new(false),
-            needs_range_expand: AtomicI8::new(RANGE_EXPAND_UNKNOWN),
-            samples: AtomicU64::new(0),
-            d3d11_sync_fence: Mutex::new(None),
-            seek_keyframes_ns,
-        });
 
         // Set up appsink callbacks.
         // NOTE: In PAUSED state (e.g. when the user pauses or when seeking while paused),
@@ -734,6 +745,11 @@ Ensure your GStreamer installation includes the playback elements (usually from 
                     // frame is pulled with `try_pull_preroll` (see `prime_post_seek_frame_parts`).
                     if let Ok(sample) = sink.pull_preroll() {
                         process_video_sample(sample, state_clone_preroll.as_ref());
+                        if state_clone_preroll.seek_in_progress() {
+                            // The seek already pushed its clean target frame: the UI must
+                            // repaint now, even if a later poll sees the seek finished.
+                            state_clone_preroll.note_seek_frame_primed();
+                        }
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })

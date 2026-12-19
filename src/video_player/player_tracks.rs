@@ -579,7 +579,7 @@ impl VideoPlayer {
                 }) {
                 CommandOutcome::Done
             } else {
-                apply_audio_switch(&self.pipeline, &switch)
+                apply_audio_switch(&self.pipeline, self.state.as_ref(), &switch)
             };
             self.note_command_outcome(applied)?;
         }
@@ -842,6 +842,7 @@ impl VideoPlayer {
                     // The flush seek restarts the grace window; clearing it instead would leave
                     // the player without stall detection until the next explicit play.
                     self.eos_seen = false;
+                    self.state.clear_eos_seen();
                     self.last_frame_at.set(None);
                     self.play_started_at.set(Some(Instant::now()));
                 }
@@ -1162,6 +1163,9 @@ pub(crate) fn apply_subtitle_switch(
     state: &VideoState,
     switch: &SubtitleSwitch,
 ) -> CommandOutcome {
+    // A track switch supersedes any decode-through seek: never leave its gate armed across
+    // the switch (the queued path already bumped the generation on enqueue).
+    state.disarm_seek_decode_gate();
     let playbin = pipeline.upcast_ref::<gst::Element>();
     // The font first: playbin hands `subtitle-font-desc` to the overlay when it builds the text
     // branch, so storing it before the flag is switched on keeps the write off an overlay that
@@ -1211,7 +1215,12 @@ pub(crate) fn apply_subtitle_switch(
 }
 
 /// Every `playbin` write an audio pick needs, on whatever thread runs it.
-pub(crate) fn apply_audio_switch(pipeline: &gst::Pipeline, switch: &AudioSwitch) -> CommandOutcome {
+pub(crate) fn apply_audio_switch(
+    pipeline: &gst::Pipeline,
+    state: &VideoState,
+    switch: &AudioSwitch,
+) -> CommandOutcome {
+    state.disarm_seek_decode_gate();
     let playbin = pipeline.upcast_ref::<gst::Element>();
     enable_playbin_flags(playbin, PLAY_FLAG_AUDIO);
     if pipeline_uses_legacy_track_selection(pipeline) {

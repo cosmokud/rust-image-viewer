@@ -23,6 +23,64 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// How one queued seek is executed on the control thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeekExecution {
+    /// Plain flushing seek with no downstream gate: audio-only files, keyframe drag
+    /// previews, and any seek whose caller has no control thread.
+    Plain {
+        flags: gst::SeekFlags,
+        position: gst::ClockTime,
+    },
+    /// Downstream-only decode-through: pause, arm the gate at `target_ns`, seek to
+    /// `position` (the preceding keyframe when the container has an index), wait for the
+    /// paused target preroll, then resume if playback was active.
+    DecodeThrough {
+        flags: gst::SeekFlags,
+        position: gst::ClockTime,
+        target_ns: u64,
+    },
+}
+
+/// Decide how a queued seek should run.
+///
+/// Accurate video seeks use the downstream-only decode-through path: from the preceding
+/// keyframe when the container's index names one, or with demuxer keyframe snapping when
+/// the container has no index (WebM/AVI/TS/Cues-less MKV). Keyframe drag previews and
+/// audio-only files keep the plain flushing seek.
+pub(crate) fn plan_control_seek(
+    target: gst::ClockTime,
+    mode: VideoSeekMode,
+    has_video: bool,
+    keyframes: &[u64],
+) -> SeekExecution {
+    if !has_video {
+        return SeekExecution::Plain {
+            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
+            position: target,
+        };
+    }
+    if mode == VideoSeekMode::Keyframe {
+        return SeekExecution::Plain {
+            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
+            position: target,
+        };
+    }
+    let target_ns = target.nseconds();
+    match preceding_keyframe_ns(keyframes, target_ns) {
+        Some(keyframe_ns) => SeekExecution::DecodeThrough {
+            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Accurate),
+            position: gst::ClockTime::from_nseconds(keyframe_ns),
+            target_ns,
+        },
+        None => SeekExecution::DecodeThrough {
+            flags: VideoPlayer::seek_flags_for_mode(VideoSeekMode::Keyframe),
+            position: target,
+            target_ns,
+        },
+    }
+}
+
 impl VideoPlayer {
     pub(crate) fn seek_flags_for_mode(mode: VideoSeekMode) -> gst::SeekFlags {
         match mode {
@@ -56,6 +114,19 @@ impl VideoPlayer {
         target: gst::ClockTime,
         mode: VideoSeekMode,
     ) -> Result<(), String> {
+        // Clamp a past-EOF target to the known duration: the decode-through segment rewrite
+        // must not be asked to seek past the stream end.
+        let target = match self.duration {
+            Some(duration) => {
+                let max_ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+                if target.nseconds() != u64::MAX && target.nseconds() > max_ns {
+                    gst::ClockTime::from_nseconds(max_ns)
+                } else {
+                    target
+                }
+            }
+            None => target,
+        };
         // Remember the target before either path runs: position queries answer
         // 0/nothing while the seek flushes and prerolls (see `seek_target`).
         if target.nseconds() != u64::MAX {
@@ -75,12 +146,15 @@ impl VideoPlayer {
             self.last_position.set(None);
             self.last_frame_pts = None;
             self.eos_seen = false;
+            self.state.clear_eos_seen();
             self.last_frame_at.set(None);
             self.play_started_at.set(Some(Instant::now()));
             let command = ControlCommand::Seek {
                 target,
                 mode,
                 paused: !self.is_playing,
+                has_video: !self.is_audio_only(),
+                gen: 0,
             };
             let sent = self
                 .control_queue
@@ -96,10 +170,15 @@ impl VideoPlayer {
         // Not on the UI thread (or no control queue): this seek runs here, so its window is a
         // matched pair around the blocking call, never a count a coalesced command could leak.
         self.state.begin_sync_seek();
+        // A synchronous seek is a plain flushing seek with no gate: supersede any in-flight
+        // decode-through seek and make sure no stale gate stays armed.
+        self.state.next_seek_generation();
+        self.state.disarm_seek_decode_gate();
         self.state.clear_frames();
         self.last_position.set(None);
         self.last_frame_pts = None;
         self.eos_seen = false;
+        self.state.clear_eos_seen();
         self.last_frame_at.set(None);
 
         // FIX: Wait for the pipeline to finish any pending state changes
