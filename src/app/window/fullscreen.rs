@@ -218,16 +218,32 @@ impl ImageViewer {
     }
 
     pub(crate) fn apply_floating_layout_for_current_image(&mut self, ctx: &egui::Context) {
+        let _ = self.apply_floating_layout_for_current_image_inner(ctx);
+    }
+
+    /// Lays out a media swap (next/previous load or the first video frame). A client-size change
+    /// arms the one-frame pre-distort placement in `arm_floating_resize_pre_distort`.
+    pub(crate) fn apply_floating_layout_for_media_swap(&mut self, ctx: &egui::Context) {
+        let target_client_size = self.apply_floating_layout_for_current_image_inner(ctx);
+        if let Some(target_client_size) = target_client_size {
+            self.arm_floating_resize_pre_distort(ctx, target_client_size);
+        }
+    }
+
+    fn apply_floating_layout_for_current_image_inner(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<egui::Vec2> {
         self.offset = egui::Vec2::ZERO;
 
         // A closed viewer is parked outside the desktop: laying it out would move it back on
         // screen. The next open re-applies the layout.
         if self.viewer_window_hidden {
-            return;
+            return None;
         }
 
         let Some((media_w_u, media_h_u)) = self.media_display_dimensions() else {
-            return;
+            return None;
         };
         let media_w = media_w_u as f32;
         let media_h = media_h_u as f32;
@@ -243,7 +259,7 @@ impl ImageViewer {
                 let zoom = self.fit_zoom_for_target_bounds(size, egui::vec2(media_w, media_h));
                 self.zoom = zoom;
                 self.zoom_target = zoom;
-                return;
+                return None;
             }
         }
 
@@ -251,7 +267,7 @@ impl ImageViewer {
             // Every file is laid out on its own, centred: no remembered rectangle survives.
             let Some((zoom, size)) = self.floating_layout_size_for_media(media_w, media_h, monitor)
             else {
-                return;
+                return None;
             };
             self.zoom = zoom;
             self.zoom_target = zoom;
@@ -260,7 +276,7 @@ impl ImageViewer {
             // floating window, and writing it in two placements shows the desktop in between.
             let position = self.floating_centred_position(ctx, size);
             self.place_viewer_window(ctx, size, position);
-            return;
+            return Some(size);
         }
 
         // The first file of the session sets the ceiling the next/previous steps may grow to;
@@ -271,7 +287,7 @@ impl ImageViewer {
         let Some((zoom, size)) =
             Self::floating_layout_size_for_media_capped(media_w, media_h, monitor, *cap)
         else {
-            return;
+            return None;
         };
 
         self.zoom = zoom;
@@ -283,6 +299,7 @@ impl ImageViewer {
             None => self.floating_centred_position(ctx, size),
         };
         self.place_viewer_window(ctx, size, position);
+        Some(size)
     }
 
     /// The user finished dragging a window edge: that size is the new ceiling for next/previous.

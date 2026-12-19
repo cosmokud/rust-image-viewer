@@ -300,6 +300,129 @@ impl ImageViewer {
         self.send_outer_position(ctx, outer_pos);
     }
 
+    /// Whether `target_client_size` has the media's own aspect shape within sub-pixel rounding:
+    /// the floating layout sizes the client as `media * zoom`, so the compositor scale from the
+    /// old client lands on the media's aspect exactly only when this holds.
+    pub(crate) fn floating_pre_distort_target_matches_media(
+        target_client_size: egui::Vec2,
+        media_w: u32,
+        media_h: u32,
+    ) -> bool {
+        if target_client_size.x <= 0.0
+            || target_client_size.y <= 0.0
+            || media_w == 0
+            || media_h == 0
+        {
+            return false;
+        }
+        let media_aspect = media_w as f32 / media_h as f32;
+        let target_aspect = target_client_size.x / target_client_size.y;
+        media_aspect.is_finite()
+            && target_aspect.is_finite()
+            && (target_aspect / media_aspect - 1.0).abs() <= 0.005
+    }
+
+    /// Arms the single pre-distort frame for a floating media swap when the new client is a
+    /// different size and its aspect is the media's own shape (the normal floating layout).
+    ///
+    /// Drawing that frame full-client in the old surface makes the compositor's scale into the
+    /// new client land on the target aspect, so the swap never appears stretched and no frame is
+    /// resampled on the CPU. Non-media placements (fullscreen exits, mode changes, drags,
+    /// manual resizes) keep their existing placement/cover paths.
+    pub(crate) fn arm_floating_resize_pre_distort(
+        &mut self,
+        ctx: &egui::Context,
+        target_client_size_pt: egui::Vec2,
+    ) {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.mode().is_solo()
+                || self.mode().is_fullscreen()
+                || self.current_window_is_maximized(ctx)
+                || self.is_resizing
+                || self.floating_zoom_stage_active()
+                || self.pending_window_resize.is_some()
+                || self.floating_drag_start_outer_pos.is_some()
+                || self.toggle_fullscreen
+                || self.defer_media_view_reset
+                || self.retained_media_placeholder_visible
+                || self.viewer_window_hidden
+                || self.cover_next_placement
+                || !self.startup_window_shown
+                || self.startup_window_cloaked
+                || crate::windows_env::shell_owns_window_rect()
+            {
+                return;
+            }
+            let Some(rect) = self.pending_viewer_rect else {
+                return;
+            };
+            let Some(old_client_size_pt) =
+                ctx.input(|i| i.raw.viewport().inner_rect.map(|rect| rect.size()))
+            else {
+                return;
+            };
+            let Some((media_w, media_h)) = self.media_display_dimensions() else {
+                return;
+            };
+            if media_w == 0 || media_h == 0 {
+                return;
+            }
+            // Only the untouched navigation view: rotation can make the layout rectangle a
+            // different shape than the media's own aspect.
+            if self.current_precise_rotation_angle_degrees().abs() >= 0.01
+                || self.precise_rotation_target_degrees.abs() >= 0.01
+            {
+                return;
+            }
+            // The compositor scale is the inverse of the old/new client ratio; it only lands on
+            // the media's aspect when the new client itself is the media's shape.
+            if !Self::floating_pre_distort_target_matches_media(
+                target_client_size_pt,
+                media_w,
+                media_h,
+            ) {
+                return;
+            }
+            if (old_client_size_pt - target_client_size_pt).length() <= 0.5 {
+                return;
+            }
+            let hwnd = self.resolved_main_hwnd();
+            if !crate::windows_env::is_window_visible(hwnd)
+                || crate::windows_env::is_window_cloaked(hwnd)
+            {
+                return;
+            }
+            // The surface this frame paints into is the one the live client has; if the window
+            // moved under the app (a Win chord is excluded above, but be defensive) the old
+            // client we would compensate for is not the one on screen.
+            let ppp = ctx.pixels_per_point();
+            if !ppp.is_finite() || ppp <= 0.01 {
+                return;
+            }
+            if let Some((cw, ch)) = crate::windows_zoom_stage::client_size(hwnd) {
+                let live_pt = egui::vec2(cw as f32 / ppp, ch as f32 / ppp);
+                if (live_pt - old_client_size_pt).length() > 2.0 {
+                    return;
+                }
+            }
+            if rect.width() <= 0 || rect.height() <= 0 {
+                return;
+            }
+            self.transition_cover = None;
+            self.transition_cover_waits = 0;
+            self.cover_next_placement = false;
+            self.floating_resize_pre_distort_frame = Some(FloatingResizePreDistortFrame {
+                old_client_size_pt,
+                target_client_size_pt,
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (ctx, target_client_size_pt);
+        }
+    }
+
     /// Hands the placement this frame asked for to the window, to be applied once the frame is
     /// painted.
     ///
@@ -309,8 +432,50 @@ impl ImageViewer {
     /// instead and lands after that frame is presented; the redraw that follows paints the whole
     /// new rectangle.
     pub(crate) fn apply_pending_viewer_rect(&mut self, ctx: &egui::Context) {
+        let pre_distort = self.floating_resize_pre_distort_frame.take();
         #[cfg(target_os = "windows")]
         if let Some(rect) = self.pending_viewer_rect.take() {
+            if pre_distort.is_some() {
+                let hwnd = self.resolved_main_hwnd();
+                let window_visible = self.startup_window_shown
+                    && !self.startup_window_cloaked
+                    && crate::windows_env::is_window_visible(hwnd)
+                    && !crate::windows_env::is_window_cloaked(hwnd);
+                if window_visible {
+                    // The frame painted for the old client is in the old-size surface and was laid
+                    // out to be scaled into this rectangle; writing the native placement before
+                    // Present makes the compositor show it already at the new client, and the
+                    // next frame's surface reconfigure matches it exactly.
+                    crate::windows_env::clear_posted_window_rect();
+                    crate::windows_env::strip_thick_frame(hwnd);
+                    self.transition_cover = None;
+                    self.transition_cover_waits = 0;
+                    self.cover_next_placement = false;
+                    crate::diag::trace(
+                        "rect",
+                        &format!(
+                            "pre-distort place ({},{}) {}x{}",
+                            rect.left,
+                            rect.top,
+                            rect.width(),
+                            rect.height()
+                        ),
+                    );
+                    let placed = crate::windows_env::set_window_rect(
+                        hwnd,
+                        rect.left,
+                        rect.top,
+                        rect.width(),
+                        rect.height(),
+                    );
+                    if !placed {
+                        crate::windows_env::post_window_rect(hwnd, rect);
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
+                self.pending_viewer_rect = Some(rect);
+            }
             // A resize over a display is covered with the frame the app painted last, which egui
             // hands over the frame after it is asked for. A resize that cannot be covered — one
             // that stays inside the window's own area, or one whose frame never arrives — goes

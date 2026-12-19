@@ -522,6 +522,60 @@ pub(crate) fn floating_size_cap_keeps_a_media_larger_than_the_display_fitted() {
 }
 
 #[test]
+pub(crate) fn floating_resize_pre_distort_accepts_aspect_preserving_targets_only() {
+    assert!(ImageViewer::floating_pre_distort_target_matches_media(
+        egui::vec2(1920.0, 1080.0),
+        3840,
+        2160
+    ));
+    assert!(ImageViewer::floating_pre_distort_target_matches_media(
+        egui::vec2(607.5, 1080.0),
+        1080,
+        1920
+    ));
+    assert!(!ImageViewer::floating_pre_distort_target_matches_media(
+        egui::vec2(1920.0, 1080.0),
+        1080,
+        1920
+    ));
+    assert!(!ImageViewer::floating_pre_distort_target_matches_media(
+        egui::vec2(200.0, 150.0),
+        100,
+        100
+    ));
+}
+
+#[test]
+pub(crate) fn floating_navigation_window_targets_match_media_aspect_for_portrait_and_landscape() {
+    let monitor = egui::vec2(3840.0, 2160.0);
+    let cap = egui::vec2(1920.0, 1080.0);
+    for (media_w, media_h) in [
+        (1920u32, 1080u32),
+        (1080, 1920),
+        (1440, 1080),
+        (1080, 1440),
+        (2560, 1080),
+        (3840, 2160),
+        (2160, 3840),
+        (2880, 2160),
+        (2160, 2880),
+        (5040, 2160),
+    ] {
+        let (_, size) = ImageViewer::floating_layout_size_for_media_capped(
+            media_w as f32,
+            media_h as f32,
+            monitor,
+            cap,
+        )
+        .expect("layout size");
+        assert!(
+            ImageViewer::floating_pre_distort_target_matches_media(size, media_w, media_h),
+            "target {size:?} must keep the shape of {media_w}x{media_h}"
+        );
+    }
+}
+
+#[test]
 pub(crate) fn navigation_retains_previous_media_for_every_supported_target() {
     assert!(ImageViewer::retain_visible_media_placeholder_for_swap(
         false,

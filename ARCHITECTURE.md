@@ -1425,6 +1425,8 @@ and size ceiling (`floating_mode_remember_position`).
 
 To eliminate desktop flashing and resize tearing during fullscreen toggles and layout switches, a native snapshot cover overlay (`src/windows_env.rs`, `src/app/window/display.rs`) holds a frozen frame over the window until atomic placement and the replacement layout paint. Secondary windows (Stash, Settings) persist positions in physical pixels to prevent DPI scale drift across mixed-DPI displays. Both cover and resize ghost are gated on `startup_window_shown`, `startup_window_cloaked`, `IsWindowVisible` and `DWMWA_CLOAKED`, so neither runs against a window that has not appeared yet.
 
+A next/previous media swap in floating solo that changes the client size arms one pre-distort frame (`apply_floating_layout_for_media_swap`, `arm_floating_resize_pre_distort`, `draw_floating_resize_pre_distort_frame`): the new media fills the old-client surface media-only and the native rectangle is written before Present, so the compositor's non-uniform scale into the new client lands exactly on the media's target aspect and the next frame's resized surface paints the same geometry. This replaces the visible one-frame stretch of the media/old surface without an extra frame or any CPU rescale, and chrome returns on the next frame at the new size.
+
 File actions that leave the process (`src/app/files/location.rs`) share one path each:
 `reveal_path_in_file_explorer`, `open_path_in_default_app`, and
 `open_path_with_shell_dialog` (`SHOpenWithDialog`, `OAIF_ALLOW_REGISTRATION | OAIF_EXEC`,

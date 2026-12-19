@@ -57,6 +57,7 @@ impl ImageViewer {
         // Reset per-frame repaint tracking and per-frame scroll dt cache
         self.needs_repaint = false;
         self.manga_scroll_frame_dt_s = None;
+        self.floating_resize_pre_distort_frame = None;
 
         let viewport_close_requested = ctx.input(|input| input.viewport().close_requested());
         let viewer_close_requested = viewport_close_requested || self.pending_viewer_close;
@@ -285,7 +286,7 @@ impl ImageViewer {
                 if self.mode_state.force_floating_layout_once() && window_is_maximized {
                     self.pending_media_layout = true;
                 } else if self.mode_state.force_floating_layout_once() {
-                    self.apply_floating_layout_for_current_image(ctx);
+                    self.apply_floating_layout_for_media_swap(ctx);
                     self.mode_state.set_force_floating_layout_once(false);
                 } else if self.mode().is_fullscreen() {
                     // Fullscreen: keep fullscreen and fit vertically, centered.
@@ -294,7 +295,7 @@ impl ImageViewer {
                     self.apply_maximized_layout_for_current_image(ctx);
                 } else {
                     // Floating: size exactly to image (fit-to-screen if needed) and center window.
-                    self.apply_floating_layout_for_current_image(ctx);
+                    self.apply_floating_layout_for_media_swap(ctx);
                 }
                 self.image_changed = false;
             }
@@ -340,7 +341,7 @@ impl ImageViewer {
                 if self.mode_state.force_floating_layout_once() && window_is_maximized {
                     ctx.request_repaint_after(Duration::from_millis(16));
                 } else if self.mode_state.force_floating_layout_once() {
-                    self.apply_floating_layout_for_current_image(ctx);
+                    self.apply_floating_layout_for_media_swap(ctx);
                     self.mode_state.set_force_floating_layout_once(false);
                     self.pending_media_layout = false;
                 } else if self.mode().is_fullscreen() {
@@ -350,7 +351,7 @@ impl ImageViewer {
                     self.apply_maximized_layout_for_current_image(ctx);
                     self.pending_media_layout = false;
                 } else {
-                    self.apply_floating_layout_for_current_image(ctx);
+                    self.apply_floating_layout_for_media_swap(ctx);
                     self.pending_media_layout = false;
                 }
             }
@@ -685,11 +686,24 @@ impl ImageViewer {
             self.metadata_viewer.is_some(),
         );
 
+        // The one frame a floating media swap changes the client size is painted media-only for
+        // the new rectangle; chrome is laid out for the client the window still has, so skip it
+        // for this frame and let it return at the new size on the next.
+        let skip_transition_chrome = self.floating_resize_pre_distort_frame.is_some();
+
         // Draw controls overlay (top bar for title/buttons) BEFORE the main view.
         // This ensures title-bar hover/selection state is available to suppress gestures
         // (drag/pan/double-click) in the same frame.
         if !skip_drawing {
-            self.draw_controls(ctx);
+            if skip_transition_chrome {
+                self.mouse_over_window_buttons = false;
+                self.mouse_over_title_text = false;
+                self.mouse_over_title_bar_drag_handle = false;
+                self.title_bar_menu_active = false;
+                self.title_text_dragging = false;
+            } else {
+                self.draw_controls(ctx);
+            }
         } else if skip_startup_video_draw {
             self.mouse_over_window_buttons = false;
             self.mouse_over_title_text = false;
@@ -707,20 +721,20 @@ impl ImageViewer {
         crate::diag::note_stage("draw");
 
         // Draw video controls overlay (bottom bar for video playback controls)
-        if !skip_drawing {
+        if !skip_drawing && !skip_transition_chrome {
             self.draw_video_controls(ctx);
             // Also draw manga mode video controls if in manga mode
             self.draw_manga_video_controls(ctx);
         }
 
         // Draw manga mode toggle button and zoom HUD (bottom-right in fullscreen)
-        if !skip_drawing {
+        if !skip_drawing && !skip_transition_chrome {
             self.draw_manga_zoom_bar(ctx);
             self.draw_manga_toggle_button(ctx);
         }
 
         // Draw FPS overlay (top-right) when enabled.
-        if !skip_drawing {
+        if !skip_drawing && !skip_transition_chrome {
             self.draw_fps_overlay(ctx);
             self.draw_file_action_context_menu(ctx);
             self.draw_chrome_text_menu(ctx);

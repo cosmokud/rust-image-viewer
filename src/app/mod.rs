@@ -134,6 +134,21 @@ impl Default for FullscreenViewState {
     }
 }
 
+/// The one frame a floating media swap spends changing the window's client size.
+///
+/// On Windows the presented swapchain surface keeps the old client size until the next frame's
+/// `ResizeBuffers`. Painting the swap for the old client and letting the desktop compositor
+/// scale it into the new one is the stretch that was visible on next/previous navigation. The
+/// media is drawn full-client in the old surface instead, so the compositor's non-uniform scale
+/// into the new client lands on the target aspect exactly; the native rectangle is written
+/// before Present so no composition shows the frame at the old rectangle. No extra frame, no CPU
+/// rescale of the frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatingResizePreDistortFrame {
+    pub(crate) old_client_size_pt: egui::Vec2,
+    pub(crate) target_client_size_pt: egui::Vec2,
+}
+
 /// Application state
 pub(crate) struct ImageViewer {
     /// Current loaded image
@@ -455,6 +470,10 @@ pub(crate) struct ImageViewer {
     /// frame of its own to show is the desktop until the frame is painted.
     #[cfg(target_os = "windows")]
     pub(crate) pending_viewer_rect: Option<crate::window_geometry::Rect>,
+    /// Set for the one frame a floating media swap changes the window size: the frame is painted
+    /// full-client for the new rectangle and the native placement is written before Present so
+    /// the compositor never scales a frame drawn for the old client.
+    pub(crate) floating_resize_pre_distort_frame: Option<FloatingResizePreDistortFrame>,
     /// The frame the app painted last, kept to stand over a resize that covers a display.
     pub(crate) transition_cover: Option<(usize, usize, Vec<u32>)>,
     /// Screenshot delivered asynchronously by `egui::Context::request_screenshot` for `transition_cover`.
@@ -1387,6 +1406,7 @@ impl ImageViewer {
             pending_window_resize: None,
             #[cfg(target_os = "windows")]
             pending_viewer_rect: None,
+            floating_resize_pre_distort_frame: None,
             transition_cover: None,
             #[cfg(target_os = "windows")]
             pending_transition_screenshot: std::sync::Arc::new(parking_lot::Mutex::new(None)),
