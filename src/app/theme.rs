@@ -449,32 +449,143 @@ pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// egui counts clicks by time alone, not per widget: clicking a field to place the caret and
-/// then double-clicking a word in it counts as three clicks, and egui selects the whole line.
-/// A triple click is reduced back to the word under the pointer, which is what the double
-/// click asked for.
+/// Character range of the binding token around `index`: contiguous non-whitespace,
+/// non-comma characters (`shift+delete`, `ctrl+shift+a`, ...). Used on the second
+/// double-click of the click-expansion cycle.
+pub(crate) fn token_range_at(text: &str, index: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let index = index.min(len);
+    if len == 0 {
+        return (0, 0);
+    }
+    let is_token = |c: char| !c.is_whitespace() && c != ',';
+    let expand = |pos: usize| {
+        let mut start = pos;
+        let mut end = pos + 1;
+        while start > 0 && is_token(chars[start - 1]) {
+            start -= 1;
+        }
+        while end < len && is_token(chars[end]) {
+            end += 1;
+        }
+        (start, end)
+    };
+    if index > 0 && is_token(chars[index - 1]) {
+        return expand(index - 1);
+    }
+    if index < len && is_token(chars[index]) {
+        return expand(index);
+    }
+    if let Some(pos) = (index..len).find(|&i| is_token(chars[i])) {
+        return expand(pos);
+    }
+    if let Some(pos) = (0..index).rev().find(|&i| is_token(chars[i])) {
+        return expand(pos);
+    }
+    (index, index)
+}
+
+/// Character range of the line containing `index` (for single-line fields, the whole text).
+pub(crate) fn line_range_at(text: &str, index: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let index = index.min(len);
+    let mut start = index;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = index;
+    while end < len && chars[end] != '\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Selection range for one rapid-click streak step: (2,3) selects the word
+/// (`shift`), (4,5) the whole binding token (`shift+delete`), and 6+ the whole line.
+fn click_cycle_range_at(text: &str, index: usize, streak: u32) -> Option<(usize, usize)> {
+    match streak {
+        2 | 3 => Some(word_range_at(text, index)),
+        4 | 5 => Some(token_range_at(text, index)),
+        6.. => Some(line_range_at(text, index)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClickCycleState {
+    streak: u32,
+    last_time: f64,
+    last_pos: Option<egui::Pos2>,
+}
+
+/// egui tracks triple clicks (and counts any later rapid click as a triple again),
+/// which made a second/third double-click flicker between the whole line and the
+/// clicked word. Track the rapid-click streak ourselves and pick a stable range for
+/// each completed double-click: word (`shift`) → binding token (`shift+delete`) →
+/// whole line. A single click to place the caret followed by a double-click still
+/// selects the word (streaks 2 and 3), matching a normal text editor.
 pub(crate) fn tame_triple_click(
     ui: &egui::Ui,
     output: &mut egui::widgets::text_edit::TextEditOutput,
 ) {
-    if !output.response.triple_clicked() {
+    let response = &output.response;
+    let press_pos = ui.input(|i| {
+        i.pointer
+            .primary_pressed()
+            .then(|| i.pointer.press_origin())
+            .flatten()
+            .filter(|pos| response.rect.contains(*pos))
+    });
+    let released_click = response.clicked();
+    if press_pos.is_none() && !released_click {
         return;
     }
-    let Some(pos) = ui.ctx().pointer_interact_pos() else {
+    let now = ui.input(|i| i.time);
+    let (max_delay, max_dist) = ui.ctx().options(|opt| {
+        (
+            opt.input_options.max_double_click_delay,
+            opt.input_options.max_click_dist,
+        )
+    });
+    let state_id = response.id.with("click_cycle");
+    let state = ui.ctx().data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<ClickCycleState>(state_id);
+        if let Some(pos) = press_pos {
+            let continues = state.last_pos.is_some_and(|last_pos| {
+                now - state.last_time <= max_delay && last_pos.distance(pos) <= max_dist
+            });
+            state.streak = if continues {
+                (state.streak + 1).min(7)
+            } else {
+                1
+            };
+            state.last_time = now;
+            state.last_pos = Some(pos);
+        }
+        *state
+    });
+    if ui.input(|i| i.modifiers.shift) {
+        return;
+    }
+    let Some(pos) = response.interact_pointer_pos().or(press_pos) else {
         return;
     };
-    let cursor = output
-        .galley
-        .cursor_from_pos(pos - output.response.rect.min);
-    let (start, end) = word_range_at(output.galley.text(), cursor.index.0);
+    let cursor = output.galley.cursor_from_pos(pos - response.rect.min);
+    let Some((start, end)) =
+        click_cycle_range_at(output.galley.text(), cursor.index.0, state.streak)
+    else {
+        return;
+    };
     let range = egui::text_selection::CCursorRange::two(
         egui::text::CCursor::new(start),
         egui::text::CCursor::new(end),
     );
-    let id = output.response.id;
-    if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id) {
-        state.cursor.set_char_range(Some(range));
-        state.store(ui.ctx(), id);
+    let id = response.id;
+    if let Some(mut text_state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id) {
+        text_state.cursor.set_char_range(Some(range));
+        text_state.store(ui.ctx(), id);
     }
     ui.ctx().request_repaint();
 }
@@ -1417,5 +1528,108 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_range_tests {
+    use super::{
+        click_cycle_range_at, line_range_at, tame_triple_click, token_range_at, word_range_at,
+    };
+
+    fn run_text_frame(
+        ctx: &egui::Context,
+        text: &mut String,
+        id: &mut Option<egui::Id>,
+        pos: &mut egui::Pos2,
+        time: f64,
+        button: Option<bool>,
+    ) {
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(640.0, 480.0),
+        ));
+        raw.events.push(egui::Event::PointerMoved(*pos));
+        if let Some(pressed) = button {
+            raw.events.push(egui::Event::PointerButton {
+                pos: *pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(320.0, 20.0));
+            let mut output = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    egui::TextEdit::singleline(text).show(ui)
+                })
+                .inner;
+            if id.is_none() {
+                *pos = output.galley_pos + egui::vec2(6.0, output.galley.size().y * 0.5);
+            }
+            *id = Some(output.response.id);
+            tame_triple_click(ui, &mut output);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn selected_text(ctx: &egui::Context, id: egui::Id, text: &str) -> String {
+        let state = egui::widgets::text_edit::TextEditState::load(ctx, id).expect("state");
+        let range = state.cursor.char_range().expect("cursor range");
+        let start = range.primary.index.0.min(range.secondary.index.0);
+        let end = range.primary.index.0.max(range.secondary.index.0);
+        text.chars().skip(start).take(end - start).collect()
+    }
+
+    #[test]
+    fn repeated_double_clicks_expand_word_token_line_without_flicker() {
+        let ctx = egui::Context::default();
+        let mut text = "shift+delete, ctrl+w".to_string();
+        let mut id = None;
+        let mut pos = egui::Pos2::ZERO;
+        run_text_frame(&ctx, &mut text, &mut id, &mut pos, 0.9, None);
+        let id = id.expect("text edit id");
+        let mut id_state = Some(id);
+        let mut click = |time: f64, press: bool| {
+            run_text_frame(&ctx, &mut text, &mut id_state, &mut pos, time, Some(press));
+            selected_text(&ctx, id, &text)
+        };
+        // click 1: caret; click 2: first double-click selects the word.
+        assert_eq!(click(1.0, true), "");
+        assert_eq!(click(1.05, false), "");
+        assert_eq!(click(1.1, true), "shift");
+        assert_eq!(click(1.15, false), "shift");
+        // click 3 (first click of the second double-click) must not flash the line.
+        assert_eq!(click(1.2, true), "shift");
+        assert_eq!(click(1.25, false), "shift");
+        // click 4 completes the second double-click: the whole binding token.
+        assert_eq!(click(1.3, true), "shift+delete");
+        assert_eq!(click(1.35, false), "shift+delete");
+        // clicks 5-6 complete the third double-click: the whole line.
+        assert_eq!(click(1.4, true), "shift+delete");
+        assert_eq!(click(1.45, false), "shift+delete");
+        assert_eq!(click(1.5, true), "shift+delete, ctrl+w");
+        assert_eq!(click(1.55, false), "shift+delete, ctrl+w");
+    }
+
+    #[test]
+    fn click_cycle_expands_word_then_binding_token_then_line() {
+        let text = "shift+delete";
+        assert_eq!(click_cycle_range_at(text, 2, 1), None);
+        assert_eq!(click_cycle_range_at(text, 2, 2), Some((0, 5)));
+        assert_eq!(click_cycle_range_at(text, 2, 3), Some((0, 5)));
+        assert_eq!(click_cycle_range_at(text, 2, 4), Some((0, 12)));
+        assert_eq!(click_cycle_range_at(text, 2, 5), Some((0, 12)));
+        assert_eq!(click_cycle_range_at(text, 2, 6), Some((0, 12)));
+        assert_eq!(word_range_at(text, 2), (0, 5));
+        assert_eq!(token_range_at(text, 2), (0, 12));
+        // Comma/space delimit tokens in binding lists.
+        assert_eq!(token_range_at("r, ctrl+0", 5), (3, 9));
+        assert_eq!(token_range_at("mouse_left, ctrl+shift+a", 14), (12, 24));
+        // Line selection covers the line under the cursor.
+        assert_eq!(line_range_at("one\ntwo\nthree", 5), (4, 7));
     }
 }
