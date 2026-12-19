@@ -2074,21 +2074,47 @@ fn in_dpi_change() -> bool {
     IN_DPI_CHANGE.load(Ordering::SeqCst)
 }
 
+/// The single final rectangle `WM_DPICHANGED` is placing the window on, read by the nested
+/// `WM_WINDOWPOSCHANGING` messages winit's own `SetWindowPos` generates.
+static DPI_TARGET_RECT: std::sync::Mutex<Option<crate::window_geometry::Rect>> =
+    std::sync::Mutex::new(None);
+
+fn dpi_target_rect() -> Option<crate::window_geometry::Rect> {
+    *DPI_TARGET_RECT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Marks a `WM_DPICHANGED` handler in flight and restores the previous state on every exit path.
 struct DpiChangeGuard {
     was_active: bool,
+    previous_target: Option<crate::window_geometry::Rect>,
 }
 
 impl DpiChangeGuard {
-    fn enter() -> Self {
+    fn enter(target: Option<crate::window_geometry::Rect>) -> Self {
+        let was_active = IN_DPI_CHANGE.swap(true, Ordering::SeqCst);
+        let previous_target = {
+            let mut slot = DPI_TARGET_RECT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *slot, target)
+        };
         Self {
-            was_active: IN_DPI_CHANGE.swap(true, Ordering::SeqCst),
+            was_active,
+            previous_target,
         }
     }
 }
 
 impl Drop for DpiChangeGuard {
     fn drop(&mut self) {
+        {
+            let mut slot = DPI_TARGET_RECT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = self.previous_target;
+        }
         IN_DPI_CHANGE.store(self.was_active, Ordering::SeqCst);
     }
 }
@@ -2211,6 +2237,19 @@ fn neighbour_position(from: crate::window_geometry::Rect, direction: i32) -> Opt
     crate::window_geometry::adjacent_display_position(&monitors, current, from, direction)
 }
 
+fn rect_from_winapi(rect: RECT) -> crate::window_geometry::Rect {
+    crate::window_geometry::Rect::new(rect.left, rect.top, rect.right, rect.bottom)
+}
+
+fn winapi_rect_from(rect: crate::window_geometry::Rect) -> RECT {
+    RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
 /// The arrow the chord in flight is holding, if any.
 fn chord_direction() -> Option<i32> {
     use winapi::um::winuser::{GetAsyncKeyState, VK_LEFT, VK_RIGHT};
@@ -2233,12 +2272,412 @@ fn chord_target_position(hwnd: HWND) -> Option<(i32, i32)> {
         return None;
     }
     let direction = chord_direction()?;
-    let from = chord_anchor().or_else(|| {
-        window_rect(hwnd).map(|rect| {
-            crate::window_geometry::Rect::new(rect.left, rect.top, rect.right, rect.bottom)
-        })
-    })?;
+    let from = chord_anchor().or_else(|| window_rect(hwnd).map(rect_from_winapi))?;
     neighbour_position(from, direction)
+}
+
+/// The display a Win+Shift+arrow chord in flight is heading to, from the chord's anchor and the
+/// arrow key held.
+fn chord_destination_info() -> Option<MonitorBox> {
+    if !shift_key_down() || !win_key_down() {
+        return None;
+    }
+    let direction = chord_direction()?;
+    let from = chord_anchor()?;
+    let monitors = monitor_rects();
+    let destination =
+        crate::window_geometry::chord_destination_monitor(&monitors, from, direction)?;
+    monitor_info_for_rect(winapi_rect_from(destination))
+}
+
+/// The final rectangle a Win+Shift+arrow placement should land on, when a chord is in flight.
+///
+/// Borderless fullscreen lands on the destination display's fullscreen target; a floating window
+/// keeps the chord anchor's physical size at the neighbour position, so no placement in one press
+/// carries the shell's scaled or straddled rectangle.
+fn chord_placement_target(hwnd: HWND) -> Option<crate::window_geometry::Rect> {
+    if FULLSCREEN_TARGET.load(Ordering::SeqCst) {
+        if is_window_maximized(hwnd) {
+            return None;
+        }
+        let destination = chord_destination_info()?;
+        return Some(fullscreen_target_for(
+            destination,
+            FULLSCREEN_USES_WORK_AREA.load(Ordering::SeqCst),
+        ));
+    }
+    let (x, y) = chord_target_position(hwnd)?;
+    let (width, height) = chord_anchor()
+        .map(|rect| (rect.width(), rect.height()))
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .or_else(|| {
+            window_rect(hwnd).map(|rect| (rect.right - rect.left, rect.bottom - rect.top))
+        })?;
+    Some(crate::window_geometry::Rect::new(
+        x,
+        y,
+        x + width,
+        y + height,
+    ))
+}
+
+/// Does the chord in flight land on another display than the one its anchor sits on?
+fn chord_crosses_display(hwnd: HWND) -> bool {
+    let from = chord_anchor().or_else(|| window_rect(hwnd).map(rect_from_winapi));
+    let Some(from) = from else {
+        return false;
+    };
+    let monitors = monitor_rects();
+    let Some(current) = crate::window_geometry::monitor_covering_centre(&monitors, from) else {
+        return false;
+    };
+    let Some(destination) = chord_destination_info() else {
+        return false;
+    };
+    let Some(to) = crate::window_geometry::monitor_covering_centre(
+        &monitors,
+        rect_from_winapi(destination.monitor),
+    ) else {
+        return false;
+    };
+    current != to
+}
+
+// ── Cross-monitor cloak ─────────────────────────────────────────────────────────────
+
+/// Hard cap on a cross-monitor cloak: even if no frame ever lands on the target rectangle, the
+/// cloak is released after this long so a chord that fails to move cannot leave the window hidden.
+const CROSS_MONITOR_CLOAK_CAP: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The cross-monitor Win+Shift+arrow hop or DPI change waiting for its first frame on the
+/// destination rectangle.
+#[derive(Clone, Copy, Debug)]
+struct CrossMonitorCloakState {
+    active: bool,
+    target: crate::window_geometry::Rect,
+    armed_at: Option<std::time::Instant>,
+    painted_at_target: u32,
+    /// True only when this tracker called `set_window_cloaked(hwnd, true)` itself: startup, exit
+    /// and the floating zoom stage own the cloak their own way and must never be uncloaked here.
+    owns_cloak: bool,
+}
+
+impl CrossMonitorCloakState {
+    const INACTIVE: Self = Self {
+        active: false,
+        target: crate::window_geometry::Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        armed_at: None,
+        painted_at_target: 0,
+        owns_cloak: false,
+    };
+}
+
+static CROSS_MONITOR_CLOAK: std::sync::Mutex<CrossMonitorCloakState> =
+    std::sync::Mutex::new(CrossMonitorCloakState::INACTIVE);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossMonitorCloakArm {
+    Retarget,
+    CloakAndArm,
+    Skip,
+}
+
+/// Whether a placement/DPI change should cloak, retarget, or leave the window's cloak alone.
+///
+/// A window another owner already cloaked (startup preroll, exit, or the floating zoom stage)
+/// is never taken over: the tracker only ever uncloaks a cloak it applied itself.
+fn cross_monitor_cloak_arm_decision(
+    already_armed: bool,
+    window_visible: bool,
+    already_cloaked: bool,
+    zoom_session_active: bool,
+) -> CrossMonitorCloakArm {
+    if already_armed {
+        return CrossMonitorCloakArm::Retarget;
+    }
+    if window_visible && !already_cloaked && !zoom_session_active {
+        CrossMonitorCloakArm::CloakAndArm
+    } else {
+        CrossMonitorCloakArm::Skip
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrossMonitorCloakStep {
+    Wait,
+    Uncloak,
+    ReleaseWithoutUncloak,
+}
+
+/// What to do once a frame has been painted while a cross-monitor cloak is tracked.
+fn cross_monitor_cloak_step_decision(
+    painted_at_target: u32,
+    elapsed_cap: bool,
+    owns_cloak: bool,
+    external_owner: bool,
+    window_visible: bool,
+) -> CrossMonitorCloakStep {
+    if painted_at_target == 0 && !elapsed_cap {
+        return CrossMonitorCloakStep::Wait;
+    }
+    if owns_cloak && !external_owner && window_visible {
+        CrossMonitorCloakStep::Uncloak
+    } else {
+        CrossMonitorCloakStep::ReleaseWithoutUncloak
+    }
+}
+
+/// Arms the cross-monitor cloak for a placement or DPI change landing on `target`.
+///
+/// An already-armed tracker just retargets and restarts its clock: rapid Win+Shift+Right then
+/// Win+Shift+Left spam keeps the window cloaked continuously until the last destination paints.
+fn arm_cross_monitor_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
+    if hwnd.is_null() {
+        return;
+    }
+    let already_armed = CROSS_MONITOR_CLOAK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .active;
+    let zoom_active = crate::windows_zoom_stage::is_zoom_session_active();
+    match cross_monitor_cloak_arm_decision(
+        already_armed,
+        is_window_visible(hwnd),
+        is_window_cloaked(hwnd),
+        zoom_active,
+    ) {
+        CrossMonitorCloakArm::Retarget => {
+            let mut state = CROSS_MONITOR_CLOAK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.active {
+                state.target = target;
+                state.armed_at = Some(std::time::Instant::now());
+                state.painted_at_target = 0;
+            }
+        }
+        CrossMonitorCloakArm::CloakAndArm => {
+            if set_window_cloaked(hwnd, true) {
+                let mut state = CROSS_MONITOR_CLOAK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *state = CrossMonitorCloakState {
+                    active: true,
+                    target,
+                    armed_at: Some(std::time::Instant::now()),
+                    painted_at_target: 0,
+                    owns_cloak: true,
+                };
+            }
+        }
+        CrossMonitorCloakArm::Skip => {}
+    }
+}
+
+/// True while a cross-monitor chord hop or DPI change is cloaked waiting for its first frame at
+/// the destination rectangle.
+pub fn cross_monitor_cloak_active() -> bool {
+    CROSS_MONITOR_CLOAK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .active
+}
+
+/// Steps the cross-monitor cloak after a frame has been laid out and painted.
+///
+/// `frame_ready` is false while a fullscreen destination refit is still pending, so a frame laid
+/// out for the old display cannot count as painted at the target. `external_owner` is true while
+/// startup, exit, or the floating zoom stage owns the cloak: that ownership is never taken over.
+pub fn step_cross_monitor_cloak(hwnd: HWND, frame_ready: bool, external_owner: bool) {
+    let uncloak = {
+        let mut state = CROSS_MONITOR_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.active {
+            return;
+        }
+        let matched = frame_ready
+            && window_rect(hwnd).is_some_and(|rect| rect_matches_within(rect, state.target, 2));
+        if matched {
+            state.painted_at_target = state.painted_at_target.saturating_add(1);
+        }
+        let elapsed_cap = state
+            .armed_at
+            .is_some_and(|at| at.elapsed() >= CROSS_MONITOR_CLOAK_CAP);
+        match cross_monitor_cloak_step_decision(
+            state.painted_at_target,
+            elapsed_cap,
+            state.owns_cloak,
+            external_owner || crate::windows_zoom_stage::is_zoom_session_active(),
+            is_window_visible(hwnd),
+        ) {
+            CrossMonitorCloakStep::Wait => return,
+            CrossMonitorCloakStep::Uncloak => {
+                *state = CrossMonitorCloakState::INACTIVE;
+                true
+            }
+            CrossMonitorCloakStep::ReleaseWithoutUncloak => {
+                *state = CrossMonitorCloakState::INACTIVE;
+                return;
+            }
+        }
+    };
+    if uncloak {
+        unsafe {
+            winapi::um::dwmapi::DwmFlush();
+        }
+        set_window_cloaked(hwnd, false);
+    }
+}
+
+// ── DPI target planning ─────────────────────────────────────────────────────────────
+
+/// The physical size a `WM_DPICHANGED` handler restores, and whether it came from the pre-move
+/// authority (the chord anchor or the last settled rectangle) rather than the already-scaled
+/// live rectangle, which is only a last resort.
+fn dpi_preserved_size(
+    anchor: Option<crate::window_geometry::Rect>,
+    settled: Option<crate::window_geometry::Rect>,
+    live: Option<crate::window_geometry::Rect>,
+    chord_in_flight: bool,
+) -> Option<((i32, i32), bool)> {
+    let valid = |rect: crate::window_geometry::Rect| rect.width() > 0 && rect.height() > 0;
+    let anchor = anchor.filter(|rect| valid(*rect));
+    let settled = settled.filter(|rect| valid(*rect));
+    let live = live.filter(|rect| valid(*rect));
+
+    // Mid-chord the chord's anchor is the window the chord began on. Outside a chord the last
+    // settled rectangle is the pre-move authority; the live rectangle has usually already been
+    // rescaled to the destination display's DPI by the time WM_DPICHANGED reaches us.
+    if chord_in_flight {
+        if let Some(anchor) = anchor {
+            return Some(((anchor.width(), anchor.height()), true));
+        }
+    }
+    if let Some(settled) = settled {
+        return Some(((settled.width(), settled.height()), true));
+    }
+    if let Some(anchor) = anchor {
+        return Some(((anchor.width(), anchor.height()), true));
+    }
+    live.map(|live| ((live.width(), live.height()), false))
+}
+
+/// The floating target rectangle for a `WM_DPICHANGED` change: the chord's own position when
+/// one is in flight, else the OS suggestion's top-left clamped onto the suggested display's work
+/// area (top and right edges, matching the geometry guard's existing policy).
+fn dpi_floating_target(
+    size: (i32, i32),
+    chord_position: Option<(i32, i32)>,
+    suggested_left_top: (i32, i32),
+    suggested_work: Option<crate::window_geometry::Rect>,
+) -> crate::window_geometry::Rect {
+    let (width, height) = size;
+    let (mut left, mut top) = chord_position.unwrap_or(suggested_left_top);
+    if chord_position.is_none() {
+        if let Some(work) = suggested_work {
+            if top < work.top {
+                top = work.top;
+            }
+            if left + width > work.right {
+                left = work.right - width;
+            }
+        }
+    }
+    crate::window_geometry::Rect::new(left, top, left + width, top + height)
+}
+
+/// Does a live window rectangle match `target` within `tolerance` physical pixels on each edge?
+fn rect_matches_within(now: RECT, target: crate::window_geometry::Rect, tolerance: i32) -> bool {
+    (now.left - target.left).abs() <= tolerance
+        && (now.top - target.top).abs() <= tolerance
+        && (now.right - now.left - target.width()).abs() <= tolerance
+        && (now.bottom - now.top - target.height()).abs() <= tolerance
+}
+
+/// Rewrites a placement to `target`, clearing the flags that would leave its move or size alone.
+unsafe fn force_windowpos_rect(lparam: LPARAM, target: crate::window_geometry::Rect) {
+    use winapi::um::winuser::{SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
+
+    if lparam == 0 {
+        return;
+    }
+    let pos = lparam as *mut WINDOWPOS;
+    (*pos).x = target.left;
+    (*pos).y = target.top;
+    (*pos).cx = target.width();
+    (*pos).cy = target.height();
+    (*pos).flags &= !(SWP_NOMOVE | SWP_NOSIZE);
+}
+
+/// The single rectangle `WM_DPICHANGED` places, and whether the physical size was restored so
+/// `SCALE_RESTORED` must be armed before winit's synchronous `WM_SIZE` frame consumes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DpiTarget {
+    rect: crate::window_geometry::Rect,
+    restored: bool,
+    fullscreen: bool,
+}
+
+/// Computes the one final target for a `WM_DPICHANGED` message before winit runs, so every
+/// placement inside `CallWindowProcW` can be forced to this rectangle in one shot.
+///
+/// A native-maximized window answers `None`: the OS owns a zoomed window's rectangle.
+fn compute_dpi_target(
+    hwnd: HWND,
+    suggested: Option<RECT>,
+    live: Option<RECT>,
+) -> Option<DpiTarget> {
+    if is_window_maximized(hwnd) {
+        return None;
+    }
+    if FULLSCREEN_TARGET.load(Ordering::SeqCst) {
+        let destination = chord_destination_info()
+            .or_else(|| suggested.and_then(monitor_info_for_rect))
+            .or_else(|| live.and_then(monitor_info_for_rect))?;
+        let rect = fullscreen_target_for(
+            destination,
+            FULLSCREEN_USES_WORK_AREA.load(Ordering::SeqCst),
+        );
+        return Some(DpiTarget {
+            rect,
+            restored: true,
+            fullscreen: true,
+        });
+    }
+
+    let anchor = chord_anchor();
+    let chord_in_flight =
+        anchor.is_some() && (shell_owns_window_rect() || chord_carried_recently(700));
+    let settled = settled_rect_for(hwnd);
+    let live_rect = live.map(rect_from_winapi);
+    let (size, preserved) = dpi_preserved_size(anchor, settled, live_rect, chord_in_flight)?;
+    let chord_position = chord_target_position(hwnd);
+    let suggested_left_top = suggested
+        .map(rect_from_winapi)
+        .or(live_rect)
+        .map(|rect| (rect.left, rect.top))
+        .unwrap_or((0, 0));
+    let suggested_work = if chord_position.is_none() {
+        monitor_info_at(
+            suggested_left_top.0 + size.0 / 2,
+            suggested_left_top.1 + size.1 / 2,
+        )
+        .map(|info| rect_from_winapi(info.work))
+    } else {
+        None
+    };
+    let rect = dpi_floating_target(size, chord_position, suggested_left_top, suggested_work);
+    Some(DpiTarget {
+        rect,
+        restored: preserved,
+        fullscreen: false,
+    })
 }
 
 /// Rewrites the placement written for a Win+Shift+arrow before it is applied.
@@ -2246,41 +2685,56 @@ fn chord_target_position(hwnd: HWND) -> Option<(i32, i32)> {
 /// The shell's own placement leaves the window straddling the seam, and this app then carries it
 /// a frame or two later: two placements, and the first one is visible as the window jumping into a
 /// corner and back. A placement arrives as `WM_WINDOWPOSCHANGING`, before it reaches the screen,
-/// so the position is rewritten to the one the carry would write and the bad rectangle is never
-/// shown.
-///
-/// The size is left exactly as sent: during a chord it is the scale change's answer, and the guard
-/// for that puts the outer size back itself.
+/// so the whole rectangle is rewritten to the one the carry would write and the bad rectangle is
+/// never shown.
 unsafe fn redirect_chord_placement(hwnd: HWND, lparam: LPARAM) -> bool {
-    use winapi::um::winuser::WINDOWPOS;
+    use winapi::um::winuser::{SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
 
     // The DPI handler writes the whole rect itself once the window is rescaled; a nested
-    // placement it generates must not move the window somewhere else on the way.
+    // placement it generates is forced to that target in the caller instead.
     if lparam == 0 || in_dpi_change() {
         return false;
     }
-    let Some((x, y)) = chord_target_position(hwnd) else {
+    let Some(target) = chord_placement_target(hwnd) else {
         return false;
     };
 
+    // A cross-display hop is cloaked before its placement lands, so the destination frame is
+    // never composed at the old rectangle or mid-flight.
+    if chord_crosses_display(hwnd) {
+        arm_cross_monitor_cloak(hwnd, target);
+    }
+
     let pos = lparam as *mut WINDOWPOS;
-    if (*pos).x == x && (*pos).y == y {
+    let (width, height) = (target.width(), target.height());
+    if (*pos).x == target.left
+        && (*pos).y == target.top
+        && (*pos).cx == width
+        && (*pos).cy == height
+    {
         return false;
     }
 
     crate::diag::trace(
         "chord",
         &format!(
-            "placement ({},{}) {}x{} flags={:#x} redirected to ({x},{y})",
+            "placement ({},{}) {}x{} flags={:#x} redirected to ({},{}) {}x{}",
             (*pos).x,
             (*pos).y,
             (*pos).cx,
             (*pos).cy,
-            (*pos).flags
+            (*pos).flags,
+            target.left,
+            target.top,
+            width,
+            height
         ),
     );
-    (*pos).x = x;
-    (*pos).y = y;
+    (*pos).x = target.left;
+    (*pos).y = target.top;
+    (*pos).cx = width;
+    (*pos).cy = height;
+    (*pos).flags &= !(SWP_NOMOVE | SWP_NOSIZE);
     true
 }
 
@@ -3043,10 +3497,20 @@ unsafe extern "system" fn scale_change_wndproc(
             note_win_chord();
         }
         if msg == WM_WINDOWPOSCHANGING {
+            // Inside a DPI change the handler already computed the one final rect: every nested
+            // placement winit makes is forced to it before reaching the window, so no rescaled or
+            // nudged rectangle is ever applied and the synchronous frame that follows is sized right.
+            if let Some(target) = dpi_target_rect() {
+                force_windowpos_rect(lparam, target);
+                CHORD_PLACEMENT_REDIRECTED.store(false, Ordering::SeqCst);
+                return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+            }
             if refuse_snap_placement(hwnd, lparam) {
+                CHORD_PLACEMENT_REDIRECTED.store(false, Ordering::SeqCst);
                 return 0;
             }
-            redirect_chord_placement(hwnd, lparam);
+            let redirected = redirect_chord_placement(hwnd, lparam);
+            CHORD_PLACEMENT_REDIRECTED.store(redirected, Ordering::SeqCst);
             return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
         }
         // The last moment before the window is painted: a placement that got past the refusal is
@@ -3055,6 +3519,9 @@ unsafe extern "system" fn scale_change_wndproc(
         if !in_dpi_change() {
             settle_window_rect(hwnd);
             hold_chord_rect(hwnd);
+            if CHORD_PLACEMENT_REDIRECTED.swap(false, Ordering::SeqCst) {
+                record_settled_rect(hwnd);
+            }
         }
         return result;
     }
@@ -3151,20 +3618,36 @@ unsafe extern "system" fn scale_change_wndproc(
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
 
-    // Hold the geometry guard across the whole message, including the nested move/resize
-    // messages winit's and this handler's own `SetWindowPos` generate: the final rect is written
-    // here, so the nested passes must neither adopt nor revert the OS-scaled one.
-    let _dpi_change_guard = DpiChangeGuard::enter();
-
-    // Snapshot before the OS resize: after `CallWindowProcW` the rect is the rescaled one. The
-    // OS's suggested rect is placed on the destination display, so its monitor says where the
-    // window landed; remember it before winit rewrites the rectangle.
+    // The OS's suggested rect is placed on the destination display, so its monitor says where
+    // the window landed; snapshot it before winit rewrites the rectangle.
     let suggested = if lparam != 0 {
         Some(*(lparam as *const RECT))
     } else {
         None
     };
-    let before = window_rect(hwnd);
+    let live = window_rect(hwnd);
+
+    // Compute the one final rectangle before winit sees the message. The shell has usually
+    // already rescaled the live rect to the destination DPI by now, so the preserved size comes
+    // from the chord anchor or the last settled rectangle, never from the live one unless both
+    // are unknown. Winit reads this through `WM_WINDOWPOSCHANGING` and its own `SetWindowPos`
+    // applies the final rect in one shot instead of 2x/4x with a monitor nudge.
+    let target = compute_dpi_target(hwnd, suggested, live);
+    if let Some(target) = target {
+        arm_cross_monitor_cloak(hwnd, target.rect);
+    }
+
+    // Hold the geometry guard across the whole message, including the nested move/resize
+    // messages winit's and this handler's own `SetWindowPos` generate: the final rect is written
+    // here, so the nested passes must neither adopt nor revert the OS-scaled one.
+    let _dpi_change_guard = DpiChangeGuard::enter(target.map(|target| target.rect));
+
+    // Arm the scale-restore flag before winit runs: the synchronous `WM_SIZE` frame eframe paints
+    // inside `CallWindowProcW` is the one that must consume it (and halve the point zoom), or the
+    // flag is left stale for the next scale change.
+    if target.is_some_and(|target| target.restored) {
+        SCALE_RESTORED.store(true, Ordering::SeqCst);
+    }
 
     let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
 
@@ -3172,130 +3655,48 @@ unsafe extern "system" fn scale_change_wndproc(
     // the previous scale would be rescaled from there.
     install_app_icons(hwnd);
 
-    if FULLSCREEN_TARGET.load(Ordering::SeqCst) {
-        // Borderless fullscreen names its own rectangle: place the destination display's target
-        // synchronously, so the OS-scaled frame or the old display's rect is never shown.
-        if !is_window_maximized(hwnd) {
-            let destination = suggested
-                .and_then(monitor_info_for_rect)
-                .or_else(|| window_rect(hwnd).and_then(monitor_info_for_rect))
-                .or_else(|| before.and_then(monitor_info_for_rect));
-            if let Some(display) = destination {
-                let target = fullscreen_target_for(
-                    display,
-                    FULLSCREEN_USES_WORK_AREA.load(Ordering::SeqCst),
-                );
-                let already = window_rect(hwnd).is_some_and(|now| {
-                    now.left == target.left
-                        && now.top == target.top
-                        && now.right - now.left == target.width()
-                        && now.bottom - now.top == target.height()
-                });
-                let placed = already || {
-                    let _restore = RestoreWriteGuard::enter();
-                    set_window_rect(
-                        hwnd,
-                        target.left,
-                        target.top,
-                        target.width(),
-                        target.height(),
-                    )
-                };
-                crate::diag::trace(
-                    "rect",
-                    &format!(
-                        "dpi fullscreen target=({},{},{},{}) placed={placed}",
-                        target.left, target.top, target.right, target.bottom,
-                    ),
-                );
-                if placed {
-                    SCALE_RESTORED.store(true, Ordering::SeqCst);
-                    record_settled_rect(hwnd);
-                }
+    if let Some(target) = target {
+        let already = window_rect(hwnd).is_some_and(|now| rect_matches_within(now, target.rect, 0));
+        // Winit normally applied the forced rect through `WM_WINDOWPOSCHANGING`; if it skipped
+        // its own `SetWindowPos` (scale unchanged, refused placement) the same rect is written
+        // here. A native-maximized window never has a target, so it is never rewritten.
+        let placed = already || {
+            if !target.fullscreen {
+                RESTORE_IN_FLIGHT.store(true, Ordering::SeqCst);
             }
-        }
-        return result;
-    }
-
-    if is_window_maximized(hwnd) {
-        return result;
-    }
-
-    let (Some(before), Some(after)) = (before, window_rect(hwnd)) else {
-        return result;
-    };
-
-    let (width, height) = (before.right - before.left, before.bottom - before.top);
-    if width <= 0 || height <= 0 {
-        return result;
-    }
-
-    let mut left = after.left;
-    let mut top = after.top;
-    if let Some((x, y)) = chord_target_position(hwnd) {
-        // A window rescaled while the chord is in flight keeps the position the OS suggested,
-        // which is the shell's straddled one: writing it back shows the window where it is not
-        // going to stay. The neighbour's position is written instead, the carry's own.
-        left = x;
-        top = y;
-    } else if !win_key_down() {
-        // Mid-chord the display under the centre is still the one the window is leaving: pulling
-        // the rectangle inside that one is what cancelled the move.
-        if let Some(display) = monitor_info_at(
-            after.left + (after.right - after.left) / 2,
-            after.top + (after.bottom - after.top) / 2,
-        ) {
-            let work = display.work;
-            if top < work.top {
-                top = work.top;
+            let placed = {
+                let _restore = RestoreWriteGuard::enter();
+                set_window_rect(
+                    hwnd,
+                    target.rect.left,
+                    target.rect.top,
+                    target.rect.width(),
+                    target.rect.height(),
+                )
+            };
+            if !target.fullscreen {
+                RESTORE_IN_FLIGHT.store(false, Ordering::SeqCst);
             }
-            if left + width > work.right {
-                left = work.right - width;
-            }
-        }
-    }
-
-    crate::diag::trace(
-        "rect",
-        &format!(
-            "dpi change before=({},{},{},{}) after=({},{},{},{}) write=({},{},{},{}) win_held={}",
-            before.left,
-            before.top,
-            before.right,
-            before.bottom,
-            after.left,
-            after.top,
-            after.right,
-            after.bottom,
-            left,
-            top,
-            width,
-            height,
-            win_key_down(),
-        ),
-    );
-
-    if after.right - after.left != width || after.bottom - after.top != height {
-        RESTORE_IN_FLIGHT.store(true, Ordering::SeqCst);
-        let restored = {
-            let _restore = RestoreWriteGuard::enter();
-            set_window_rect(hwnd, left, top, width, height)
+            placed
         };
-        RESTORE_IN_FLIGHT.store(false, Ordering::SeqCst);
-        if restored {
-            SCALE_RESTORED.store(true, Ordering::SeqCst);
-            record_settled_rect(hwnd);
-        }
-    } else if left != after.left || top != after.top {
-        let placed = {
-            let _restore = RestoreWriteGuard::enter();
-            set_window_rect(hwnd, left, top, width, height)
-        };
+        crate::diag::trace(
+            "rect",
+            &format!(
+                "dpi target=({},{},{},{}) fullscreen={} restored={} already={already} placed={placed}",
+                target.rect.left,
+                target.rect.top,
+                target.rect.right,
+                target.rect.bottom,
+                target.fullscreen,
+                target.restored,
+            ),
+        );
         if placed {
+            if !target.restored && !already {
+                SCALE_RESTORED.store(true, Ordering::SeqCst);
+            }
             record_settled_rect(hwnd);
         }
-    } else {
-        record_settled_rect(hwnd);
     }
 
     result
@@ -3424,6 +3825,10 @@ pub fn take_numpad_input_state() -> crate::app::NumpadInputState {
 
 /// Set while the chord guard is writing the rectangle itself, so its own writes are not refused.
 static RESTORE_WRITE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last `WM_WINDOWPOSCHANGING` rewrote a chord placement, so the `WM_WINDOWPOSCHANGED`
+/// that follows records the landed rectangle as settled.
+static CHORD_PLACEMENT_REDIRECTED: AtomicBool = AtomicBool::new(false);
 
 /// Holds `RESTORE_WRITE` for one placement of the guard's own, restoring the previous value so
 /// a nested placement cannot clear an outer guard's exemption early.
@@ -3796,6 +4201,16 @@ pub fn record_settled_rect(hwnd: HWND) {
         );
 }
 
+/// The rectangle last recorded for `hwnd` as settled, if any.
+fn settled_rect_for(hwnd: HWND) -> Option<crate::window_geometry::Rect> {
+    let settled = SETTLED_RECTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let &(left, top, width, height) = settled.as_ref()?.get(&(hwnd as isize))?;
+    (width > 0 && height > 0)
+        .then(|| crate::window_geometry::Rect::new(left, top, left + width, top + height))
+}
+
 /// The display a rectangle belongs to, by the display under its centre.
 fn rect_display(rect: RECT) -> Option<crate::window_geometry::Rect> {
     let center_x = (rect.left + rect.right) / 2;
@@ -3878,14 +4293,34 @@ unsafe fn hold_chord_rect(hwnd: HWND) {
     if is_window_maximized(hwnd) != anchor_is_zoomed() {
         return;
     }
+    let Some(now) = window_rect(hwnd) else {
+        return;
+    };
+    let anchor_rect = winapi_rect_from(anchor);
+    // A chord that landed on another display is the carry's point, not a move to undo: adopt the
+    // landed rectangle and re-anchor there so the next chord starts from the display it is on.
+    if rect_display(now) != rect_display(anchor_rect) {
+        crate::diag::trace(
+            "chord",
+            &format!(
+                "adopted the cross-display chord rect ({},{}) {}x{}",
+                now.left,
+                now.top,
+                now.right - now.left,
+                now.bottom - now.top
+            ),
+        );
+        let landed = rect_from_winapi(now);
+        record_settled_rect(hwnd);
+        set_chord_anchor(Some(landed));
+        return;
+    }
     let width = anchor.right - anchor.left;
     let height = anchor.bottom - anchor.top;
-    let moved = window_rect(hwnd).is_none_or(|now| {
-        (now.left - anchor.left).abs() > 2
-            || (now.top - anchor.top).abs() > 2
-            || (now.right - now.left - width).abs() > 2
-            || (now.bottom - now.top - height).abs() > 2
-    });
+    let moved = (now.left - anchor.left).abs() > 2
+        || (now.top - anchor.top).abs() > 2
+        || (now.right - now.left - width).abs() > 2
+        || (now.bottom - now.top - height).abs() > 2;
     if moved {
         crate::diag::trace("chord", "wrote the chord's rectangle back before the paint");
         RESTORE_WRITE.store(true, Ordering::SeqCst);
@@ -4167,23 +4602,210 @@ mod frame_theme_tests {
 #[cfg(all(test, target_os = "windows"))]
 mod dpi_change_tests {
     use super::*;
+    use crate::window_geometry::Rect;
+
+    fn mon1_window() -> Rect {
+        Rect::new(1000, 400, 1000 + 1000, 400 + 800)
+    }
+
+    fn mon2_window_scaled() -> Rect {
+        // The shell already rescaled the live rect to the destination display's 200% before
+        // WM_DPICHANGED reaches the window procedure.
+        Rect::new(4440, 400, 4440 + 2000, 400 + 1600)
+    }
 
     #[test]
     fn dpi_change_guard_restores_the_previous_state_when_nested() {
         assert!(!in_dpi_change());
+        assert_eq!(dpi_target_rect(), None);
+        let outer_target = Rect::new(4440, 400, 5440, 1200);
+        let inner_target = Rect::new(1000, 400, 2000, 1200);
         {
-            let _outer = DpiChangeGuard::enter();
+            let _outer = DpiChangeGuard::enter(Some(outer_target));
             assert!(in_dpi_change());
+            assert_eq!(dpi_target_rect(), Some(outer_target));
             {
-                let _inner = DpiChangeGuard::enter();
+                let _inner = DpiChangeGuard::enter(Some(inner_target));
                 assert!(in_dpi_change());
+                assert_eq!(dpi_target_rect(), Some(inner_target));
             }
             assert!(
                 in_dpi_change(),
                 "a nested handler must not clear the outer guard"
             );
+            assert_eq!(
+                dpi_target_rect(),
+                Some(outer_target),
+                "a nested handler must restore the outer target"
+            );
         }
         assert!(!in_dpi_change());
+        assert_eq!(dpi_target_rect(), None);
+    }
+
+    #[test]
+    fn restored_size_prefers_the_chord_anchor_over_the_scaled_live_rect() {
+        let anchor = mon1_window();
+        let live = mon2_window_scaled();
+
+        assert_eq!(
+            dpi_preserved_size(Some(anchor), Some(anchor), Some(live), true),
+            Some(((1000, 800), true))
+        );
+    }
+
+    #[test]
+    fn restored_size_prefers_the_settled_rect_over_the_scaled_live_rect() {
+        let settled = mon1_window();
+        let live = mon2_window_scaled();
+
+        assert_eq!(
+            dpi_preserved_size(None, Some(settled), Some(live), false),
+            Some(((1000, 800), true))
+        );
+        // Outside a chord a stale anchor is not the pre-move authority; settled is.
+        let other_anchor = Rect::new(0, 0, 1200, 900);
+        assert_eq!(
+            dpi_preserved_size(Some(other_anchor), Some(settled), Some(live), false),
+            Some(((1000, 800), true))
+        );
+    }
+
+    #[test]
+    fn restored_size_falls_back_to_the_live_rect_only_when_nothing_else_exists() {
+        let live = mon2_window_scaled();
+        assert_eq!(
+            dpi_preserved_size(None, None, Some(live), false),
+            Some(((2000, 1600), false))
+        );
+        // A degenerate anchor is ignored in favour of settled, then live.
+        let empty = Rect::new(0, 0, 0, 0);
+        assert_eq!(
+            dpi_preserved_size(Some(empty), Some(mon1_window()), Some(live), true),
+            Some(((1000, 800), true))
+        );
+        assert_eq!(
+            dpi_preserved_size(Some(empty), None, Some(live), true),
+            Some(((2000, 1600), false))
+        );
+        // A valid anchor is still a pre-move authority when no settled rect exists yet, so the
+        // already-scaled live rect is never chosen over it.
+        assert_eq!(
+            dpi_preserved_size(Some(mon1_window()), None, Some(live), false),
+            Some(((1000, 800), true))
+        );
+    }
+
+    #[test]
+    fn floating_target_uses_the_chord_position_and_anchor_size() {
+        let target = dpi_floating_target(
+            (1000, 800),
+            Some((4440, 400)),
+            (3000, 300),
+            Some(Rect::new(3440, 0, 7280, 2160)),
+        );
+        assert_eq!(target, Rect::new(4440, 400, 5440, 1200));
+    }
+
+    #[test]
+    fn floating_target_keeps_the_suggestion_clamped_to_the_suggested_work_area() {
+        let work = Rect::new(3440, 0, 7280, 2112);
+        // Right edge overflows the destination work area: pulled in by the window width.
+        let target = dpi_floating_target((1000, 800), None, (6800, 2100), Some(work));
+        assert_eq!(target, Rect::new(6280, 2100, 7280, 2900));
+        // Top above the work area is clamped to its top; a fitting window is left where asked.
+        let clamped = dpi_floating_target((1000, 800), None, (4000, -300), Some(work));
+        assert_eq!(clamped, Rect::new(4000, 0, 5000, 800));
+        let unchanged = dpi_floating_target((1000, 800), None, (4000, 300), Some(work));
+        assert_eq!(unchanged, Rect::new(4000, 300, 5000, 1100));
+    }
+
+    #[test]
+    fn cross_monitor_cloak_arm_never_takes_over_another_owners_cloak() {
+        assert_eq!(
+            cross_monitor_cloak_arm_decision(false, true, false, false),
+            CrossMonitorCloakArm::CloakAndArm
+        );
+        assert_eq!(
+            cross_monitor_cloak_arm_decision(true, true, true, false),
+            CrossMonitorCloakArm::Retarget,
+            "an already-armed tracker retargets without checking the cloak bit again"
+        );
+        assert_eq!(
+            cross_monitor_cloak_arm_decision(false, true, true, false),
+            CrossMonitorCloakArm::Skip,
+            "a window another owner already cloaked is left alone"
+        );
+        assert_eq!(
+            cross_monitor_cloak_arm_decision(false, false, false, false),
+            CrossMonitorCloakArm::Skip,
+            "a hidden window is never cloaked"
+        );
+        assert_eq!(
+            cross_monitor_cloak_arm_decision(false, true, false, true),
+            CrossMonitorCloakArm::Skip,
+            "an active floating zoom stage owns the cloak"
+        );
+    }
+
+    #[test]
+    fn cross_monitor_cloak_step_waits_then_uncloaks_only_when_it_owns_the_cloak() {
+        assert_eq!(
+            cross_monitor_cloak_step_decision(0, false, true, false, true),
+            CrossMonitorCloakStep::Wait,
+            "no frame at target and no cap yet keeps the cloak up"
+        );
+        assert_eq!(
+            cross_monitor_cloak_step_decision(1, false, true, false, true),
+            CrossMonitorCloakStep::Uncloak
+        );
+        assert_eq!(
+            cross_monitor_cloak_step_decision(0, true, true, false, true),
+            CrossMonitorCloakStep::Uncloak,
+            "the hard cap releases the cloak even with no frame at target"
+        );
+        assert_eq!(
+            cross_monitor_cloak_step_decision(1, false, true, true, true),
+            CrossMonitorCloakStep::ReleaseWithoutUncloak,
+            "exit, startup or zoom-stage ownership is never uncloaked"
+        );
+        assert_eq!(
+            cross_monitor_cloak_step_decision(1, false, false, false, true),
+            CrossMonitorCloakStep::ReleaseWithoutUncloak,
+            "a cloak this tracker did not apply is never cleared"
+        );
+        assert_eq!(
+            cross_monitor_cloak_step_decision(0, true, true, false, false),
+            CrossMonitorCloakStep::ReleaseWithoutUncloak,
+            "a hidden window (exit hid it) is released without uncloaking"
+        );
+    }
+
+    #[test]
+    fn rect_match_tolerance_keeps_painted_and_placement_checks_distinct() {
+        let target = Rect::new(4440, 400, 5440, 1200);
+        let exact = RECT {
+            left: 4440,
+            top: 400,
+            right: 5440,
+            bottom: 1200,
+        };
+        let one_off = RECT {
+            left: 4441,
+            top: 400,
+            right: 5441,
+            bottom: 1200,
+        };
+        let far = RECT {
+            left: 4443,
+            top: 400,
+            right: 5443,
+            bottom: 1200,
+        };
+        assert!(rect_matches_within(exact, target, 0));
+        assert!(!rect_matches_within(one_off, target, 0));
+        assert!(rect_matches_within(one_off, target, 2));
+        assert!(!rect_matches_within(far, target, 2));
     }
 
     #[test]

@@ -189,6 +189,24 @@ pub fn adjacent_display(monitors: &[Rect], current: Rect, direction: i32) -> Opt
     Some(row[(index + step) % row.len()])
 }
 
+/// The monitor whose area holds the centre of `rect`, from a list of monitors.
+///
+/// Used for chord destinations before any window has moved: the anchor rectangle says which
+/// display the chord began on, and the arrow says which neighbour it is for.
+pub fn monitor_covering_centre(monitors: &[Rect], rect: Rect) -> Option<Rect> {
+    let (cx, cy) = rect.centre();
+    monitors.iter().copied().find(|monitor| {
+        cx >= monitor.left && cx < monitor.right && cy >= monitor.top && cy < monitor.bottom
+    })
+}
+
+/// The display a Win+Shift+arrow chord in flight carries a window to: the neighbour of the
+/// display the chord's anchor rectangle sits on, in the arrow's direction.
+pub fn chord_destination_monitor(monitors: &[Rect], anchor: Rect, direction: i32) -> Option<Rect> {
+    let current = monitor_covering_centre(monitors, anchor)?;
+    adjacent_display(monitors, current, direction)
+}
+
 /// The display that owns `window`: the one nearest its centre, never its corner or the primary.
 pub fn display_for_window_centre(window: Rect) -> Option<Display> {
     display_at(window.centre())
@@ -308,6 +326,51 @@ mod tests {
         let work = Rect::new(-1920 + 120, 0, 0, 1080);
 
         assert_eq!(maximize_target(monitor, work), (120, 0, 1800, 1080));
+    }
+
+    #[test]
+    fn chord_destination_is_the_neighbour_of_the_anchors_display() {
+        let primary = Rect::new(0, 0, 3440, 1440);
+        let secondary = Rect::new(3440, 0, 3440 + 3840, 2160);
+        let monitors = [primary, secondary];
+        let on_primary = Rect::new(1000, 400, 2000, 1200);
+        let on_secondary = Rect::new(4440, 400, 5440, 1200);
+
+        assert_eq!(
+            chord_destination_monitor(&monitors, on_primary, 1),
+            Some(secondary)
+        );
+        assert_eq!(
+            chord_destination_monitor(&monitors, on_primary, -1),
+            Some(secondary)
+        );
+        assert_eq!(
+            chord_destination_monitor(&monitors, on_secondary, -1),
+            Some(primary)
+        );
+        // An anchor outside every display has no destination to compute from.
+        assert_eq!(
+            chord_destination_monitor(&monitors, Rect::new(-2000, -2000, -1000, -1000), 1),
+            None
+        );
+    }
+
+    #[test]
+    fn chord_destination_uses_the_fullscreen_rect_centre() {
+        let primary = Rect::new(0, 0, 3440, 1440);
+        let secondary = Rect::new(3440, 0, 3440 + 3840, 2160);
+        let monitors = [primary, secondary];
+
+        // A borderless fullscreen window is exactly its old display's rect: its centre is
+        // inside that display, not on the seam.
+        assert_eq!(
+            chord_destination_monitor(&monitors, primary, 1),
+            Some(secondary)
+        );
+        assert_eq!(
+            chord_destination_monitor(&monitors, secondary, -1),
+            Some(primary)
+        );
     }
 
     #[test]

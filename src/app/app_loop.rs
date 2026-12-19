@@ -1060,6 +1060,11 @@ impl ImageViewer {
             // Pace all active vertical-scroll views (Masonry, Gallery, Long Strip) 1:1 with VSync.
             repaint_reason = "animation-immediate";
             ctx.request_repaint();
+        } else if cross_monitor_cloak_active() {
+            // A cross-monitor chord hop or DPI change is cloaked until its first frame at the
+            // destination paints; an idle static image must not park here and stay hidden.
+            repaint_reason = "cross-monitor-cloak";
+            ctx.request_repaint_after(Duration::from_millis(8));
         } else if resize_ghost_active() {
             // Keep frames coming while the resize ghost is up so `step_resize_ghost` can take it
             // down once a frame for the new rectangle was painted and flushed. `GHOST_LATEST`
@@ -1273,6 +1278,32 @@ impl ImageViewer {
         if self.pending_floating_layout.is_none() && !self.mode_state.pending_fullscreen_layout() {
             crate::windows_env::note_viewer_frame_painted();
         }
+        // A cross-monitor Win+Shift+arrow hop or DPI change is cloaked at DWM until a frame laid
+        // out for its destination rectangle has painted. A fullscreen frame only counts once
+        // `enforce_fullscreen_display` has refitted the camera to the display it landed on, so the
+        // very first uncloaked frame is already fitted and centered. Startup, exit and the
+        // floating zoom stage own their own cloaks and are never taken over or uncloaked here.
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = self.resolved_main_hwnd();
+            let external_cloak_owner = self.startup_window_cloaked
+                || self.should_exit
+                || self.floating_zoom_stage_active();
+            let fullscreen_frame_fitted = !self.mode().is_fullscreen() || {
+                !self.pending_display_refit
+                    && self.fullscreen_display_origin.is_some_and(|origin| {
+                        self.current_display_from_window_rect()
+                            .is_some_and(|display| {
+                                (display.monitor.left, display.monitor.top) == origin
+                            })
+                    })
+            };
+            crate::windows_env::step_cross_monitor_cloak(
+                hwnd,
+                fullscreen_frame_fitted,
+                external_cloak_owner,
+            );
+        }
         #[cfg(target_os = "windows")]
         self.note_floating_zoom_update_exit();
 
@@ -1306,6 +1337,16 @@ fn resize_ghost_active() -> bool {
 
 #[cfg(not(target_os = "windows"))]
 fn resize_ghost_active() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn cross_monitor_cloak_active() -> bool {
+    crate::windows_env::cross_monitor_cloak_active()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cross_monitor_cloak_active() -> bool {
     false
 }
 

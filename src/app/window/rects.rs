@@ -93,22 +93,34 @@ impl ImageViewer {
         {
             return;
         }
+        let Some(display) = self.current_display(ctx) else {
+            return;
+        };
+        let Some(outer) = self.main_window_rect_physical(ctx) else {
+            return;
+        };
+        let target = self.fullscreen_target_rect(display);
+        let on_display = (outer.left - target.left).abs() <= 2
+            && (outer.top - target.top).abs() <= 2
+            && (outer.width() - target.width()).abs() <= 2
+            && (outer.height() - target.height()).abs() <= 2;
         // Mid-chord the rectangle belongs to the shell, and the frame that comes with the keys
         // held is too early to fit anything. A completed move owns no repaint of its own, so the
         // pass has to come back by itself once the chord is over. A chord this app carried itself
         // is already over — the shell writes nothing more for it — and holding the keys down
         // there leaves the window at the old display's size for as long as they are held, so
-        // that one is fitted straight away.
+        // that one is fitted straight away. A cross-monitor cloak already standing on the
+        // destination target is the same case: refitting it now is what makes the first uncloaked
+        // frame on the new display fitted and centered instead of waiting out the chord.
+        let cloak_on_destination = crate::windows_env::cross_monitor_cloak_active() && on_display;
         if crate::windows_env::shell_owns_window_rect()
             && !crate::windows_env::chord_carried_recently(700)
+            && !cloak_on_destination
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
             return;
         }
 
-        let Some(display) = self.current_display(ctx) else {
-            return;
-        };
         // Carried to another display, and the camera belongs to the one it came from. The window
         // can arrive already the right size there — a window too big for the display it left is
         // resized on the way — so the resize being needed says nothing about whether the fit is.
@@ -123,14 +135,6 @@ impl ImageViewer {
             _ => {}
         }
 
-        let Some(outer) = self.main_window_rect_physical(ctx) else {
-            return;
-        };
-        let target = self.fullscreen_target_rect(display);
-        let on_display = (outer.left - target.left).abs() <= 2
-            && (outer.top - target.top).abs() <= 2
-            && (outer.width() - target.width()).abs() <= 2
-            && (outer.height() - target.height()).abs() <= 2;
         if on_display {
             // The window is where it belongs: fit the camera to the display it arrived on, now
             // that the viewport really is that display's size.
