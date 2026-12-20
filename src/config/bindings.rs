@@ -105,6 +105,38 @@ impl MouseGesture {
     }
 }
 
+/// A mouse wheel direction without modifiers. Plain/single-modifier wheel
+/// bindings keep the dedicated `InputBinding` variants; any other combination
+/// lives in `InputBinding::ScrollWithModifiers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "scroll_up",
+            Self::Down => "scroll_down",
+            Self::Left => "scroll_left",
+            Self::Right => "scroll_right",
+        }
+    }
+
+    /// Human-readable label used in the shortcuts help overlay.
+    pub fn help_label(self) -> &'static str {
+        match self {
+            Self::Up => "Wheel Up",
+            Self::Down => "Wheel Down",
+            Self::Left => "Wheel Left",
+            Self::Right => "Wheel Right",
+        }
+    }
+}
+
 /// Represents all possible input types for shortcuts
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InputBinding {
@@ -140,6 +172,9 @@ pub enum InputBinding {
     ShiftScrollDown,
     ShiftScrollLeft,
     ShiftScrollRight,
+    /// A wheel scroll with a held modifier combination that has no dedicated
+    /// variant (e.g. Alt+wheel, Ctrl+Shift+wheel, Ctrl+Shift+Alt+wheel).
+    ScrollWithModifiers(ScrollDirection, ShortcutModifier),
     // Key modifiers
     KeyWithCtrl(egui::Key),
     KeyWithShift(egui::Key),
@@ -170,6 +205,32 @@ impl InputBinding {
         match key {
             ShortcutKey::Main(key) => Self::key_with_modifiers(key, modifiers),
             ShortcutKey::Numpad(key) => Self::NumpadKey(key, modifiers),
+        }
+    }
+
+    /// Builds a wheel binding from a direction and modifier combination, folding
+    /// no modifier or a single Ctrl/Shift into the dedicated `Scroll*` variants.
+    pub fn scroll_with_modifiers(direction: ScrollDirection, modifiers: ShortcutModifier) -> Self {
+        match (modifiers.ctrl, modifiers.shift, modifiers.alt) {
+            (false, false, false) => match direction {
+                ScrollDirection::Up => Self::ScrollUp,
+                ScrollDirection::Down => Self::ScrollDown,
+                ScrollDirection::Left => Self::ScrollLeft,
+                ScrollDirection::Right => Self::ScrollRight,
+            },
+            (true, false, false) => match direction {
+                ScrollDirection::Up => Self::CtrlScrollUp,
+                ScrollDirection::Down => Self::CtrlScrollDown,
+                ScrollDirection::Left => Self::CtrlScrollLeft,
+                ScrollDirection::Right => Self::CtrlScrollRight,
+            },
+            (false, true, false) => match direction {
+                ScrollDirection::Up => Self::ShiftScrollUp,
+                ScrollDirection::Down => Self::ShiftScrollDown,
+                ScrollDirection::Left => Self::ShiftScrollLeft,
+                ScrollDirection::Right => Self::ShiftScrollRight,
+            },
+            _ => Self::ScrollWithModifiers(direction, modifiers),
         }
     }
 
@@ -214,6 +275,12 @@ impl ShortcutModifier {
     pub const CTRL: Self = Self {
         ctrl: true,
         shift: false,
+        alt: false,
+    };
+
+    pub const SHIFT: Self = Self {
+        ctrl: false,
+        shift: true,
         alt: false,
     };
 
@@ -274,37 +341,18 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
         return Some(InputBinding::mouse_with_modifiers(gesture, modifiers));
     }
 
-    // Scroll wheel bindings accept no modifier, ctrl, or shift.
-    let scroll = match *base {
-        "scroll_up" | "wheel_up" => Some((
-            InputBinding::ScrollUp,
-            InputBinding::CtrlScrollUp,
-            InputBinding::ShiftScrollUp,
-        )),
-        "scroll_down" | "wheel_down" => Some((
-            InputBinding::ScrollDown,
-            InputBinding::CtrlScrollDown,
-            InputBinding::ShiftScrollDown,
-        )),
-        "scroll_left" | "wheel_left" => Some((
-            InputBinding::ScrollLeft,
-            InputBinding::CtrlScrollLeft,
-            InputBinding::ShiftScrollLeft,
-        )),
-        "scroll_right" | "wheel_right" => Some((
-            InputBinding::ScrollRight,
-            InputBinding::CtrlScrollRight,
-            InputBinding::ShiftScrollRight,
-        )),
+    // Scroll wheel bindings take any ctrl/shift/alt combination; plain/single
+    // modifiers keep their dedicated variants while the rest use
+    // `ScrollWithModifiers` (e.g. `alt+scroll_up`, `ctrl+shift+scroll_up`).
+    let scroll_direction = match *base {
+        "scroll_up" | "wheel_up" => Some(ScrollDirection::Up),
+        "scroll_down" | "wheel_down" => Some(ScrollDirection::Down),
+        "scroll_left" | "wheel_left" => Some(ScrollDirection::Left),
+        "scroll_right" | "wheel_right" => Some(ScrollDirection::Right),
         _ => None,
     };
-    if let Some((plain, ctrl, shift)) = scroll {
-        return match (modifiers.ctrl, modifiers.shift, modifiers.alt) {
-            (false, false, false) => Some(plain),
-            (true, false, false) => Some(ctrl),
-            (false, true, false) => Some(shift),
-            _ => None,
-        };
+    if let Some(direction) = scroll_direction {
+        return Some(InputBinding::scroll_with_modifiers(direction, modifiers));
     }
 
     // Distinct numpad keys use their own physical tokens (`numpad1`, `numpad_enter`, ...).

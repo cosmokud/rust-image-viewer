@@ -82,6 +82,20 @@ impl ImageViewer {
             InputBinding::ShiftScrollDown => "Shift + Wheel Down".to_string(),
             InputBinding::ShiftScrollLeft => "Shift + Wheel Left".to_string(),
             InputBinding::ShiftScrollRight => "Shift + Wheel Right".to_string(),
+            InputBinding::ScrollWithModifiers(direction, modifiers) => {
+                let mut parts: Vec<&str> = Vec::new();
+                if modifiers.ctrl {
+                    parts.push("Ctrl");
+                }
+                if modifiers.shift {
+                    parts.push("Shift");
+                }
+                if modifiers.alt {
+                    parts.push("Alt");
+                }
+                parts.push(direction.help_label());
+                parts.join(" + ")
+            }
         }
     }
 

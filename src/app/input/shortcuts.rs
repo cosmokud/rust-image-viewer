@@ -44,40 +44,131 @@ pub(crate) struct WheelSteps {
     pub y: f32,
     pub y_ctrl: f32,
     pub y_shift: f32,
+    pub y_alt: f32,
+    pub y_ctrl_shift: f32,
+    pub y_ctrl_alt: f32,
+    pub y_shift_alt: f32,
+    pub y_ctrl_shift_alt: f32,
     pub x: f32,
     pub x_ctrl: f32,
     pub x_shift: f32,
+    pub x_alt: f32,
+    pub x_ctrl_shift: f32,
+    pub x_ctrl_alt: f32,
+    pub x_shift_alt: f32,
+    pub x_ctrl_shift_alt: f32,
 }
 
 impl WheelSteps {
+    fn add_y(&mut self, ctrl: bool, shift: bool, alt: bool, steps: f32) {
+        match (ctrl, shift, alt) {
+            (false, false, false) => self.y += steps,
+            (true, false, false) => self.y_ctrl += steps,
+            (false, true, false) => self.y_shift += steps,
+            (false, false, true) => self.y_alt += steps,
+            (true, true, false) => self.y_ctrl_shift += steps,
+            (true, false, true) => self.y_ctrl_alt += steps,
+            (false, true, true) => self.y_shift_alt += steps,
+            (true, true, true) => self.y_ctrl_shift_alt += steps,
+        }
+    }
+
+    fn add_x(&mut self, ctrl: bool, shift: bool, alt: bool, steps: f32) {
+        match (ctrl, shift, alt) {
+            (false, false, false) => self.x += steps,
+            (true, false, false) => self.x_ctrl += steps,
+            (false, true, false) => self.x_shift += steps,
+            (false, false, true) => self.x_alt += steps,
+            (true, true, false) => self.x_ctrl_shift += steps,
+            (true, false, true) => self.x_ctrl_alt += steps,
+            (false, true, true) => self.x_shift_alt += steps,
+            (true, true, true) => self.x_ctrl_shift_alt += steps,
+        }
+    }
+
+    fn y_for(&self, modifiers: ShortcutModifier) -> f32 {
+        match (modifiers.ctrl, modifiers.shift, modifiers.alt) {
+            (false, false, false) => self.y,
+            (true, false, false) => self.y_ctrl,
+            (false, true, false) => self.y_shift,
+            (false, false, true) => self.y_alt,
+            (true, true, false) => self.y_ctrl_shift,
+            (true, false, true) => self.y_ctrl_alt,
+            (false, true, true) => self.y_shift_alt,
+            (true, true, true) => self.y_ctrl_shift_alt,
+        }
+    }
+
+    fn x_for(&self, modifiers: ShortcutModifier) -> f32 {
+        match (modifiers.ctrl, modifiers.shift, modifiers.alt) {
+            (false, false, false) => self.x,
+            (true, false, false) => self.x_ctrl,
+            (false, true, false) => self.x_shift,
+            (false, false, true) => self.x_alt,
+            (true, true, false) => self.x_ctrl_shift,
+            (true, false, true) => self.x_ctrl_alt,
+            (false, true, true) => self.x_shift_alt,
+            (true, true, true) => self.x_ctrl_shift_alt,
+        }
+    }
+
     pub(crate) fn has_raw_input(&self) -> bool {
-        self.y != 0.0
-            || self.y_ctrl != 0.0
-            || self.y_shift != 0.0
-            || self.x != 0.0
-            || self.x_ctrl != 0.0
-            || self.x_shift != 0.0
+        [
+            self.y,
+            self.y_ctrl,
+            self.y_shift,
+            self.y_alt,
+            self.y_ctrl_shift,
+            self.y_ctrl_alt,
+            self.y_shift_alt,
+            self.y_ctrl_shift_alt,
+            self.x,
+            self.x_ctrl,
+            self.x_shift,
+            self.x_alt,
+            self.x_ctrl_shift,
+            self.x_ctrl_alt,
+            self.x_shift_alt,
+            self.x_ctrl_shift_alt,
+        ]
+        .iter()
+        .any(|value| *value != 0.0)
+    }
+
+    /// Signed magnitude of one modifier bucket in `direction`'s positive axis.
+    fn magnitude(&self, direction: ScrollDirection, modifiers: ShortcutModifier) -> Option<f32> {
+        let y = self.y_for(modifiers);
+        let x = self.x_for(modifiers);
+        match direction {
+            ScrollDirection::Up if y > 0.0 => Some(y),
+            ScrollDirection::Down if y < 0.0 => Some(-y),
+            ScrollDirection::Right if x > 0.0 => Some(x),
+            ScrollDirection::Left if x < 0.0 => Some(-x),
+            _ => None,
+        }
     }
 
     /// Signed magnitude of this frame's wheel travel in the positive direction of
     /// `binding`'s token (`ScrollDown`/`ScrollLeft` match their negative axes), or None
     /// when the binding is not a wheel token or its direction was not scrolled.
     pub(crate) fn token_magnitude(&self, binding: &InputBinding) -> Option<f32> {
-        match binding {
-            InputBinding::ScrollUp if self.y > 0.0 => Some(self.y),
-            InputBinding::ScrollDown if self.y < 0.0 => Some(-self.y),
-            InputBinding::ScrollRight if self.x > 0.0 => Some(self.x),
-            InputBinding::ScrollLeft if self.x < 0.0 => Some(-self.x),
-            InputBinding::CtrlScrollUp if self.y_ctrl > 0.0 => Some(self.y_ctrl),
-            InputBinding::CtrlScrollDown if self.y_ctrl < 0.0 => Some(-self.y_ctrl),
-            InputBinding::CtrlScrollRight if self.x_ctrl > 0.0 => Some(self.x_ctrl),
-            InputBinding::CtrlScrollLeft if self.x_ctrl < 0.0 => Some(-self.x_ctrl),
-            InputBinding::ShiftScrollUp if self.y_shift > 0.0 => Some(self.y_shift),
-            InputBinding::ShiftScrollDown if self.y_shift < 0.0 => Some(-self.y_shift),
-            InputBinding::ShiftScrollRight if self.x_shift > 0.0 => Some(self.x_shift),
-            InputBinding::ShiftScrollLeft if self.x_shift < 0.0 => Some(-self.x_shift),
-            _ => None,
-        }
+        let (direction, modifiers) = match binding {
+            InputBinding::ScrollUp => (ScrollDirection::Up, ShortcutModifier::NONE),
+            InputBinding::ScrollDown => (ScrollDirection::Down, ShortcutModifier::NONE),
+            InputBinding::ScrollRight => (ScrollDirection::Right, ShortcutModifier::NONE),
+            InputBinding::ScrollLeft => (ScrollDirection::Left, ShortcutModifier::NONE),
+            InputBinding::CtrlScrollUp => (ScrollDirection::Up, ShortcutModifier::CTRL),
+            InputBinding::CtrlScrollDown => (ScrollDirection::Down, ShortcutModifier::CTRL),
+            InputBinding::CtrlScrollRight => (ScrollDirection::Right, ShortcutModifier::CTRL),
+            InputBinding::CtrlScrollLeft => (ScrollDirection::Left, ShortcutModifier::CTRL),
+            InputBinding::ShiftScrollUp => (ScrollDirection::Up, ShortcutModifier::SHIFT),
+            InputBinding::ShiftScrollDown => (ScrollDirection::Down, ShortcutModifier::SHIFT),
+            InputBinding::ShiftScrollRight => (ScrollDirection::Right, ShortcutModifier::SHIFT),
+            InputBinding::ShiftScrollLeft => (ScrollDirection::Left, ShortcutModifier::SHIFT),
+            InputBinding::ScrollWithModifiers(direction, modifiers) => (*direction, *modifiers),
+            _ => return None,
+        };
+        self.magnitude(direction, modifiers)
     }
 }
 
@@ -154,11 +245,11 @@ impl ImageViewer {
 
     /// Extracts one frame's raw wheel travel into per-axis, per-modifier detent steps.
     /// Positive values are up (vertical) / right (horizontal), matching the signs of
-    /// `ScrollUp` and `ScrollRight`. Modifier events are split into the ctrl/shift buckets
-    /// so every wheel consumer can evaluate the same bindings; alt/ctrl+shift+alt wheel
-    /// events are ignored because no alt-scroll binding tokens exist. Each axis applies
-    /// its own trackpad points-per-tick, per-event max-step clamp, power multiplier, and
-    /// direction flip from config.
+    /// `ScrollUp` and `ScrollRight`. Modifier events are split into every ctrl/shift/alt
+    /// combination so every wheel binding (including multi-modifier combos) can be
+    /// evaluated from the same buckets. Each axis applies its own trackpad
+    /// points-per-tick, per-event max-step clamp, power multiplier, and direction flip
+    /// from config.
     pub(crate) fn wheel_steps_from_input(
         &self,
         input: &egui::InputState,
@@ -177,33 +268,18 @@ impl ImageViewer {
             else {
                 continue;
             };
-            if modifiers.alt {
-                continue;
-            }
             if delta.y.is_finite() && delta.y != 0.0 {
                 let raw = normalize(unit, delta.y, vertical.points_per_tick);
                 if raw.is_finite() {
                     let steps = vertical.apply(raw);
-                    if modifiers.ctrl {
-                        wheel.y_ctrl += steps;
-                    } else if modifiers.shift {
-                        wheel.y_shift += steps;
-                    } else {
-                        wheel.y += steps;
-                    }
+                    wheel.add_y(modifiers.ctrl, modifiers.shift, modifiers.alt, steps);
                 }
             }
             if delta.x.is_finite() && delta.x != 0.0 {
                 let raw = normalize(unit, delta.x, horizontal.points_per_tick);
                 if raw.is_finite() {
                     let steps = horizontal.apply(raw);
-                    if modifiers.ctrl {
-                        wheel.x_ctrl += steps;
-                    } else if modifiers.shift {
-                        wheel.x_shift += steps;
-                    } else {
-                        wheel.x += steps;
-                    }
+                    wheel.add_x(modifiers.ctrl, modifiers.shift, modifiers.alt, steps);
                 }
             }
         }
@@ -255,6 +331,9 @@ impl ImageViewer {
                     | InputBinding::CtrlScrollDown
                     | InputBinding::CtrlScrollLeft
                     | InputBinding::CtrlScrollRight
+            ) || matches!(
+                binding,
+                InputBinding::ScrollWithModifiers(_, modifiers) if modifiers.ctrl
             )
         })
     }
@@ -363,7 +442,8 @@ impl ImageViewer {
             | InputBinding::ShiftScrollUp
             | InputBinding::ShiftScrollDown
             | InputBinding::ShiftScrollLeft
-            | InputBinding::ShiftScrollRight => false,
+            | InputBinding::ShiftScrollRight
+            | InputBinding::ScrollWithModifiers(_, _) => false,
         }
     }
 
@@ -437,7 +517,8 @@ impl ImageViewer {
             | InputBinding::ShiftScrollUp
             | InputBinding::ShiftScrollDown
             | InputBinding::ShiftScrollLeft
-            | InputBinding::ShiftScrollRight => false,
+            | InputBinding::ShiftScrollRight
+            | InputBinding::ScrollWithModifiers(_, _) => false,
         }
     }
 
@@ -962,6 +1043,17 @@ mod tests {
             source: egui::MouseWheelSource::Wheel,
             modifiers: alt,
         });
+        let mut ctrl_shift_alt = egui::Modifiers::NONE;
+        ctrl_shift_alt.ctrl = true;
+        ctrl_shift_alt.shift = true;
+        ctrl_shift_alt.alt = true;
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -2.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: ctrl_shift_alt,
+        });
         let viewer = ImageViewer::default();
         let mut steps = WheelSteps::default();
         let mut out = ctx.run_ui(raw, |ui| {
@@ -980,6 +1072,9 @@ mod tests {
         assert_eq!(steps.y_ctrl, 0.0);
         assert_eq!(steps.y_shift, 1.0);
         assert_eq!(steps.x_shift, 0.5);
+        assert_eq!(steps.y_alt, 1.0);
+        assert_eq!(steps.x_alt, 1.0);
+        assert_eq!(steps.y_ctrl_shift_alt, -2.0);
         assert!(steps.has_raw_input());
     }
 

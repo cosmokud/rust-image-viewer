@@ -708,6 +708,56 @@ pub(crate) fn modifier_mouse_bindings_roundtrip() {
 }
 
 #[test]
+pub(crate) fn scroll_multi_modifier_bindings_roundtrip() {
+    use crate::config::{
+        binding_to_string, parse_input_binding, InputBinding, ScrollDirection, ShortcutModifier,
+    };
+
+    let ctrl_shift = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    let all = ShortcutModifier {
+        ctrl: true,
+        shift: true,
+        alt: true,
+    };
+    for (text, binding) in [
+        ("scroll_up", InputBinding::ScrollUp),
+        ("ctrl+scroll_left", InputBinding::CtrlScrollLeft),
+        ("shift+scroll_down", InputBinding::ShiftScrollDown),
+        (
+            "alt+scroll_up",
+            InputBinding::ScrollWithModifiers(
+                ScrollDirection::Up,
+                ShortcutModifier {
+                    ctrl: false,
+                    shift: false,
+                    alt: true,
+                },
+            ),
+        ),
+        (
+            "ctrl+shift+scroll_right",
+            InputBinding::ScrollWithModifiers(ScrollDirection::Right, ctrl_shift),
+        ),
+        (
+            "ctrl+shift+alt+scroll_down",
+            InputBinding::ScrollWithModifiers(ScrollDirection::Down, all),
+        ),
+    ] {
+        assert_eq!(parse_input_binding(text), Some(binding.clone()), "{text}");
+        assert_eq!(binding_to_string(&binding), text, "{text}");
+    }
+    // Any modifier order parses; canonical text emits ctrl, shift, alt.
+    assert_eq!(
+        binding_to_string(&parse_input_binding("alt+shift+ctrl+wheel_up").unwrap()),
+        "ctrl+shift+alt+scroll_up"
+    );
+}
+
+#[test]
 pub(crate) fn numpad_keys_roundtrip_distinct_from_main_keys() {
     use crate::config::{
         binding_to_string, parse_input_binding, parse_optional_mark_key, InputBinding, NumpadKey,
