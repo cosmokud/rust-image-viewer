@@ -1134,6 +1134,296 @@ pub(crate) fn completed_image_commits_placeholder_after_texture_upload() {
 }
 
 #[test]
+pub(crate) fn solo_image_textures_cache_rejects_mismatched_handle_size() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"));
+    let key = crate::cache_key::key(
+        &path,
+        crate::cache_key::KeyScope::TextureSide(viewer.max_texture_side),
+    )
+    .unwrap_or_default();
+    let stamp = file_stamp_for_path(&path).expect("fixture asset must exist");
+    let mismatched = ctx.load_texture(
+        "mismatched_cached_texture",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    viewer.solo_image_texture_cache.insert(
+        key.clone(),
+        CachedSoloImageTexture {
+            stamp,
+            texture: mismatched.clone(),
+            width: 4,
+            height: 4,
+            mipmap_enabled: false,
+        },
+    );
+    let frame = ImageFrame::from_rgba(vec![255, 0, 0, 255].repeat(16), 4, 4, 0);
+
+    assert!(
+        viewer
+            .cached_solo_image_texture_entry_for_frame(&path, &key, &frame)
+            .is_none(),
+        "a handle whose GPU size no longer matches the entry must be rejected"
+    );
+    assert!(!viewer.solo_image_texture_cache.contains_key(&key));
+    assert!(!viewer.solo_image_texture_cache_order.contains(&key));
+
+    let matching = ctx.load_texture(
+        "matching_cached_texture",
+        egui::ColorImage::filled([4, 4], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    viewer.solo_image_texture_cache.insert(
+        key.clone(),
+        CachedSoloImageTexture {
+            stamp,
+            texture: matching.clone(),
+            width: 4,
+            height: 4,
+            mipmap_enabled: false,
+        },
+    );
+    ctx.tex_manager().write().take_delta().clear();
+    let entry = viewer
+        .cached_solo_image_texture_entry_for_frame(&path, &key, &frame)
+        .expect("a size-consistent entry must be accepted");
+    assert_eq!(entry.0.id(), matching.id());
+    assert_eq!(entry.1, (4, 4));
+}
+
+#[test]
+pub(crate) fn autosize_retained_placeholder_upload_preserves_cached_textures() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"));
+    let image_b = PathBuf::from("image_b.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone()]);
+    viewer.set_current_index_clamped(1);
+    viewer.current_media_type = Some(MediaType::Image);
+    let key_a = crate::cache_key::key(
+        &image_a,
+        crate::cache_key::KeyScope::TextureSide(viewer.max_texture_side),
+    )
+    .unwrap_or_default();
+    let stamp = file_stamp_for_path(&image_a).expect("fixture asset must exist");
+    let cached_texture = ctx.load_texture(
+        "cached_image_a",
+        egui::ColorImage::filled([4, 4], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    let cached_id = cached_texture.id();
+    viewer.solo_image_texture_cache.insert(
+        key_a.clone(),
+        CachedSoloImageTexture {
+            stamp,
+            texture: cached_texture.clone(),
+            width: 4,
+            height: 4,
+            mipmap_enabled: false,
+        },
+    );
+    // The retained placeholder is a clone of the cached handle, as after
+    // `try_load_image_from_decoded_cache` or a mode-switch placeholder capture.
+    viewer.texture = Some(cached_texture);
+    viewer.image_texture_dims = Some((4, 4));
+    viewer.texture_frame = usize::MAX;
+    viewer.retained_media_placeholder_visible = true;
+    viewer.defer_media_view_reset = true;
+    viewer.zoom = 2.0;
+    viewer.zoom_target = 2.0;
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_b.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 255, 255].repeat(24), 6, 4, 0),
+        6,
+        4,
+    ));
+    viewer.image_changed = true;
+    ctx.tex_manager().write().take_delta().clear();
+
+    viewer.update_texture(&ctx);
+
+    let new_id = viewer.texture.as_ref().map(|texture| texture.id());
+    let new_size = viewer.texture.as_ref().map(|texture| texture.size());
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let cached_texture_updated = delta.set.contains_key(&cached_id);
+    let new_texture_updated = new_id.is_some_and(|id| delta.set.contains_key(&id));
+    delta.clear();
+
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert_eq!(viewer.image_texture_dims, Some((6, 4)));
+    assert_eq!(viewer.texture_frame, 0);
+    assert_eq!(viewer.zoom, 1.0, "deferred view reset still commits");
+    assert_ne!(
+        new_id,
+        Some(cached_id),
+        "upload must allocate a fresh texture"
+    );
+    assert_eq!(new_size, Some([6, 4]));
+    assert!(new_texture_updated);
+    assert!(
+        !cached_texture_updated,
+        "the cached texture must not be mutated in place"
+    );
+    let entry = viewer
+        .solo_image_texture_cache
+        .get(&key_a)
+        .expect("cached entry must stay resident");
+    assert_eq!(entry.texture.id(), cached_id);
+    assert_eq!(entry.texture.size(), [4, 4]);
+    assert_eq!((entry.width, entry.height), (4, 4));
+}
+
+#[test]
+pub(crate) fn lod_refresh_skips_while_retained_placeholder_visible() {
+    let mut viewer = ImageViewer::default();
+    let path = PathBuf::from("huge-sample.tif");
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 0, 255], 1, 1, 0),
+        12000,
+        9000,
+    ));
+    viewer.image_texture_dims = Some((1024, 768));
+    viewer.retained_media_placeholder_visible = true;
+
+    viewer.maybe_refresh_current_solo_image_lod();
+    assert!(
+        viewer.pending_media_load.is_none(),
+        "retained placeholder dims must not drive an LOD refresh"
+    );
+
+    viewer.retained_media_placeholder_visible = false;
+    viewer.maybe_refresh_current_solo_image_lod();
+    assert!(
+        viewer.pending_media_load.is_some(),
+        "control: the same zoom without a retained placeholder requests crisper LOD"
+    );
+}
+
+fn parked_solo_stream_viewer(
+    ctx: &egui::Context,
+    frame_count: usize,
+) -> (
+    ImageViewer,
+    egui::TextureId,
+    crossbeam_channel::Sender<ImageFrame>,
+) {
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let path = PathBuf::from("parked_anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(crate::image_loader::LoadedImage {
+        path: path.clone(),
+        frames: (0..frame_count)
+            .map(|_| ImageFrame::from_rgba(vec![255, 0, 0, 255].repeat(64), 8, 8, 1000))
+            .collect(),
+        current_frame: 0,
+        last_frame_time: std::time::Instant::now(),
+        original_width: 8,
+        original_height: 8,
+        animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+    });
+    let placeholder = ctx.load_texture(
+        "retained_anim_placeholder",
+        egui::ColorImage::filled([8, 8], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    let placeholder_id = placeholder.id();
+    viewer.texture = Some(placeholder);
+    viewer.image_texture_dims = Some((8, 8));
+    viewer.texture_frame = usize::MAX;
+    viewer.retained_media_placeholder_visible = true;
+    viewer.anim_stream_path = Some(path);
+    viewer.anim_resume_pending = Some(1);
+    let (tx, rx) = crossbeam_channel::bounded(4);
+    viewer.anim_stream_rx = Some(rx);
+    viewer.anim_stream_done = false;
+    viewer.image_changed = false;
+    ctx.tex_manager().write().take_delta().clear();
+    (viewer, placeholder_id, tx)
+}
+
+#[test]
+pub(crate) fn autosize_stream_park_disconnect_clears_retained_and_requests_layout() {
+    let ctx = egui::Context::default();
+    let (mut viewer, placeholder_id, tx) = parked_solo_stream_viewer(&ctx, 2);
+    drop(tx);
+
+    viewer.update_texture(&ctx);
+
+    let new_id = viewer.texture.as_ref().map(|texture| texture.id());
+    let new_size = viewer.texture.as_ref().map(|texture| texture.size());
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let placeholder_updated = delta.set.contains_key(&placeholder_id);
+    let new_texture_updated = new_id.is_some_and(|id| delta.set.contains_key(&id));
+    delta.clear();
+
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert!(
+        viewer.image_changed,
+        "clearing the retained placeholder must trigger layout"
+    );
+    assert_eq!(
+        viewer.image.as_ref().map(|img| img.current_frame_index()),
+        Some(1)
+    );
+    assert!(viewer.anim_resume_pending.is_none());
+    assert_eq!(viewer.texture_frame, 1);
+    assert_eq!(new_size, Some([8, 8]));
+    assert_ne!(new_id, Some(placeholder_id));
+    assert!(new_texture_updated);
+    assert!(!placeholder_updated);
+}
+
+#[test]
+pub(crate) fn autosize_stream_park_reaching_parked_frame_clears_retained_and_requests_layout() {
+    let ctx = egui::Context::default();
+    let (mut viewer, placeholder_id, tx) = parked_solo_stream_viewer(&ctx, 1);
+    for _ in 0..2 {
+        tx.send(ImageFrame::from_rgba(
+            vec![0, 255, 0, 255].repeat(64),
+            8,
+            8,
+            1000,
+        ))
+        .unwrap();
+    }
+
+    viewer.update_texture(&ctx);
+
+    let new_id = viewer.texture.as_ref().map(|texture| texture.id());
+    let new_size = viewer.texture.as_ref().map(|texture| texture.size());
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let placeholder_updated = delta.set.contains_key(&placeholder_id);
+    let new_texture_updated = new_id.is_some_and(|id| delta.set.contains_key(&id));
+    delta.clear();
+
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert!(
+        viewer.image_changed,
+        "clearing the retained placeholder must trigger layout"
+    );
+    assert_eq!(
+        viewer.image.as_ref().map(|img| img.current_frame_index()),
+        Some(1)
+    );
+    assert!(viewer.anim_resume_pending.is_none());
+    assert_eq!(viewer.texture_frame, 1);
+    assert_eq!(new_size, Some([8, 8]));
+    assert_ne!(new_id, Some(placeholder_id));
+    assert!(new_texture_updated);
+    assert!(!placeholder_updated);
+}
+
+#[test]
 pub(crate) fn floating_fullscreen_entry_carries_floating_view_without_fullscreen_memory() {
     let mut viewer = ImageViewer::default();
     viewer.config.fullscreen_reset_fit_on_mode_switch = false;
