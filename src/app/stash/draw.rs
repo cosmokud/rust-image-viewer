@@ -126,7 +126,16 @@ impl ImageViewer {
                     self.stash.place_frames = 0;
                 } else {
                     self.stash.place_frames -= 1;
-                    if placement.maximized {
+                    #[cfg(target_os = "windows")]
+                    let hwnd_unavailable = self.stash.native_hwnd == 0;
+                    #[cfg(not(target_os = "windows"))]
+                    let hwnd_unavailable = false;
+                    if hwnd_unavailable {
+                        // The native window handle is not resolvable yet (frame 1 of creation):
+                        // the viewport builder already carries the placement, and sending
+                        // separate InnerSize + OuterPosition commands here would expose an
+                        // intermediate rectangle. Wait for the handle and place directly.
+                    } else if placement.maximized {
                         // A maximized window owns its size and position; only the state is sent.
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
                     } else {

@@ -78,7 +78,18 @@ fn zoom_trace_prefix(
     )
 }
 
+/// True when cancelling a zoom session while the main window is cloaked must wait for DWM to
+/// compose the uncloaked main window before the stage is removed. Exiting or minimizing skips the
+/// wait: the window is about to be hidden or minimized by the OS, so a composition pause would
+/// only delay teardown.
 #[cfg(target_os = "windows")]
+pub(crate) fn zoom_stage_cancel_needs_compose_flush(
+    main_cloaked: bool,
+    exiting_or_minimizing: bool,
+) -> bool {
+    main_cloaked && !exiting_or_minimizing
+}
+
 pub(crate) enum FloatingZoomPhase {
     Travelling {
         last_tick: Instant,
@@ -414,8 +425,20 @@ impl ImageViewer {
             self.clear_zoom_stage_click_handoff_state();
             if let Some(session) = self.floating_zoom_session.take() {
                 let main_hwnd = self.resolved_main_hwnd();
-                if session.main_cloaked && !main_hwnd.is_null() {
+                let minimizing = crate::windows_env::is_window_minimized(main_hwnd);
+                let exiting = self.should_exit;
+                let flush_before_hide = zoom_stage_cancel_needs_compose_flush(
+                    session.main_cloaked,
+                    exiting || self.viewer_window_hidden || minimizing,
+                );
+                // The exit path owns the cloaks: never uncloak the viewer back into a visible
+                // desktop while it is being hidden for exit. Otherwise uncloak underneath the
+                // still-covering zoom stage, flush, then hide the stage.
+                if session.main_cloaked && !main_hwnd.is_null() && !exiting {
                     crate::windows_env::set_window_cloaked(main_hwnd, false);
+                }
+                if flush_before_hide {
+                    crate::windows_zoom_stage::dwm_flush();
                 }
                 if let Some(stage) = self.zoom_stage_window.as_mut() {
                     stage.hide();
@@ -426,6 +449,7 @@ impl ImageViewer {
             } else if let Some(stage) = self.zoom_stage_window.as_mut() {
                 stage.hide();
             }
+            crate::windows_zoom_stage::set_zoom_session_active(false);
         }
     }
 
@@ -679,6 +703,11 @@ impl ImageViewer {
         // Wait one DWM composition before cloaking main_hwnd so zoom_hwnd is on screen (0px vanish flash on both zoom-in and zoom-out).
         crate::windows_zoom_stage::dwm_flush();
         let last_committed_c_refresh = crate::windows_zoom_stage::dwm_composition_refresh_count();
+        // The zoom stage takes over the cloak: any covered transition's ghost is hidden and a
+        // cloak it owned is released underneath the already-flushed opaque stage frame, then the
+        // zoom cloak is applied on the next line.
+        crate::windows_env::cancel_covered_transition_uncloak(main_hwnd, false);
+        crate::windows_env::clear_posted_native_window_state();
         let cloaked = crate::windows_env::set_window_cloaked(main_hwnd, true);
         if !cloaked {
             if let Some(stage) = self.zoom_stage_window.as_mut() {
@@ -1378,6 +1407,12 @@ impl ImageViewer {
                 && r.right == target_rect.right
                 && r.bottom == target_rect.bottom
         });
+        crate::windows_env::set_zoom_settle_target_rect(Some(crate::window_geometry::Rect::new(
+            target_rect.left,
+            target_rect.top,
+            target_rect.right,
+            target_rect.bottom,
+        )));
 
         if !rect_already_matches {
             let zoom_hwnd = self

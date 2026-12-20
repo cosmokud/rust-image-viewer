@@ -277,31 +277,30 @@ impl ImageViewer {
         }
     }
 
-    /// The rectangle a solo fullscreen exit to floating should cloak at DWM, when this
-    /// transition deferred its floating layout and has a pending placement to land on.
+    /// The rectangle a fullscreen exit to floating should cover, when this transition has a
+    /// pending placement to land on. Every fullscreen mode takes the covered transition path —
+    /// solo, strip/manga, titlebar reentry and empty/no-media views alike.
     #[cfg(target_os = "windows")]
     pub(crate) fn exit_transition_cloak_target(
         &self,
         mode_before_toggle: Mode,
     ) -> Option<crate::window_geometry::Rect> {
-        if mode_before_toggle.is_solo_fullscreen() && self.pending_floating_layout.is_some() {
+        if mode_before_toggle.is_fullscreen() {
             self.pending_viewer_rect
         } else {
             None
         }
     }
 
-    /// The rectangle a solo floating-to-fullscreen toggle should cloak at DWM, when this
-    /// transition deferred its fullscreen layout and has a pending placement to land on.
+    /// The rectangle a floating-to-fullscreen entry should cover, when this transition has a
+    /// pending placement to land on. Every floating layout (solo, strip entry, titlebar reentry,
+    /// empty/no-media view) takes the covered transition path.
     #[cfg(target_os = "windows")]
     pub(crate) fn entry_transition_cloak_target(
         &self,
         mode_before_toggle: Mode,
     ) -> Option<crate::window_geometry::Rect> {
-        if !mode_before_toggle.is_fullscreen()
-            && mode_before_toggle.is_solo()
-            && self.mode_state.pending_fullscreen_layout()
-        {
+        if !mode_before_toggle.is_fullscreen() {
             self.pending_viewer_rect
         } else {
             None

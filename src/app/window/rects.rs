@@ -288,9 +288,18 @@ impl ImageViewer {
 
         #[cfg(target_os = "windows")]
         {
-            viewport_maximized
-                .or_else(crate::windows_env::active_window_is_maximized)
-                .unwrap_or(false)
+            // Ask the viewer's own native window: the foreground window can belong to another
+            // app or to the Stash/Settings side window. Only before the viewer HWND is known
+            // does the viewport flag serve as a fallback.
+            let hwnd = if self.main_hwnd != 0 {
+                self.main_hwnd as winapi::shared::windef::HWND
+            } else {
+                crate::windows_env::main_viewer_hwnd()
+            };
+            if !hwnd.is_null() {
+                return crate::windows_env::is_window_maximized(hwnd);
+            }
+            viewport_maximized.unwrap_or(false)
         }
 
         #[cfg(not(target_os = "windows"))]

@@ -9,6 +9,21 @@ use crate::prelude::*;
 /// (and the scale guard's answer to it) to have run, short enough not to fight a real resize.
 pub(crate) const VIEWER_PLACE_FRAMES: u8 = 4;
 
+/// Reveal state for a viewer coming back from the parked position: when the target physical
+/// rectangle is known the frame must match it (within the startup physical tolerance), otherwise
+/// any fresh painted frame counts and the existing timeout/frame cap still guarantees a reveal.
+#[cfg(target_os = "windows")]
+pub(crate) fn parked_reopen_reveal_state(
+    target: Option<crate::window_geometry::Rect>,
+    ppp: f32,
+    now: Instant,
+) -> StartupRevealState {
+    match target {
+        Some(rect) => StartupRevealState::for_physical_rect(rect, ppp, now),
+        None => StartupRevealState::new(None, now),
+    }
+}
+
 impl ImageViewer {
     pub(crate) fn should_short_circuit_frame_for_exit(
         &self,
@@ -77,8 +92,26 @@ impl ImageViewer {
         // Refuse the close itself: the window keeps running, it just moves out of sight.
         self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::CancelClose);
         #[cfg(target_os = "windows")]
-        crate::windows_env::park_window_offscreen(self.resolved_main_hwnd());
+        {
+            // A parked reveal from an earlier reopen must not uncloak the window while parked.
+            self.startup_reveal = None;
+            self.startup_window_cloaked = false;
+            self.cancel_viewer_placements_for_park();
+            crate::windows_env::park_window_offscreen(self.resolved_main_hwnd());
+        }
         ctx.request_repaint();
+    }
+
+    /// Cancels placement work still aimed at the on-screen viewer before it is parked: drops an
+    /// in-flight covered transition without uncloaking it, hides its resize ghost, and clears
+    /// queued placements so nothing moves the parked window back on-screen.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn cancel_viewer_placements_for_park(&mut self) {
+        crate::windows_env::cancel_covered_transition_keep_cloak();
+        self.pending_viewer_rect = None;
+        crate::windows_env::clear_posted_window_rect();
+        crate::windows_env::clear_posted_native_window_state();
+        self.cancel_transition_cover_wait();
     }
 
     /// Brings the viewer back after it was closed behind the Settings/Stash windows.
@@ -100,7 +133,16 @@ impl ImageViewer {
         #[cfg(target_os = "windows")]
         let parked_display = self.parked_display.take();
         #[cfg(target_os = "windows")]
-        crate::windows_env::unpark_window_offscreen(self.resolved_main_hwnd());
+        let main_hwnd = self.resolved_main_hwnd();
+        #[cfg(target_os = "windows")]
+        crate::windows_env::unpark_window_offscreen(main_hwnd);
+        self.pending_viewer_rect = None;
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows_env::clear_posted_window_rect();
+            crate::windows_env::clear_posted_native_window_state();
+            self.cancel_transition_cover_wait();
+        }
 
         // The physical restore runs before any point-based command: those are converted with the
         // scale of whatever display the parked window stood on, which is what left the reopened
@@ -114,6 +156,20 @@ impl ImageViewer {
         // was parked, so laying a floating rectangle over it produced a floating/fullscreen mix.
         if self.mode().is_fullscreen() {
             self.restore_viewer_size_pending = false;
+            #[cfg(target_os = "windows")]
+            let main_hwnd_present = !main_hwnd.is_null();
+            #[cfg(target_os = "windows")]
+            if !main_hwnd_present {
+                if let Some(position) =
+                    self.remembered_floating_outer_position(ctx, self.parked_viewer_inner_size)
+                {
+                    self.send_viewer_viewport_cmd(
+                        ctx,
+                        egui::ViewportCommand::OuterPosition(position),
+                    );
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
             if let Some(position) =
                 self.remembered_floating_outer_position(ctx, self.parked_viewer_inner_size)
             {
@@ -127,27 +183,54 @@ impl ImageViewer {
             self.restore_parked_fullscreen_view_pending =
                 self.mode().is_solo() && self.parked_fullscreen_view.is_some();
             self.pending_media_layout = true;
+            #[cfg(target_os = "windows")]
+            {
+                let target = self.pending_viewer_rect;
+                self.arm_parked_reveal_if_cloaked(ctx, target);
+            }
             ctx.request_repaint();
             return;
         }
 
         let size = self.parked_viewer_inner_size;
-        match self.remembered_floating_outer_position(ctx, size) {
-            Some(position) => {
-                self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::OuterPosition(position))
-            }
+        let position = match self.remembered_floating_outer_position(ctx, size) {
+            Some(position) => position,
             None => {
                 let fallback = size.unwrap_or(egui::vec2(800.0, 600.0));
                 let anchor = ctx
                     .input(|input| input.raw.viewport().monitor_size)
                     .unwrap_or(fallback);
-                let centred = egui::pos2(
+                egui::pos2(
                     ((anchor.x - fallback.x) * 0.5).max(0.0),
                     ((anchor.y - fallback.y) * 0.5).max(0.0),
-                );
-                self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::OuterPosition(centred));
+                )
+            }
+        };
+
+        #[cfg(target_os = "windows")]
+        if let Some(rect) = self.native_reopen_floating_rect(ctx, size, position, main_hwnd) {
+            self.pending_viewer_rect = None;
+            crate::windows_env::clear_posted_window_rect();
+            crate::windows_env::strip_thick_frame(main_hwnd);
+            if crate::windows_env::set_window_rect(
+                main_hwnd,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+            ) {
+                self.viewer_place_rect = Some(rect);
+                self.viewer_place_frames = VIEWER_PLACE_FRAMES;
+                self.restore_viewer_size_pending = size.is_some();
+                self.arm_parked_reveal_if_cloaked(ctx, Some(rect));
+                self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Visible(true));
+                self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Minimized(false));
+                ctx.request_repaint();
+                return;
             }
         }
+
+        self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::OuterPosition(position));
         if let Some(size) = size {
             self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::InnerSize(size));
             // The reopened window keeps its size; the media is fitted into it.
@@ -156,7 +239,65 @@ impl ImageViewer {
 
         self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Visible(true));
         self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Minimized(false));
+        #[cfg(target_os = "windows")]
+        self.arm_parked_reveal_if_cloaked(ctx, None);
         ctx.request_repaint();
+    }
+
+    /// Physical outer rectangle for a reopened floating viewer, from the remembered position and
+    /// inner size. Used only when no remembered physical rectangle was available.
+    #[cfg(target_os = "windows")]
+    fn native_reopen_floating_rect(
+        &self,
+        ctx: &egui::Context,
+        inner_size: Option<egui::Vec2>,
+        outer_position: egui::Pos2,
+        hwnd: winapi::shared::windef::HWND,
+    ) -> Option<crate::window_geometry::Rect> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let ppp = ctx.pixels_per_point();
+        if !ppp.is_finite() || ppp <= 0.01 {
+            return None;
+        }
+        let inner = inner_size?;
+        let outer = self.outer_size_for_inner(ctx, inner);
+        let width = (outer.x * ppp).round() as i32;
+        let height = (outer.y * ppp).round() as i32;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let left = (outer_position.x * ppp).round() as i32;
+        let top = (outer_position.y * ppp).round() as i32;
+        Some(crate::window_geometry::Rect::new(
+            left,
+            top,
+            left + width,
+            top + height,
+        ))
+    }
+
+    /// Arms the startup reveal state when the parked window is still DWM-cloaked, so unparking
+    /// never shows the stale parked swapchain frame and the existing timeout safety still reveals
+    /// it if no matching frame arrives.
+    #[cfg(target_os = "windows")]
+    fn arm_parked_reveal_if_cloaked(
+        &mut self,
+        ctx: &egui::Context,
+        target: Option<crate::window_geometry::Rect>,
+    ) {
+        let hwnd = self.resolved_main_hwnd();
+        if hwnd.is_null() || !crate::windows_env::is_window_cloaked(hwnd) {
+            return;
+        }
+        self.startup_window_cloaked = true;
+        self.startup_window_shown = true;
+        self.startup_reveal = Some(parked_reopen_reveal_state(
+            target,
+            ctx.pixels_per_point(),
+            Instant::now(),
+        ));
     }
 
     /// Opens the file forwarded by a second launch when one is waiting.
@@ -246,17 +387,25 @@ impl ImageViewer {
             rect
         };
 
-        crate::windows_env::set_window_rect(
-            self.resolved_main_hwnd(),
+        crate::windows_env::clear_posted_window_rect();
+        let hwnd = self.resolved_main_hwnd();
+        if hwnd.is_null() {
+            return false;
+        }
+        if !crate::windows_env::set_window_rect(
+            hwnd,
             target.left,
             target.top,
             target.width(),
             target.height(),
-        );
+        ) {
+            return false;
+        }
         // Asserted again for the next frames: moving off the parked position crosses displays,
         // and the OS's DPI adjustment rewrites the rectangle the window was just given.
         self.viewer_place_rect = Some(target);
         self.viewer_place_frames = VIEWER_PLACE_FRAMES;
+        self.arm_parked_reveal_if_cloaked(ctx, Some(target));
         self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Visible(true));
         self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Minimized(false));
         ctx.request_repaint();
@@ -309,10 +458,27 @@ impl ImageViewer {
     }
 
     pub(crate) fn begin_fast_app_exit(&mut self) {
-        self.cancel_floating_zoom_stage_immediately();
         if self.should_exit {
+            self.cancel_floating_zoom_stage_immediately();
             return;
         }
+
+        // Hide every top-level window this app's UI thread owns (viewer, Stash, Settings,
+        // dialogs, metadata viewer, resize ghost and zoom stage) at the DWM compositor before
+        // anything can uncloak the viewer or the optional config saves can block: eframe still
+        // clears and presents (1-2 frames) before the close command destroys the windows, which
+        // would show solid background frames or an uncloaked viewer on whichever window was
+        // still visible. Any transition ghost is hidden first, and the cloak is left in place
+        // because the exit path owns the cloaks from here.
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows_env::clear_posted_native_window_state();
+            crate::windows_env::cancel_covered_transition_keep_cloak();
+            crate::windows_env::hide_all_app_windows_for_exit();
+        }
+
+        self.should_exit = true;
+        self.cancel_floating_zoom_stage_immediately();
 
         // The side windows can still be open: write the rectangles they last settled on before
         // the debounced save is dropped with the process.
@@ -326,20 +492,13 @@ impl ImageViewer {
             self.config.save();
         }
 
-        // Hide the viewer at the DWM compositor before its media/textures are dropped:
-        // eframe still clears and presents (1-2 frames) before the close command destroys
-        // the window, which would show solid background frames. Only the main window is
-        // cloaked; parking behind Settings/Stash does not go through this path.
-        #[cfg(target_os = "windows")]
-        self.cloak_viewer_window_for_exit();
-
         self.discard_runtime_work_for_exit();
         #[cfg(not(test))]
         crate::metadata_cache::request_metadata_cache_shutdown();
-        self.should_exit = true;
     }
 
     #[cfg(target_os = "windows")]
+    #[allow(dead_code)]
     pub(crate) fn cloak_viewer_window_for_exit(&self) {
         if self.main_hwnd == 0 {
             return;

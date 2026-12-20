@@ -5,6 +5,58 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// Converts a manual floating-resize target into one physical outer rectangle, keeping the
+/// opposite edge anchored to the physical start rectangle so repeated drag frames cannot drift.
+/// Borderless floating windows have outer == client, matching the placement convention used by
+/// `apply_pending_viewer_rect` / `display.rs`.
+pub(crate) fn floating_resize_physical_rect(
+    start_outer_pos: egui::Pos2,
+    start_inner_size: egui::Vec2,
+    new_pos: egui::Pos2,
+    new_size: egui::Vec2,
+    ppp: f32,
+    direction: ResizeDirection,
+) -> Option<(i32, i32, i32, i32)> {
+    if !ppp.is_finite() || ppp <= 0.01 {
+        return None;
+    }
+    let width = (new_size.x * ppp).round() as i32;
+    let height = (new_size.y * ppp).round() as i32;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let start_left = (start_outer_pos.x * ppp).round() as i32;
+    let start_top = (start_outer_pos.y * ppp).round() as i32;
+    let start_right = ((start_outer_pos.x + start_inner_size.x) * ppp).round() as i32;
+    let start_bottom = ((start_outer_pos.y + start_inner_size.y) * ppp).round() as i32;
+    let centred_x = (new_pos.x * ppp).round() as i32;
+    let centred_y = (new_pos.y * ppp).round() as i32;
+
+    let left = match direction {
+        ResizeDirection::Right | ResizeDirection::BottomRight | ResizeDirection::TopRight => {
+            start_left
+        }
+        ResizeDirection::Left | ResizeDirection::TopLeft | ResizeDirection::BottomLeft => {
+            start_right - width
+        }
+        ResizeDirection::Top | ResizeDirection::Bottom => centred_x,
+        ResizeDirection::None => return None,
+    };
+    let top = match direction {
+        ResizeDirection::Bottom | ResizeDirection::BottomRight | ResizeDirection::BottomLeft => {
+            start_top
+        }
+        ResizeDirection::Top | ResizeDirection::TopLeft | ResizeDirection::TopRight => {
+            start_bottom - height
+        }
+        ResizeDirection::Left | ResizeDirection::Right => centred_y,
+        ResizeDirection::None => return None,
+    };
+    let right = left + width;
+    let bottom = top + height;
+    Some((left, top, right, bottom))
+}
+
 impl ImageViewer {
     /// Get cursor icon for resize direction
     pub(crate) fn get_resize_cursor(&self, direction: ResizeDirection) -> egui::CursorIcon {
@@ -23,6 +75,11 @@ impl ImageViewer {
         direction: ResizeDirection,
     ) {
         if self.mode().is_fullscreen() {
+            return;
+        }
+        // Sending OuterPosition/InnerSize while natively maximized makes winit restore the
+        // window as a side-effect; a manual floating resize never belongs on a zoomed window.
+        if self.current_window_is_maximized(ctx) {
             return;
         }
         let Some((media_w_u, media_h_u)) = self.media_display_dimensions() else {
@@ -63,7 +120,14 @@ impl ImageViewer {
             }
         };
 
-        let delta = current_cursor_screen - start_cursor_screen;
+        let delta = {
+            let ppp = ctx.pixels_per_point();
+            if !ppp.is_finite() || ppp <= 0.01 {
+                return;
+            }
+            // The cursor position is physical screen pixels; the resize geometry is in points.
+            (current_cursor_screen - start_cursor_screen) / ppp
+        };
 
         let clamp_min_w: f32 = 200.0;
         let clamp_min_h: f32 = 150.0;
@@ -166,7 +230,6 @@ impl ImageViewer {
 
         let new_size = egui::Vec2::new(new_w, new_h);
         let new_pos = egui::pos2(new_x, new_y);
-
         let ppp = ctx.pixels_per_point();
         let keep_zoom_inside_window_mode = self
             .image_display_size_at_zoom()
@@ -194,6 +257,35 @@ impl ImageViewer {
         }
         self.zoom_velocity = 0.0;
         self.resize_last_size = Some(new_size);
+
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = self.resolved_main_hwnd();
+            if !hwnd.is_null() {
+                if let Some((left, top, right, bottom)) = floating_resize_physical_rect(
+                    start_outer_pos,
+                    start_inner_size,
+                    new_pos,
+                    new_size,
+                    ppp,
+                    direction,
+                ) {
+                    crate::windows_env::clear_posted_window_rect();
+                    self.pending_viewer_rect = None;
+                    self.cancel_transition_cover_wait();
+                    crate::windows_env::strip_thick_frame(hwnd);
+                    if crate::windows_env::set_window_rect(
+                        hwnd,
+                        left,
+                        top,
+                        right - left,
+                        bottom - top,
+                    ) {
+                        return;
+                    }
+                }
+            }
+        }
 
         match direction {
             ResizeDirection::BottomRight => {

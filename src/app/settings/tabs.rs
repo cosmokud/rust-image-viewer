@@ -153,7 +153,8 @@ impl ImageViewer {
         if 0 < self.settings.place_frames {
             viewport_builder = viewport_builder
                 .with_inner_size(placement.inner_size)
-                .with_position(placement.outer_position);
+                .with_position(placement.outer_position)
+                .with_maximized(placement.maximized);
         }
 
         // egui keeps one style per theme on the context and the child viewport shares the
@@ -181,10 +182,31 @@ impl ImageViewer {
                     self.settings.place_frames = 0;
                 } else {
                     self.settings.place_frames -= 1;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(placement.inner_size));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                        placement.outer_position,
-                    ));
+                    #[cfg(target_os = "windows")]
+                    let hwnd_unavailable = self.settings.native_hwnd == 0;
+                    #[cfg(not(target_os = "windows"))]
+                    let hwnd_unavailable = false;
+                    if hwnd_unavailable {
+                        // The native window handle is not resolvable yet (frame 1 of creation):
+                        // the viewport builder already carries the placement, and sending
+                        // separate InnerSize + OuterPosition commands here would expose an
+                        // intermediate rectangle. Wait for the handle and place directly.
+                    } else if placement.maximized {
+                        // A maximized window owns its size and position; only the state is sent.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                            placement.inner_size,
+                        ));
+                        let position = if placement.restored {
+                            placement.outer_position
+                        } else {
+                            ctx.input(|input| input.viewport().outer_rect)
+                                .map(|outer_rect| screen.center() - outer_rect.size() * 0.5)
+                                .unwrap_or(placement.outer_position)
+                        };
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+                    }
                 }
             } else {
                 // Follow the live window: the rectangle it settles on is the one to reopen at,

@@ -111,63 +111,51 @@ impl ImageViewer {
         ))
     }
 
+    /// Where to settle the window before maximizing: `None` when it already overlaps the work
+    /// area of the display it belongs to, otherwise the same size clamped into that work area.
+    /// Executed inside the covered native maximize call so `WM_GETMINMAXINFO` picks the right
+    /// display.
     #[cfg(target_os = "windows")]
-    pub(crate) fn park_window_on_its_display(
-        &mut self,
-        hwnd: winapi::shared::windef::HWND,
+    pub(crate) fn maximize_park_rect(
+        &self,
         ctx: &egui::Context,
-    ) {
-        let Some(display) = self.current_display(ctx) else {
-            return;
-        };
-        let Some(outer) = self.main_window_rect_physical(ctx) else {
-            return;
-        };
-        // No-op while the window still overlaps the work area.
+    ) -> Option<crate::window_geometry::Rect> {
+        use crate::window_geometry::Rect;
+
+        let display = self.current_display(ctx)?;
+        let outer = self.main_window_rect_physical(ctx)?;
         let (left, top) = crate::window_geometry::clamp_into(display.work, outer);
         if left == outer.left && top == outer.top {
-            return;
+            return None;
         }
-        crate::windows_env::set_window_rect(hwnd, left, top, outer.width(), outer.height());
+        Some(Rect::new(
+            left,
+            top,
+            left + outer.width(),
+            top + outer.height(),
+        ))
     }
 
+    /// The restored floating rectangle for a native restore: the pre-maximize anchor clamped into
+    /// its display's work area, at the anchor's own size. The covered restore lands the window on
+    /// this rectangle behind its cover instead of sending an async `OuterPosition` reassert.
     #[cfg(target_os = "windows")]
-    pub(crate) fn reassert_position_after_restore(&mut self, ctx: &egui::Context) {
-        // A cloaked fullscreen exit's deferred floating layout sets `pending_viewer_rect` and
-        // places the window itself; an async OuterPosition command here could shift the hwnd off
-        // that rect and stall the transition cloak until its hard cap.
-        if self.pending_viewer_rect.is_some() {
-            return;
-        }
-        let Some(anchor) = self.maximize_restore_anchor.take() else {
-            return;
-        };
-        let ppp = ctx.pixels_per_point();
-        if !ppp.is_finite() || ppp <= 0.01 {
-            return;
-        }
+    pub(crate) fn restored_window_target_rect(
+        &self,
+        ctx: &egui::Context,
+        anchor: crate::window_geometry::Rect,
+    ) -> Option<crate::window_geometry::Rect> {
+        use crate::window_geometry::Rect;
 
-        // OS restore puts the window back where it thinks it belongs; keep it on the display
-        // the maximize started from, and overlapping that display's work area.
         let display = crate::window_geometry::display_for_window_centre(anchor)
-            .or_else(|| self.current_display(ctx));
-        let Some(display) = display else {
-            return;
-        };
-        let size = self
-            .main_window_rect_physical(ctx)
-            .map(|rect| (rect.width(), rect.height()))
-            .unwrap_or((anchor.width(), anchor.height()));
-        let (left, top) = crate::window_geometry::clamp_into(
-            display.work,
-            crate::window_geometry::Rect::new(
-                anchor.left,
-                anchor.top,
-                anchor.left + size.0,
-                anchor.top + size.1,
-            ),
-        );
-        self.send_outer_position(ctx, egui::pos2(left as f32 / ppp, top as f32 / ppp));
+            .or_else(|| self.current_display(ctx))?;
+        let (left, top) = crate::window_geometry::clamp_into(display.work, anchor);
+        Some(Rect::new(
+            left,
+            top,
+            left + anchor.width(),
+            top + anchor.height(),
+        ))
     }
 
     #[cfg(target_os = "windows")]
@@ -610,7 +598,7 @@ impl ImageViewer {
                         rect.height(),
                     );
                     if !placed {
-                        crate::windows_env::post_window_rect(hwnd, rect);
+                        crate::windows_env::post_window_rect(hwnd, rect, false);
                     }
                     ctx.request_repaint();
                     return;
@@ -636,14 +624,20 @@ impl ImageViewer {
                 self.cover_next_placement = false;
                 return;
             }
+            let touches_a_display = crate::windows_env::rect_covers_display(rect)
+                || crate::windows_env::window_covers_display(hwnd);
+            let cover_wanted = touches_a_display || self.cover_next_placement;
             let window_visible = self.startup_window_shown
                 && !self.startup_window_cloaked
                 && crate::windows_env::is_window_visible(hwnd)
                 && !crate::windows_env::is_window_cloaked(hwnd);
             if !window_visible {
+                // The window is hidden or cloaked by another owner (startup/exit/zoom stage):
+                // place without waiting for a screenshot cover, and let any required solid
+                // fallback run in the handler if it becomes visible there.
                 self.cancel_transition_cover_wait();
                 self.cover_next_placement = false;
-                if crate::windows_env::post_window_rect(hwnd, rect) {
+                if crate::windows_env::post_window_rect(hwnd, rect, cover_wanted) {
                     ctx.request_repaint();
                 }
                 return;
@@ -658,9 +652,6 @@ impl ImageViewer {
                     && cover.width == frame_w
                     && cover.height == frame_h
             });
-            let touches_a_display = crate::windows_env::rect_covers_display(rect)
-                || crate::windows_env::window_covers_display(hwnd);
-            let cover_wanted = touches_a_display || self.cover_next_placement;
             let request_in_flight = self.transition_cover_request.is_some_and(|request| {
                 request.generation == current_generation
                     && request.rect == rect
@@ -716,7 +707,8 @@ impl ImageViewer {
                 ctx.request_repaint();
                 return;
             }
-            // Waiting is over: apply the frame if it arrived, otherwise go ahead uncovered.
+            // Waiting is over: apply the frame if it arrived; otherwise the solid background
+            // fallback covers the placement in the window procedure.
             let applied_cover = if cover_is_current {
                 self.transition_cover.take()
             } else {
@@ -741,7 +733,10 @@ impl ImageViewer {
                     &cover.pixels,
                 );
             }
-            if crate::windows_env::post_window_rect(self.resolved_main_hwnd(), rect) {
+            // `cover_wanted` rides with the placement: if no screenshot arrived before the wait
+            // expired, the handler stands the solid background fallback over the rectangle and
+            // only cloaks the main window behind an opaque cover.
+            if crate::windows_env::post_window_rect(self.resolved_main_hwnd(), rect, cover_wanted) {
                 ctx.request_repaint();
             }
             return;
