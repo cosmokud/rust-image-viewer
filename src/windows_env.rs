@@ -1036,25 +1036,17 @@ pub fn clear_posted_window_rect() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-/// Hands a window its new rectangle for after the frame being drawn.
-///
-/// `cover_required` marks a placement that belongs to a transition: an opaque cover (the
-/// prepared screenshot, or the solid background fallback) must stand over the new rectangle
-/// before the window changes shape, and the main window is cloaked only behind that cover.
-pub fn post_window_rect(
-    hwnd: HWND,
+/// Stores a rectangle for the in-flight `WM_PLACE_RECT` post and rolls the record back when the
+/// post itself fails, so one transient `PostMessageW` failure cannot make an identical retry look
+/// like an already-queued no-op. Returns `true` when the same request is already queued.
+fn post_window_rect_into(
+    slot: &std::sync::Mutex<Option<PostedRect>>,
     rect: crate::window_geometry::Rect,
     cover_required: bool,
+    post: impl FnOnce() -> bool,
 ) -> bool {
-    use winapi::um::winuser::PostMessageW;
-
-    if hwnd.is_null() {
-        return false;
-    }
     {
-        let mut posted = POSTED_RECT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut posted = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if posted.as_ref().is_some_and(|existing| {
             existing.left == rect.left
                 && existing.top == rect.top
@@ -1072,18 +1064,42 @@ pub fn post_window_rect(
             cover_required,
         });
     }
-    arm_fs_watch(1500);
-    fs_trace("place", || {
-        format!(
-            "posted ({},{}) {}x{} current={:?}",
-            rect.left,
-            rect.top,
-            rect.width(),
-            rect.height(),
-            window_rect(hwnd).map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
-        )
-    });
-    unsafe { PostMessageW(hwnd, WM_PLACE_RECT, 0, 0) != 0 }
+    let posted = post();
+    if !posted {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+    posted
+}
+
+/// Hands a window its new rectangle for after the frame being drawn.
+///
+/// `cover_required` marks a placement that belongs to a transition: an opaque cover (the
+/// prepared screenshot, or the solid background fallback) must stand over the new rectangle
+/// before the window changes shape, and the main window is cloaked only behind that cover.
+pub fn post_window_rect(
+    hwnd: HWND,
+    rect: crate::window_geometry::Rect,
+    cover_required: bool,
+) -> bool {
+    use winapi::um::winuser::PostMessageW;
+
+    if hwnd.is_null() {
+        return false;
+    }
+    post_window_rect_into(&POSTED_RECT, rect, cover_required, || {
+        arm_fs_watch(1500);
+        fs_trace("place", || {
+            format!(
+                "posted ({},{}) {}x{} current={:?}",
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                window_rect(hwnd).map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
+            )
+        });
+        unsafe { PostMessageW(hwnd, WM_PLACE_RECT, 0, 0) != 0 }
+    })
 }
 
 /// Applies the rectangle a `WM_PLACE_RECT` carries.
@@ -3350,8 +3366,26 @@ pub fn cancel_covered_transition_keep_cloak() {
     hide_ghost_window();
 }
 
-/// Cancels a covered transition for minimize or zoom-stage takeover. Hides the ghost and
-/// uncloaks `main_hwnd` only when this tracker owns the cloak and no external owner is active.
+/// Ends a covered transition while the app stays on screen: uncloaks `main_hwnd` underneath the
+/// still-covering ghost first, flushes DWM so the uncloaked window is composed, and only then
+/// hides the ghost. Hiding the ghost first would expose one composed frame of desktop through a
+/// still-cloaked main window in the cancel and WM_GHOST_DOWN safety paths.
+fn reveal_before_hiding_ghost(
+    uncloak: bool,
+    uncloak_window: impl FnOnce(),
+    flush: impl FnOnce(),
+    hide_ghost: impl FnOnce(),
+) {
+    if uncloak {
+        uncloak_window();
+        flush();
+    }
+    hide_ghost();
+}
+
+/// Cancels a covered transition for minimize or zoom-stage takeover. Uncloaks `main_hwnd` only
+/// when this tracker owns the cloak and no external owner is active, underneath the covering
+/// ghost, before hiding the ghost.
 pub fn cancel_covered_transition_uncloak(hwnd: HWND, external_owner: bool) {
     let (active, owns) = {
         let mut state = TRANSITION_CLOAK
@@ -3362,16 +3396,42 @@ pub fn cancel_covered_transition_uncloak(hwnd: HWND, external_owner: bool) {
         *state = TransitionCloakState::INACTIVE;
         (active, owns)
     };
-    hide_ghost_window();
-    if active
+    let uncloak = active
         && owns
         && !external_owner
         && !crate::windows_zoom_stage::is_zoom_session_active()
-        && !hwnd.is_null()
-    {
-        unsafe { winapi::um::dwmapi::DwmFlush() };
-        set_window_cloaked(hwnd, false);
-    }
+        && !hwnd.is_null();
+    reveal_before_hiding_ghost(
+        uncloak,
+        || {
+            set_window_cloaked(hwnd, false);
+        },
+        || unsafe {
+            winapi::um::dwmapi::DwmFlush();
+        },
+        hide_ghost_window,
+    );
+}
+
+/// Seeds a covered transition for unit tests that exercise cancellation before parking.
+#[cfg(test)]
+pub(crate) fn seed_test_transition_cloak(target: crate::window_geometry::Rect) {
+    arm_covered_state(std::ptr::null_mut(), target, true, true, true);
+}
+
+/// Seeds a queued `WM_PLACE_RECT` for unit tests that exercise placement cleanup.
+#[cfg(test)]
+pub(crate) fn seed_test_posted_window_rect(rect: crate::window_geometry::Rect) {
+    post_window_rect_into(&POSTED_RECT, rect, true, || true);
+}
+
+/// True while a `WM_PLACE_RECT` rectangle is queued for the next frame.
+#[cfg(test)]
+pub(crate) fn test_posted_window_rect_pending() -> bool {
+    POSTED_RECT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
 }
 
 /// Handles the hard-cap `WM_GHOST_DOWN` safety message for the current cover generation.
@@ -3398,11 +3458,16 @@ fn handle_safety_ghost_down(hwnd: HWND, posted_generation: u64) {
         *state = TransitionCloakState::INACTIVE;
         uncloak
     };
-    hide_ghost_window();
-    if uncloak {
-        unsafe { winapi::um::dwmapi::DwmFlush() };
-        set_window_cloaked(hwnd, false);
-    }
+    reveal_before_hiding_ghost(
+        uncloak,
+        || {
+            set_window_cloaked(hwnd, false);
+        },
+        || unsafe {
+            winapi::um::dwmapi::DwmFlush();
+        },
+        hide_ghost_window,
+    );
 }
 
 // ── Covered native maximize/restore ──────────────────────────────────────────────────
@@ -6818,5 +6883,70 @@ mod dpi_change_tests {
         });
         assert!(normal_consulted);
         assert_eq!(chosen, Some(stale_normal));
+    }
+
+    #[test]
+    fn failed_placement_post_rolls_back_the_queued_rect_for_retries() {
+        let slot = std::sync::Mutex::new(None);
+        let rect = Rect::new(100, 120, 1100, 820);
+
+        let posted = post_window_rect_into(&slot, rect, true, || false);
+        assert!(!posted);
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "a failed PostMessageW must clear the queued rect"
+        );
+
+        // The identical retry must reach PostMessageW again instead of deduping as a
+        // false-success no-op.
+        let mut posted_again = false;
+        let posted = post_window_rect_into(&slot, rect, true, || {
+            posted_again = true;
+            true
+        });
+        assert!(posted);
+        assert!(
+            posted_again,
+            "the identical retry after a failed post must post again"
+        );
+        assert!(slot.lock().unwrap().is_some());
+
+        // With the same request still queued, an identical retry stays a no-op success.
+        let mut reposted = false;
+        let posted = post_window_rect_into(&slot, rect, true, || {
+            reposted = true;
+            true
+        });
+        assert!(posted);
+        assert!(!reposted, "an identical queued request must not post twice");
+    }
+
+    #[test]
+    fn covered_transition_cancel_uncloaks_before_hiding_the_ghost() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        reveal_before_hiding_ghost(
+            true,
+            || steps.borrow_mut().push("uncloak"),
+            || steps.borrow_mut().push("flush"),
+            || steps.borrow_mut().push("hide_ghost"),
+        );
+        assert_eq!(
+            steps.into_inner(),
+            ["uncloak", "flush", "hide_ghost"],
+            "main_hwnd must be uncloaked and composed underneath the ghost before the ghost hides"
+        );
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        reveal_before_hiding_ghost(
+            false,
+            || steps.borrow_mut().push("uncloak"),
+            || steps.borrow_mut().push("flush"),
+            || steps.borrow_mut().push("hide_ghost"),
+        );
+        assert_eq!(
+            steps.into_inner(),
+            ["hide_ghost"],
+            "without an owned cloak only the ghost hides"
+        );
     }
 }

@@ -48,6 +48,55 @@ fn sync_dialog_dark_titlebar(title: &str, dark_mode: bool) {
     crate::windows_env::set_window_dark_titlebar(hwnd as winapi::shared::windef::HWND, dark_mode);
 }
 
+/// Places a dialog's native window at its centered rectangle in one native call, deriving the
+/// outer size from the live outer/inner rectangles so the title bar and border are preserved when
+/// the requested inner size differs from the one the window currently has. Returns `false` when
+/// the handle or the real viewport rectangles are not available yet (frame 1 of creation), so
+/// the viewport builder's size and position stand alone until the handle exists.
+#[cfg(target_os = "windows")]
+fn place_dialog_window_natively(
+    ctx: &egui::Context,
+    title: &str,
+    screen: egui::Rect,
+    size: egui::Vec2,
+) -> bool {
+    let hwnd = side_window_hwnd(title);
+    if hwnd == 0 {
+        return false;
+    }
+    let (outer, inner) = ctx.input(|input| {
+        let viewport = input.viewport();
+        (viewport.outer_rect, viewport.inner_rect)
+    });
+    let Some(outer_rect) = outer else {
+        return false;
+    };
+    let ppp = ctx.pixels_per_point();
+    if !ppp.is_finite() || ppp <= 0.01 {
+        return false;
+    }
+    let current_inner = inner.map(|rect| rect.size()).unwrap_or(size);
+    let outer_size = outer_rect.size() + (size - current_inner);
+    let centered = screen.center() - outer_size * 0.5;
+    crate::windows_env::set_window_rect(
+        hwnd as winapi::shared::windef::HWND,
+        (centered.x * ppp).round() as i32,
+        (centered.y * ppp).round() as i32,
+        (outer_size.x * ppp).round() as i32,
+        (outer_size.y * ppp).round() as i32,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn dialog_hwnd_unavailable(title: &str) -> bool {
+    side_window_hwnd(title) == 0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn dialog_hwnd_unavailable(_title: &str) -> bool {
+    false
+}
+
 /// Runs one frame of a detached confirmation window.
 ///
 /// Returns `None` while the window is still open, and the user's choice on the frame the
@@ -103,12 +152,23 @@ pub(crate) fn dialog_window_frame(
         // few frames until the native window settles on them.
         if 0 < *place_frames {
             *place_frames -= 1;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-            if let Some(outer_rect) = ctx.input(|input| input.viewport().outer_rect) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                    screen.center() - outer_rect.size() * 0.5,
-                ));
+            #[cfg(target_os = "windows")]
+            let placed_natively = place_dialog_window_natively(ctx, title, screen, size);
+            #[cfg(not(target_os = "windows"))]
+            let placed_natively = false;
+            if placed_natively {
+                *place_frames = 0;
+            } else if !dialog_hwnd_unavailable(title) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                if let Some(outer_rect) = ctx.input(|input| input.viewport().outer_rect) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                        screen.center() - outer_rect.size() * 0.5,
+                    ));
+                }
             }
+            // else: frame 1 of creation — the viewport builder already carries the size and
+            // initial position, and separate InnerSize + OuterPosition commands here would
+            // expose an intermediate rectangle. Wait for the handle and place directly.
             if *place_frames == DIALOG_WINDOW_PLACE_FRAMES - 1 {
                 // A dialog opened from a menu or a shortcut takes the keyboard immediately, so
                 // Esc/Enter work without the user clicking into the window first.

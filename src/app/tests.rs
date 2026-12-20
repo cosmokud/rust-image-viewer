@@ -2607,6 +2607,42 @@ pub(crate) fn fast_exit_prepares_runtime_work_before_setting_exit() {
     assert!(viewer.manga_loader.is_none());
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn parking_viewer_cancels_covered_transition_and_clears_posted_placements() {
+    let mut viewer = ImageViewer::default();
+    let pending = crate::window_geometry::Rect::new(10, 20, 810, 620);
+    viewer.pending_viewer_rect = Some(pending);
+    viewer.transition_cover = Some(TransitionCover {
+        generation: 0,
+        rect: pending,
+        width: 1,
+        height: 1,
+        pixels: vec![0],
+        source_crop: None,
+    });
+    viewer.transition_cover_waits = 2;
+    crate::windows_env::seed_test_transition_cloak(pending);
+    crate::windows_env::seed_test_posted_window_rect(pending);
+    assert!(crate::windows_env::transition_cloak_active());
+    assert!(crate::windows_env::test_posted_window_rect_pending());
+
+    // The cleanup hide_viewer_window runs before parking the viewer.
+    viewer.cancel_viewer_placements_for_park();
+
+    assert!(viewer.pending_viewer_rect.is_none());
+    assert!(viewer.transition_cover.is_none());
+    assert_eq!(viewer.transition_cover_waits, 0);
+    assert!(
+        !crate::windows_env::transition_cloak_active(),
+        "an in-flight covered transition must be cancelled before parking so it cannot uncloak the parked window"
+    );
+    assert!(
+        !crate::windows_env::test_posted_window_rect_pending(),
+        "a queued rect must not move the parked window back on-screen"
+    );
+}
+
 #[test]
 pub(crate) fn native_close_request_without_marks_short_circuits_remaining_frame_work() {
     let viewer = ImageViewer::default();

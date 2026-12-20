@@ -78,7 +78,6 @@ fn zoom_trace_prefix(
     )
 }
 
-#[cfg(target_os = "windows")]
 /// True when cancelling a zoom session while the main window is cloaked must wait for DWM to
 /// compose the uncloaked main window before the stage is removed. Exiting or minimizing skips the
 /// wait: the window is about to be hidden or minimized by the OS, so a composition pause would
@@ -427,11 +426,15 @@ impl ImageViewer {
             if let Some(session) = self.floating_zoom_session.take() {
                 let main_hwnd = self.resolved_main_hwnd();
                 let minimizing = crate::windows_env::is_window_minimized(main_hwnd);
+                let exiting = self.should_exit;
                 let flush_before_hide = zoom_stage_cancel_needs_compose_flush(
                     session.main_cloaked,
-                    self.should_exit || self.viewer_window_hidden || minimizing,
+                    exiting || self.viewer_window_hidden || minimizing,
                 );
-                if session.main_cloaked && !main_hwnd.is_null() {
+                // The exit path owns the cloaks: never uncloak the viewer back into a visible
+                // desktop while it is being hidden for exit. Otherwise uncloak underneath the
+                // still-covering zoom stage, flush, then hide the stage.
+                if session.main_cloaked && !main_hwnd.is_null() && !exiting {
                     crate::windows_env::set_window_cloaked(main_hwnd, false);
                 }
                 if flush_before_hide {

@@ -96,9 +96,22 @@ impl ImageViewer {
             // A parked reveal from an earlier reopen must not uncloak the window while parked.
             self.startup_reveal = None;
             self.startup_window_cloaked = false;
+            self.cancel_viewer_placements_for_park();
             crate::windows_env::park_window_offscreen(self.resolved_main_hwnd());
         }
         ctx.request_repaint();
+    }
+
+    /// Cancels placement work still aimed at the on-screen viewer before it is parked: drops an
+    /// in-flight covered transition without uncloaking it, hides its resize ghost, and clears
+    /// queued placements so nothing moves the parked window back on-screen.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn cancel_viewer_placements_for_park(&mut self) {
+        crate::windows_env::cancel_covered_transition_keep_cloak();
+        self.pending_viewer_rect = None;
+        crate::windows_env::clear_posted_window_rect();
+        crate::windows_env::clear_posted_native_window_state();
+        self.cancel_transition_cover_wait();
     }
 
     /// Brings the viewer back after it was closed behind the Settings/Stash windows.
@@ -449,6 +462,21 @@ impl ImageViewer {
             self.cancel_floating_zoom_stage_immediately();
             return;
         }
+
+        // Hide every top-level window this app's UI thread owns (viewer, Stash, Settings,
+        // dialogs, metadata viewer, resize ghost and zoom stage) at the DWM compositor before
+        // anything can uncloak the viewer or the optional config saves can block: eframe still
+        // clears and presents (1-2 frames) before the close command destroys the windows, which
+        // would show solid background frames or an uncloaked viewer on whichever window was
+        // still visible. Any transition ghost is hidden first, and the cloak is left in place
+        // because the exit path owns the cloaks from here.
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows_env::clear_posted_native_window_state();
+            crate::windows_env::cancel_covered_transition_keep_cloak();
+            crate::windows_env::hide_all_app_windows_for_exit();
+        }
+
         self.should_exit = true;
         self.cancel_floating_zoom_stage_immediately();
 
@@ -462,19 +490,6 @@ impl ImageViewer {
         }
         if self.settings.save_due_at.take().is_some() {
             self.config.save();
-        }
-
-        // Hide every top-level window this app's UI thread owns (viewer, Stash, Settings,
-        // dialogs, metadata viewer, resize ghost and zoom stage) at the DWM compositor before
-        // their media/textures are dropped: eframe still clears and presents (1-2 frames)
-        // before the close command destroys the windows, which would show solid background
-        // frames on whichever window was still visible. Any transition ghost is hidden first,
-        // and the cloak is left in place because the exit path owns the cloaks from here.
-        #[cfg(target_os = "windows")]
-        {
-            crate::windows_env::clear_posted_native_window_state();
-            crate::windows_env::cancel_covered_transition_keep_cloak();
-            crate::windows_env::hide_all_app_windows_for_exit();
         }
 
         self.discard_runtime_work_for_exit();
