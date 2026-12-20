@@ -19,6 +19,11 @@ impl eframe::App for ImageViewer {
 
         if ctx.input(|i| i.raw.viewport().minimized.unwrap_or(false)) {
             self.cancel_floating_zoom_stage_immediately();
+            #[cfg(target_os = "windows")]
+            crate::windows_env::cancel_covered_transition_uncloak(
+                self.resolved_main_hwnd(),
+                self.startup_window_cloaked || self.should_exit,
+            );
             if let Some(ref mut player) = self.video_player {
                 if player.is_playing() {
                     player.pause_async();
@@ -42,6 +47,10 @@ impl ImageViewer {
     pub(crate) fn draw_frame(&mut self, ui: &mut egui::Ui) {
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
+        // Message handlers outside the frame loop (OS maximize/restore, DPI, chord redirects) need
+        // a way to wake an idle winit/eframe loop to step a covered transition's reveal.
+        #[cfg(target_os = "windows")]
+        crate::windows_zoom_stage::register_egui_ctx(ctx);
         // Only read the clock for the trace: a disabled frame must not pay for it.
         let frame_started = crate::diag::enabled().then(Instant::now);
         // Snapshot physical numpad keys before any input/capture handling this frame
@@ -189,6 +198,11 @@ impl ImageViewer {
         // When minimized, skip most processing to save CPU/GPU
         if is_minimized {
             self.cancel_floating_zoom_stage_immediately();
+            #[cfg(target_os = "windows")]
+            crate::windows_env::cancel_covered_transition_uncloak(
+                self.resolved_main_hwnd(),
+                self.startup_window_cloaked || self.should_exit,
+            );
             // Pause video playback when minimized to save CPU
             if let Some(ref mut player) = self.video_player {
                 if player.is_playing() {
@@ -414,9 +428,6 @@ impl ImageViewer {
                     || self.should_exit
                     || self.floating_zoom_stage_active(),
             );
-            if self.startup_window_shown && !self.startup_window_cloaked {
-                crate::windows_env::step_resize_ghost();
-            }
         }
 
         self.drive_fullscreen_trace(ctx);
@@ -531,16 +542,18 @@ impl ImageViewer {
                         // The rect comes from the display the window is on, in physical pixels, so a
                         // window moved to monitor 2 fills monitor 2 with no scale-derived gap.
                         self.request_borderless_fullscreen_rect(ctx);
-                        // Cloak at DWM until the first final fullscreen frame at the deferred
-                        // layout's placement has been presented. Only a solo floating-to-fullscreen
-                        // toggle takes this path (never fullscreen exit); startup and the floating
-                        // zoom stage own their own cloaks and the arm helper leaves those untouched.
+                        // Every floating-to-fullscreen toggle places behind the covered transition
+                        // (screenshot cover or solid background fallback, with the main window
+                        // cloaked only behind that cover) — solo, strip/manga, titlebar reentry
+                        // and empty views alike. Nothing is cloaked while the screenshot cover is
+                        // still being waited for.
                         #[cfg(target_os = "windows")]
-                        if let Some(rect) = self.entry_transition_cloak_target(mode_before_toggle) {
-                            crate::windows_env::arm_transition_cloak(
-                                self.resolved_main_hwnd(),
-                                rect,
-                            );
+                        if self
+                            .entry_transition_cloak_target(mode_before_toggle)
+                            .is_some()
+                        {
+                            self.cover_next_placement = true;
+                            ctx.request_repaint();
                         }
                     }
                 } else {
@@ -634,13 +647,15 @@ impl ImageViewer {
                         self.pending_media_layout = reset_floating_fit
                             && matches!(self.current_media_type, Some(MediaType::Video));
                     }
-                    // Cloak at DWM until the first final floating frame at the deferred layout's
-                    // placement has been presented. Only a solo fullscreen exit to floating takes
-                    // this path (never fullscreen entry); startup and the floating zoom stage own
-                    // their own cloaks and the arm helper leaves those untouched.
+                    // Every fullscreen-to-floating exit places behind the covered transition —
+                    // solo, strip/manga, titlebar reentry and empty views alike.
                     #[cfg(target_os = "windows")]
-                    if let Some(rect) = self.exit_transition_cloak_target(mode_before_toggle) {
-                        crate::windows_env::arm_transition_cloak(self.resolved_main_hwnd(), rect);
+                    if self
+                        .exit_transition_cloak_target(mode_before_toggle)
+                        .is_some()
+                    {
+                        self.cover_next_placement = true;
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -683,14 +698,51 @@ impl ImageViewer {
                     // Remember where the window stood, so a later restore can put it back on the
                     // display it came from instead of wherever the OS thinks it belongs.
                     self.maximize_restore_anchor = self.main_window_rect_physical(ctx);
-                    // `SW_MAXIMIZE` sizes off the display holding the window, but only after the
-                    // move: a window half off a seam would maximize onto the wrong one. Written
-                    // synchronously, so the proc's `WM_GETMINMAXINFO` answer sees the new centre.
-                    self.park_window_on_its_display(hwnd, ctx);
-                }
-                let _ = crate::windows_env::set_window_maximized(hwnd, maximize);
-                if !maximize {
-                    self.reassert_position_after_restore(ctx);
+                    // `SW_MAXIMIZE` sizes off the display holding the window, so a window half off
+                    // a seam is parked on its display inside the covered call, where the proc's
+                    // `WM_GETMINMAXINFO` answer sees the new centre.
+                    let park = self.maximize_park_rect(ctx);
+                    let display = self.current_display(ctx);
+                    // A natively maximized fullscreen window carries its own frame, so the
+                    // fullscreen-display pass skips it: record the display origin here so the
+                    // covered transition's frame-ready check still sees a fitted fullscreen frame.
+                    if self.mode().is_fullscreen() && self.fullscreen_display_origin.is_none() {
+                        if let Some(display) = display {
+                            self.fullscreen_display_origin =
+                                Some((display.monitor.left, display.monitor.top));
+                        }
+                    }
+                    let target = display
+                        .map(crate::window_geometry::maximized_rect)
+                        .or_else(|| crate::windows_env::native_maximize_target(hwnd))
+                        .or(self.maximize_restore_anchor);
+                    if let Some(target) = target {
+                        if !crate::windows_env::post_native_window_state(hwnd, true, target, park) {
+                            // Posting failed: apply behind the same covered call rather than
+                            // calling ShowWindow naked inside the frame.
+                            crate::windows_env::apply_native_window_state_now(
+                                hwnd, true, target, park,
+                            );
+                        }
+                    }
+                } else {
+                    let anchor = self.maximize_restore_anchor.take();
+                    let target = anchor
+                        .and_then(|anchor| self.restored_window_target_rect(ctx, anchor))
+                        .or_else(|| crate::windows_env::native_restore_target(hwnd));
+                    let posted = target.is_some_and(|target| {
+                        crate::windows_env::post_native_window_state(hwnd, false, target, None)
+                    });
+                    if !posted {
+                        if let Some(target) = target {
+                            crate::windows_env::apply_native_window_state_now(
+                                hwnd, false, target, None,
+                            );
+                        } else {
+                            // Could not compute a cover target: keep the anchor for a later path.
+                            self.maximize_restore_anchor = anchor;
+                        }
+                    }
                 }
             }
 
@@ -1094,9 +1146,8 @@ impl ImageViewer {
             repaint_reason = "transition-cloak";
             ctx.request_repaint_after(Duration::from_millis(8));
         } else if resize_ghost_active() {
-            // Keep frames coming while the resize ghost is up so `step_resize_ghost` can take it
-            // down once a frame for the new rectangle was painted and flushed. `GHOST_LATEST`
-            // bounds the wait even if the app stalls.
+            // Kept for the unified cover helper: any active cover transition already schedules
+            // frames above; this branch keeps frames coming if only the ghost is tracked.
             repaint_reason = "resize-ghost";
             ctx.request_repaint_after(Duration::from_millis(8));
         } else if let Some(grace_remaining) = floating_zoom_settle_grace {
@@ -1299,18 +1350,12 @@ impl ImageViewer {
         // be drawn first, so the window's new area is covered by the very frame it is placed in.
         self.apply_pending_viewer_rect(ctx);
 
-        // The frame laid out here is the one painted next, so the picture standing over a resize
-        // can come down with it. A frame whose layout switch is still waiting for the window to
-        // reach its target rectangle is not that frame yet: keep the cover up until the first
-        // frame laid out for the new size has been painted (the hard cap still bounds the wait).
-        #[cfg(target_os = "windows")]
-        if self.pending_floating_layout.is_none() && !self.mode_state.pending_fullscreen_layout() {
-            crate::windows_env::note_viewer_frame_painted();
-        }
-        // A transition cloak (cross-monitor Win+Shift+arrow hop, DPI change, or cloaked
-        // fullscreen exit) is uncloaked at the start of the next frame once a frame laid out
-        // final at its target is counted here and presented. Startup, exit and the floating zoom
-        // stage own their own cloaks and are never taken over or uncloaked here.
+        // A covered transition (chord hop, DPI change, fullscreen toggle, native maximize/restore,
+        // or app placement) advances at the start of the next frame once a frame laid out final
+        // at its target is counted here and presented. The count is only incremented when the
+        // layout is ready and the live rectangle is at the target, so the reveal waits for two
+        // such frames before uncloaking underneath the opaque ghost. Startup, exit and the
+        // floating zoom stage own their own cloaks and are never taken over or uncloaked here.
         #[cfg(target_os = "windows")]
         {
             let hwnd = self.resolved_main_hwnd();

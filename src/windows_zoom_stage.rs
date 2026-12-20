@@ -82,6 +82,11 @@ fn request_egui_repaint() {
     }
 }
 
+/// Wakes an idle eframe loop immediately (used by covered transition message handlers).
+pub fn request_repaint_now() {
+    request_egui_repaint();
+}
+
 #[cfg(test)]
 pub fn is_zoom_capture_armed() -> bool {
     ZOOM_CAPTURE_ARMED.load(Ordering::SeqCst)

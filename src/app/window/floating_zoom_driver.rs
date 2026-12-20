@@ -679,6 +679,11 @@ impl ImageViewer {
         // Wait one DWM composition before cloaking main_hwnd so zoom_hwnd is on screen (0px vanish flash on both zoom-in and zoom-out).
         crate::windows_zoom_stage::dwm_flush();
         let last_committed_c_refresh = crate::windows_zoom_stage::dwm_composition_refresh_count();
+        // The zoom stage takes over the cloak: any covered transition's ghost is hidden and a
+        // cloak it owned is released underneath the already-flushed opaque stage frame, then the
+        // zoom cloak is applied on the next line.
+        crate::windows_env::cancel_covered_transition_uncloak(main_hwnd, false);
+        crate::windows_env::clear_posted_native_window_state();
         let cloaked = crate::windows_env::set_window_cloaked(main_hwnd, true);
         if !cloaked {
             if let Some(stage) = self.zoom_stage_window.as_mut() {

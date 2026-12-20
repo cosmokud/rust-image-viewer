@@ -1780,31 +1780,95 @@ pub(crate) fn solo_fullscreen_entry_arms_transition_until_final_fullscreen_frame
     set_test_mode(&mut viewer, floating_mode);
     viewer.pending_viewer_rect = Some(crate::window_geometry::Rect::new(0, 0, 1920, 1080));
     viewer.set_pending_fullscreen_layout(false);
-    assert!(viewer
-        .entry_transition_cloak_target(floating_mode)
-        .is_none());
+    // The covered transition applies to every floating entry, including titlebar reentry where
+    // no deferred fullscreen layout is pending.
+    assert_eq!(
+        viewer.entry_transition_cloak_target(floating_mode),
+        viewer.pending_viewer_rect
+    );
 
     viewer.set_pending_fullscreen_layout(true);
     assert_eq!(
         viewer.entry_transition_cloak_target(floating_mode),
         viewer.pending_viewer_rect
     );
+    assert_eq!(
+        viewer.entry_transition_cloak_target(Mode::FloatingSolo(MangaLayoutMode::Masonry)),
+        viewer.pending_viewer_rect,
+        "non-solo layouts also take the covered entry path"
+    );
     assert!(
         viewer
             .entry_transition_cloak_target(Mode::Strip(MangaLayoutMode::LongStrip))
             .is_none(),
-        "a strip toggle never arms the entry transition cloak"
+        "a fullscreen mode never arms the entry transition"
     );
     assert!(
         viewer
             .entry_transition_cloak_target(Mode::FullscreenSolo(MangaLayoutMode::LongStrip))
             .is_none(),
-        "a fullscreen toggle never arms the entry transition cloak"
+        "a fullscreen toggle never arms the entry transition"
     );
     assert!(!viewer.transition_cloak_frame_ready());
 
     viewer.set_pending_fullscreen_layout(false);
     assert!(viewer.transition_cloak_frame_ready());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn strip_and_non_solo_fullscreen_toggles_use_the_covered_transition_path() {
+    use crate::window_geometry::Rect;
+
+    // Every fullscreen mode's exit is covered when it has a pending placement: solo and
+    // strip/manga (every layout) alike.
+    for mode in [
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+        Mode::FullscreenSolo(MangaLayoutMode::Masonry),
+        Mode::FullscreenSolo(MangaLayoutMode::Gallery),
+        Mode::Strip(MangaLayoutMode::LongStrip),
+        Mode::Strip(MangaLayoutMode::Masonry),
+        Mode::Strip(MangaLayoutMode::Gallery),
+    ] {
+        let mut viewer = floating_media_viewer(400, 300);
+        set_test_mode(&mut viewer, mode);
+        let pending = Rect::new(10, 20, 810, 620);
+        viewer.pending_viewer_rect = Some(pending);
+        assert_eq!(
+            viewer.exit_transition_cloak_target(mode),
+            Some(pending),
+            "{mode:?} exit must use the covered transition path"
+        );
+    }
+
+    // Every floating solo layout's entry is covered, including titlebar strip entry where no
+    // fullscreen layout is deferred and empty/no-media views where pending layout is cleared.
+    for layout in [
+        MangaLayoutMode::LongStrip,
+        MangaLayoutMode::Masonry,
+        MangaLayoutMode::Gallery,
+    ] {
+        let floating = Mode::FloatingSolo(layout);
+        let mut viewer = floating_media_viewer(400, 300);
+        set_test_mode(&mut viewer, floating);
+        let pending = Rect::new(0, 0, 1920, 1080);
+        viewer.pending_viewer_rect = Some(pending);
+        viewer.set_pending_fullscreen_layout(false);
+        assert_eq!(
+            viewer.entry_transition_cloak_target(floating),
+            Some(pending),
+            "floating {layout:?} entry must use the covered transition path"
+        );
+    }
+
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.pending_viewer_rect = Some(Rect::new(0, 0, 100, 100));
+    assert!(viewer
+        .exit_transition_cloak_target(Mode::FloatingSolo(MangaLayoutMode::LongStrip))
+        .is_none());
+    assert!(viewer
+        .entry_transition_cloak_target(Mode::FullscreenSolo(MangaLayoutMode::LongStrip))
+        .is_none());
 }
 
 #[test]

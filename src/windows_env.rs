@@ -462,17 +462,41 @@ pub const WM_PLACE_RECT: UINT = 0x8000 + 0x4D52;
 /// Posted to the window when the picture over a resize has stood long enough.
 const WM_GHOST_DOWN: UINT = 0x8000 + 0x4D53;
 
+/// Carries a covered native maximize/restore to the window, after the frame is presented.
+const WM_NATIVE_WINDOW_STATE: UINT = 0x8000 + 0x4D54;
+
 /// Which cover the message that comes back belongs to, so a late one cannot take down a newer.
 static GHOST_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Hard-cap safety: a stalled app or an idle message loop can never leave the picture standing.
 ///
-/// `step_resize_ghost` normally takes the cover down once a frame for the new rectangle has been
-/// painted and flushed; this is only the fallback if that never happens.
-const GHOST_DOWN_SAFETY_DELAY: std::time::Duration = GHOST_LATEST;
+/// The frame loop normally reveals and hides the ghost well before this; this is only the
+/// fallback if the UI thread stops pumping altogether.
+const GHOST_DOWN_SAFETY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The rectangle a posted `WM_PLACE_RECT` carries.
-static POSTED_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
+/// The rectangle a posted `WM_PLACE_RECT` carries, and whether it must be covered.
+#[derive(Clone, Copy, Debug)]
+struct PostedRect {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    cover_required: bool,
+}
+
+static POSTED_RECT: std::sync::Mutex<Option<PostedRect>> = std::sync::Mutex::new(None);
+
+/// A native maximize/restore posted for the covered placement after the current frame.
+#[derive(Clone, Copy, Debug)]
+struct NativeWindowStateRequest {
+    maximize: bool,
+    target: crate::window_geometry::Rect,
+    /// Position to settle the window at before maximizing so it picks the right display.
+    park: Option<crate::window_geometry::Rect>,
+}
+
+static POSTED_NATIVE_WINDOW_STATE: std::sync::Mutex<Option<NativeWindowStateRequest>> =
+    std::sync::Mutex::new(None);
 
 /// True when the native window is currently visible (`WS_VISIBLE`).
 pub fn is_window_visible(hwnd: HWND) -> bool {
@@ -946,7 +970,15 @@ pub fn clear_posted_window_rect() {
 }
 
 /// Hands a window its new rectangle for after the frame being drawn.
-pub fn post_window_rect(hwnd: HWND, rect: crate::window_geometry::Rect) -> bool {
+///
+/// `cover_required` marks a placement that belongs to a transition: an opaque cover (the
+/// prepared screenshot, or the solid background fallback) must stand over the new rectangle
+/// before the window changes shape, and the main window is cloaked only behind that cover.
+pub fn post_window_rect(
+    hwnd: HWND,
+    rect: crate::window_geometry::Rect,
+    cover_required: bool,
+) -> bool {
     use winapi::um::winuser::PostMessageW;
 
     if hwnd.is_null() {
@@ -956,7 +988,13 @@ pub fn post_window_rect(hwnd: HWND, rect: crate::window_geometry::Rect) -> bool 
         let mut posted = POSTED_RECT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *posted = Some((rect.left, rect.top, rect.width(), rect.height()));
+        *posted = Some(PostedRect {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width(),
+            height: rect.height(),
+            cover_required,
+        });
     }
     arm_fs_watch(1500);
     fs_trace("place", || {
@@ -978,69 +1016,85 @@ fn place_posted_rect(hwnd: HWND) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
-    if let Some((left, top, width, height)) = posted {
-        crate::diag::trace(
-            "rect",
-            &format!("placing the posted rect ({left},{top}) {width}x{height}"),
-        );
-        fs_trace("place", || {
-            format!("applying ({left},{top}) {width}x{height}")
-        });
-        // With the placement, not on its own: the frame recalculation discards the composited
-        // content, which is invisible only when the very next thing is the new rectangle.
-        strip_thick_frame(hwnd);
-        let covers = covers_display(left, top, width, height);
-        // A resize that takes the window to a display, or off one, leaves the surface it is
-        // composited from empty until the next frame is painted: the frame the app just painted
-        // stands over it while that happens.
-        // Any placement the app gave a frame is covered with it: a resize empties the window
-        // whatever it grows into, over a display or not. Which placements those are is the app's
-        // call — one of another rectangle drops its frame unshown.
-        //
-        // The picture has to be on screen before the rectangle changes. The hole is the
-        // composition the resize lands in, so a picture queued alongside the resize is not there
-        // yet: it is presented first, and the resize follows it.
-        let visible = is_window_visible(hwnd) && !is_window_cloaked(hwnd);
-        let covered = if visible {
-            show_prepared_cover(left, top, width, height)
-        } else {
-            let mut prepared = PREPARED_COVER
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            drop_prepared_cover(prepared.take());
-            false
-        };
-        if covered {
+    let Some(PostedRect {
+        left,
+        top,
+        width,
+        height,
+        cover_required,
+    }) = posted
+    else {
+        return;
+    };
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    crate::diag::trace(
+        "rect",
+        &format!("placing the posted rect ({left},{top}) {width}x{height}"),
+    );
+    fs_trace("place", || {
+        format!("applying ({left},{top}) {width}x{height}")
+    });
+
+    let target = crate::window_geometry::Rect::new(left, top, left + width, top + height);
+    let covers = covers_display(left, top, width, height);
+    let zoom_active = crate::windows_zoom_stage::is_zoom_session_active();
+    let (our_transition_active, our_cloak) = {
+        let state = TRANSITION_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.active, state.active && state.owns_cloak)
+    };
+    let already_cloaked = is_window_cloaked(hwnd);
+    let window_visible = is_window_visible(hwnd);
+    // Our own transition's cloak must not hide the fact that this window is ours to cover:
+    // only an external owner (startup, exit, zoom stage) makes it off-limits.
+    let can_cover = window_visible && (!already_cloaked || our_cloak) && !zoom_active;
+    let cover_required_now = cover_required || our_transition_active;
+    // The opaque cover has to be on screen before anything about the window changes. The hole is
+    // the composition the resize lands in, so a picture queued alongside the resize is not there
+    // yet: it is presented first, and the rectangle follows it. When the screenshot frame never
+    // arrived, the solid background fallback stands in its place.
+    let covered = if can_cover && cover_required_now {
+        let shown = show_cover_for_placement(left, top, width, height, true);
+        if shown {
             unsafe { winapi::um::dwmapi::DwmFlush() };
             fs_trace("ghost", || "synced".to_string());
         }
-        RESTORE_WRITE.store(true, Ordering::SeqCst);
-        set_window_rect(hwnd, left, top, width, height);
-        fs_trace("place", || "applied".to_string());
-        if covered {
-            note_cover_placed();
-            // `step_resize_ghost` takes the picture down once a frame for the new rectangle was
-            // painted and flushed; this thread is only the hard-cap safety for a stalled app or
-            // an idle message loop, so it waits the full `GHOST_LATEST` window instead of
-            // racing the frame that replaces the cover.
-            let generation = GHOST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-            let window = hwnd as usize;
-            std::thread::spawn(move || {
-                std::thread::sleep(GHOST_DOWN_SAFETY_DELAY);
-                unsafe {
-                    winapi::um::winuser::PostMessageW(
-                        window as HWND,
-                        WM_GHOST_DOWN,
-                        generation as WPARAM,
-                        0,
-                    );
-                }
-            });
+        shown
+    } else {
+        discard_prepared_cover();
+        false
+    };
+    // Never cloak bare: only behind the opaque cover that is already on screen, and never a
+    // cloak another owner holds (startup preroll, exit, or the floating zoom stage).
+    let mut owns_cloak = false;
+    if covered {
+        if already_cloaked {
+            owns_cloak = our_cloak && !zoom_active;
+        } else if may_cloak_behind_cover(covered, window_visible, already_cloaked, zoom_active) {
+            if set_window_cloaked(hwnd, true) {
+                unsafe { winapi::um::dwmapi::DwmFlush() };
+                owns_cloak = true;
+            }
         }
-        RESTORE_WRITE.store(false, Ordering::SeqCst);
-        if visible && covers {
-            paint_window_background_now(hwnd);
-        }
+    }
+
+    RESTORE_WRITE.store(true, Ordering::SeqCst);
+    // The frame recalculation rides with the placement, now behind the opaque cover: on its own
+    // it discards composited content, and done before the cover showed it emptied the window
+    // where the desktop was visible.
+    strip_thick_frame(hwnd);
+    set_window_rect(hwnd, left, top, width, height);
+    fs_trace("place", || "applied".to_string());
+    RESTORE_WRITE.store(false, Ordering::SeqCst);
+    if covered {
+        let _ = arm_covered_state(hwnd, target, true, owns_cloak, true);
+        wake_for_covered_transition(hwnd);
+    }
+    if window_visible && !already_cloaked && covers {
+        paint_window_background_now(hwnd);
     }
 }
 
@@ -1051,7 +1105,11 @@ static LAST_SIZE: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(N
 ///
 /// Both directions are the fullscreen transition. Growing leaves an area with nothing drawn in
 /// it, and shrinking hands back the area the display had: the window is filled either way.
-fn size_change_crosses_a_display(hwnd: HWND) -> bool {
+fn size_change_crosses_a_display(hwnd: HWND, reported_width: i32, reported_height: i32) -> bool {
+    // A minimize (`SIZE_MINIMIZED`, 0x0) must not overwrite the last real size with zeroes.
+    if reported_width <= 0 || reported_height <= 0 {
+        return false;
+    }
     let Some(rect) = window_rect(hwnd) else {
         return false;
     };
@@ -1105,41 +1163,6 @@ fn paint_window_background_now(hwnd: HWND) {
 /// The window that stands in for the viewer while it is resized.
 static GHOST_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
-/// What the ghost is waiting for before it can come down.
-struct GhostPlan {
-    /// The rectangle it stands over has been applied.
-    placed: bool,
-    /// Frames the app has painted since then; the first is the one for the new rectangle.
-    painted: u32,
-    /// No hiding before this: the picture needs a composition of its own to be picked up.
-    earliest: std::time::Instant,
-    /// Hidden by this whatever happens, so a stalled app cannot leave a picture on the screen.
-    latest: std::time::Instant,
-    /// No hiding before this either: counted from the placement, the composition it lands in has
-    /// to pass before the picture can go, or it goes out in that composition and uncovers the
-    /// hole itself.
-    after_place: Option<std::time::Instant>,
-}
-
-static GHOST_PLAN: std::sync::Mutex<Option<GhostPlan>> = std::sync::Mutex::new(None);
-
-/// The frame the ghost waits for: one painted for the rectangle it stands over.
-const GHOST_FRAMES_HELD: u32 = 1;
-
-/// The shortest and longest the picture stands.
-///
-/// The short end is a composition, which is what carries the resize; the long one is a stalled
-/// app, which would otherwise leave a still picture standing over its window.
-const GHOST_EARLIEST: std::time::Duration = std::time::Duration::from_millis(12);
-const GHOST_LATEST: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// How long after the placement the picture is held.
-///
-/// Under three refreshes of a 144 Hz display it was still coming down in the composition the
-/// resize landed in, and the desktop showed through it: this is the shortest hold that was not
-/// seen as a hole, with a refresh to spare.
-const GHOST_AFTER_PLACE: std::time::Duration = std::time::Duration::from_millis(25);
-
 fn ghost_class() -> Vec<u16> {
     wide(OsStr::new("RustImageViewerResizeGhost"))
 }
@@ -1186,6 +1209,10 @@ fn ghost_window() -> Option<HWND> {
         if hwnd.is_null() {
             return None;
         }
+        // The cover only ever stands still over the placement: no snap transition, no rounded
+        // corners or border for the DWM frame to compose around it.
+        remove_dwm_window_frame(hwnd);
+        disable_window_transitions(hwnd);
         GHOST_WINDOW.store(hwnd as isize, Ordering::SeqCst);
         Some(hwnd)
     }
@@ -1557,10 +1584,28 @@ pub fn set_pending_cover(
     drop_prepared_cover(prepared.take());
 }
 
-/// Shows the cover built for this rectangle, and gives its surface back.
-///
-/// A cover built for another rectangle is dropped instead: it would stand in the wrong place.
-fn show_prepared_cover(left: i32, top: i32, width: i32, height: i32) -> bool {
+/// Whether a prepared screenshot cover exists for exactly this rectangle.
+fn prepared_cover_matches(left: i32, top: i32, width: i32, height: i32) -> bool {
+    PREPARED_COVER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|cover| {
+            cover.left == left && cover.top == top && cover.width == width && cover.height == height
+        })
+}
+
+/// Drops a prepared screenshot cover that is not being used.
+fn discard_prepared_cover() {
+    let mut prepared = PREPARED_COVER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    drop_prepared_cover(prepared.take());
+}
+
+/// Presents an opaque 32-bit surface over its rectangle on the ghost window and gives the surface
+/// back. This is the one place the opaque cover reaches the screen.
+fn present_cover_surface(cover: PreparedCover) -> bool {
     use winapi::shared::windef::{POINT, SIZE};
     use winapi::um::wingdi::{AC_SRC_OVER, BLENDFUNCTION};
     use winapi::um::winuser::{
@@ -1568,26 +1613,15 @@ fn show_prepared_cover(left: i32, top: i32, width: i32, height: i32) -> bool {
         SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, ULW_OPAQUE,
     };
 
-    let mut prepared = PREPARED_COVER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(cover) = prepared.as_ref() else {
-        return false;
-    };
-    if cover.left != left || cover.top != top || cover.width != width || cover.height != height {
-        drop_prepared_cover(prepared.take());
-        fs_trace("ghost", || "dropped, the rectangle moved".to_string());
-        return false;
-    }
     let Some(ghost) = ghost_window() else {
-        drop_prepared_cover(prepared.take());
+        drop_prepared_cover(Some(cover));
         return false;
     };
-
+    let (left, top, width, height) = (cover.left, cover.top, cover.width, cover.height);
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         if screen.is_null() {
-            drop_prepared_cover(prepared.take());
+            drop_prepared_cover(Some(cover));
             return false;
         }
         let mut destination = POINT { x: left, y: top };
@@ -1614,7 +1648,7 @@ fn show_prepared_cover(left: i32, top: i32, width: i32, height: i32) -> bool {
             ULW_OPAQUE,
         );
         ReleaseDC(std::ptr::null_mut(), screen);
-        drop_prepared_cover(prepared.take());
+        drop_prepared_cover(Some(cover));
         if drawn == 0 {
             return false;
         }
@@ -1627,20 +1661,135 @@ fn show_prepared_cover(left: i32, top: i32, width: i32, height: i32) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let now = std::time::Instant::now();
-        *GHOST_PLAN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(GhostPlan {
-            placed: false,
-            painted: 0,
-            earliest: now + GHOST_EARLIEST,
-            latest: now + GHOST_LATEST,
-            after_place: None,
-        });
         fs_trace("ghost", || {
             format!("covering ({left},{top}) {width}x{height}")
         });
         true
+    }
+}
+
+/// Shows the cover built for this rectangle, and gives its surface back.
+///
+/// A cover built for another rectangle is dropped instead: it would stand in the wrong place.
+fn show_prepared_cover(left: i32, top: i32, width: i32, height: i32) -> bool {
+    let cover = {
+        let mut prepared = PREPARED_COVER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prepared.take()
+    };
+    let Some(cover) = cover else {
+        return false;
+    };
+    if cover.left != left || cover.top != top || cover.width != width || cover.height != height {
+        drop_prepared_cover(Some(cover));
+        fs_trace("ghost", || "dropped, the rectangle moved".to_string());
+        return false;
+    }
+    present_cover_surface(cover)
+}
+
+/// Which cover a transition placement uses: the prepared screenshot when one is ready, else the
+/// solid background fallback when allowed, else none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverSource {
+    Screenshot,
+    SolidFallback,
+}
+
+fn cover_source_choice(
+    screenshot_available: bool,
+    allow_solid_fallback: bool,
+) -> Option<CoverSource> {
+    if screenshot_available {
+        Some(CoverSource::Screenshot)
+    } else if allow_solid_fallback {
+        Some(CoverSource::SolidFallback)
+    } else {
+        None
+    }
+}
+
+/// Packs a `COLORREF` (`0x00BBGGRR`) as an opaque top-down 32-bit DIB pixel (`0xFFRRGGBB`).
+fn solid_cover_pixel(colorref: u32) -> u32 {
+    let red = colorref & 0xFF;
+    let green = (colorref >> 8) & 0xFF;
+    let blue = (colorref >> 16) & 0xFF;
+    0xFF00_0000 | (red << 16) | (green << 8) | blue
+}
+
+/// A solid opaque surface filled with the viewer's own background colour, alpha 255.
+fn prepare_solid_cover(width: i32, height: i32) -> Option<PreparedCover> {
+    use winapi::um::winuser::{GetDC, ReleaseDC};
+
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let created = create_dib(screen, width, height);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        let (cover_dc, cover_bitmap, cover_bits) = created?;
+        let pixel = solid_cover_pixel(WINDOW_BACKGROUND.load(Ordering::Relaxed));
+        let count = (width as usize) * (height as usize);
+        std::slice::from_raw_parts_mut(cover_bits, count).fill(pixel);
+        Some(PreparedCover {
+            dc: cover_dc as isize,
+            bitmap: cover_bitmap as isize,
+            left: 0,
+            top: 0,
+            width,
+            height,
+        })
+    }
+}
+
+/// Shows the solid opaque background cover over `target` on the ghost window.
+fn show_solid_cover(left: i32, top: i32, width: i32, height: i32) -> bool {
+    let Some(mut cover) = prepare_solid_cover(width, height) else {
+        return false;
+    };
+    cover.left = left;
+    cover.top = top;
+    fs_trace("ghost", || {
+        format!("solid cover ({left},{top}) {width}x{height}")
+    });
+    present_cover_surface(cover)
+}
+
+/// Shows an opaque cover over a placement: the prepared screenshot if it matches this rectangle,
+/// otherwise the solid background fallback when allowed. Never leaves the placement uncovered
+/// while a cover is allowed and presentable.
+fn show_cover_for_placement(
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    allow_solid_fallback: bool,
+) -> bool {
+    let screenshot_available = prepared_cover_matches(left, top, width, height);
+    match cover_source_choice(screenshot_available, allow_solid_fallback) {
+        Some(CoverSource::Screenshot) => {
+            if show_prepared_cover(left, top, width, height) {
+                return true;
+            }
+            if allow_solid_fallback {
+                show_solid_cover(left, top, width, height)
+            } else {
+                false
+            }
+        }
+        Some(CoverSource::SolidFallback) => {
+            discard_prepared_cover();
+            show_solid_cover(left, top, width, height)
+        }
+        None => {
+            discard_prepared_cover();
+            false
+        }
     }
 }
 
@@ -1649,84 +1798,16 @@ pub fn rect_covers_display(rect: crate::window_geometry::Rect) -> bool {
     covers_display(rect.left, rect.top, rect.width(), rect.height())
 }
 
-/// Notes that the rectangle the cover stands over has been applied.
-fn note_cover_placed() {
-    let mut plan = GHOST_PLAN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(plan) = plan.as_mut() {
-        plan.placed = true;
-        plan.after_place = Some(std::time::Instant::now() + GHOST_AFTER_PLACE);
-    }
-}
-
-/// Notes a frame the app has painted, so the picture comes down with the frame that replaces it.
-pub fn note_viewer_frame_painted() {
-    let mut plan = GHOST_PLAN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(plan) = plan.as_mut() {
-        if plan.placed {
-            plan.painted = plan.painted.saturating_add(1);
-        }
-    }
-}
-
-/// True while a resize cover is waiting for the frame that replaces it.
+/// True while an opaque cover is waiting for the frames that replace it.
 pub fn resize_ghost_active() -> bool {
-    GHOST_PLAN
+    let state = TRANSITION_CLOAK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .is_some()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.active && state.cover_shown
 }
 
-/// Takes the ghost down once the frame painted for its rectangle is up.
-///
-/// Called once per frame. The frame after the placement is the one painted for the new rectangle,
-/// and it is presented before the frame after that comes round: the picture goes down with it,
-/// standing only for the compositions the hole was in.
-pub fn step_resize_ghost() {
-    let (down, wait_for_composition) = {
-        let plan = GHOST_PLAN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match plan.as_ref() {
-            None => (false, false),
-            Some(plan) => {
-                let now = std::time::Instant::now();
-                let painted = plan.placed && plan.painted >= GHOST_FRAMES_HELD;
-                let held = plan.after_place.is_some_and(|at| now >= at);
-                if now >= plan.latest {
-                    (true, false)
-                } else if painted && held && now >= plan.earliest {
-                    // The frame for the new rectangle has been presented. Frames painted are
-                    // not frames presented: the app paints them faster than the display shows
-                    // them, so this waits for the composition that carries it to be done, and
-                    // the picture comes down onto that frame instead of onto a guess.
-                    (true, true)
-                } else {
-                    (false, false)
-                }
-            }
-        }
-    };
-    if !down {
-        return;
-    }
-    if wait_for_composition {
-        let ghost = GHOST_WINDOW.load(Ordering::SeqCst) as HWND;
-        if is_window_visible(ghost) {
-            unsafe { winapi::um::dwmapi::DwmFlush() };
-        }
-    }
-    hide_resize_ghost();
-}
-
-/// Takes the picture down, whatever the plan says.
-fn hide_resize_ghost() {
-    *GHOST_PLAN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+/// Takes the cover window off the screen.
+fn hide_ghost_window() {
     let ghost = GHOST_WINDOW.load(Ordering::SeqCst);
     if ghost != 0 {
         use winapi::um::winuser::{ShowWindow, SW_HIDE};
@@ -2590,27 +2671,64 @@ fn chord_crosses_display(hwnd: HWND) -> bool {
 
 // ── Transition cloak ────────────────────────────────────────────────────────────────
 
-/// Hard cap on a transition cloak: even if no frame ever lands on the target rectangle, the
-/// cloak is released after this long so a transition that fails to land cannot leave the window
-/// hidden.
-const TRANSITION_CLOAK_CAP: std::time::Duration = std::time::Duration::from_millis(150);
+/// Final frames painted at the target rectangle before the cloak is removed.
+const TRANSITION_PAINTED_FRAMES: u32 = 2;
 
-/// A cross-monitor Win+Shift+arrow hop, DPI change, or cloaked fullscreen exit waiting for its
-/// final frame on the destination rectangle.
+/// Hard cap on a covered transition: even if no final frame ever lands on the target, the reveal
+/// is forced after this long (above the 120ms pending-layout timeouts so a slow layout can land).
+const TRANSITION_CLOAK_CAP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long one uncloaked frame is waited for underneath the opaque ghost before it is hidden.
+const GHOST_UNCLOAK_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoveredTransitionPhase {
+    /// An opaque cover is on screen, and (when we own it) `main_hwnd` is cloaked behind it.
+    CloakedBehindCover,
+    /// We uncloaked `main_hwnd` underneath the still-visible opaque ghost and wait for one frame.
+    UncloakedUnderGhost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoveredTransitionStep {
+    Wait,
+    /// Flush, then uncloak `main_hwnd` underneath the opaque ghost.
+    UncloakUnderGhost,
+    /// Flush, then hide the ghost (the frame painted uncloaked is on screen).
+    HideGhost,
+    /// Hide the ghost and drop the tracker without uncloaking (external owner owns the cloak).
+    ReleaseWithoutUncloak,
+}
+
+/// A covered transition: cross-monitor chord hop, DPI change, app fullscreen toggle, native
+/// maximize/restore, or any other placement behind the opaque ghost. The main window is only
+/// ever cloaked behind a cover already shown and flushed.
 #[derive(Clone, Copy, Debug)]
 struct TransitionCloakState {
     active: bool,
+    generation: u64,
     target: crate::window_geometry::Rect,
     armed_at: Option<std::time::Instant>,
+    /// The target placement has been applied (or observed on the live window).
+    placed: bool,
     painted_at_target: u32,
+    last_frame_ready: bool,
     /// True only when this tracker called `set_window_cloaked(hwnd, true)` itself: startup, exit
     /// and the floating zoom stage own the cloak their own way and must never be uncloaked here.
     owns_cloak: bool,
+    cover_shown: bool,
+    /// Set once we have uncloaked underneath the ghost; when it is set the tracker is in the
+    /// second reveal phase.
+    uncloak_at: Option<std::time::Instant>,
+    painted_at_uncloak: u32,
+    /// Last observed external-owner state, for the `WM_GHOST_DOWN` safety handler.
+    external_owner: bool,
 }
 
 impl TransitionCloakState {
     const INACTIVE: Self = Self {
         active: false,
+        generation: 0,
         target: crate::window_geometry::Rect {
             left: 0,
             top: 0,
@@ -2618,22 +2736,147 @@ impl TransitionCloakState {
             bottom: 0,
         },
         armed_at: None,
+        placed: false,
         painted_at_target: 0,
+        last_frame_ready: false,
         owns_cloak: false,
+        cover_shown: false,
+        uncloak_at: None,
+        painted_at_uncloak: 0,
+        external_owner: false,
     };
 
     /// Counts the frame just laid out when it is final for the transition and its live window
     /// rectangle has reached the target within 2px.
     fn note_frame(&mut self, frame_ready: bool, rect_matches: bool) {
+        self.last_frame_ready = frame_ready && rect_matches;
         if transition_cloak_frame_counts(frame_ready, rect_matches) {
             self.painted_at_target = self.painted_at_target.saturating_add(1);
         }
+    }
+
+    /// Plans one reveal step and records the phase change. When `UncloakUnderGhost` is chosen
+    /// the caller flushes and uncloaks; when `HideGhost`/`ReleaseWithoutUncloak` is chosen the
+    /// caller hides the ghost and the tracker is inactive.
+    fn plan_step(
+        &mut self,
+        now: std::time::Instant,
+        rect_matches: bool,
+        external_owner: bool,
+        window_visible: bool,
+    ) -> CoveredTransitionStep {
+        if !self.active {
+            return CoveredTransitionStep::Wait;
+        }
+        self.external_owner = external_owner;
+        let elapsed_cap = self
+            .armed_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= TRANSITION_CLOAK_CAP);
+        let phase = if self.uncloak_at.is_some() {
+            CoveredTransitionPhase::UncloakedUnderGhost
+        } else {
+            CoveredTransitionPhase::CloakedBehindCover
+        };
+        let painted_since_uncloak = self.painted_at_target > self.painted_at_uncloak;
+        let uncloak_elapsed = self
+            .uncloak_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= GHOST_UNCLOAK_HOLD);
+        let action = covered_transition_step_decision(
+            phase,
+            self.placed,
+            rect_matches,
+            self.last_frame_ready,
+            self.painted_at_target,
+            elapsed_cap,
+            self.owns_cloak,
+            external_owner,
+            window_visible,
+            painted_since_uncloak,
+            uncloak_elapsed,
+        );
+        match action {
+            CoveredTransitionStep::UncloakUnderGhost => {
+                self.uncloak_at = Some(now);
+                self.painted_at_uncloak = self.painted_at_target;
+            }
+            CoveredTransitionStep::HideGhost | CoveredTransitionStep::ReleaseWithoutUncloak => {
+                self.active = false;
+            }
+            CoveredTransitionStep::Wait => {}
+        }
+        action
     }
 }
 
 /// Whether a laid-out frame may count as painted at the transition cloak's target.
 fn transition_cloak_frame_counts(frame_ready: bool, rect_matches: bool) -> bool {
     frame_ready && rect_matches
+}
+
+/// Whether the main window may be cloaked behind an opaque cover: only when the cover is already
+/// on screen, the window is visible, no other owner holds the cloak (startup/exit/zoom stage),
+/// and the floating zoom stage is not active.
+fn may_cloak_behind_cover(
+    cover_shown: bool,
+    window_visible: bool,
+    already_cloaked: bool,
+    zoom_session_active: bool,
+) -> bool {
+    cover_shown && window_visible && !already_cloaked && !zoom_session_active
+}
+
+/// Decides the next step of a covered transition from the tracker and live window state.
+#[allow(clippy::too_many_arguments)]
+fn covered_transition_step_decision(
+    phase: CoveredTransitionPhase,
+    placed: bool,
+    rect_matches: bool,
+    frame_ready: bool,
+    painted_at_target: u32,
+    elapsed_cap: bool,
+    owns_cloak: bool,
+    external_owner: bool,
+    window_visible: bool,
+    painted_since_uncloak: bool,
+    uncloak_elapsed: bool,
+) -> CoveredTransitionStep {
+    if external_owner {
+        return CoveredTransitionStep::ReleaseWithoutUncloak;
+    }
+    match phase {
+        CoveredTransitionPhase::CloakedBehindCover => {
+            let ready = placed
+                && rect_matches
+                && frame_ready
+                && painted_at_target >= TRANSITION_PAINTED_FRAMES;
+            if !ready && !elapsed_cap {
+                return CoveredTransitionStep::Wait;
+            }
+            if owns_cloak && window_visible {
+                CoveredTransitionStep::UncloakUnderGhost
+            } else {
+                CoveredTransitionStep::ReleaseWithoutUncloak
+            }
+        }
+        CoveredTransitionPhase::UncloakedUnderGhost => {
+            if painted_since_uncloak || uncloak_elapsed || elapsed_cap {
+                CoveredTransitionStep::HideGhost
+            } else {
+                CoveredTransitionStep::Wait
+            }
+        }
+    }
+}
+
+/// Whether a `WM_GHOST_DOWN` safety message belongs to the currently tracked cover.
+fn ghost_down_matches_generation(active_generation: Option<u64>, posted_generation: u64) -> bool {
+    active_generation.is_some_and(|generation| generation == posted_generation)
+}
+
+/// On a safety timeout, only uncloak a cloak this tracker applied itself and no external owner
+/// has taken over.
+fn safety_timeout_uncloaks(owns_cloak: bool, external_owner: bool, window_visible: bool) -> bool {
+    owns_cloak && !external_owner && window_visible
 }
 
 static TRANSITION_CLOAK: std::sync::Mutex<TransitionCloakState> =
@@ -2666,37 +2909,99 @@ fn cross_monitor_cloak_arm_decision(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CrossMonitorCloakStep {
-    Wait,
-    Uncloak,
-    ReleaseWithoutUncloak,
+/// Starts the `WM_GHOST_DOWN` safety timer for a cover generation. Stale timers carry an older
+/// generation and can never hide a newer cover.
+fn spawn_ghost_down_safety_thread(hwnd: HWND, generation: u64) {
+    if hwnd.is_null() {
+        return;
+    }
+    let window = hwnd as usize;
+    std::thread::spawn(move || {
+        std::thread::sleep(GHOST_DOWN_SAFETY_DELAY);
+        unsafe {
+            winapi::um::winuser::PostMessageW(
+                window as HWND,
+                WM_GHOST_DOWN,
+                generation as WPARAM,
+                0,
+            );
+        }
+    });
 }
 
-/// What to do once a frame has been painted while a cross-monitor cloak is tracked.
-fn cross_monitor_cloak_step_decision(
-    painted_at_target: u32,
-    elapsed_cap: bool,
+/// Installs the covered-transition tracker for a cover that is already on screen (and, when
+/// `owns_cloak` is true, a main window already cloaked behind it). Never call this to arm a
+/// cloak before showing a cover.
+fn arm_covered_state(
+    hwnd: HWND,
+    target: crate::window_geometry::Rect,
+    placed: bool,
     owns_cloak: bool,
-    external_owner: bool,
-    window_visible: bool,
-) -> CrossMonitorCloakStep {
-    if painted_at_target == 0 && !elapsed_cap {
-        return CrossMonitorCloakStep::Wait;
+    cover_shown: bool,
+) -> u64 {
+    let generation = GHOST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let now = std::time::Instant::now();
+    {
+        let mut state = TRANSITION_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = TransitionCloakState {
+            active: true,
+            generation,
+            target,
+            armed_at: Some(now),
+            placed,
+            painted_at_target: 0,
+            last_frame_ready: false,
+            owns_cloak,
+            cover_shown,
+            uncloak_at: None,
+            painted_at_uncloak: 0,
+            external_owner: false,
+        };
     }
-    if owns_cloak && !external_owner && window_visible {
-        CrossMonitorCloakStep::Uncloak
-    } else {
-        CrossMonitorCloakStep::ReleaseWithoutUncloak
-    }
+    spawn_ghost_down_safety_thread(hwnd, generation);
+    generation
 }
 
-/// Arms the transition cloak for a placement or DPI change landing on `target`, and for a
+/// Shows the solid background cover over `target`, flushes, cloaks `main_hwnd` only behind that
+/// cover (never an external owner's cloak), and arms the tracker. Returns false without changing
+/// anything when the window is hidden, another owner holds the cloak, or the zoom stage is active.
+fn begin_solid_covered_transition(hwnd: HWND, target: crate::window_geometry::Rect) -> bool {
+    if hwnd.is_null() || target.width() <= 0 || target.height() <= 0 {
+        return false;
+    }
+    let zoom_active = crate::windows_zoom_stage::is_zoom_session_active();
+    let visible = is_window_visible(hwnd);
+    let already_cloaked = is_window_cloaked(hwnd);
+    if !matches!(
+        cross_monitor_cloak_arm_decision(false, visible, already_cloaked, zoom_active),
+        CrossMonitorCloakArm::CloakAndArm
+    ) {
+        return false;
+    }
+    if !show_solid_cover(target.left, target.top, target.width(), target.height()) {
+        return false;
+    }
+    unsafe { winapi::um::dwmapi::DwmFlush() };
+    let mut owns_cloak = false;
+    if may_cloak_behind_cover(true, visible, already_cloaked, zoom_active) {
+        if set_window_cloaked(hwnd, true) {
+            unsafe { winapi::um::dwmapi::DwmFlush() };
+            owns_cloak = true;
+        }
+    }
+    arm_covered_state(hwnd, target, false, owns_cloak, true);
+    true
+}
+
+/// Arms the covered transition for a placement or DPI change landing on `target`, and for a
 /// cloaked fullscreen exit whose final floating rectangle is `target`.
 ///
-/// An already-armed tracker just retargets and restarts its clock: rapid Win+Shift+Right then
-/// Win+Shift+Left spam keeps the window cloaked continuously until the last destination paints,
-/// and a new transition never inherits an older target's painted-frame count.
+/// The cover is shown and flushed before the main window is cloaked. An already-armed tracker
+/// retargets: a fresh cover is shown at the new rectangle under a new generation so a stale
+/// safety timer cannot take it down, and the cloak is re-applied behind that cover if the
+/// reveal had already uncloaked the main window.
 pub fn arm_transition_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
     if hwnd.is_null() {
         return;
@@ -2713,35 +3018,69 @@ pub fn arm_transition_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
         zoom_active,
     ) {
         CrossMonitorCloakArm::Retarget => {
-            let mut state = TRANSITION_CLOAK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.active {
-                state.target = target;
-                state.armed_at = Some(std::time::Instant::now());
-                state.painted_at_target = 0;
+            if target.width() <= 0 || target.height() <= 0 {
+                return;
             }
-        }
-        CrossMonitorCloakArm::CloakAndArm => {
-            if set_window_cloaked(hwnd, true) {
+            if !show_solid_cover(target.left, target.top, target.width(), target.height()) {
+                return;
+            }
+            unsafe { winapi::um::dwmapi::DwmFlush() };
+            let (was_uncloaked, owns_before) = {
+                let state = TRANSITION_CLOAK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (state.uncloak_at.is_some(), state.owns_cloak)
+            };
+            let mut owns = owns_before;
+            if was_uncloaked {
+                let cloaked = set_window_cloaked(hwnd, true);
+                if cloaked {
+                    unsafe { winapi::um::dwmapi::DwmFlush() };
+                }
+                owns = cloaked;
+            }
+            let generation = GHOST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+            let now = std::time::Instant::now();
+            let still_active = {
                 let mut state = TRANSITION_CLOAK
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *state = TransitionCloakState {
-                    active: true,
-                    target,
-                    armed_at: Some(std::time::Instant::now()),
-                    painted_at_target: 0,
-                    owns_cloak: true,
-                };
+                if state.active {
+                    *state = TransitionCloakState {
+                        active: true,
+                        generation,
+                        target,
+                        armed_at: Some(now),
+                        placed: false,
+                        painted_at_target: 0,
+                        last_frame_ready: false,
+                        owns_cloak: owns,
+                        cover_shown: true,
+                        uncloak_at: None,
+                        painted_at_uncloak: 0,
+                        external_owner: false,
+                    };
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_active {
+                spawn_ghost_down_safety_thread(hwnd, generation);
+                wake_for_covered_transition(hwnd);
+            }
+        }
+        CrossMonitorCloakArm::CloakAndArm => {
+            if begin_solid_covered_transition(hwnd, target) {
+                wake_for_covered_transition(hwnd);
             }
         }
         CrossMonitorCloakArm::Skip => {}
     }
 }
 
-/// True while a transition cloak (chord hop, DPI change, or cloaked mode exit) is waiting for
-/// its final frame at the destination rectangle.
+/// True while a covered transition (chord hop, DPI change, fullscreen toggle, native
+/// maximize/restore, or app placement) is waiting for its final frame at the destination.
 pub fn transition_cloak_active() -> bool {
     TRANSITION_CLOAK
         .lock()
@@ -2763,48 +3102,409 @@ pub fn note_transition_cloak_frame(hwnd: HWND, frame_ready: bool) {
     }
     let rect_matches =
         window_rect(hwnd).is_some_and(|rect| rect_matches_within(rect, state.target, 2));
+    if rect_matches && !state.placed {
+        state.placed = true;
+    }
     state.note_frame(frame_ready, rect_matches);
 }
 
-/// Steps the transition cloak before a frame paints, after the previous frame was presented.
+/// Steps a covered transition before a frame paints, after the previous frame was presented.
 ///
-/// Once a counted frame has been presented at the target rectangle, or the hard cap expires, a
-/// cloak this tracker owns is flushed and removed. `external_owner` is true while startup, exit
-/// or the floating zoom stage owns the cloak: that tracker is released without uncloaking it.
+/// Phase one waits until the placement is at the target, two final frames are painted there, and
+/// the hard cap has not expired; it then flushes and uncloaks `main_hwnd` underneath the opaque
+/// ghost. Phase two waits one painted frame while uncloaked (or its short sub-timeout), flushes
+/// again, and hides the ghost. `external_owner` is true while startup, exit or the floating zoom
+/// stage owns the cloak: that tracker is released without uncloaking it.
 pub fn step_transition_cloak(hwnd: HWND, external_owner: bool) {
-    let uncloak = {
+    let external = external_owner || crate::windows_zoom_stage::is_zoom_session_active();
+    let window_visible = is_window_visible(hwnd);
+    let action = {
         let mut state = TRANSITION_CLOAK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !state.active {
             return;
         }
-        let elapsed_cap = state
-            .armed_at
-            .is_some_and(|at| at.elapsed() >= TRANSITION_CLOAK_CAP);
-        match cross_monitor_cloak_step_decision(
-            state.painted_at_target,
-            elapsed_cap,
-            state.owns_cloak,
-            external_owner || crate::windows_zoom_stage::is_zoom_session_active(),
-            is_window_visible(hwnd),
-        ) {
-            CrossMonitorCloakStep::Wait => return,
-            CrossMonitorCloakStep::Uncloak => {
-                *state = TransitionCloakState::INACTIVE;
-                true
-            }
-            CrossMonitorCloakStep::ReleaseWithoutUncloak => {
-                *state = TransitionCloakState::INACTIVE;
-                return;
-            }
+        let target = state.target;
+        let rect_matches =
+            window_rect(hwnd).is_some_and(|rect| rect_matches_within(rect, target, 2));
+        if rect_matches && !state.placed {
+            state.placed = true;
         }
+        state.plan_step(
+            std::time::Instant::now(),
+            rect_matches,
+            external,
+            window_visible,
+        )
     };
-    if uncloak {
-        unsafe {
-            winapi::um::dwmapi::DwmFlush();
+    match action {
+        CoveredTransitionStep::Wait => {}
+        CoveredTransitionStep::UncloakUnderGhost => {
+            unsafe { winapi::um::dwmapi::DwmFlush() };
+            set_window_cloaked(hwnd, false);
         }
+        CoveredTransitionStep::HideGhost => {
+            unsafe { winapi::um::dwmapi::DwmFlush() };
+            hide_ghost_window();
+        }
+        CoveredTransitionStep::ReleaseWithoutUncloak => {
+            hide_ghost_window();
+        }
+    }
+}
+
+/// Marks the active covered transition's target placement as applied.
+fn mark_covered_transition_placed() {
+    let mut state = TRANSITION_CLOAK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.active {
+        state.placed = true;
+    }
+}
+
+/// Wakes an idle viewer so the frame loop can step a covered transition to its reveal.
+fn wake_for_covered_transition(hwnd: HWND) {
+    crate::windows_zoom_stage::request_repaint_now();
+    if !hwnd.is_null() {
+        unsafe {
+            winapi::um::winuser::InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+    }
+}
+
+/// Hides the ghost and drops the tracker without touching the main window's cloak (the exit path
+/// owns the cloak from here).
+pub fn cancel_covered_transition_keep_cloak() {
+    {
+        let mut state = TRANSITION_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = TransitionCloakState::INACTIVE;
+    }
+    hide_ghost_window();
+}
+
+/// Cancels a covered transition for minimize or zoom-stage takeover. Hides the ghost and
+/// uncloaks `main_hwnd` only when this tracker owns the cloak and no external owner is active.
+pub fn cancel_covered_transition_uncloak(hwnd: HWND, external_owner: bool) {
+    let (active, owns) = {
+        let mut state = TRANSITION_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active = state.active;
+        let owns = state.owns_cloak;
+        *state = TransitionCloakState::INACTIVE;
+        (active, owns)
+    };
+    hide_ghost_window();
+    if active
+        && owns
+        && !external_owner
+        && !crate::windows_zoom_stage::is_zoom_session_active()
+        && !hwnd.is_null()
+    {
+        unsafe { winapi::um::dwmapi::DwmFlush() };
         set_window_cloaked(hwnd, false);
+    }
+}
+
+/// Handles the hard-cap `WM_GHOST_DOWN` safety message for the current cover generation.
+fn handle_safety_ghost_down(hwnd: HWND, posted_generation: u64) {
+    let active_generation = {
+        let state = TRANSITION_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active.then_some(state.generation)
+    };
+    if !ghost_down_matches_generation(active_generation, posted_generation) {
+        return;
+    }
+    let uncloak = {
+        let mut state = TRANSITION_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let visible = is_window_visible(hwnd);
+        let uncloak = safety_timeout_uncloaks(
+            state.owns_cloak,
+            state.external_owner || crate::windows_zoom_stage::is_zoom_session_active(),
+            visible,
+        );
+        *state = TransitionCloakState::INACTIVE;
+        uncloak
+    };
+    hide_ghost_window();
+    if uncloak {
+        unsafe { winapi::um::dwmapi::DwmFlush() };
+        set_window_cloaked(hwnd, false);
+    }
+}
+
+// ── Covered native maximize/restore ──────────────────────────────────────────────────
+
+/// True while this thread is inside a covered native window-state call, so a nested
+/// `WM_SYSCOMMAND` cannot start a second covered transition.
+static COVERED_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct CoveredCallGuard {
+    was_active: bool,
+}
+
+impl CoveredCallGuard {
+    fn enter() -> Self {
+        Self {
+            was_active: COVERED_CALL_ACTIVE.swap(true, Ordering::SeqCst),
+        }
+    }
+}
+
+impl Drop for CoveredCallGuard {
+    fn drop(&mut self) {
+        COVERED_CALL_ACTIVE.store(self.was_active, Ordering::SeqCst);
+    }
+}
+
+/// What the window procedure should do with a `WM_SYSCOMMAND`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeSysCommand {
+    /// Forward untouched (minimize, restore from minimized, already zoomed, or a chord).
+    Pass,
+    /// Refuse the chord's maximize (Win+Up).
+    RefuseMaximize,
+    /// Cover, then let the OS maximize behind the cover.
+    CoveredMaximize,
+    /// Cover, then let the OS restore from maximized behind the cover.
+    CoveredRestore,
+}
+
+/// Classifies a `WM_SYSCOMMAND` for the covered native transition handling.
+///
+/// Minimize and restore-from-minimized are left to the shell untouched. Maximize and
+/// restore-from-maximized are covered unless the Win key is held or this call is already inside
+/// a covered transition. The low four bits of `wparam` are masked (`& 0xFFF0`) as Windows does.
+fn classify_syscommand(
+    wparam: WPARAM,
+    zoomed: bool,
+    iconic: bool,
+    win_key_down: bool,
+    inside_covered_call: bool,
+) -> NativeSysCommand {
+    use winapi::um::winuser::{SC_MAXIMIZE, SC_RESTORE};
+
+    if inside_covered_call {
+        return NativeSysCommand::Pass;
+    }
+    let cmd = wparam & 0xFFF0;
+    if cmd == SC_MAXIMIZE as WPARAM && win_key_down {
+        return NativeSysCommand::RefuseMaximize;
+    }
+    if win_key_down {
+        return NativeSysCommand::Pass;
+    }
+    if cmd == SC_MAXIMIZE as WPARAM && !zoomed {
+        NativeSysCommand::CoveredMaximize
+    } else if cmd == SC_RESTORE as WPARAM && zoomed && !iconic {
+        NativeSysCommand::CoveredRestore
+    } else {
+        NativeSysCommand::Pass
+    }
+}
+
+/// The work-area rectangle the window will occupy when maximized on the display it is on.
+fn native_maximize_cover_target(hwnd: HWND) -> Option<crate::window_geometry::Rect> {
+    let rect = window_rect(hwnd)?;
+    let info = monitor_info_at((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)?;
+    Some(rect_from_winapi(info.work))
+}
+
+/// The normal (restored) rectangle the OS keeps for the window, from `GetWindowPlacement`.
+fn native_restore_cover_target(hwnd: HWND) -> Option<crate::window_geometry::Rect> {
+    use winapi::um::winuser::{GetWindowPlacement, WINDOWPLACEMENT};
+
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut placement: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if unsafe { GetWindowPlacement(hwnd, &mut placement) } == 0 {
+        return None;
+    }
+    let rect = rect_from_winapi(placement.rcNormalPosition);
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return None;
+    }
+    Some(rect)
+}
+
+/// Applies a native maximize/restore behind an opaque solid cover, flushing the cover and the
+/// cloak before `ShowWindow`. If another owner holds the cloak or the window is hidden, the OS
+/// call still runs but no cover or cloak is started here.
+fn apply_native_window_state_covered(
+    hwnd: HWND,
+    maximize: bool,
+    target: crate::window_geometry::Rect,
+    park: Option<crate::window_geometry::Rect>,
+) {
+    use winapi::um::winuser::{ShowWindow, SW_MAXIMIZE, SW_RESTORE};
+
+    if hwnd.is_null() || target.width() <= 0 || target.height() <= 0 {
+        return;
+    }
+    let zoom_active = crate::windows_zoom_stage::is_zoom_session_active();
+    let window_visible = is_window_visible(hwnd);
+    let already_cloaked = is_window_cloaked(hwnd);
+    let our_cloak = {
+        let state = TRANSITION_CLOAK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active && state.owns_cloak
+    };
+    let can_cover = window_visible && (!already_cloaked || our_cloak) && !zoom_active;
+    let covered = if can_cover {
+        let shown = show_solid_cover(target.left, target.top, target.width(), target.height());
+        if shown {
+            unsafe { winapi::um::dwmapi::DwmFlush() };
+        }
+        shown
+    } else {
+        discard_prepared_cover();
+        false
+    };
+    let mut owns_cloak = false;
+    if covered {
+        if already_cloaked {
+            owns_cloak = our_cloak && !zoom_active;
+        } else if may_cloak_behind_cover(covered, window_visible, already_cloaked, zoom_active) {
+            if set_window_cloaked(hwnd, true) {
+                unsafe { winapi::um::dwmapi::DwmFlush() };
+                owns_cloak = true;
+            }
+        }
+    }
+
+    arm_fs_watch(1500);
+    fs_trace("maximize", || {
+        format!(
+            "ShowWindow({}) zoomed={} parked={park:?} rect={:?}",
+            if maximize {
+                "SW_MAXIMIZE"
+            } else {
+                "SW_RESTORE"
+            },
+            is_window_maximized(hwnd),
+            window_rect(hwnd).map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top)),
+        )
+    });
+
+    {
+        let _covered = CoveredCallGuard::enter();
+        let _restore = RestoreWriteGuard::enter();
+        if let Some(park) = park {
+            set_window_rect(hwnd, park.left, park.top, park.width(), park.height());
+        }
+        let cmd = if maximize { SW_MAXIMIZE } else { SW_RESTORE };
+        unsafe {
+            ShowWindow(hwnd, cmd);
+        }
+        // The anchor rectangle is what the app expects to return to; the OS may put the restored
+        // window somewhere else, so land it on the covered target while it is still behind the
+        // cover (replacing the old async `OuterPosition` reassert).
+        let matches = window_rect(hwnd).is_some_and(|rect| rect_matches_within(rect, target, 2));
+        if !matches {
+            set_window_rect(
+                hwnd,
+                target.left,
+                target.top,
+                target.width(),
+                target.height(),
+            );
+        }
+    }
+    if covered {
+        let _ = arm_covered_state(hwnd, target, true, owns_cloak, true);
+        wake_for_covered_transition(hwnd);
+    }
+}
+
+/// Applies a native maximize/restore to the window now, behind the solid cover. Used when posting
+/// the deferred message fails; the normal path is `post_native_window_state`.
+pub fn apply_native_window_state_now(
+    hwnd: HWND,
+    maximize: bool,
+    target: crate::window_geometry::Rect,
+    park: Option<crate::window_geometry::Rect>,
+) {
+    apply_native_window_state_covered(hwnd, maximize, target, park);
+}
+
+/// Posts a covered native maximize/restore for after the frame being drawn.
+pub fn post_native_window_state(
+    hwnd: HWND,
+    maximize: bool,
+    target: crate::window_geometry::Rect,
+    park: Option<crate::window_geometry::Rect>,
+) -> bool {
+    use winapi::um::winuser::PostMessageW;
+
+    if hwnd.is_null() || target.width() <= 0 || target.height() <= 0 {
+        return false;
+    }
+    {
+        let mut posted = POSTED_NATIVE_WINDOW_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *posted = Some(NativeWindowStateRequest {
+            maximize,
+            target,
+            park,
+        });
+    }
+    arm_fs_watch(1500);
+    fs_trace("place", || {
+        format!(
+            "posted native maximize={maximize} ({},{}) {}x{}",
+            target.left,
+            target.top,
+            target.width(),
+            target.height()
+        )
+    });
+    let posted = unsafe { PostMessageW(hwnd, WM_NATIVE_WINDOW_STATE, 0, 0) != 0 };
+    if !posted {
+        *POSTED_NATIVE_WINDOW_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+    posted
+}
+
+/// Drops a queued `WM_NATIVE_WINDOW_STATE` request so an in-flight post becomes a no-op.
+pub fn clear_posted_native_window_state() {
+    *POSTED_NATIVE_WINDOW_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// The rectangle the app's `request_native_maximize` handler should cover for a native
+/// maximize/restore, using the window's display / normal placement when no app anchor is known.
+pub fn native_maximize_target(hwnd: HWND) -> Option<crate::window_geometry::Rect> {
+    native_maximize_cover_target(hwnd)
+}
+
+/// The restored rectangle the OS will return the window to, used when the app has no anchor.
+pub fn native_restore_target(hwnd: HWND) -> Option<crate::window_geometry::Rect> {
+    native_restore_cover_target(hwnd)
+}
+
+/// Applies the native maximize/restore a `WM_NATIVE_WINDOW_STATE` message carries.
+fn place_native_window_state(hwnd: HWND) {
+    let request = POSTED_NATIVE_WINDOW_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(request) = request {
+        apply_native_window_state_covered(hwnd, request.maximize, request.target, request.park);
     }
 }
 
@@ -3660,14 +4360,14 @@ unsafe extern "system" fn scale_change_wndproc(
 ) -> LRESULT {
     use winapi::um::winuser::{
         CallWindowProcW, GetAsyncKeyState, GetKeyState, ValidateRect, GWL_STYLE, HTCAPTION,
-        SC_MAXIMIZE, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSIZE,
-        SWP_NOZORDER, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT, WA_INACTIVE, WINDOWPOS,
-        WM_ACTIVATE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-        WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-        WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE,
-        WM_STYLECHANGING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
-        WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN,
+        STYLESTRUCT, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+        VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
+        WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING,
+        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+        WM_XBUTTONDOWN,
     };
 
     let previous = PREVIOUS_WNDPROC.load(Ordering::SeqCst);
@@ -3796,13 +4496,16 @@ unsafe extern "system" fn scale_change_wndproc(
         return 0;
     }
 
+    if msg == WM_NATIVE_WINDOW_STATE {
+        place_native_window_state(hwnd);
+        return 0;
+    }
+
     // The picture over a resize comes down on a message of its own, not on a frame: the app stops
     // painting once it has nothing new to draw, and an idle viewer would leave it standing until
-    // the next mouse move took it down.
+    // the next mouse move took it down. Only the current generation may take down the cover.
     if msg == WM_GHOST_DOWN {
-        if GHOST_GENERATION.load(Ordering::SeqCst) == wparam as u64 {
-            hide_resize_ghost();
-        }
+        handle_safety_ghost_down(hwnd, wparam as u64);
         return 0;
     }
 
@@ -4044,13 +4747,17 @@ unsafe extern "system" fn scale_change_wndproc(
                 note_native_drag(|stats| stats.wm_size += 1);
             }
         }
-        if msg == WM_SIZE && size_change_crosses_a_display(hwnd) {
-            // The window has nothing drawn yet for the size it just took: with no background brush
-            // the compositor shows the desktop there until the next frame is swapped. Filled here,
-            // inside the placement that resized it, so that moment never reaches the screen. A
-            // resize that stays inside the window's own area keeps its content, and painting it
-            // would only blink.
-            paint_window_background_now(hwnd);
+        if msg == WM_SIZE {
+            let width = (lparam & 0xFFFF) as i32;
+            let height = ((lparam >> 16) & 0xFFFF) as i32;
+            if size_change_crosses_a_display(hwnd, width, height) {
+                // The window has nothing drawn yet for the size it just took: with no background
+                // brush the compositor shows the desktop there until the next frame is swapped.
+                // Filled here, inside the placement that resized it, so that moment never reaches
+                // the screen. A resize that stays inside the window's own area keeps its content,
+                // and painting it would only blink.
+                paint_window_background_now(hwnd);
+            }
         }
         if win_key_down() {
             settle_window_rect(hwnd);
@@ -4060,14 +4767,62 @@ unsafe extern "system" fn scale_change_wndproc(
         return result;
     }
 
-    // The shell maximises the window for Win+Up: a maximise while a Windows key is held is the
-    // chord and nothing the user asked of the app, so it is refused where it is decided.
+    // An OS maximize/restore runs behind an opaque solid cover and a cloak, so the native resize
+    // is never seen mid-frame with stale surface contents. Minimize and restore-from-minimized
+    // are left completely to the shell (they do not flash); Win+Up is refused as a chord.
     if msg == WM_SYSCOMMAND {
-        if wparam & 0xFFF0 == SC_MAXIMIZE as WPARAM && win_key_down() {
-            crate::diag::trace("chord", "refused the chord's maximise");
-            return 0;
+        let zoomed = is_window_maximized(hwnd);
+        let iconic = unsafe { winapi::um::winuser::IsIconic(hwnd) } != 0;
+        let action = classify_syscommand(
+            wparam,
+            zoomed,
+            iconic,
+            win_key_down(),
+            COVERED_CALL_ACTIVE.load(Ordering::SeqCst),
+        );
+        match action {
+            NativeSysCommand::Pass => {
+                return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+            }
+            NativeSysCommand::RefuseMaximize => {
+                crate::diag::trace("chord", "refused the chord's maximise");
+                return 0;
+            }
+            NativeSysCommand::CoveredMaximize | NativeSysCommand::CoveredRestore => {
+                let maximize = matches!(action, NativeSysCommand::CoveredMaximize);
+                let target = if maximize {
+                    native_maximize_cover_target(hwnd)
+                } else {
+                    native_restore_cover_target(hwnd)
+                };
+                if let Some(target) = target {
+                    if begin_solid_covered_transition(hwnd, target) {
+                        let result = {
+                            let _covered = CoveredCallGuard::enter();
+                            let result = CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+                            if !maximize {
+                                let matches = window_rect(hwnd)
+                                    .is_some_and(|rect| rect_matches_within(rect, target, 2));
+                                if !matches {
+                                    set_window_rect(
+                                        hwnd,
+                                        target.left,
+                                        target.top,
+                                        target.width(),
+                                        target.height(),
+                                    );
+                                }
+                            }
+                            result
+                        };
+                        mark_covered_transition_placed();
+                        wake_for_covered_transition(hwnd);
+                        return result;
+                    }
+                }
+                return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
+            }
         }
-        return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
 
     if msg == WM_SETTINGCHANGE {
@@ -5407,87 +6162,300 @@ mod dpi_change_tests {
     }
 
     #[test]
-    fn cross_monitor_cloak_step_waits_then_uncloaks_only_when_it_owns_the_cloak() {
+    fn cloak_never_arms_without_a_showable_cover_or_over_an_external_owner() {
+        assert!(
+            !may_cloak_behind_cover(false, true, false, false),
+            "no cover on screen means the main window must never be cloaked"
+        );
+        assert!(may_cloak_behind_cover(true, true, false, false));
+        assert!(
+            !may_cloak_behind_cover(true, true, true, false),
+            "another owner's cloak is never stolen"
+        );
+        assert!(
+            !may_cloak_behind_cover(true, true, false, true),
+            "the floating zoom stage owns the cloak"
+        );
+        assert!(!may_cloak_behind_cover(true, false, false, false));
+    }
+
+    #[test]
+    fn covered_transition_waits_for_two_frames_then_reveals_through_uncloak_under_ghost() {
+        let target = Rect::new(4440, 400, 5440, 1200);
+        let now = std::time::Instant::now();
+        let new_state = || TransitionCloakState {
+            active: true,
+            generation: 7,
+            target,
+            armed_at: Some(now),
+            placed: true,
+            painted_at_target: 0,
+            last_frame_ready: false,
+            owns_cloak: true,
+            cover_shown: true,
+            uncloak_at: None,
+            painted_at_uncloak: 0,
+            external_owner: false,
+        };
+        let mut state = new_state();
         assert_eq!(
-            cross_monitor_cloak_step_decision(0, false, true, false, true),
-            CrossMonitorCloakStep::Wait,
-            "no frame at target and no cap yet keeps the cloak up"
+            state.plan_step(now, true, false, true),
+            CoveredTransitionStep::Wait,
+            "no frames at target yet"
+        );
+        state.note_frame(true, true);
+        assert_eq!(
+            state.plan_step(now, true, false, true),
+            CoveredTransitionStep::Wait,
+            "one frame at target is not enough"
+        );
+        state.note_frame(true, true);
+        assert_eq!(
+            state.plan_step(now, true, false, true),
+            CoveredTransitionStep::UncloakUnderGhost,
+            "two final frames at target uncloak underneath the opaque ghost"
         );
         assert_eq!(
-            cross_monitor_cloak_step_decision(1, false, true, false, true),
-            CrossMonitorCloakStep::Uncloak
+            state.plan_step(now, true, false, true),
+            CoveredTransitionStep::Wait,
+            "phase two waits for one frame painted while uncloaked"
+        );
+        state.note_frame(true, true);
+        assert_eq!(
+            state.plan_step(now, true, false, true),
+            CoveredTransitionStep::HideGhost,
+            "the uncloaked frame lets the ghost come down"
+        );
+        assert!(!state.active);
+
+        // Readiness gates: placement, rectangle match, frame readiness and count all matter.
+        let ready_decision =
+            |placed, rect_matches, frame_ready, painted, owns, external, visible| {
+                covered_transition_step_decision(
+                    CoveredTransitionPhase::CloakedBehindCover,
+                    placed,
+                    rect_matches,
+                    frame_ready,
+                    painted,
+                    false,
+                    owns,
+                    external,
+                    visible,
+                    false,
+                    false,
+                )
+            };
+        assert_eq!(
+            ready_decision(true, true, true, 1, true, false, true),
+            CoveredTransitionStep::Wait
         );
         assert_eq!(
-            cross_monitor_cloak_step_decision(0, true, true, false, true),
-            CrossMonitorCloakStep::Uncloak,
-            "the hard cap releases the cloak even with no frame at target"
+            ready_decision(false, true, true, 2, true, false, true),
+            CoveredTransitionStep::Wait
         );
         assert_eq!(
-            cross_monitor_cloak_step_decision(1, false, true, true, true),
-            CrossMonitorCloakStep::ReleaseWithoutUncloak,
-            "exit, startup or zoom-stage ownership is never uncloaked"
+            ready_decision(true, false, true, 2, true, false, true),
+            CoveredTransitionStep::Wait
         );
         assert_eq!(
-            cross_monitor_cloak_step_decision(1, false, false, false, true),
-            CrossMonitorCloakStep::ReleaseWithoutUncloak,
+            ready_decision(true, true, false, 2, true, false, true),
+            CoveredTransitionStep::Wait
+        );
+        assert_eq!(
+            ready_decision(true, true, true, 2, true, false, true),
+            CoveredTransitionStep::UncloakUnderGhost
+        );
+        assert_eq!(
+            ready_decision(true, true, true, 2, true, true, true),
+            CoveredTransitionStep::ReleaseWithoutUncloak,
+            "an external owner's cloak is never uncloaked"
+        );
+        assert_eq!(
+            ready_decision(true, true, true, 2, false, false, true),
+            CoveredTransitionStep::ReleaseWithoutUncloak,
             "a cloak this tracker did not apply is never cleared"
         );
         assert_eq!(
-            cross_monitor_cloak_step_decision(0, true, true, false, false),
-            CrossMonitorCloakStep::ReleaseWithoutUncloak,
-            "a hidden window (exit hid it) is released without uncloaking"
+            ready_decision(true, true, true, 2, true, false, false),
+            CoveredTransitionStep::ReleaseWithoutUncloak,
+            "a hidden window is released without uncloaking"
         );
-    }
 
-    #[test]
-    fn transition_cloak_frame_only_counts_when_ready_and_at_target() {
-        assert!(!transition_cloak_frame_counts(false, true));
-        assert!(!transition_cloak_frame_counts(true, false));
-        assert!(transition_cloak_frame_counts(true, true));
-
-        let mut state = TransitionCloakState {
-            active: true,
-            target: Rect::new(4440, 400, 5440, 1200),
-            armed_at: Some(std::time::Instant::now()),
-            painted_at_target: 0,
-            owns_cloak: true,
-        };
-        state.note_frame(false, true);
-        state.note_frame(true, false);
-        assert_eq!(state.painted_at_target, 0);
-        state.note_frame(true, true);
-        assert_eq!(state.painted_at_target, 1);
+        // Phase two also obeys its sub-timeout.
         assert_eq!(
-            cross_monitor_cloak_step_decision(
-                state.painted_at_target,
+            covered_transition_step_decision(
+                CoveredTransitionPhase::UncloakedUnderGhost,
+                true,
+                true,
+                true,
+                2,
                 false,
-                state.owns_cloak,
+                true,
+                false,
+                true,
+                false,
+                false
+            ),
+            CoveredTransitionStep::Wait
+        );
+        assert_eq!(
+            covered_transition_step_decision(
+                CoveredTransitionPhase::UncloakedUnderGhost,
+                true,
+                true,
+                true,
+                2,
+                false,
+                true,
+                false,
+                true,
                 false,
                 true
             ),
-            CrossMonitorCloakStep::Uncloak,
-            "the counted frame paints before the step on the next frame can uncloak"
+            CoveredTransitionStep::HideGhost
         );
     }
 
     #[test]
-    fn transition_cloak_step_waits_for_paint_or_cap_and_respects_external_owner() {
-        assert_eq!(TRANSITION_CLOAK_CAP, std::time::Duration::from_millis(150));
+    fn covered_transition_respects_the_timeout_cap_at_250ms() {
+        assert_eq!(TRANSITION_CLOAK_CAP, std::time::Duration::from_millis(250));
+        assert!(TRANSITION_CLOAK_CAP > std::time::Duration::from_millis(120));
+        let now = std::time::Instant::now();
+        let mut state = TransitionCloakState {
+            active: true,
+            generation: 1,
+            target: Rect::new(0, 0, 1920, 1080),
+            armed_at: Some(now),
+            placed: false,
+            painted_at_target: 0,
+            last_frame_ready: false,
+            owns_cloak: true,
+            cover_shown: true,
+            uncloak_at: None,
+            painted_at_uncloak: 0,
+            external_owner: false,
+        };
         assert_eq!(
-            cross_monitor_cloak_step_decision(0, false, true, false, true),
-            CrossMonitorCloakStep::Wait,
-            "no painted frame at target yet and no cap: keep waiting"
+            state.plan_step(now, false, false, true),
+            CoveredTransitionStep::Wait
+        );
+        let after_cap = now + TRANSITION_CLOAK_CAP + std::time::Duration::from_millis(1);
+        assert_eq!(
+            state.plan_step(after_cap, false, false, true),
+            CoveredTransitionStep::UncloakUnderGhost,
+            "the 250ms cap forces the reveal even with no painted frame"
         );
         assert_eq!(
-            cross_monitor_cloak_step_decision(0, true, true, false, true),
-            CrossMonitorCloakStep::Uncloak,
-            "the 150ms cap forces the uncloak even with no painted frame"
+            state.plan_step(after_cap, false, false, true),
+            CoveredTransitionStep::HideGhost,
+            "an expired cap also ends the uncloaked-under-ghost phase"
+        );
+        assert!(!state.active);
+    }
+
+    #[test]
+    fn fallback_solid_cover_works_when_screenshot_capture_is_unavailable() {
+        assert_eq!(
+            cover_source_choice(false, true),
+            Some(CoverSource::SolidFallback),
+            "no screenshot frame: the solid background cover stands in"
         );
         assert_eq!(
-            cross_monitor_cloak_step_decision(1, false, true, true, true),
-            CrossMonitorCloakStep::ReleaseWithoutUncloak,
-            "another owner's cloak is released without uncloaking"
+            cover_source_choice(true, true),
+            Some(CoverSource::Screenshot)
         );
+        assert_eq!(cover_source_choice(false, false), None);
+        // COLORREF 0x00BBGGRR = (R 0x11, G 0x22, B 0x33) -> opaque DIB word 0xFFRRGGBB.
+        assert_eq!(solid_cover_pixel(0x0033_2211), 0xFF11_2233);
+    }
+
+    #[test]
+    fn stale_ghost_down_generation_never_hides_a_newer_cover() {
+        assert!(ghost_down_matches_generation(Some(9), 9));
+        assert!(
+            !ghost_down_matches_generation(Some(9), 8),
+            "an older safety timer must not hide a newer cover"
+        );
+        assert!(!ghost_down_matches_generation(None, 9));
+        assert!(safety_timeout_uncloaks(true, false, true));
+        assert!(!safety_timeout_uncloaks(false, false, true));
+        assert!(!safety_timeout_uncloaks(true, true, true));
+        assert!(!safety_timeout_uncloaks(true, false, false));
+    }
+
+    #[test]
+    fn syscommand_classifier_covers_maximize_restore_and_masked_low_bits() {
+        use winapi::um::winuser::{SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE};
+
+        let maximize = SC_MAXIMIZE as WPARAM;
+        assert_eq!(
+            classify_syscommand(maximize, false, false, false, false),
+            NativeSysCommand::CoveredMaximize
+        );
+        assert_eq!(
+            classify_syscommand(maximize | 0x0005, false, false, false, false),
+            NativeSysCommand::CoveredMaximize,
+            "the low four bits of wparam are masked like Windows does"
+        );
+        assert_eq!(
+            classify_syscommand(maximize, true, false, false, false),
+            NativeSysCommand::Pass,
+            "an already zoomed window has nothing to maximize"
+        );
+        assert_eq!(
+            classify_syscommand(maximize, false, false, true, false),
+            NativeSysCommand::RefuseMaximize,
+            "Win+Up is the shell chord and stays refused"
+        );
+
+        let restore = SC_RESTORE as WPARAM;
+        assert_eq!(
+            classify_syscommand(restore, true, false, false, false),
+            NativeSysCommand::CoveredRestore
+        );
+        assert_eq!(
+            classify_syscommand(restore | 0x000F, true, false, false, false),
+            NativeSysCommand::CoveredRestore,
+            "low bits are masked for restore too"
+        );
+        assert_eq!(
+            classify_syscommand(restore, false, true, false, false),
+            NativeSysCommand::Pass,
+            "restore from minimized is left untouched"
+        );
+        assert_eq!(
+            classify_syscommand(restore, false, true, true, false),
+            NativeSysCommand::Pass,
+            "Win+Down restore from minimized is left untouched"
+        );
+        assert_eq!(
+            classify_syscommand(SC_MINIMIZE as WPARAM, false, false, false, false),
+            NativeSysCommand::Pass,
+            "minimize is left untouched"
+        );
+        assert_eq!(
+            classify_syscommand(maximize, false, false, false, true),
+            NativeSysCommand::Pass,
+            "a nested command inside our own covered call passes through"
+        );
+    }
+
+    #[test]
+    fn size_change_crosses_a_display_ignores_zero_minimize_size() {
+        *LAST_SIZE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((1280, 720));
+        assert!(!size_change_crosses_a_display(std::ptr::null_mut(), 0, 0));
+        assert_eq!(
+            *LAST_SIZE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Some((1280, 720)),
+            "a 0x0 minimize WM_SIZE must not corrupt LAST_SIZE"
+        );
+        *LAST_SIZE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     #[test]

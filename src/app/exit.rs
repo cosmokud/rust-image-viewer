@@ -330,8 +330,14 @@ impl ImageViewer {
         // eframe still clears and presents (1-2 frames) before the close command destroys
         // the window, which would show solid background frames. Only the main window is
         // cloaked; parking behind Settings/Stash does not go through this path.
+        // Any transition ghost is hidden first, and the cloak is left in place because the
+        // exit path owns the main window's cloak from here.
         #[cfg(target_os = "windows")]
-        self.cloak_viewer_window_for_exit();
+        {
+            crate::windows_env::clear_posted_native_window_state();
+            crate::windows_env::cancel_covered_transition_keep_cloak();
+            self.cloak_viewer_window_for_exit();
+        }
 
         self.discard_runtime_work_for_exit();
         #[cfg(not(test))]
