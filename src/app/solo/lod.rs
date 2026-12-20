@@ -240,7 +240,12 @@ impl ImageViewer {
     }
 
     pub(crate) fn maybe_refresh_current_solo_image_lod(&mut self) {
-        if self.mode().is_manga() || self.current_media_type != Some(MediaType::Image) {
+        if self.mode().is_manga()
+            || self.current_media_type != Some(MediaType::Image)
+            || self.retained_media_placeholder_visible
+        {
+            // During a retained placeholder `image_texture_dims` holds the placeholder's
+            // display dimensions, not the current image's texel dimensions.
             return;
         }
 

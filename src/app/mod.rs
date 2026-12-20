@@ -150,6 +150,105 @@ pub(crate) struct FloatingResizePreDistortFrame {
     pub(crate) target_client_size_pt: egui::Vec2,
 }
 
+/// Tolerance in points for matching the content rectangle against a pending layout target.
+pub(crate) const FLOATING_LAYOUT_SIZE_TOLERANCE_PT: f32 = 2.0;
+/// Bounded fallback for `pending_floating_layout` when the target size never lands.
+///
+/// Kept below the 150ms transition-cloak cap so a timeout reveal has already applied the
+/// floating fit before the cloak can drop.
+pub(crate) const PENDING_FLOATING_LAYOUT_TIMEOUT: Duration = Duration::from_millis(120);
+/// Bounded fallback for `pending_fullscreen_layout` when the target rect never lands.
+///
+/// Kept below the 150ms transition-cloak cap so a timeout reveal has already applied the
+/// fullscreen fit before the cloak can drop.
+pub(crate) const PENDING_FULLSCREEN_LAYOUT_TIMEOUT: Duration = Duration::from_millis(120);
+
+/// A floating layout waiting for the window to reach its target size before the zoom changes.
+///
+/// Leaving fullscreen keeps the fullscreen zoom/render while the window shrinks: only once the
+/// content rectangle matches the placement made for the floating layout (or the bounded fallback
+/// expires) does the zoom switch to the floating fit (or stay untouched when `reset_fit` is
+/// false, which is what `fullscreen_reset_fit_on_mode_switch = false` preserves).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingFloatingLayout {
+    /// Inner size in points the placement asked the window to take.
+    pub(crate) target_inner_size: egui::Vec2,
+    /// When the state was armed; the bounded fallback applies the zoom if the size never lands.
+    pub(crate) armed_at: Instant,
+    /// Reset the zoom to the floating fit; false leaves the current zoom/pan untouched.
+    pub(crate) reset_fit: bool,
+    /// Floating fit zoom applied when `reset_fit` is true.
+    pub(crate) target_zoom: f32,
+    /// Exact floating view restored when a non-reset exit reaches its target size.
+    pub(crate) restore_view: Option<FloatingViewRestore>,
+}
+
+/// The `#1` floating window's view captured when fullscreen is entered, so leaving fullscreen
+/// returns to the live floating state instead of the fullscreen camera or a stale corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatingTransitionSnapshot {
+    /// Physical outer window rectangle at the moment fullscreen was entered.
+    pub(crate) outer_rect_physical: crate::window_geometry::Rect,
+    /// Logical pixels-per-point at capture, used to rescale logical values across DPI changes.
+    pub(crate) ppp: f32,
+    /// Client (inner) size in logical points at capture.
+    pub(crate) inner_size: egui::Vec2,
+    pub(crate) zoom: f32,
+    pub(crate) zoom_target: f32,
+    pub(crate) offset: egui::Vec2,
+    pub(crate) inside_window_locked: bool,
+    pub(crate) floating_size_cap: Option<egui::Vec2>,
+}
+
+/// Logical floating view state restored once the exit placement reaches its target size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatingViewRestore {
+    pub(crate) zoom: f32,
+    pub(crate) zoom_target: f32,
+    pub(crate) offset: egui::Vec2,
+    pub(crate) inside_window_locked: bool,
+    pub(crate) floating_size_cap: Option<egui::Vec2>,
+}
+
+/// One captured frame standing over a pending placement.
+#[derive(Debug)]
+pub(crate) struct TransitionCover {
+    /// Monotonic request generation this frame was captured for.
+    pub(crate) generation: u64,
+    /// Target rectangle the placement will take.
+    pub(crate) rect: crate::window_geometry::Rect,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pixels: Vec<u32>,
+    /// Cropped region `(x, y, width, height)` of the captured frame to show instead of the
+    /// whole frame: the solo media quad of a Fullscreen → Floating shrink, in physical pixels.
+    /// `None` shows the whole frame aspect-fit (Floating → Fullscreen and every other placement).
+    pub(crate) source_crop: Option<(i32, i32, i32, i32)>,
+}
+
+/// Screenshot delivered asynchronously by `egui::Context::request_screenshot`.
+#[cfg(target_os = "windows")]
+pub(crate) struct PendingTransitionScreenshot {
+    pub(crate) generation: u64,
+    pub(crate) rect: crate::window_geometry::Rect,
+    pub(crate) image: std::sync::Arc<egui::ColorImage>,
+    /// Cropped region `(x, y, width, height)` of `image` to stand over a Fullscreen → Floating
+    /// shrink; `None` stands the whole frame over the placement.
+    pub(crate) source_crop: Option<(i32, i32, i32, i32)>,
+}
+
+/// A transition screenshot request still in flight: the generation its delivery will carry and
+/// the placement and frame size it was asked for, so wait frames keep the request alive instead
+/// of replacing it before the renderer can hand it back.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TransitionCoverRequest {
+    pub(crate) generation: u64,
+    pub(crate) rect: crate::window_geometry::Rect,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
 /// Application state
 pub(crate) struct ImageViewer {
     /// Current loaded image
@@ -411,6 +510,10 @@ pub(crate) struct ImageViewer {
     /// For videos, dimensions may be unknown until the first decoded frame.
     /// When true, we retry applying the appropriate layout once dimensions become available.
     pub(crate) pending_media_layout: bool,
+    /// When `pending_fullscreen_layout` was armed, for its bounded fallback.
+    pub(crate) pending_fullscreen_layout_armed_at: Option<Instant>,
+    /// A floating layout waiting for the window to reach its target size before the zoom changes.
+    pub(crate) pending_floating_layout: Option<PendingFloatingLayout>,
     /// The fullscreen window was carried to another display and its camera still belongs to the
     /// one it came from: fit it once the new rectangle has landed.
     pub(crate) pending_display_refit: bool,
@@ -484,13 +587,21 @@ pub(crate) struct ImageViewer {
     /// the compositor never scales a frame drawn for the old client.
     pub(crate) floating_resize_pre_distort_frame: Option<FloatingResizePreDistortFrame>,
     /// The frame the app painted last, kept to stand over a resize that covers a display.
-    pub(crate) transition_cover: Option<(usize, usize, Vec<u32>)>,
+    pub(crate) transition_cover: Option<TransitionCover>,
     /// Screenshot delivered asynchronously by `egui::Context::request_screenshot` for `transition_cover`.
     #[cfg(target_os = "windows")]
     pub(crate) pending_transition_screenshot:
-        std::sync::Arc<parking_lot::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
+        std::sync::Arc<parking_lot::Mutex<Option<PendingTransitionScreenshot>>>,
+    /// Monotonic generation of the latest transition screenshot request; deliveries whose
+    /// generation no longer matches are discarded.
+    #[cfg(target_os = "windows")]
+    pub(crate) transition_cover_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Frames spent waiting for that frame to arrive before the resize goes ahead without it.
     pub(crate) transition_cover_waits: u8,
+    /// The screenshot request the cover wait is still waiting on, kept across wait frames so its
+    /// delivery is not discarded before the renderer can return it.
+    #[cfg(target_os = "windows")]
+    pub(crate) transition_cover_request: Option<TransitionCoverRequest>,
     /// The next placement shows another mode, and is covered even if it stays inside the window's
     /// own display area: switching modes resizes the window, and a resize empties it either way.
     pub(crate) cover_next_placement: bool,
@@ -500,6 +611,11 @@ pub(crate) struct ImageViewer {
     /// Where the floating window last stood, so a next/previous layout can keep it there
     /// instead of re-centring it (and so a fullscreen exit comes back to it).
     pub(crate) floating_window_position: Option<egui::Pos2>,
+    /// Outer centre of the floating window in physical pixels: next/previous and fullscreen
+    /// exits anchor the window's centre here instead of its top-left corner.
+    pub(crate) floating_window_centre_physical: Option<egui::Pos2>,
+    /// Exact `#1` floating state captured on entering fullscreen from floating solo.
+    pub(crate) floating_transition_snapshot: Option<FloatingTransitionSnapshot>,
     /// Floating zoom/pan captured for the next fullscreen entry layout.
     pub(crate) pending_floating_fullscreen_view_state: Option<FloatingFullscreenViewState>,
 
@@ -1396,6 +1512,8 @@ impl ImageViewer {
             solo_error_copied_until: None,
             image_changed: false,
             pending_media_layout: false,
+            pending_fullscreen_layout_armed_at: None,
+            pending_floating_layout: None,
             pending_display_refit: false,
             fullscreen_display_origin: None,
             screen_size: egui::Vec2::new(1920.0, 1080.0),
@@ -1429,10 +1547,16 @@ impl ImageViewer {
             transition_cover: None,
             #[cfg(target_os = "windows")]
             pending_transition_screenshot: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(target_os = "windows")]
+            transition_cover_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             transition_cover_waits: 0,
+            #[cfg(target_os = "windows")]
+            transition_cover_request: None,
             cover_next_placement: false,
             floating_size_cap: None,
             floating_window_position: None,
+            floating_window_centre_physical: None,
+            floating_transition_snapshot: None,
             pending_floating_fullscreen_view_state: None,
             fullscreen_view_states: HashMap::new(),
             current_fullscreen_view_has_memory: false,

@@ -67,9 +67,20 @@ impl ImageViewer {
         }
 
         if let Some(texture) = self.texture.as_ref() {
-            let dims = self
-                .image_texture_dims
-                .or_else(|| self.image.as_ref().map(|img| img.display_dimensions()))?;
+            // The live image's display dimensions are the source (post-orientation) size the
+            // solo camera's zoom/offset are expressed in; `image_texture_dims` holds the LOD
+            // texture's texel size. While a retained placeholder is on screen (including a
+            // completed frame waiting for its texture upload), `image_texture_dims` is already
+            // the placeholder's display dimensions and must win over any incoming image.
+            let dims = if self.retained_media_placeholder_visible {
+                self.image_texture_dims
+                    .or_else(|| self.image.as_ref().map(|img| img.display_dimensions()))
+            } else {
+                self.image
+                    .as_ref()
+                    .map(|img| img.display_dimensions())
+                    .or(self.image_texture_dims)
+            }?;
             return Some(ModeSwitchPlaceholder {
                 payload: ModeSwitchPlaceholderPayload::Texture(texture.clone()),
                 dims,
@@ -140,6 +151,8 @@ impl ImageViewer {
         self.zoom = 1.0;
         self.zoom_target = 1.0;
         self.floating_zoom_settled_zoom = None;
+        self.floating_zoom_inside_window_locked = false;
+        self.floating_transition_snapshot = None;
         self.current_rotation_steps = 0;
         self.reset_precise_rotation();
         self.flip_horizontal = false;

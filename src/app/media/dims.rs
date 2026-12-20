@@ -88,21 +88,24 @@ impl ImageViewer {
     }
 
     pub(crate) fn media_display_dimensions(&self) -> Option<(u32, u32)> {
+        if self.retained_media_placeholder_visible {
+            // The visible frame belongs to the retained placeholder while the next file
+            // loads, so its display dimensions (not the incoming target's header or freshly
+            // decoded frame dimensions) drive drawing/hit-testing/zoom math during the wait.
+            if let Some(dims) = self
+                .image_texture_dims
+                .or(self.video_texture_dims)
+                .or_else(|| self.solo_video_gpu_surface.map(|(_, w, h)| (w, h)))
+            {
+                return Some(dims);
+            }
+        }
+
         if let Some(ref img) = self.image {
             Some(img.display_dimensions())
         } else if let Some(ref player) = self.video_player {
             let dims = player.dimensions();
             if dims.0 > 0 && dims.1 > 0 {
-                Some(dims)
-            } else {
-                self.video_texture_dims
-                    .or_else(|| self.solo_video_gpu_surface.map(|(_, w, h)| (w, h)))
-            }
-        } else if self.retained_media_placeholder_visible {
-            // The visible frame belongs to the previous media while the next file loads, so
-            // its texture dimensions (not the incoming target's header dimensions) drive
-            // drawing/hit-testing/zoom math during the wait.
-            if let Some(dims) = self.image_texture_dims {
                 Some(dims)
             } else {
                 self.video_texture_dims

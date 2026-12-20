@@ -114,7 +114,9 @@ impl ImageViewer {
         // was parked, so laying a floating rectangle over it produced a floating/fullscreen mix.
         if self.mode().is_fullscreen() {
             self.restore_viewer_size_pending = false;
-            if let Some(position) = self.floating_window_position {
+            if let Some(position) =
+                self.remembered_floating_outer_position(ctx, self.parked_viewer_inner_size)
+            {
                 self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::OuterPosition(position));
             }
             self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Visible(true));
@@ -130,7 +132,7 @@ impl ImageViewer {
         }
 
         let size = self.parked_viewer_inner_size;
-        match self.floating_window_position {
+        match self.remembered_floating_outer_position(ctx, size) {
             Some(position) => {
                 self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::OuterPosition(position))
             }
@@ -324,10 +326,25 @@ impl ImageViewer {
             self.config.save();
         }
 
+        // Hide the viewer at the DWM compositor before its media/textures are dropped:
+        // eframe still clears and presents (1-2 frames) before the close command destroys
+        // the window, which would show solid background frames. Only the main window is
+        // cloaked; parking behind Settings/Stash does not go through this path.
+        #[cfg(target_os = "windows")]
+        self.cloak_viewer_window_for_exit();
+
         self.discard_runtime_work_for_exit();
         #[cfg(not(test))]
         crate::metadata_cache::request_metadata_cache_shutdown();
         self.should_exit = true;
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn cloak_viewer_window_for_exit(&self) {
+        if self.main_hwnd == 0 {
+            return;
+        }
+        crate::windows_env::hide_window_for_exit(self.main_hwnd as winapi::shared::windef::HWND);
     }
 
     pub(crate) fn discard_runtime_work_for_exit(&mut self) {

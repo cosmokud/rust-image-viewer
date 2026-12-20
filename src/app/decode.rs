@@ -186,7 +186,7 @@ impl ImageViewer {
     }
 
     /// Create new viewer with an image path
-    /// `start_visible`: true if window was created visible (images), false if hidden (videos)
+    /// `start_visible`: true if window was created visible (no-file), false if hidden (media)
     #[cfg(target_os = "windows")]
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,

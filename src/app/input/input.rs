@@ -595,6 +595,10 @@ impl ImageViewer {
                                 } else if window_is_maximized {
                                     self.request_native_maximize = Some(false);
                                     self.mode_state.set_pending_maximized_layout(false);
+                                    // Restoring leaves the window at the OS's restored rectangle:
+                                    // fit the floating view once it has arrived instead of leaving
+                                    // the maximized zoom cropped inside the smaller window.
+                                    self.arm_floating_refit_after_titlebar_restore(ctx);
                                 } else if self.config.maximize_to_borderless_fullscreen {
                                     self.request_titlebar_fullscreen_reentry(Some(
                                         TitlebarToggleReturnMode::Fullscreen,

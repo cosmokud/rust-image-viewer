@@ -14,7 +14,6 @@ impl ImageViewer {
         screen_rect: egui::Rect,
     ) {
         self.reset_current_view_rotation(ctx);
-        self.offset = egui::Vec2::ZERO;
         self.manga_shift_wheel_pan_velocity_x = 0.0;
         self.zoom_velocity = 0.0;
         self.floating_zoom_settled_zoom = None;
@@ -33,6 +32,8 @@ impl ImageViewer {
             let img_h = img_h_u as f32;
 
             if self.mode().is_fullscreen() {
+                // Fullscreen never resizes the window on reset: clear the offset immediately.
+                self.offset = egui::Vec2::ZERO;
                 // Fit to whichever fullscreen axis is exhausted first.
                 if img_w > 0.0 && img_h > 0.0 {
                     let fit_zoom = self
@@ -47,12 +48,53 @@ impl ImageViewer {
                 if let Some((fit_zoom, desired)) =
                     self.floating_layout_size_for_media(img_w, img_h, monitor)
                 {
-                    self.zoom = fit_zoom;
-                    self.zoom_target = fit_zoom;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired));
-                    self.center_window_on_monitor(ctx, desired);
+                    self.floating_size_cap = Some(desired);
+                    if Self::floating_layout_size_matches_target(ctx.content_rect().size(), desired)
+                    {
+                        // The window already has the target size: apply the fit now. Only
+                        // the position changes, so there is no resize for the old frame to
+                        // mis-paint the small reset image on the background.
+                        self.pending_floating_layout = None;
+                        #[cfg(target_os = "windows")]
+                        {
+                            self.pending_viewer_rect = None;
+                            self.cover_next_placement = false;
+                        }
+                        self.offset = egui::Vec2::ZERO;
+                        self.zoom = fit_zoom;
+                        self.zoom_target = fit_zoom;
+                        self.zoom_velocity = 0.0;
+                        self.center_window_on_monitor(ctx, desired);
+                    } else {
+                        // The window still has to resize. Keep the current zoom and pan
+                        // frozen so the old window keeps painting the current view instead
+                        // of a small reset image on the background; the deferred layout
+                        // applies the fit once the content rectangle reaches the target
+                        // size (or the bounded fallback expires).
+                        self.zoom_target = self.zoom;
+                        self.zoom_velocity = 0.0;
+                        let position = self.floating_centred_position(ctx, desired);
+                        #[cfg(target_os = "windows")]
+                        let previous_pending_rect = self.pending_viewer_rect;
+                        self.place_viewer_window(ctx, desired, position);
+                        #[cfg(target_os = "windows")]
+                        if self.pending_viewer_rect != previous_pending_rect {
+                            self.cover_next_placement = true;
+                        }
+                        self.pending_floating_layout = Some(PendingFloatingLayout {
+                            target_inner_size: desired,
+                            armed_at: Instant::now(),
+                            reset_fit: true,
+                            target_zoom: fit_zoom,
+                            restore_view: None,
+                        });
+                    }
+                } else {
+                    self.offset = egui::Vec2::ZERO;
                 }
             }
+        } else {
+            self.offset = egui::Vec2::ZERO;
         }
     }
 
@@ -112,7 +154,10 @@ impl ImageViewer {
 
         // Floating mode: when the image fits the window, ease any residual offset back to center.
         // (No bounce, no fade; just a smooth settle.) Skip during resize/seeking to avoid fighting.
+        // A pending floating layout keeps the frame frozen until the window reaches its target
+        // size, so the transition screenshot matches the frame it was cropped from.
         if !self.mode().is_fullscreen()
+            && self.pending_floating_layout.is_none()
             && !self.is_panning
             && !self.is_resizing
             && !self.is_seeking
@@ -954,213 +999,9 @@ impl ImageViewer {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.background_color32()))
             .show(root_ui, |ui| {
-                // Determine which texture / GPU video shader surface to use and get dimensions
-                let solo_gpu_surface = self.solo_video_gpu_surface;
-                let solo_gpu_dims = solo_gpu_surface.map(|(_, w, h)| (w, h));
-                let video_gpu_active = self.video_texture.is_none() && solo_gpu_dims.is_some();
-                let (active_texture, display_dims, is_video_texture) =
-                    if video_gpu_active || self.video_texture.is_some() {
-                        // Video mode (or video placeholder while the next video is loading)
-                        // Once the real player is active, size/center against the source dimensions
-                        // so high-resolution videos that are decoded to a smaller working texture
-                        // still fill their intended floating window without apparent black bars.
-                        // While we are still showing a retained placeholder, stick to the placeholder
-                        // texture dimensions so the temporary frame does not jump/stretch.
-                        let dims = if self.retained_media_placeholder_visible {
-                            self.video_texture_dims.or(solo_gpu_dims).or_else(|| {
-                                self.video_player.as_ref().and_then(|p| {
-                                    let dims = p.dimensions();
-                                    (dims.0 > 0 && dims.1 > 0).then_some(dims)
-                                })
-                            })
-                        } else {
-                            self.video_player
-                                .as_ref()
-                                .and_then(|p| {
-                                    let dims = p.dimensions();
-                                    (dims.0 > 0 && dims.1 > 0).then_some(dims)
-                                })
-                                .or(self.video_texture_dims)
-                                .or(solo_gpu_dims)
-                        };
-                        (
-                            self.video_texture.as_ref().map(|t| (t.id(), t.size())),
-                            dims,
-                            true,
-                        )
-                    } else if let Some(ref texture) = self.texture {
-                        // Image mode
-                        let dims = if self.retained_media_placeholder_visible {
-                            self.image_texture_dims
-                        } else if let Some(img) = self.image.as_ref() {
-                            let frame = img.current_frame_data();
-                            if Self::solo_texture_dims_match_frame(self.image_texture_dims, frame) {
-                                Some(img.display_dimensions())
-                            } else {
-                                None
-                            }
-                        } else {
-                            self.image_texture_dims
-                        };
-                        (Some((texture.id(), texture.size())), dims, false)
-                    } else {
-                        (None, None, false)
-                    };
-
-                if let Some((img_w, img_h)) =
-                    display_dims.filter(|_| solo_gpu_dims.is_some() || active_texture.is_some())
+                if let Some((final_rect, (img_w, img_h))) =
+                    self.paint_solo_media_quad(ctx, ui, false)
                 {
-                    self.solo_error_panel_rect = None;
-                    let available = ui.available_rect_before_wrap();
-                    let precise_rotation_degrees = self.current_precise_rotation_angle_degrees();
-                    let flip_horizontal = self.mode().is_solo() && self.flip_horizontal;
-                    let flip_vertical = self.mode().is_solo() && self.flip_vertical;
-
-                    let base_display_size =
-                        egui::Vec2::new(img_w as f32 * self.zoom, img_h as f32 * self.zoom);
-                    let display_size = if precise_rotation_degrees.abs() < 0.01 {
-                        base_display_size
-                    } else {
-                        rotated_bounding_size(
-                            base_display_size,
-                            precise_rotation_degrees.to_radians(),
-                        )
-                    };
-
-                    // During resize, use the commanded size to compute center to avoid jitter
-                    // from frame timing mismatches when window position changes.
-                    let center = if self.is_resizing {
-                        if let Some(commanded_size) = self.resize_last_size {
-                            // Use the commanded size as the stable reference for centering
-                            let base_center =
-                                egui::pos2(commanded_size.x / 2.0, commanded_size.y / 2.0);
-                            let keep_pan_offset = !self.mode().is_fullscreen()
-                                && (display_size.x > commanded_size.x + 0.5
-                                    || display_size.y > commanded_size.y + 0.5);
-                            if keep_pan_offset {
-                                base_center + self.offset
-                            } else {
-                                base_center
-                            }
-                        } else {
-                            let keep_pan_offset = !self.mode().is_fullscreen()
-                                && (display_size.x > available.width() + 0.5
-                                    || display_size.y > available.height() + 0.5);
-                            if keep_pan_offset {
-                                available.center() + self.offset
-                            } else {
-                                available.center()
-                            }
-                        }
-                    } else {
-                        available.center() + self.offset
-                    };
-                    let image_rect = egui::Rect::from_center_size(center, display_size);
-
-                    let final_rect = image_rect;
-                    let is_animated_image = self.image.as_ref().is_some_and(|img| {
-                        self.current_media_type == Some(MediaType::Image) && img.is_animated()
-                    });
-                    let texture_filter = if is_animated_image {
-                        self.config.texture_filter_animated
-                    } else {
-                        self.config.texture_filter_static
-                    };
-                    let rotation_steps_opt =
-                        crate::wgpu_shaders::scaling::exact_rotation_steps_from_degrees(
-                            precise_rotation_degrees,
-                        );
-
-                    let mut painted_with_shader = false;
-                    let mut fallback_texture_id = active_texture.map(|(id, _)| id);
-
-                    if let Some((surface_kind, _, _)) = solo_gpu_surface {
-                        if let Some(rotation_steps) = rotation_steps_opt {
-                            painted_with_shader = crate::wgpu_shaders::paint_gpu_video_surface(
-                                ctx,
-                                ui.painter(),
-                                self.wgpu_render_state.as_ref(),
-                                surface_kind,
-                                crate::wgpu_shaders::VideoSurfaceKey::Solo,
-                                final_rect,
-                                rotation_steps,
-                                flip_horizontal,
-                                flip_vertical,
-                                self.config.texture_filter_video,
-                                egui::Color32::WHITE,
-                            );
-                            if painted_with_shader && self.video_texture.is_some() {
-                                self.video_texture = None;
-                                fallback_texture_id = None;
-                            }
-                        }
-                        if !painted_with_shader && fallback_texture_id.is_none() {
-                            if let Some(ref vf) = self.last_video_frame {
-                                let rgba = video_frame_to_rgba(vf);
-                                let policy = base_upload_policy_inputs(self)
-                                    .policy(crate::texture_upload::UploadKind::VideoFrame);
-                                let uploaded = crate::texture_upload::upload(
-                                    ctx,
-                                    "video",
-                                    self.video_texture.as_mut(),
-                                    crate::texture_upload::PixelSource::Rgba(&rgba),
-                                    (vf.width, vf.height),
-                                    &policy,
-                                );
-                                fallback_texture_id = Some(uploaded.handle.id());
-                                self.video_texture = Some(uploaded.handle);
-                            }
-                        }
-                    } else if let Some((texture_id, texture_size)) = active_texture {
-                        painted_with_shader = !is_video_texture
-                            && rotation_steps_opt.is_some_and(|rotation_steps| {
-                                crate::wgpu_shaders::scaling::paint_scaled_image(
-                                    ctx,
-                                    ui.painter(),
-                                    self.wgpu_render_state.as_ref(),
-                                    texture_id,
-                                    Some(texture_size),
-                                    self.solo_texture_updated_this_frame,
-                                    final_rect,
-                                    rotation_steps,
-                                    flip_horizontal,
-                                    flip_vertical,
-                                    texture_filter,
-                                    egui::Color32::WHITE,
-                                )
-                            });
-                    }
-
-                    if !painted_with_shader {
-                        if let Some(texture_id) = fallback_texture_id {
-                            if precise_rotation_degrees.abs() < 0.01
-                                && !flip_horizontal
-                                && !flip_vertical
-                            {
-                                ui.painter().image(
-                                    texture_id,
-                                    final_rect,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    egui::Color32::WHITE,
-                                );
-                            } else {
-                                paint_rotated_texture(
-                                    ui.painter(),
-                                    texture_id,
-                                    center,
-                                    base_display_size,
-                                    precise_rotation_degrees.to_radians(),
-                                    flip_horizontal,
-                                    flip_vertical,
-                                    egui::Color32::WHITE,
-                                );
-                            }
-                        }
-                    }
-
                     // Subtitles (external sidecars and embedded text tracks) are drawn by the
                     // app, locked to the uploaded frame's stream_time, and clipped to the
                     // visible part of a zoomed/panned video.
@@ -1351,6 +1192,270 @@ impl ImageViewer {
         animation_active
     }
 
+    /// Paints the frozen solo media (image or video) while the layered zoom stage is
+    /// `Travelling` and `main_hwnd` is DWM-cloaked.
+    ///
+    /// `eframe`/`egui-wgpu` always clears and presents both `FLIP_DISCARD` backbuffers, so a
+    /// clear-only `Travelling` frame leaves solid `background_rgb` that DWM can expose for a
+    /// frame during a cloak/MPO/G-Sync transition. Painting the existing media texture or GPU
+    /// surface at the frozen `zoom`/`offset`/flip keeps both backbuffers on the media frame.
+    /// `ensure_current_solo_image_texture_uploaded` may perform a one-shot upload when
+    /// `self.texture` is `None`; no chrome, subtitles, ASS, overlays, input, zoom/offset or
+    /// video state is mutated.
+    pub(crate) fn paint_solo_media_only(&mut self, root_ui: &mut egui::Ui) {
+        let ctx_owned = root_ui.ctx().clone();
+        let ctx = &ctx_owned;
+        self.ensure_current_solo_image_texture_uploaded(ctx);
+
+        let mut painted_media = false;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(self.background_color32()))
+            .show(root_ui, |ui| {
+                painted_media = self.paint_solo_media_quad(ctx, ui, true).is_some();
+            });
+        self.note_floating_zoom_travelling_media_paint(painted_media);
+    }
+
+    /// Shared solo media quad renderer for normal `draw_image` and the cloaked `Travelling`
+    /// media-only paint. Returns `(final_rect, (img_w, img_h))` for overlays/subtitles.
+    ///
+    /// When `frozen_media_only` is true, only existing textures / GPU video surfaces are read:
+    /// no uploads happen and `video_texture` / error-panel state is not mutated. A failed or
+    /// unavailable GPU video surface falls back to painting the existing `video_texture`.
+    fn paint_solo_media_quad(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        frozen_media_only: bool,
+    ) -> Option<(egui::Rect, (u32, u32))> {
+        // Determine which texture / GPU video shader surface to use and get dimensions
+        let solo_gpu_surface = self.solo_video_gpu_surface;
+        let solo_gpu_dims = solo_gpu_surface.map(|(_, w, h)| (w, h));
+        let video_gpu_active = self.video_texture.is_none() && solo_gpu_dims.is_some();
+        let (active_texture, display_dims, is_video_texture) =
+            if video_gpu_active || self.video_texture.is_some() {
+                // Video mode (or video placeholder while the next video is loading)
+                // Once the real player is active, size/center against the source dimensions
+                // so high-resolution videos that are decoded to a smaller working texture
+                // still fill their intended floating window without apparent black bars.
+                // While we are still showing a retained placeholder, stick to the placeholder
+                // texture dimensions so the temporary frame does not jump/stretch.
+                let video_texture = self.video_texture.as_ref().map(|t| (t.id(), t.size()));
+                let texture_dims = video_texture.map(|(_, size)| (size[0] as u32, size[1] as u32));
+                let dims = if self.retained_media_placeholder_visible {
+                    self.video_texture_dims.or(solo_gpu_dims).or_else(|| {
+                        self.video_player.as_ref().and_then(|p| {
+                            let dims = p.dimensions();
+                            (dims.0 > 0 && dims.1 > 0).then_some(dims)
+                        })
+                    })
+                } else {
+                    self.video_player
+                        .as_ref()
+                        .and_then(|p| {
+                            let dims = p.dimensions();
+                            (dims.0 > 0 && dims.1 > 0).then_some(dims)
+                        })
+                        .or(self.video_texture_dims)
+                        .or(solo_gpu_dims)
+                }
+                .or(texture_dims);
+                (video_texture, dims, true)
+            } else if let Some(ref texture) = self.texture {
+                // Image mode
+                let dims = if self.retained_media_placeholder_visible {
+                    self.image_texture_dims
+                } else if let Some(img) = self.image.as_ref() {
+                    let frame = img.current_frame_data();
+                    if Self::solo_texture_dims_match_frame_with_limit(
+                        self.image_texture_dims,
+                        frame,
+                        self.max_texture_side,
+                    ) {
+                        Some(img.display_dimensions())
+                    } else {
+                        None
+                    }
+                } else {
+                    self.image_texture_dims
+                };
+                (Some((texture.id(), texture.size())), dims, false)
+            } else {
+                (None, None, false)
+            };
+
+        let (img_w, img_h) =
+            display_dims.filter(|_| solo_gpu_dims.is_some() || active_texture.is_some())?;
+        if !frozen_media_only {
+            self.solo_error_panel_rect = None;
+        }
+        let available = ui.available_rect_before_wrap();
+        let precise_rotation_degrees = self.current_precise_rotation_angle_degrees();
+        let flip_horizontal = self.mode().is_solo() && self.flip_horizontal;
+        let flip_vertical = self.mode().is_solo() && self.flip_vertical;
+
+        let base_display_size = egui::Vec2::new(img_w as f32 * self.zoom, img_h as f32 * self.zoom);
+        let display_size = if precise_rotation_degrees.abs() < 0.01 {
+            base_display_size
+        } else {
+            rotated_bounding_size(base_display_size, precise_rotation_degrees.to_radians())
+        };
+
+        // During resize, use the commanded size to compute center to avoid jitter
+        // from frame timing mismatches when window position changes.
+        let center = if self.is_resizing {
+            if let Some(commanded_size) = self.resize_last_size {
+                // Use the commanded size as the stable reference for centering
+                let base_center = egui::pos2(commanded_size.x / 2.0, commanded_size.y / 2.0);
+                let keep_pan_offset = !self.mode().is_fullscreen()
+                    && (display_size.x > commanded_size.x + 0.5
+                        || display_size.y > commanded_size.y + 0.5);
+                if keep_pan_offset {
+                    base_center + self.offset
+                } else {
+                    base_center
+                }
+            } else {
+                let keep_pan_offset = !self.mode().is_fullscreen()
+                    && (display_size.x > available.width() + 0.5
+                        || display_size.y > available.height() + 0.5);
+                if keep_pan_offset {
+                    available.center() + self.offset
+                } else {
+                    available.center()
+                }
+            }
+        } else {
+            available.center() + self.offset
+        };
+        let image_rect = egui::Rect::from_center_size(center, display_size);
+
+        let final_rect = image_rect;
+        let is_animated_image = self.image.as_ref().is_some_and(|img| {
+            self.current_media_type == Some(MediaType::Image) && img.is_animated()
+        });
+        let texture_filter = if is_animated_image {
+            self.config.texture_filter_animated
+        } else {
+            self.config.texture_filter_static
+        };
+        let rotation_steps_opt = crate::wgpu_shaders::scaling::exact_rotation_steps_from_degrees(
+            precise_rotation_degrees,
+        );
+
+        let mut painted_with_shader = false;
+        let mut fallback_texture_id = active_texture.map(|(id, _)| id);
+
+        if let Some((surface_kind, _, _)) = solo_gpu_surface {
+            if let Some(rotation_steps) = rotation_steps_opt {
+                painted_with_shader = crate::wgpu_shaders::paint_gpu_video_surface(
+                    ctx,
+                    ui.painter(),
+                    self.wgpu_render_state.as_ref(),
+                    surface_kind,
+                    crate::wgpu_shaders::VideoSurfaceKey::Solo,
+                    final_rect,
+                    rotation_steps,
+                    flip_horizontal,
+                    flip_vertical,
+                    self.config.texture_filter_video,
+                    egui::Color32::WHITE,
+                );
+                if painted_with_shader && !frozen_media_only && self.video_texture.is_some() {
+                    self.video_texture = None;
+                    fallback_texture_id = None;
+                }
+            }
+            if !frozen_media_only && !painted_with_shader && fallback_texture_id.is_none() {
+                if let Some(ref vf) = self.last_video_frame {
+                    let rgba = video_frame_to_rgba(vf);
+                    let policy = base_upload_policy_inputs(self)
+                        .policy(crate::texture_upload::UploadKind::VideoFrame);
+                    let uploaded = crate::texture_upload::upload(
+                        ctx,
+                        "video",
+                        self.video_texture.as_mut(),
+                        crate::texture_upload::PixelSource::Rgba(&rgba),
+                        (vf.width, vf.height),
+                        &policy,
+                    );
+                    fallback_texture_id = Some(uploaded.handle.id());
+                    self.video_texture = Some(uploaded.handle);
+                }
+            }
+        } else if let Some((texture_id, texture_size)) = active_texture {
+            painted_with_shader = !is_video_texture
+                && rotation_steps_opt.is_some_and(|rotation_steps| {
+                    crate::wgpu_shaders::scaling::paint_scaled_image(
+                        ctx,
+                        ui.painter(),
+                        self.wgpu_render_state.as_ref(),
+                        texture_id,
+                        Some(texture_size),
+                        self.solo_texture_updated_this_frame,
+                        final_rect,
+                        rotation_steps,
+                        flip_horizontal,
+                        flip_vertical,
+                        texture_filter,
+                        egui::Color32::WHITE,
+                    )
+                });
+        }
+
+        if frozen_media_only && !painted_with_shader && fallback_texture_id.is_none() {
+            return None;
+        }
+
+        if !painted_with_shader {
+            if let Some(texture_id) = fallback_texture_id {
+                if precise_rotation_degrees.abs() < 0.01 && !flip_horizontal && !flip_vertical {
+                    ui.painter().image(
+                        texture_id,
+                        final_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    paint_rotated_texture(
+                        ui.painter(),
+                        texture_id,
+                        center,
+                        base_display_size,
+                        precise_rotation_degrees.to_radians(),
+                        flip_horizontal,
+                        flip_vertical,
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+        }
+
+        Some((final_rect, (img_w, img_h)))
+    }
+
+    /// True when `texture_dims` match the current frame exactly, or match the deterministic
+    /// downscale the uploader applies when the frame itself exceeds `max_texture_side`.
+    /// The exact match comes first so a stale previous-image texture is never accepted.
+    fn solo_texture_dims_match_frame_with_limit(
+        texture_dims: Option<(u32, u32)>,
+        frame: &ImageFrame,
+        max_texture_side: u32,
+    ) -> bool {
+        if Self::solo_texture_dims_match_frame(texture_dims, frame) {
+            return true;
+        }
+        let Some(dims) = texture_dims else {
+            return false;
+        };
+        if max_texture_side == 0
+            || (frame.width <= max_texture_side && frame.height <= max_texture_side)
+        {
+            return false;
+        }
+        dims == LoadedImage::target_dimensions(frame.width, frame.height, Some(max_texture_side))
+    }
+
     /// Paints the one frame a floating media swap spends changing the client size.
     ///
     /// The surface this frame paints into is still the old client's. Drawing the media over the
@@ -1394,8 +1499,12 @@ impl ImageViewer {
                     } else if let Some(ref texture) = self.texture {
                         let dims = self.image.as_ref().and_then(|img| {
                             let frame = img.current_frame_data();
-                            Self::solo_texture_dims_match_frame(self.image_texture_dims, frame)
-                                .then_some(img.display_dimensions())
+                            Self::solo_texture_dims_match_frame_with_limit(
+                                self.image_texture_dims,
+                                frame,
+                                self.max_texture_side,
+                            )
+                            .then_some(img.display_dimensions())
                         });
                         (Some((texture.id(), texture.size())), dims, false)
                     } else {
@@ -1843,5 +1952,241 @@ impl ImageViewer {
             egui::FontId::proportional(16.0),
             palette.text,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscaled_texture_dims_accept_exact_or_deterministic_upload_downscale() {
+        let frame = ImageFrame {
+            pixels: Vec::new(),
+            width: 4000,
+            height: 3000,
+            delay_ms: 0,
+            color_image: None,
+        };
+        assert_eq!(
+            LoadedImage::target_dimensions(4000, 3000, Some(2000)),
+            (2000, 1500)
+        );
+        assert!(ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((4000, 3000)),
+            &frame,
+            2000
+        ));
+        assert!(ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((2000, 1500)),
+            &frame,
+            2000
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((2000, 1500)),
+            &frame,
+            8192
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((1999, 1500)),
+            &frame,
+            2000
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            None, &frame, 2000
+        ));
+        assert!(!ImageViewer::solo_texture_dims_match_frame_with_limit(
+            Some((2000, 1500)),
+            &frame,
+            0
+        ));
+    }
+
+    #[test]
+    fn frozen_video_paint_falls_back_to_existing_video_texture() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        crate::app::tests::set_test_mode(
+            &mut viewer,
+            Mode::FloatingSolo(MangaLayoutMode::LongStrip),
+        );
+        viewer.current_media_type = Some(MediaType::Video);
+        viewer.video_texture = Some(ctx.load_texture(
+            "solo_video_texture_fallback",
+            egui::ColorImage::filled([160, 90], egui::Color32::from_rgb(20, 40, 60)),
+            egui::TextureOptions::default(),
+        ));
+        viewer.video_texture_dims = Some((160, 90));
+        viewer.solo_video_gpu_surface =
+            Some((crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 320, 180));
+
+        // No render state: the GPU shader paint fails, so the existing texture must paint.
+        let mut painted = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(
+            painted,
+            "existing video_texture must paint when shader fails"
+        );
+        assert!(
+            viewer.video_texture.is_some(),
+            "frozen paint must not drop video_texture"
+        );
+        assert_eq!(viewer.video_texture_dims, Some((160, 90)));
+
+        // Non-90-degree rotation skips the GPU shader path and still paints the texture.
+        viewer.precise_rotation_degrees = 30.0;
+        viewer.precise_rotation_target_degrees = 30.0;
+        let mut painted_rotated = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted_rotated = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(painted_rotated, "rotated fallback texture must paint");
+        assert!(viewer.video_texture.is_some());
+
+        // GPU surface alone with no shader success paints nothing in frozen mode.
+        viewer.precise_rotation_degrees = 0.0;
+        viewer.precise_rotation_target_degrees = 0.0;
+        viewer.video_texture = None;
+        viewer.video_texture_dims = None;
+        let mut painted_without_texture = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted_without_texture = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(!painted_without_texture);
+
+        // Without metadata dims, an existing video_texture still sizes and paints itself.
+        viewer.video_texture = Some(ctx.load_texture(
+            "solo_video_texture_size_fallback",
+            egui::ColorImage::filled([160, 90], egui::Color32::from_rgb(20, 40, 60)),
+            egui::TextureOptions::default(),
+        ));
+        viewer.solo_video_gpu_surface = None;
+        let mut painted_by_texture_size = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ui_ctx = ui.ctx().clone();
+            painted_by_texture_size = viewer.paint_solo_media_quad(&ui_ctx, ui, true).is_some();
+        });
+        out.textures_delta.clear();
+        assert!(painted_by_texture_size);
+    }
+
+    fn floating_reset_viewer() -> ImageViewer {
+        let mut viewer = ImageViewer::default();
+        crate::app::tests::set_test_mode(
+            &mut viewer,
+            Mode::FloatingSolo(MangaLayoutMode::LongStrip),
+        );
+        viewer.current_media_type = Some(MediaType::Image);
+        viewer.retained_media_placeholder_visible = true;
+        viewer.image_texture_dims = Some((1000, 800));
+        viewer.zoom = 2.0;
+        viewer.zoom_target = 2.0;
+        viewer.offset = egui::vec2(24.0, -16.0);
+        viewer
+    }
+
+    fn floating_reset_targets(viewer: &ImageViewer) -> (egui::Context, f32, egui::Vec2) {
+        let ctx = egui::Context::default();
+        let mut monitor = egui::Vec2::ZERO;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            monitor = viewer.monitor_size_points(ui.ctx());
+        });
+        out.textures_delta.clear();
+        let (fit_zoom, desired) = viewer
+            .floating_layout_size_for_media(1000.0, 800.0, monitor)
+            .expect("floating media layout");
+        (ctx, fit_zoom, desired)
+    }
+
+    fn reset_floating_view_at_content_size(
+        viewer: &mut ImageViewer,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ui_ctx = ui.ctx().clone();
+            let content_rect = ui_ctx.content_rect();
+            viewer.reset_view_on_double_click(&ui_ctx, content_rect);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn floating_zoom_reset_defers_fit_until_target_size_matches() {
+        let mut viewer = floating_reset_viewer();
+        viewer.floating_size_cap = Some(egui::vec2(50.0, 50.0));
+        let (ctx, fit_zoom, desired) = floating_reset_targets(&viewer);
+        reset_floating_view_at_content_size(&mut viewer, &ctx, desired + egui::vec2(500.0, 400.0));
+
+        // The old large window keeps its frozen zoom and pan while the resize is deferred.
+        assert_eq!(viewer.zoom, 2.0);
+        assert_eq!(viewer.zoom_target, 2.0);
+        assert_eq!(viewer.zoom_velocity, 0.0);
+        assert_eq!(viewer.offset, egui::vec2(24.0, -16.0));
+        assert_eq!(viewer.floating_size_cap, Some(desired));
+
+        let pending = viewer
+            .pending_floating_layout
+            .expect("deferred floating layout");
+        assert!(pending.reset_fit);
+        assert_eq!(pending.target_zoom, fit_zoom);
+        assert_eq!(pending.target_inner_size, desired);
+        #[cfg(target_os = "windows")]
+        assert!(viewer.cover_next_placement);
+    }
+
+    #[test]
+    fn floating_zoom_reset_applies_fit_immediately_when_size_matches() {
+        let mut viewer = floating_reset_viewer();
+        viewer.floating_size_cap = Some(egui::vec2(50.0, 50.0));
+        let (ctx, fit_zoom, desired) = floating_reset_targets(&viewer);
+        viewer.pending_floating_layout = Some(PendingFloatingLayout {
+            target_inner_size: egui::vec2(1.0, 1.0),
+            armed_at: Instant::now(),
+            reset_fit: true,
+            target_zoom: 9.0,
+            restore_view: None,
+        });
+        reset_floating_view_at_content_size(&mut viewer, &ctx, desired);
+
+        assert_eq!(viewer.zoom, fit_zoom);
+        assert_eq!(viewer.zoom_target, fit_zoom);
+        assert_eq!(viewer.zoom_velocity, 0.0);
+        assert_eq!(viewer.offset, egui::Vec2::ZERO);
+        assert_eq!(viewer.floating_size_cap, Some(desired));
+        assert!(viewer.pending_floating_layout.is_none());
+        #[cfg(target_os = "windows")]
+        assert!(!viewer.cover_next_placement);
+    }
+
+    #[test]
+    fn floating_zoom_layout_size_match_uses_two_point_tolerance() {
+        let target = egui::vec2(1000.0, 800.0);
+        assert!(ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(1002.0, 798.0),
+            target
+        ));
+        assert!(ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(998.0, 802.0),
+            target
+        ));
+        assert!(!ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(1002.1, 800.0),
+            target
+        ));
+        assert!(!ImageViewer::floating_layout_size_matches_target(
+            egui::vec2(1000.0, 797.9),
+            target
+        ));
     }
 }

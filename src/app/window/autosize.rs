@@ -58,7 +58,10 @@ impl ImageViewer {
                                         img.set_frame(pending.min(img.frame_count() - 1));
                                     }
                                 }
-                                self.retained_media_placeholder_visible = false;
+                                if self.retained_media_placeholder_visible {
+                                    self.retained_media_placeholder_visible = false;
+                                    self.image_changed = true;
+                                }
                             }
                             self.reset_fullscreen_anim_stream_state();
                             break;
@@ -73,7 +76,10 @@ impl ImageViewer {
                             if pending < img.frame_count() {
                                 img.set_frame(pending);
                                 self.anim_resume_pending = None;
-                                self.retained_media_placeholder_visible = false;
+                                if self.retained_media_placeholder_visible {
+                                    self.retained_media_placeholder_visible = false;
+                                    self.image_changed = true;
+                                }
                             }
                         }
                     }
@@ -227,6 +233,8 @@ impl ImageViewer {
 
         // Handle image texture updates
         let allow_image_animation = self.mode().is_solo();
+        let mut commit_retained_placeholder = false;
+        let allocate_fresh_image_texture = self.solo_image_texture_upload_needs_fresh_handle();
         if let Some(ref mut img) = self.image {
             // In manga mode, keep the main image static (first frame only).
             let allow_animation = allow_image_animation;
@@ -301,10 +309,15 @@ impl ImageViewer {
                     crate::texture_upload::UploadKind::StaticImage
                 };
                 let policy = solo_static_inputs.policy(kind);
+                let upload_slot = if allocate_fresh_image_texture {
+                    None
+                } else {
+                    self.texture.as_mut()
+                };
                 let (uploaded, (w, h)) = crate::texture_upload::upload_frame_with_limit(
                     ctx,
                     "image",
-                    self.texture.as_mut(),
+                    upload_slot,
                     frame.color_image.as_ref(),
                     &frame.pixels,
                     (frame.width, frame.height),
@@ -317,6 +330,9 @@ impl ImageViewer {
                 self.image_texture_dims = Some((w, h));
                 self.texture_frame = img.current_frame_index();
                 self.solo_texture_updated_this_frame = true;
+                if self.retained_media_placeholder_visible {
+                    commit_retained_placeholder = true;
+                }
             }
 
             // Only request repaint for animated images that are not paused
@@ -333,6 +349,13 @@ impl ImageViewer {
                     needs_repaint = true;
                 }
             }
+        }
+
+        if commit_retained_placeholder {
+            // The completed frame's texture is now uploaded: hand the view over from the
+            // retained placeholder (layout runs right after `update_texture`).
+            self.retained_media_placeholder_visible = false;
+            self.consume_deferred_media_view_reset();
         }
 
         // Handle video frame updates
@@ -532,7 +555,8 @@ impl ImageViewer {
         let (uploaded, (w, h)) = crate::texture_upload::upload_frame_with_limit(
             ctx,
             "image",
-            self.texture.as_mut(),
+            // The guard above guarantees `self.texture` is `None`; allocate a fresh handle.
+            None,
             frame.color_image.as_ref(),
             &frame.pixels,
             (frame.width, frame.height),

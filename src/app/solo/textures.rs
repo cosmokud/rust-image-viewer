@@ -47,13 +47,35 @@ impl ImageViewer {
         key: &str,
         frame: &ImageFrame,
     ) -> Option<(egui::TextureHandle, (u32, u32), bool)> {
-        let entry = self.cached_solo_image_texture_entry(path, key)?;
-        if !Self::solo_texture_dims_match_frame(Some(entry.1), frame) {
+        let (texture, dims, mipmap_enabled) = self.cached_solo_image_texture_entry(path, key)?;
+        let expected_size = [dims.0 as usize, dims.1 as usize];
+        if texture.size() != expected_size {
+            // A handle was mutated in place after the entry recorded its size (for example a
+            // cross-file upload into a retained placeholder): the cached pixels no longer
+            // match the entry's dimensions, so the entry cannot be trusted.
+            self.remove_solo_image_texture_cache_entry(key);
+            return None;
+        }
+        if !Self::solo_texture_dims_match_frame(Some(dims), frame) {
             self.remove_solo_image_texture_cache_entry(key);
             return None;
         }
 
-        Some(entry)
+        Some((texture, dims, mipmap_enabled))
+    }
+
+    /// Whether an image upload must allocate a fresh texture instead of mutating `self.texture`
+    /// in place: the handle is still the retained placeholder, was restored for another
+    /// path/frame, or is shared with a `solo_image_texture_cache` entry whose recorded
+    /// dimensions/mipmap state would go stale.
+    pub(crate) fn solo_image_texture_upload_needs_fresh_handle(&self) -> bool {
+        self.retained_media_placeholder_visible
+            || self.texture_frame == usize::MAX
+            || self.texture.as_ref().is_some_and(|texture| {
+                self.solo_image_texture_cache
+                    .values()
+                    .any(|entry| entry.texture.id() == texture.id())
+            })
     }
 
     pub(crate) fn preload_solo_image_texture(

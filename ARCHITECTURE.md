@@ -241,7 +241,10 @@ Sizing happens *before* `run_native` to avoid a flash of a default-sized window.
 - **No file**: `startup_window_for_no_file` → centered 500×500, visible immediately, so drag and
   drop can still start a session.
 - **Image**: probe header dimensions synchronously (bypassing `metadata_cache`), size to 100%
-  display or fit-to-screen, center.
+  display or fit-to-screen, center, and start **DWM-cloaked** (`start_visible = false`) until the
+  decoded image has an uploaded texture and settled layout (`startup_ready_to_show`, with a 2 s
+  safety fallback); `show_window_if_ready` then places it synchronously at the decoded image's
+  real size.
 - **Video**: start **DWM-cloaked** but on-screen at a centered 800×600 (`startup_window_for_video`,
   `start_visible = !gstreamer_available`); real placement waits for dimensions or first-frame
   readiness (`ImageViewer::show_window_if_ready`). The window is not parked at
@@ -332,8 +335,10 @@ explicitly either way, so the picture keeps its own background colour in both th
 deliberate; it is biased toward "consume async results, upload what matters, then draw the correct
 geometry once".
 
-1. **Exit short-circuit.** Window close / confirmed exit / shortcut → `begin_fast_app_exit`;
-   if `should_short_circuit_frame_for_exit`, send the close viewport commands and return.
+1. **Exit short-circuit.** Window close / confirmed exit / shortcut → `begin_fast_app_exit`
+   (which DWM-cloaks the main window before discarding media/textures so no clear-color frames
+   show before close); if `should_short_circuit_frame_for_exit`, send the close viewport commands
+   and return.
    Before anything else, a lost `wgpu` device is checked first: `device_loss::device_lost()`
    closes the viewer instead of letting the first texture upload panic inside egui-wgpu (§10.8).
 2. **Single-instance handoff** (`logic`, before the frame): a forwarded path is drained from the receiver, loaded, and the viewer is un-minimized and focused before it shows. eframe skips `ui` while the root viewport is minimized or occluded, so polling it in the frame missed every request sent to a minimized window.

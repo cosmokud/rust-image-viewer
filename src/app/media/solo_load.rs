@@ -340,11 +340,24 @@ impl ImageViewer {
             match result {
                 MediaLoadResult::Image { path, result, .. } => match result {
                     Ok(loaded) => {
-                        if !pending.preserve_view_on_complete {
+                        // A still frame that completes while a retained placeholder is on
+                        // screen keeps that placeholder texture and frozen view until
+                        // `update_texture` swaps the new frame in. Closing the gap here
+                        // means a Next/Prev pressed in this same frame (before
+                        // `update_texture` runs) still captures the visible placeholder
+                        // instead of dropping the view to background for a frame.
+                        let keep_placeholder_until_texture_upload = self.texture.is_some()
+                            && self.anim_resume_pending.is_none()
+                            && loaded.stream_kind.is_none();
+                        if !pending.preserve_view_on_complete
+                            && !keep_placeholder_until_texture_upload
+                        {
                             self.consume_deferred_media_view_reset();
                         }
                         self.clear_retained_solo_video_for_image_swap();
-                        self.retained_media_placeholder_visible = false;
+                        if !keep_placeholder_until_texture_upload {
+                            self.retained_media_placeholder_visible = false;
+                        }
                         // No dimension store here: these are already-oriented display dims, and
                         // the metadata cache stores the raw frame size plus its orientation.
                         // The header probe on the next visit fills it correctly.
@@ -405,7 +418,13 @@ impl ImageViewer {
                                 continue;
                             }
                         }
-                        self.clear_current_image_texture_upload();
+                        if keep_placeholder_until_texture_upload {
+                            // Force `update_texture` to upload the completed frame even though
+                            // the previous placeholder texture is still bound.
+                            self.texture_frame = usize::MAX;
+                        } else {
+                            self.clear_current_image_texture_upload();
+                        }
                         if loaded.stream_kind.is_none() {
                             if let (Some(frame), Some(img)) = (resume_frame, self.image.as_mut()) {
                                 img.set_frame(frame);

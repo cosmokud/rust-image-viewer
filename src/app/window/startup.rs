@@ -61,12 +61,16 @@ impl ImageViewer {
         }
 
         let mut target_inner_size = None;
-        if !self.mode().is_fullscreen() && matches!(self.current_media_type, Some(MediaType::Video))
+        if !self.mode().is_fullscreen()
+            && matches!(
+                self.current_media_type,
+                Some(MediaType::Image) | Some(MediaType::Video)
+            )
         {
-            let size = if let Some((vid_w, vid_h)) = self.media_display_dimensions() {
+            let size = if let Some((media_w, media_h)) = self.media_display_dimensions() {
                 self.floating_layout_size_for_media(
-                    vid_w as f32,
-                    vid_h as f32,
+                    media_w as f32,
+                    media_h as f32,
                     self.monitor_size_points(ctx),
                 )
                 .map(|(_, size)| size)
@@ -79,10 +83,11 @@ impl ImageViewer {
             let position = self.floating_centred_position(ctx, size);
             // Clear stale pre-show placement so async WM_PLACE_RECT cannot overwrite startup rect.
             self.pending_viewer_rect = None;
-            self.transition_cover = None;
-            self.transition_cover_waits = 0;
+            self.cancel_transition_cover_wait();
             self.cover_next_placement = false;
             self.floating_window_position = None;
+            self.floating_window_centre_physical = None;
+            self.floating_transition_snapshot = None;
 
             let mut placed_synchronously = false;
             #[cfg(target_os = "windows")]

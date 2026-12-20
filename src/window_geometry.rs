@@ -93,6 +93,16 @@ pub fn maximized_rect(display: Display) -> Rect {
     display.work
 }
 
+/// The rectangle borderless fullscreen takes on a display: the work area for windowed fullscreen
+/// when a taskbar that is not set to auto-hide reserves a strip, the whole display otherwise.
+pub fn fullscreen_target(display: Display, uses_work_area: bool) -> Rect {
+    if uses_work_area {
+        display.work
+    } else {
+        fullscreen_rect(display)
+    }
+}
+
 /// A maximized window's `ptMaxPosition`/`ptMaxSize`, as `(x, y, width, height)`: the work area
 /// expressed against the display's `rcMonitor` origin, which is what `WM_GETMINMAXINFO` wants.
 /// All physical pixels; a PMv2 process needs no scale conversion here.
@@ -177,6 +187,24 @@ pub fn adjacent_display(monitors: &[Rect], current: Rect, direction: i32) -> Opt
     let index = row.iter().position(|monitor| *monitor == current)?;
     let step = if direction < 0 { row.len() - 1 } else { 1 };
     Some(row[(index + step) % row.len()])
+}
+
+/// The monitor whose area holds the centre of `rect`, from a list of monitors.
+///
+/// Used for chord destinations before any window has moved: the anchor rectangle says which
+/// display the chord began on, and the arrow says which neighbour it is for.
+pub fn monitor_covering_centre(monitors: &[Rect], rect: Rect) -> Option<Rect> {
+    let (cx, cy) = rect.centre();
+    monitors.iter().copied().find(|monitor| {
+        cx >= monitor.left && cx < monitor.right && cy >= monitor.top && cy < monitor.bottom
+    })
+}
+
+/// The display a Win+Shift+arrow chord in flight carries a window to: the neighbour of the
+/// display the chord's anchor rectangle sits on, in the arrow's direction.
+pub fn chord_destination_monitor(monitors: &[Rect], anchor: Rect, direction: i32) -> Option<Rect> {
+    let current = monitor_covering_centre(monitors, anchor)?;
+    adjacent_display(monitors, current, direction)
 }
 
 /// The display that owns `window`: the one nearest its centre, never its corner or the primary.
@@ -265,6 +293,20 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_target_follows_the_fullscreen_style() {
+        let display = mon2();
+
+        // Borderless fullscreen (and windowed fullscreen with an auto-hide taskbar) covers the
+        // whole display; windowed fullscreen with a visible taskbar keeps the work area.
+        assert_eq!(fullscreen_target(display, false), display.monitor);
+        assert_eq!(fullscreen_target(display, true), display.work);
+        assert_ne!(
+            fullscreen_target(display, true),
+            fullscreen_target(display, false)
+        );
+    }
+
+    #[test]
     fn maximize_target_covers_the_work_area_of_a_display_at_a_non_zero_origin() {
         let display = mon2();
         let (x, y, w, h) = maximize_target(display.monitor, display.work);
@@ -284,6 +326,51 @@ mod tests {
         let work = Rect::new(-1920 + 120, 0, 0, 1080);
 
         assert_eq!(maximize_target(monitor, work), (120, 0, 1800, 1080));
+    }
+
+    #[test]
+    fn chord_destination_is_the_neighbour_of_the_anchors_display() {
+        let primary = Rect::new(0, 0, 3440, 1440);
+        let secondary = Rect::new(3440, 0, 3440 + 3840, 2160);
+        let monitors = [primary, secondary];
+        let on_primary = Rect::new(1000, 400, 2000, 1200);
+        let on_secondary = Rect::new(4440, 400, 5440, 1200);
+
+        assert_eq!(
+            chord_destination_monitor(&monitors, on_primary, 1),
+            Some(secondary)
+        );
+        assert_eq!(
+            chord_destination_monitor(&monitors, on_primary, -1),
+            Some(secondary)
+        );
+        assert_eq!(
+            chord_destination_monitor(&monitors, on_secondary, -1),
+            Some(primary)
+        );
+        // An anchor outside every display has no destination to compute from.
+        assert_eq!(
+            chord_destination_monitor(&monitors, Rect::new(-2000, -2000, -1000, -1000), 1),
+            None
+        );
+    }
+
+    #[test]
+    fn chord_destination_uses_the_fullscreen_rect_centre() {
+        let primary = Rect::new(0, 0, 3440, 1440);
+        let secondary = Rect::new(3440, 0, 3440 + 3840, 2160);
+        let monitors = [primary, secondary];
+
+        // A borderless fullscreen window is exactly its old display's rect: its centre is
+        // inside that display, not on the seam.
+        assert_eq!(
+            chord_destination_monitor(&monitors, primary, 1),
+            Some(secondary)
+        );
+        assert_eq!(
+            chord_destination_monitor(&monitors, secondary, -1),
+            Some(primary)
+        );
     }
 
     #[test]

@@ -184,6 +184,46 @@ pub(crate) fn startup_window_for_video_stays_centered_on_screen() {
 }
 
 #[test]
+pub(crate) fn startup_image_waits_for_decoded_texture_then_falls_back() {
+    let ctx = egui::Context::default();
+    let path = std::path::PathBuf::from("startup-sample.png");
+    let mut viewer = ImageViewer::default();
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.startup_window_shown = false;
+    viewer.pending_media_layout = false;
+
+    // Nothing decoded yet: stay hidden.
+    assert!(!viewer.startup_ready_to_show());
+
+    // Decoded image without an uploaded texture is not ready yet.
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path.clone(),
+        ImageFrame::from_rgba(vec![255, 255, 255, 255], 2, 2, 0),
+        2,
+        2,
+    ));
+    assert!(!viewer.startup_ready_to_show());
+
+    viewer.texture = Some(ctx.load_texture(
+        "startup_image_texture",
+        egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
+        egui::TextureOptions::default(),
+    ));
+    assert!(viewer.startup_ready_to_show());
+
+    // Pending layout still holds the window until the image has its final size.
+    viewer.pending_media_layout = true;
+    assert!(!viewer.startup_ready_to_show());
+    viewer.pending_media_layout = false;
+
+    // A slow or corrupt decode still reveals after the safety timeout.
+    viewer.image = None;
+    viewer.texture = None;
+    viewer.startup_hide_started_at = Instant::now() - Duration::from_secs(3);
+    assert!(viewer.startup_ready_to_show());
+}
+
+#[test]
 pub(crate) fn startup_reveal_waits_for_target_size_frame_then_uncloaks() {
     let t0 = Instant::now();
     let target = egui::Vec2::new(1280.0, 720.0);
@@ -984,9 +1024,522 @@ pub(crate) fn solo_navigation_keeps_previous_image_visible_until_next_ready() {
 }
 
 #[test]
-pub(crate) fn floating_fullscreen_entry_starts_from_fit_without_fullscreen_memory() {
+pub(crate) fn retained_placeholder_uses_source_display_dims_over_lod_texture_dims() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from("image_a.png");
+    let image_b = PathBuf::from("image_b.png");
+    let image_c = PathBuf::from("image_c.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone(), image_c.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_a.clone(),
+        ImageFrame::from_rgba(vec![255, 0, 0, 255], 8, 6, 0),
+        4000,
+        3000,
+    ));
+    viewer.texture = Some(ctx.load_texture(
+        "lod_downscaled_frame",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    // What update_texture records for a still: the decoded LOD texture's texel size.
+    viewer.image_texture_dims = Some((8, 6));
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+
+    let first = viewer
+        .capture_current_media_placeholder()
+        .expect("displayed image must be capturable");
+    assert_eq!(
+        first.dims,
+        (4000, 3000),
+        "placeholder must carry the source display dimensions the solo camera zoom is based on, not the LOD texel size"
+    );
+
+    // First swap installs the display-sized placeholder while the next image loads.
+    viewer.set_current_index_clamped(1);
+    viewer.load_media_internal(&image_b, true);
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(viewer.image.is_none());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+
+    // Chained rapid navigation while already showing the retained placeholder keeps the
+    // placeholder's display dimensions (there is no loaded image to read them from).
+    viewer.set_current_index_clamped(2);
+    viewer.load_media_internal(&image_c, true);
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(viewer.texture.is_some());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+    assert_eq!(viewer.zoom, 0.36);
+    assert_eq!(viewer.media_display_dimensions(), Some((4000, 3000)));
+}
+
+#[test]
+pub(crate) fn completed_image_keeps_placeholder_across_same_frame_next_navigation() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from("image_a.png");
+    let image_b = PathBuf::from("image_b.png");
+    let image_c = PathBuf::from("image_c.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone(), image_c.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_a.clone(),
+        ImageFrame::from_rgba(vec![255, 0, 0, 255], 8, 6, 0),
+        4000,
+        3000,
+    ));
+    viewer.texture = Some(ctx.load_texture(
+        "current_image_before_completion",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    viewer.image_texture_dims = Some((8, 6));
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+
+    viewer.set_current_index_clamped(1);
+    viewer.load_media_internal(&image_b, true);
+    // The nonexistent relative path falls back to a one-item scan list; restore the real list
+    // and target index for navigation.
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone(), image_c.clone()]);
+    viewer.set_current_index_clamped(1);
+    let request_id = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("navigation load pending")
+        .request_id;
+
+    let loaded_b = LoadedImage::from_single_frame(
+        image_b.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 255, 255].repeat(24), 6, 4, 0),
+        2000,
+        1000,
+    );
+    viewer
+        .media_load_coordinator
+        .push_test_result(MediaLoadResult::Image {
+            request_id,
+            path: image_b.clone(),
+            result: Ok(AsyncImageLoad {
+                image: loaded_b,
+                stream_kind: None,
+                max_texture_side: 2048,
+                gif_filter: FilterType::Triangle,
+            }),
+            worker_elapsed: Duration::from_millis(1),
+        });
+
+    // poll_pending_media_load runs before handle_input: B completes while the placeholder
+    // from A is still the last painted frame.
+    viewer.poll_pending_media_load(&ctx);
+    assert!(viewer.image.is_some(), "B is decoded and ready");
+    assert!(
+        viewer.retained_media_placeholder_visible,
+        "placeholder stays up until update_texture uploads B"
+    );
+    assert!(viewer.texture.is_some());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+    assert_eq!(
+        viewer.zoom, 0.36,
+        "frozen placeholder view is kept until the upload commits"
+    );
+    assert!(viewer.defer_media_view_reset);
+    assert_eq!(viewer.media_display_dimensions(), Some((4000, 3000)));
+
+    // Same frame, before update_texture: the user presses Next to C.
+    viewer.next_image();
+    assert!(viewer.retained_media_placeholder_visible);
+    assert!(
+        viewer.texture.is_some(),
+        "Next in the completion frame must not drop the visible placeholder"
+    );
+    assert!(viewer.image.is_none());
+    assert_eq!(viewer.image_texture_dims, Some((4000, 3000)));
+    assert_eq!(viewer.zoom, 0.36);
+    assert!(viewer.defer_media_view_reset);
+    assert_eq!(
+        viewer.pending_media_load.as_ref().map(|p| p.path.clone()),
+        Some(image_c)
+    );
+    assert!(
+        !viewer.image_changed,
+        "no layout may run for the placeholder while C loads"
+    );
+}
+
+#[test]
+pub(crate) fn completed_image_commits_placeholder_after_texture_upload() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from("image_a.png");
+    let image_b = PathBuf::from("image_b.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_a.clone(),
+        ImageFrame::from_rgba(vec![255, 0, 0, 255], 8, 6, 0),
+        4000,
+        3000,
+    ));
+    viewer.texture = Some(ctx.load_texture(
+        "current_image_before_completion",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    viewer.image_texture_dims = Some((8, 6));
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+
+    viewer.set_current_index_clamped(1);
+    viewer.load_media_internal(&image_b, true);
+    let request_id = viewer
+        .pending_media_load
+        .as_ref()
+        .expect("navigation load pending")
+        .request_id;
+    viewer
+        .media_load_coordinator
+        .push_test_result(MediaLoadResult::Image {
+            request_id,
+            path: image_b.clone(),
+            result: Ok(AsyncImageLoad {
+                image: LoadedImage::from_single_frame(
+                    image_b.clone(),
+                    ImageFrame::from_rgba(vec![0, 0, 255, 255].repeat(24), 6, 4, 0),
+                    2000,
+                    1000,
+                ),
+                stream_kind: None,
+                max_texture_side: 2048,
+                gif_filter: FilterType::Triangle,
+            }),
+            worker_elapsed: Duration::from_millis(1),
+        });
+
+    viewer.poll_pending_media_load(&ctx);
+    assert!(viewer.retained_media_placeholder_visible);
+
+    // update_texture is the point where the completed frame actually replaces the placeholder.
+    viewer.update_texture(&ctx);
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert!(!viewer.defer_media_view_reset);
+    assert!(viewer.texture.is_some());
+    assert_eq!(
+        viewer.image_texture_dims,
+        Some((6, 4)),
+        "image_texture_dims returns to the uploaded texture's texel dimensions"
+    );
+    assert_eq!(viewer.texture_frame, 0);
+    assert_eq!(viewer.media_display_dimensions(), Some((2000, 1000)));
+    assert!(
+        viewer.image_changed,
+        "layout still runs after the upload commits B"
+    );
+}
+
+#[test]
+pub(crate) fn solo_image_textures_cache_rejects_mismatched_handle_size() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"));
+    let key = crate::cache_key::key(
+        &path,
+        crate::cache_key::KeyScope::TextureSide(viewer.max_texture_side),
+    )
+    .unwrap_or_default();
+    let stamp = file_stamp_for_path(&path).expect("fixture asset must exist");
+    let mismatched = ctx.load_texture(
+        "mismatched_cached_texture",
+        egui::ColorImage::filled([8, 6], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    viewer.solo_image_texture_cache.insert(
+        key.clone(),
+        CachedSoloImageTexture {
+            stamp,
+            texture: mismatched.clone(),
+            width: 4,
+            height: 4,
+            mipmap_enabled: false,
+        },
+    );
+    let frame = ImageFrame::from_rgba(vec![255, 0, 0, 255].repeat(16), 4, 4, 0);
+
+    assert!(
+        viewer
+            .cached_solo_image_texture_entry_for_frame(&path, &key, &frame)
+            .is_none(),
+        "a handle whose GPU size no longer matches the entry must be rejected"
+    );
+    assert!(!viewer.solo_image_texture_cache.contains_key(&key));
+    assert!(!viewer.solo_image_texture_cache_order.contains(&key));
+
+    let matching = ctx.load_texture(
+        "matching_cached_texture",
+        egui::ColorImage::filled([4, 4], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    viewer.solo_image_texture_cache.insert(
+        key.clone(),
+        CachedSoloImageTexture {
+            stamp,
+            texture: matching.clone(),
+            width: 4,
+            height: 4,
+            mipmap_enabled: false,
+        },
+    );
+    ctx.tex_manager().write().take_delta().clear();
+    let entry = viewer
+        .cached_solo_image_texture_entry_for_frame(&path, &key, &frame)
+        .expect("a size-consistent entry must be accepted");
+    assert_eq!(entry.0.id(), matching.id());
+    assert_eq!(entry.1, (4, 4));
+}
+
+#[test]
+pub(crate) fn autosize_retained_placeholder_upload_preserves_cached_textures() {
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let image_a = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"));
+    let image_b = PathBuf::from("image_b.png");
+    viewer.set_image_list_raw(vec![image_a.clone(), image_b.clone()]);
+    viewer.set_current_index_clamped(1);
+    viewer.current_media_type = Some(MediaType::Image);
+    let key_a = crate::cache_key::key(
+        &image_a,
+        crate::cache_key::KeyScope::TextureSide(viewer.max_texture_side),
+    )
+    .unwrap_or_default();
+    let stamp = file_stamp_for_path(&image_a).expect("fixture asset must exist");
+    let cached_texture = ctx.load_texture(
+        "cached_image_a",
+        egui::ColorImage::filled([4, 4], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    let cached_id = cached_texture.id();
+    viewer.solo_image_texture_cache.insert(
+        key_a.clone(),
+        CachedSoloImageTexture {
+            stamp,
+            texture: cached_texture.clone(),
+            width: 4,
+            height: 4,
+            mipmap_enabled: false,
+        },
+    );
+    // The retained placeholder is a clone of the cached handle, as after
+    // `try_load_image_from_decoded_cache` or a mode-switch placeholder capture.
+    viewer.texture = Some(cached_texture);
+    viewer.image_texture_dims = Some((4, 4));
+    viewer.texture_frame = usize::MAX;
+    viewer.retained_media_placeholder_visible = true;
+    viewer.defer_media_view_reset = true;
+    viewer.zoom = 2.0;
+    viewer.zoom_target = 2.0;
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_b.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 255, 255].repeat(24), 6, 4, 0),
+        6,
+        4,
+    ));
+    viewer.image_changed = true;
+    ctx.tex_manager().write().take_delta().clear();
+
+    viewer.update_texture(&ctx);
+
+    let new_id = viewer.texture.as_ref().map(|texture| texture.id());
+    let new_size = viewer.texture.as_ref().map(|texture| texture.size());
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let cached_texture_updated = delta.set.contains_key(&cached_id);
+    let new_texture_updated = new_id.is_some_and(|id| delta.set.contains_key(&id));
+    delta.clear();
+
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert_eq!(viewer.image_texture_dims, Some((6, 4)));
+    assert_eq!(viewer.texture_frame, 0);
+    assert_eq!(viewer.zoom, 1.0, "deferred view reset still commits");
+    assert_ne!(
+        new_id,
+        Some(cached_id),
+        "upload must allocate a fresh texture"
+    );
+    assert_eq!(new_size, Some([6, 4]));
+    assert!(new_texture_updated);
+    assert!(
+        !cached_texture_updated,
+        "the cached texture must not be mutated in place"
+    );
+    let entry = viewer
+        .solo_image_texture_cache
+        .get(&key_a)
+        .expect("cached entry must stay resident");
+    assert_eq!(entry.texture.id(), cached_id);
+    assert_eq!(entry.texture.size(), [4, 4]);
+    assert_eq!((entry.width, entry.height), (4, 4));
+}
+
+#[test]
+pub(crate) fn lod_refresh_skips_while_retained_placeholder_visible() {
+    let mut viewer = ImageViewer::default();
+    let path = PathBuf::from("huge-sample.tif");
+    viewer.image_list = vec![path.clone()];
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 0, 255], 1, 1, 0),
+        12000,
+        9000,
+    ));
+    viewer.image_texture_dims = Some((1024, 768));
+    viewer.retained_media_placeholder_visible = true;
+
+    viewer.maybe_refresh_current_solo_image_lod();
+    assert!(
+        viewer.pending_media_load.is_none(),
+        "retained placeholder dims must not drive an LOD refresh"
+    );
+
+    viewer.retained_media_placeholder_visible = false;
+    viewer.maybe_refresh_current_solo_image_lod();
+    assert!(
+        viewer.pending_media_load.is_some(),
+        "control: the same zoom without a retained placeholder requests crisper LOD"
+    );
+}
+
+fn parked_solo_stream_viewer(
+    ctx: &egui::Context,
+    frame_count: usize,
+) -> (
+    ImageViewer,
+    egui::TextureId,
+    crossbeam_channel::Sender<ImageFrame>,
+) {
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    let path = PathBuf::from("parked_anim.gif");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(crate::image_loader::LoadedImage {
+        path: path.clone(),
+        frames: (0..frame_count)
+            .map(|_| ImageFrame::from_rgba(vec![255, 0, 0, 255].repeat(64), 8, 8, 1000))
+            .collect(),
+        current_frame: 0,
+        last_frame_time: std::time::Instant::now(),
+        original_width: 8,
+        original_height: 8,
+        animation_storage: crate::image_loader::AnimationStorage::FullyDecoded,
+    });
+    let placeholder = ctx.load_texture(
+        "retained_anim_placeholder",
+        egui::ColorImage::filled([8, 8], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    );
+    let placeholder_id = placeholder.id();
+    viewer.texture = Some(placeholder);
+    viewer.image_texture_dims = Some((8, 8));
+    viewer.texture_frame = usize::MAX;
+    viewer.retained_media_placeholder_visible = true;
+    viewer.anim_stream_path = Some(path);
+    viewer.anim_resume_pending = Some(1);
+    let (tx, rx) = crossbeam_channel::bounded(4);
+    viewer.anim_stream_rx = Some(rx);
+    viewer.anim_stream_done = false;
+    viewer.image_changed = false;
+    ctx.tex_manager().write().take_delta().clear();
+    (viewer, placeholder_id, tx)
+}
+
+#[test]
+pub(crate) fn autosize_stream_park_disconnect_clears_retained_and_requests_layout() {
+    let ctx = egui::Context::default();
+    let (mut viewer, placeholder_id, tx) = parked_solo_stream_viewer(&ctx, 2);
+    drop(tx);
+
+    viewer.update_texture(&ctx);
+
+    let new_id = viewer.texture.as_ref().map(|texture| texture.id());
+    let new_size = viewer.texture.as_ref().map(|texture| texture.size());
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let placeholder_updated = delta.set.contains_key(&placeholder_id);
+    let new_texture_updated = new_id.is_some_and(|id| delta.set.contains_key(&id));
+    delta.clear();
+
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert!(
+        viewer.image_changed,
+        "clearing the retained placeholder must trigger layout"
+    );
+    assert_eq!(
+        viewer.image.as_ref().map(|img| img.current_frame_index()),
+        Some(1)
+    );
+    assert!(viewer.anim_resume_pending.is_none());
+    assert_eq!(viewer.texture_frame, 1);
+    assert_eq!(new_size, Some([8, 8]));
+    assert_ne!(new_id, Some(placeholder_id));
+    assert!(new_texture_updated);
+    assert!(!placeholder_updated);
+}
+
+#[test]
+pub(crate) fn autosize_stream_park_reaching_parked_frame_clears_retained_and_requests_layout() {
+    let ctx = egui::Context::default();
+    let (mut viewer, placeholder_id, tx) = parked_solo_stream_viewer(&ctx, 1);
+    for _ in 0..2 {
+        tx.send(ImageFrame::from_rgba(
+            vec![0, 255, 0, 255].repeat(64),
+            8,
+            8,
+            1000,
+        ))
+        .unwrap();
+    }
+
+    viewer.update_texture(&ctx);
+
+    let new_id = viewer.texture.as_ref().map(|texture| texture.id());
+    let new_size = viewer.texture.as_ref().map(|texture| texture.size());
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let placeholder_updated = delta.set.contains_key(&placeholder_id);
+    let new_texture_updated = new_id.is_some_and(|id| delta.set.contains_key(&id));
+    delta.clear();
+
+    assert!(!viewer.retained_media_placeholder_visible);
+    assert!(
+        viewer.image_changed,
+        "clearing the retained placeholder must trigger layout"
+    );
+    assert_eq!(
+        viewer.image.as_ref().map(|img| img.current_frame_index()),
+        Some(1)
+    );
+    assert!(viewer.anim_resume_pending.is_none());
+    assert_eq!(viewer.texture_frame, 1);
+    assert_eq!(new_size, Some([8, 8]));
+    assert_ne!(new_id, Some(placeholder_id));
+    assert!(new_texture_updated);
+    assert!(!placeholder_updated);
+}
+
+#[test]
+pub(crate) fn floating_fullscreen_entry_carries_floating_view_without_fullscreen_memory() {
     let mut viewer = ImageViewer::default();
     viewer.config.fullscreen_reset_fit_on_mode_switch = false;
+    assert!(!viewer.current_fullscreen_view_has_memory);
     viewer.zoom = 2.5;
     viewer.zoom_target = 2.75;
     viewer.offset = egui::vec2(120.0, -80.0);
@@ -997,10 +1550,10 @@ pub(crate) fn floating_fullscreen_entry_starts_from_fit_without_fullscreen_memor
     viewer.zoom_target = 1.0;
     viewer.offset = egui::Vec2::ZERO;
 
-    assert!(!viewer.apply_pending_floating_fullscreen_view_state());
-    assert_eq!(viewer.zoom, 1.0);
-    assert_eq!(viewer.zoom_target, 1.0);
-    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(viewer.apply_pending_floating_fullscreen_view_state());
+    assert_eq!(viewer.zoom, 2.5);
+    assert_eq!(viewer.zoom_target, 2.75);
+    assert_eq!(viewer.offset, egui::vec2(120.0, -80.0));
 }
 
 #[test]
@@ -1061,6 +1614,516 @@ pub(crate) fn floating_fullscreen_entry_reset_fit_setting_skips_capture() {
     viewer.capture_floating_fullscreen_view_state(true, false);
 
     assert!(!viewer.apply_pending_floating_fullscreen_view_state());
+}
+
+fn floating_media_viewer(width: u32, height: u32) -> ImageViewer {
+    let mut viewer = ImageViewer::default();
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    viewer.startup_window_shown = true;
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.last_known_monitor_size = egui::vec2(1920.0, 1080.0);
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.retained_media_placeholder_visible = true;
+    viewer.image_texture_dims = Some((width, height));
+    viewer
+}
+
+fn raw_with_viewport_rects(
+    screen: egui::Rect,
+    inner: Option<egui::Rect>,
+    outer: Option<egui::Rect>,
+) -> egui::RawInput {
+    let mut raw = egui::RawInput::default();
+    raw.screen_rect = Some(screen);
+    let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+    viewport.inner_rect = inner;
+    viewport.outer_rect = outer;
+    viewport.maximized = Some(false);
+    raw
+}
+
+fn run_with_screen_size(ctx: &egui::Context, size: egui::Vec2, mut f: impl FnMut(&egui::Context)) {
+    let raw = raw_with_viewport_rects(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, size),
+        None,
+        None,
+    );
+    let mut out = ctx.run_ui(raw, |ui| f(ui.ctx()));
+    out.textures_delta.clear();
+}
+
+#[test]
+pub(crate) fn floating_transition_snapshot_reset_fit_keeps_number_one_centre() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.zoom = 2.0;
+    viewer.zoom_target = 2.0;
+    viewer.offset = egui::vec2(24.0, -16.0);
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_zoom_settled_zoom = Some(2.0);
+    viewer.floating_size_cap = Some(egui::vec2(1000.0, 900.0));
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::pos2(108.0, 110.0), egui::vec2(1184.0, 840.0));
+    let outer = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(1200.0, 900.0));
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(outer));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.capture_floating_transition_snapshot(ui.ctx(), false);
+    });
+    out.textures_delta.clear();
+    assert!(viewer.floating_transition_snapshot.is_some());
+
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.zoom = 0.5;
+    viewer.zoom_target = 0.5;
+    viewer.offset = egui::vec2(5.0, 5.0);
+    viewer.mode_transition(ModeEvent::ExitFullscreen);
+    viewer.begin_deferred_floating_layout(&ctx, true);
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("deferred floating layout");
+    assert!(pending.reset_fit);
+    assert_eq!(pending.target_inner_size, egui::vec2(400.0, 300.0));
+    assert!(viewer.floating_transition_snapshot.is_none());
+    #[cfg(target_os = "windows")]
+    {
+        // #1 outer centre was (700, 530); the 400x300 fit plus 16x60 chrome puts the outer
+        // rectangle at (492, 350)..(908, 710).
+        assert_eq!(
+            viewer.pending_viewer_rect,
+            Some(crate::window_geometry::Rect::new(492, 350, 908, 710))
+        );
+    }
+
+    let ctx2 = egui::Context::default();
+    run_with_screen_size(&ctx2, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    assert_eq!(viewer.zoom, 1.0);
+    assert_eq!(viewer.zoom_target, 1.0);
+    assert_eq!(viewer.zoom_velocity, 0.0);
+    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(!viewer.floating_zoom_inside_window_locked);
+    assert!(viewer.floating_zoom_settled_zoom.is_none());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn solo_fullscreen_exit_arms_deferred_transition_until_final_floating_frame() {
+    let ctx = egui::Context::default();
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(
+        &mut viewer,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    viewer.config.fullscreen_reset_fit_on_mode_switch = true;
+    viewer.set_image_list_raw(vec![PathBuf::from("sample.png")]);
+    viewer.set_current_index_clamped(0);
+    viewer.retained_media_placeholder_visible = true;
+    viewer.image_texture_dims = Some((400, 300));
+    viewer.mode_state.set_pending_fullscreen_layout(false);
+    let mode_before_toggle = viewer.mode();
+    assert!(mode_before_toggle.is_solo_fullscreen());
+    assert!(viewer
+        .exit_transition_cloak_target(mode_before_toggle)
+        .is_none());
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(inner));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.mode_transition(ModeEvent::ExitFullscreen);
+        viewer.begin_deferred_floating_layout(ui.ctx(), true);
+    });
+    out.textures_delta.clear();
+
+    assert!(viewer.pending_floating_layout.is_some());
+    assert!(viewer.pending_viewer_rect.is_some());
+    assert_eq!(
+        viewer.exit_transition_cloak_target(mode_before_toggle),
+        viewer.pending_viewer_rect
+    );
+    assert!(
+        viewer
+            .exit_transition_cloak_target(Mode::FloatingSolo(MangaLayoutMode::LongStrip))
+            .is_none(),
+        "a floating-mode toggle never arms the exit transition cloak"
+    );
+    assert!(!viewer.transition_cloak_frame_ready());
+
+    // Clear the pending layout once the content rect reaches the floating target size.
+    let ctx2 = egui::Context::default();
+    run_with_screen_size(&ctx2, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    viewer.retained_media_placeholder_visible = false;
+    assert!(
+        !viewer.transition_cloak_frame_ready(),
+        "a solo view with a file but no renderable media must not count as ready"
+    );
+    viewer.texture = Some(ctx.load_texture(
+        "final_floating_frame",
+        egui::ColorImage::filled([4, 4], egui::Color32::RED),
+        egui::TextureOptions::default(),
+    ));
+    assert!(viewer.transition_cloak_frame_ready());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn solo_fullscreen_entry_arms_transition_until_final_fullscreen_frame() {
+    let mut viewer = floating_media_viewer(400, 300);
+    let floating_mode = Mode::FloatingSolo(MangaLayoutMode::LongStrip);
+    set_test_mode(&mut viewer, floating_mode);
+    viewer.pending_viewer_rect = Some(crate::window_geometry::Rect::new(0, 0, 1920, 1080));
+    viewer.set_pending_fullscreen_layout(false);
+    assert!(viewer
+        .entry_transition_cloak_target(floating_mode)
+        .is_none());
+
+    viewer.set_pending_fullscreen_layout(true);
+    assert_eq!(
+        viewer.entry_transition_cloak_target(floating_mode),
+        viewer.pending_viewer_rect
+    );
+    assert!(
+        viewer
+            .entry_transition_cloak_target(Mode::Strip(MangaLayoutMode::LongStrip))
+            .is_none(),
+        "a strip toggle never arms the entry transition cloak"
+    );
+    assert!(
+        viewer
+            .entry_transition_cloak_target(Mode::FullscreenSolo(MangaLayoutMode::LongStrip))
+            .is_none(),
+        "a fullscreen toggle never arms the entry transition cloak"
+    );
+    assert!(!viewer.transition_cloak_frame_ready());
+
+    viewer.set_pending_fullscreen_layout(false);
+    assert!(viewer.transition_cloak_frame_ready());
+}
+
+#[test]
+pub(crate) fn floating_transition_snapshot_restore_returns_exact_floating_state() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.config.fullscreen_reset_fit_on_mode_switch = false;
+    viewer.zoom = 2.5;
+    viewer.zoom_target = 2.75;
+    viewer.offset = egui::vec2(120.0, -80.0);
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_size_cap = Some(egui::vec2(600.0, 500.0));
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::pos2(108.0, 110.0), egui::vec2(1184.0, 840.0));
+    let outer = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(1200.0, 900.0));
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(outer));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.capture_floating_transition_snapshot(ui.ctx(), false);
+    });
+    out.textures_delta.clear();
+
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.zoom = 0.5;
+    viewer.zoom_target = 0.5;
+    viewer.offset = egui::vec2(5.0, 5.0);
+    viewer.floating_zoom_inside_window_locked = false;
+    viewer.floating_size_cap = Some(egui::vec2(1.0, 1.0));
+    viewer.mode_transition(ModeEvent::ExitFullscreen);
+    viewer.begin_deferred_floating_layout(&ctx, false);
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("deferred floating layout");
+    assert!(!pending.reset_fit);
+    assert_eq!(pending.target_inner_size, egui::vec2(1184.0, 840.0));
+    assert_eq!(
+        pending.restore_view,
+        Some(FloatingViewRestore {
+            zoom: 2.5,
+            zoom_target: 2.75,
+            offset: egui::vec2(120.0, -80.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(600.0, 500.0)),
+        })
+    );
+    assert!(viewer.cover_next_placement);
+    assert!(viewer.floating_transition_snapshot.is_none());
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        viewer.pending_viewer_rect,
+        Some(crate::window_geometry::Rect::new(100, 80, 1300, 980))
+    );
+
+    let ctx2 = egui::Context::default();
+    run_with_screen_size(&ctx2, egui::vec2(1184.0, 840.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    assert_eq!(viewer.zoom, 2.5);
+    assert_eq!(viewer.zoom_target, 2.75);
+    assert_eq!(viewer.offset, egui::vec2(120.0, -80.0));
+    assert!(viewer.floating_zoom_inside_window_locked);
+    assert_eq!(viewer.floating_size_cap, Some(egui::vec2(600.0, 500.0)));
+}
+
+#[test]
+pub(crate) fn floating_transition_snapshot_restore_rescales_across_dpi_change() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.floating_transition_snapshot = Some(FloatingTransitionSnapshot {
+        outer_rect_physical: crate::window_geometry::Rect::new(200, 100, 1600, 1000),
+        ppp: 1.0,
+        inner_size: egui::vec2(1184.0, 840.0),
+        zoom: 2.0,
+        zoom_target: 2.5,
+        offset: egui::vec2(40.0, -20.0),
+        inside_window_locked: true,
+        floating_size_cap: Some(egui::vec2(800.0, 600.0)),
+    });
+    let ctx = egui::Context::default();
+    let mut raw = raw_with_viewport_rects(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+        None,
+        None,
+    );
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(2.0);
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.begin_deferred_floating_layout(ui.ctx(), false);
+    });
+    out.textures_delta.clear();
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("deferred floating layout");
+    assert_eq!(pending.target_inner_size, egui::vec2(592.0, 420.0));
+    assert_eq!(
+        pending.restore_view,
+        Some(FloatingViewRestore {
+            zoom: 1.0,
+            zoom_target: 1.25,
+            offset: egui::vec2(20.0, -10.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(400.0, 300.0)),
+        })
+    );
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        viewer.pending_viewer_rect,
+        Some(crate::window_geometry::Rect::new(200, 100, 1384, 940))
+    );
+}
+
+#[test]
+pub(crate) fn reset_fit_floating_apply_clears_inside_lock_and_settled_zoom() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_zoom_settled_zoom = Some(3.0);
+    viewer.offset = egui::vec2(12.0, -8.0);
+
+    viewer.apply_floating_zoom_only(0.5);
+
+    assert_eq!(viewer.zoom, 0.5);
+    assert_eq!(viewer.zoom_target, 0.5);
+    assert_eq!(viewer.zoom_velocity, 0.0);
+    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(!viewer.floating_zoom_inside_window_locked);
+    assert!(viewer.floating_zoom_settled_zoom.is_none());
+}
+
+#[test]
+pub(crate) fn media_swap_clears_floating_transition_snapshot_and_lock() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.floating_transition_snapshot = Some(FloatingTransitionSnapshot {
+        outer_rect_physical: crate::window_geometry::Rect::new(100, 80, 1300, 980),
+        ppp: 1.0,
+        inner_size: egui::vec2(1184.0, 840.0),
+        zoom: 2.0,
+        zoom_target: 2.0,
+        offset: egui::Vec2::ZERO,
+        inside_window_locked: true,
+        floating_size_cap: None,
+    });
+    viewer.floating_zoom_inside_window_locked = true;
+    viewer.floating_zoom_settled_zoom = Some(2.0);
+    viewer.zoom = 2.0;
+
+    viewer.reset_media_view_for_swap();
+
+    assert!(viewer.floating_transition_snapshot.is_none());
+    assert!(!viewer.floating_zoom_inside_window_locked);
+    assert!(viewer.floating_zoom_settled_zoom.is_none());
+    assert_eq!(viewer.zoom, 1.0);
+}
+
+#[test]
+pub(crate) fn non_floating_fullscreen_entry_clears_stale_transition_snapshot() {
+    let mut viewer = floating_media_viewer(400, 300);
+    let snapshot = FloatingTransitionSnapshot {
+        outer_rect_physical: crate::window_geometry::Rect::new(100, 80, 1300, 980),
+        ppp: 1.0,
+        inner_size: egui::vec2(1184.0, 840.0),
+        zoom: 2.0,
+        zoom_target: 2.0,
+        offset: egui::Vec2::ZERO,
+        inside_window_locked: false,
+        floating_size_cap: None,
+    };
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0)),
+        None,
+        None,
+    );
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.floating_transition_snapshot = Some(snapshot);
+        viewer.capture_floating_transition_snapshot(ui.ctx(), true);
+        assert!(viewer.floating_transition_snapshot.is_none());
+
+        viewer.floating_transition_snapshot = Some(snapshot);
+        set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::LongStrip));
+        viewer.capture_floating_transition_snapshot(ui.ctx(), false);
+        assert!(viewer.floating_transition_snapshot.is_none());
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+pub(crate) fn floating_layout_target_after_zoom_anchors_on_outer_centre() {
+    let mut viewer = floating_media_viewer(400, 300);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let inner = egui::Rect::from_min_size(egui::pos2(108.0, 110.0), egui::vec2(1184.0, 840.0));
+    let outer = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(1200.0, 900.0));
+    let ctx = egui::Context::default();
+    let raw = raw_with_viewport_rects(screen, Some(inner), Some(outer));
+    let mut out = ctx.run_ui(raw, |ui| {
+        viewer.remember_floating_window_position(ui.ctx());
+        assert_eq!(
+            viewer.floating_window_centre_physical,
+            Some(egui::pos2(700.0, 530.0))
+        );
+        let (zoom, size, position) = viewer
+            .floating_layout_target_for_current_image(ui.ctx())
+            .expect("floating layout target");
+        assert_eq!(zoom, 1.0);
+        assert_eq!(size, egui::vec2(400.0, 300.0));
+        assert!(
+            (position - egui::pos2(492.0, 350.0)).length() <= 1.0,
+            "expected #1 outer centre anchored position, got {position:?}"
+        );
+    });
+    out.textures_delta.clear();
+}
+
+#[test]
+pub(crate) fn scale_change_rescales_floating_size_cap() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.last_ppp = 1.0;
+    viewer.zoom = 2.0;
+    viewer.zoom_target = 2.0;
+    viewer.offset = egui::vec2(40.0, -20.0);
+    viewer.floating_size_cap = Some(egui::vec2(800.0, 600.0));
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(2.0);
+    let mut out = ctx.run_ui(raw, |_| {});
+    out.textures_delta.clear();
+    assert_eq!(ctx.pixels_per_point(), 2.0);
+
+    viewer.track_display_scale_change(&ctx);
+
+    assert_eq!(viewer.zoom, 1.0);
+    assert_eq!(viewer.zoom_target, 1.0);
+    assert_eq!(viewer.offset, egui::vec2(20.0, -10.0));
+    assert_eq!(viewer.floating_size_cap, Some(egui::vec2(400.0, 300.0)));
+}
+
+#[test]
+pub(crate) fn scale_change_rescales_pending_floating_layout_targets() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.last_ppp = 1.0;
+    viewer.pending_floating_layout = Some(PendingFloatingLayout {
+        target_inner_size: egui::vec2(1184.0, 840.0),
+        armed_at: Instant::now(),
+        reset_fit: false,
+        target_zoom: 2.0,
+        restore_view: Some(FloatingViewRestore {
+            zoom: 2.0,
+            zoom_target: 2.5,
+            offset: egui::vec2(40.0, -20.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(800.0, 600.0)),
+        }),
+    });
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(2.0);
+    let mut out = ctx.run_ui(raw, |_| {});
+    out.textures_delta.clear();
+
+    viewer.track_display_scale_change(&ctx);
+
+    let pending = viewer.pending_floating_layout.expect("pending layout");
+    assert_eq!(pending.target_inner_size, egui::vec2(592.0, 420.0));
+    assert_eq!(pending.target_zoom, 1.0);
+    assert_eq!(
+        pending.restore_view,
+        Some(FloatingViewRestore {
+            zoom: 1.0,
+            zoom_target: 1.25,
+            offset: egui::vec2(20.0, -10.0),
+            inside_window_locked: true,
+            floating_size_cap: Some(egui::vec2(400.0, 300.0)),
+        })
+    );
+}
+
+#[test]
+pub(crate) fn floating_fullscreen_entry_prefers_fresh_state_over_stale_fullscreen_memory() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.config.fullscreen_reset_fit_on_mode_switch = false;
+    let path = PathBuf::from("sample.png");
+    viewer.set_image_list_raw(vec![path.clone()]);
+    viewer.set_current_index_clamped(0);
+    viewer.zoom = 2.5;
+    viewer.zoom_target = 2.75;
+    viewer.offset = egui::vec2(120.0, -80.0);
+    viewer.capture_floating_fullscreen_view_state(true, false);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.fullscreen_view_states.insert(
+        path,
+        FullscreenViewState {
+            zoom: 0.5,
+            zoom_target: 0.5,
+            offset: egui::vec2(9.0, 9.0),
+            precise_rotation_degrees: 0.0,
+            precise_rotation_target_degrees: 0.0,
+            rotation_steps: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+        },
+    );
+
+    let ctx = egui::Context::default();
+    viewer.apply_fullscreen_layout_for_current_image(&ctx);
+
+    assert_eq!(viewer.zoom, 2.5);
+    assert_eq!(viewer.zoom_target, 2.75);
+    assert_eq!(viewer.offset, egui::vec2(120.0, -80.0));
 }
 
 #[test]
@@ -1153,6 +2216,63 @@ pub(crate) fn fullscreen_remember_view_state_in_ram_saves_without_explicit_memor
     assert_eq!(state.zoom, 2.5);
     assert_eq!(state.zoom_target, 2.75);
     assert_eq!(state.offset, egui::vec2(120.0, -80.0));
+}
+
+#[test]
+pub(crate) fn fullscreen_view_state_save_skips_retained_placeholder_and_pending_target() {
+    let mut viewer = ImageViewer::default();
+    let image_a = std::path::PathBuf::from("image_a.png");
+    let image_b = std::path::PathBuf::from("image_b.png");
+    viewer.image_list = vec![image_a.clone(), image_b.clone()];
+    viewer.current_index = 1;
+    set_test_mode(
+        &mut viewer,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    viewer.config.fullscreen_remember_view_state_in_ram = true;
+    viewer.zoom = 0.36;
+    viewer.zoom_target = 0.36;
+    viewer.offset = egui::vec2(12.0, -8.0);
+    viewer.retained_media_placeholder_visible = true;
+
+    viewer.save_current_fullscreen_view_state();
+    assert!(
+        !viewer.fullscreen_view_states.contains_key(&image_b),
+        "the placeholder's camera must not be saved under the still-loading target path"
+    );
+
+    // A target load with nothing rendered yet must not store the pre-layout camera either.
+    viewer.retained_media_placeholder_visible = false;
+    viewer.pending_media_load = Some(PendingMediaLoad {
+        request_id: 1,
+        path: image_b.clone(),
+        kind: PendingMediaLoadKind::Image,
+        max_texture_side: None,
+        preserve_view_on_complete: false,
+        started_at: Instant::now(),
+        show_loading_overlay: true,
+    });
+    viewer.save_current_fullscreen_view_state();
+    assert!(!viewer.fullscreen_view_states.contains_key(&image_b));
+
+    // Once a real image is displayed, saving works as before.
+    viewer.pending_media_load = None;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.image = Some(LoadedImage::from_single_frame(
+        image_b.clone(),
+        ImageFrame::from_rgba(vec![0, 0, 255, 255], 2, 2, 0),
+        2,
+        2,
+    ));
+    viewer.zoom = 2.5;
+    viewer.zoom_target = 2.75;
+    viewer.save_current_fullscreen_view_state();
+    let state = viewer
+        .fullscreen_view_states
+        .get(&image_b)
+        .expect("loaded image view state saves normally");
+    assert_eq!(state.zoom, 2.5);
+    assert_eq!(state.zoom_target, 2.75);
 }
 
 #[test]

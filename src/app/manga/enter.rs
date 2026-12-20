@@ -150,6 +150,9 @@ impl ImageViewer {
         }
 
         self.clear_strip_return_context();
+        // Returning to the strip keeps the fullscreen rectangle: the mode latch must not cover
+        // some later, unrelated placement with the frame captured here.
+        self.cover_next_placement = false;
     }
 
     pub(crate) fn manga_should_force_triangle_filters(&self) -> bool {

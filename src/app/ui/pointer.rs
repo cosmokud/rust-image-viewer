@@ -289,6 +289,15 @@ impl ImageViewer {
     }
 
     pub(crate) fn request_floating_autosize(&mut self, ctx: &egui::Context) {
+        let _ = self.request_floating_autosize_inner(ctx);
+    }
+
+    /// `request_floating_autosize`, also returning the inner size in points the window is sized
+    /// to (None when the autosize stands down). Deferred floating layouts wait for this size.
+    pub(crate) fn request_floating_autosize_inner(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<egui::Vec2> {
         if self.mode().is_fullscreen()
             || self.current_window_is_maximized(ctx)
             || self.is_resizing
@@ -296,15 +305,16 @@ impl ImageViewer {
             || self.pending_window_resize.is_some()
             || self.floating_drag_start_outer_pos.is_some()
             || self.defer_media_view_reset
+            || self.pending_floating_layout.is_some()
             || !self.startup_window_shown
             || self.startup_window_cloaked
         {
-            return;
+            return None;
         }
         // Prevent autosize from fighting/shifting a rect just settled by the layered floating zoom stage.
         if let Some(settled_zoom) = self.floating_zoom_settled_zoom {
             if (settled_zoom - self.zoom).abs() < 1e-5 {
-                return;
+                return None;
             }
             self.floating_zoom_settled_zoom = None;
         }
@@ -316,11 +326,11 @@ impl ImageViewer {
         if crate::windows_env::shell_owns_window_rect()
             || crate::windows_env::is_native_size_move_active()
         {
-            return;
+            return None;
         }
 
         let Some(mut desired) = self.image_display_size_at_zoom() else {
-            return;
+            return None;
         };
 
         // Preserve aspect ratio at the minimum side floor so autosize never introduces black bars
@@ -350,7 +360,7 @@ impl ImageViewer {
             })
             .unwrap_or(false);
         if zoom_inside_current_viewport && self.floating_zoom_inside_window_locked {
-            return;
+            return None;
         } else if !zoom_inside_current_viewport {
             self.floating_zoom_inside_window_locked = false;
         }
@@ -389,7 +399,7 @@ impl ImageViewer {
                     .unwrap_or(false);
 
                 if current_window_exceeds_monitor {
-                    return;
+                    return None;
                 }
 
                 // Physical pixels on both sides: the wanted inner size is converted once and
@@ -449,5 +459,6 @@ impl ImageViewer {
                 }
             }
         }
+        Some(desired)
     }
 }
