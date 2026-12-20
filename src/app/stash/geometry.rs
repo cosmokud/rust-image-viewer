@@ -466,6 +466,26 @@ pub(crate) fn settled_side_window_geometry(
     (Some(next), changed)
 }
 
+/// Native placement order for a side window's remembered rectangle.
+///
+/// A maximized window gets its normal rectangle first so maximizing keeps that rectangle as
+/// the restore rectangle, and no `set_window_rect` is written after maximizing (which would
+/// fight the maximized frame). A normal window gets one direct rectangle placement and is kept
+/// tracked until the window reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeSideWindowPlacementPlan {
+    RectOnly,
+    RectThenMaximize,
+}
+
+pub(crate) fn native_side_window_placement_plan(maximized: bool) -> NativeSideWindowPlacementPlan {
+    if maximized {
+        NativeSideWindowPlacementPlan::RectThenMaximize
+    } else {
+        NativeSideWindowPlacementPlan::RectOnly
+    }
+}
+
 impl ImageViewer {
     /// Reads the rectangle kept from the last session. Runs once at startup, so opening the
     /// stash never touches the disk.
@@ -626,11 +646,29 @@ impl ImageViewer {
             return false;
         }
         let hwnd = self.stash.native_hwnd as winapi::shared::windef::HWND;
-        if placement.maximized {
-            let _ = crate::windows_env::set_window_maximized(hwnd, true);
+        match native_side_window_placement_plan(placement.maximized) {
+            NativeSideWindowPlacementPlan::RectThenMaximize => {
+                let _ = crate::windows_env::set_window_rect(
+                    hwnd,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                );
+                self.stash.requested_rect = None;
+                crate::windows_env::set_window_maximized(hwnd, true)
+            }
+            NativeSideWindowPlacementPlan::RectOnly => {
+                self.stash.requested_rect = Some(rect);
+                crate::windows_env::set_window_rect(
+                    hwnd,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                )
+            }
         }
-        self.stash.requested_rect = Some(rect);
-        crate::windows_env::set_window_rect(hwnd, rect.left, rect.top, rect.width(), rect.height())
     }
 
     /// The Settings window's counterpart.
@@ -649,11 +687,29 @@ impl ImageViewer {
             return false;
         }
         let hwnd = self.settings.native_hwnd as winapi::shared::windef::HWND;
-        if placement.maximized {
-            let _ = crate::windows_env::set_window_maximized(hwnd, true);
+        match native_side_window_placement_plan(placement.maximized) {
+            NativeSideWindowPlacementPlan::RectThenMaximize => {
+                let _ = crate::windows_env::set_window_rect(
+                    hwnd,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                );
+                self.settings.requested_rect = None;
+                crate::windows_env::set_window_maximized(hwnd, true)
+            }
+            NativeSideWindowPlacementPlan::RectOnly => {
+                self.settings.requested_rect = Some(rect);
+                crate::windows_env::set_window_rect(
+                    hwnd,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                )
+            }
         }
-        self.settings.requested_rect = Some(rect);
-        crate::windows_env::set_window_rect(hwnd, rect.left, rect.top, rect.width(), rect.height())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -751,6 +807,19 @@ mod tests {
         );
 
         assert!(placement.maximized);
+    }
+
+    #[test]
+    fn side_window_native_placement_applies_rect_before_maximize_without_a_trailing_rect() {
+        assert_eq!(
+            native_side_window_placement_plan(true),
+            NativeSideWindowPlacementPlan::RectThenMaximize,
+            "the normal rectangle is written first, then maximize; never a rect after maximizing"
+        );
+        assert_eq!(
+            native_side_window_placement_plan(false),
+            NativeSideWindowPlacementPlan::RectOnly
+        );
     }
 
     #[test]

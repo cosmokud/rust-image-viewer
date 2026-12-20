@@ -14,32 +14,87 @@ const STARTUP_REVEAL_MAX_MISMATCHED_FRAMES: u8 = 3;
 pub(crate) struct StartupRevealState {
     armed_at: Instant,
     target_inner_size: Option<egui::Vec2>,
+    /// Physical client size the frame must have, when the placed rectangle is known in pixels.
+    target_physical_size: Option<(i32, i32)>,
     matched_frames: u8,
     painted_frames: u8,
 }
 
 impl StartupRevealState {
     pub(crate) fn new(target_inner_size: Option<egui::Vec2>, now: Instant) -> Self {
+        Self::new_with_physical(target_inner_size, None, now)
+    }
+
+    pub(crate) fn new_with_physical(
+        target_inner_size: Option<egui::Vec2>,
+        target_physical_size: Option<(i32, i32)>,
+        now: Instant,
+    ) -> Self {
         Self {
             armed_at: now,
             target_inner_size,
+            target_physical_size: target_physical_size.filter(|(w, h)| *w > 0 && *h > 0),
             matched_frames: 0,
             painted_frames: 0,
         }
     }
 
-    pub(crate) fn note_painted_frame(&mut self, frame_size: egui::Vec2) {
-        self.painted_frames = self.painted_frames.saturating_add(1);
-        let size_matches = match self.target_inner_size {
+    /// Reveal state for a reopened window whose physical target rectangle is known.
+    pub(crate) fn for_physical_rect(
+        rect: crate::window_geometry::Rect,
+        ppp: f32,
+        now: Instant,
+    ) -> Self {
+        let physical =
+            (rect.width() > 0 && rect.height() > 0).then_some((rect.width(), rect.height()));
+        let points = if physical.is_some() && ppp.is_finite() && ppp > 0.01 {
+            Some(egui::vec2(
+                rect.width() as f32 / ppp,
+                rect.height() as f32 / ppp,
+            ))
+        } else {
+            None
+        };
+        Self::new_with_physical(points, physical, now)
+    }
+
+    fn point_size_matches(frame_size: egui::Vec2, target: Option<egui::Vec2>) -> bool {
+        match target {
             None => true,
             Some(target) => {
                 (frame_size.x - target.x).abs() <= STARTUP_REVEAL_SIZE_TOLERANCE_PT
                     && (frame_size.y - target.y).abs() <= STARTUP_REVEAL_SIZE_TOLERANCE_PT
             }
-        };
+        }
+    }
+
+    fn record_painted(&mut self, size_matches: bool) {
+        self.painted_frames = self.painted_frames.saturating_add(1);
         if size_matches {
             self.matched_frames = self.matched_frames.saturating_add(1);
         }
+    }
+
+    pub(crate) fn note_painted_frame(&mut self, frame_size: egui::Vec2) {
+        let matches = Self::point_size_matches(frame_size, self.target_inner_size);
+        self.record_painted(matches);
+    }
+
+    /// Counts a laid-out frame against the live physical client size when one is available.
+    /// The lagging `frame_size` point value is used only when no physical target was recorded.
+    pub(crate) fn note_painted_frame_live(
+        &mut self,
+        live_client_px: Option<(i32, i32)>,
+        fallback_frame_size: egui::Vec2,
+    ) {
+        let matches = match (self.target_physical_size, live_client_px) {
+            (Some(target), Some(live)) => {
+                (live.0 - target.0).abs() <= 2 && (live.1 - target.1).abs() <= 2
+            }
+            (Some(_), None) => false,
+            (None, _) => Self::point_size_matches(fallback_frame_size, self.target_inner_size),
+        };
+        self.record_painted(matches);
     }
 
     pub(crate) fn ready_to_uncloak(&self, now: Instant) -> bool {
@@ -114,7 +169,16 @@ impl ImageViewer {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         self.startup_window_shown = true;
         if self.startup_window_cloaked {
-            self.startup_reveal = Some(StartupRevealState::new(target_inner_size, Instant::now()));
+            let ppp = ctx.pixels_per_point();
+            let target_physical_size = target_inner_size.and_then(|size| {
+                (ppp.is_finite() && ppp > 0.01)
+                    .then(|| ((size.x * ppp).round() as i32, (size.y * ppp).round() as i32))
+            });
+            self.startup_reveal = Some(StartupRevealState::new_with_physical(
+                target_inner_size,
+                target_physical_size,
+                Instant::now(),
+            ));
             ctx.request_repaint();
         }
         self.needs_repaint = true;
@@ -137,6 +201,7 @@ impl ImageViewer {
         {
             let hwnd = self.resolved_main_hwnd();
             if !hwnd.is_null() {
+                unsafe { winapi::um::dwmapi::DwmFlush() };
                 crate::windows_env::set_window_cloaked(hwnd, false);
             }
         }
@@ -144,9 +209,23 @@ impl ImageViewer {
         self.startup_reveal = None;
     }
 
+    #[allow(dead_code)]
     pub(crate) fn note_startup_reveal_frame_painted(&mut self, frame_size: egui::Vec2) {
         if let Some(reveal) = self.startup_reveal.as_mut() {
             reveal.note_painted_frame(frame_size);
+        }
+    }
+
+    /// Counts the painted frame against the live physical client rectangle (falling back to
+    /// egui's rectangle only when no physical target is recorded).
+    #[cfg(target_os = "windows")]
+    pub(crate) fn note_startup_reveal_frame_painted_live(&mut self, ctx: &egui::Context) {
+        if self.startup_reveal.is_some() {
+            let live = crate::windows_zoom_stage::client_size(self.resolved_main_hwnd());
+            let fallback = ctx.content_rect().size();
+            if let Some(reveal) = self.startup_reveal.as_mut() {
+                reveal.note_painted_frame_live(live, fallback);
+            }
         }
     }
 

@@ -167,22 +167,45 @@ fn active_or_foreground_window() -> winapi::shared::windef::HWND {
     }
 }
 
+/// The main viewer window, stored when its window procedure is hooked. This is the window
+/// every viewer-state query (maximize, frame-rate, chord moves) must target: the foreground
+/// window can be another app, or the Stash/Settings side window.
+static MAIN_VIEWER_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// The installed main viewer HWND, or `None` before the guard is installed (or after removal).
+fn installed_viewer_hwnd() -> Option<HWND> {
+    let hwnd = MAIN_VIEWER_HWND.load(Ordering::SeqCst);
+    (hwnd != 0).then_some(hwnd as HWND)
+}
+
+pub fn main_viewer_hwnd() -> HWND {
+    installed_viewer_hwnd().unwrap_or(std::ptr::null_mut())
+}
+
+/// Whether `hwnd` is the installed main viewer window.
+fn is_main_viewer_window(hwnd: HWND) -> bool {
+    installed_viewer_hwnd().is_some_and(|main_hwnd| main_hwnd == hwnd)
+}
+
+/// Pure target selection for `active_window_is_maximized`: the installed viewer HWND only,
+/// never the foreground window (which can belong to another app or to a side window).
+fn viewer_maximized_target(installed: isize) -> Option<HWND> {
+    (installed != 0).then_some(installed as HWND)
+}
+
+#[allow(dead_code)]
 pub fn active_window_is_maximized() -> Option<bool> {
     use winapi::um::winuser::{IsWindow, IsZoomed};
 
-    let hwnd = active_or_foreground_window();
-    if hwnd.is_null() {
-        return None;
-    }
+    let hwnd = viewer_maximized_target(MAIN_VIEWER_HWND.load(Ordering::SeqCst))?;
 
-    // The active/foreground window may race with destruction; validate handle before use.
+    // The installed window may race with destruction; validate the handle before use.
     unsafe {
         if IsWindow(hwnd) == 0 {
             return None;
         }
+        Some(IsZoomed(hwnd) != 0)
     }
-
-    unsafe { Some(IsZoomed(hwnd) != 0) }
 }
 
 pub fn set_window_maximized(hwnd: HWND, maximize: bool) -> bool {
@@ -528,6 +551,7 @@ pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> bool {
 /// `ShowWindow(SW_HIDE)` clears `WS_VISIBLE` synchronously and `DwmFlush` blocks at most
 /// one vblank for the compositor to pick up hide + cloak, so no frame presented during
 /// teardown reaches the screen.
+#[allow(dead_code)]
 pub fn hide_window_for_exit(hwnd: HWND) {
     use winapi::um::dwmapi::DwmFlush;
     use winapi::um::winuser::{ShowWindow, SW_HIDE};
@@ -538,6 +562,49 @@ pub fn hide_window_for_exit(hwnd: HWND) {
     set_window_cloaked(hwnd, true);
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
+        DwmFlush();
+    }
+}
+
+/// Cloaks and hides every open top-level window owned by this process's UI thread (the
+/// viewer, Stash, Settings, dialogs, metadata viewer, resize ghost and zoom stage), then
+/// flushes DWM once so none of them can present a teardown frame. `EnumThreadWindows` only
+/// lists windows created by the calling thread; the process check keeps unrelated windows
+/// out even in a shared-thread host.
+#[cfg(target_os = "windows")]
+pub fn hide_all_app_windows_for_exit() {
+    use winapi::um::dwmapi::DwmFlush;
+    use winapi::um::winuser::{EnumThreadWindows, GetWindowThreadProcessId, ShowWindow, SW_HIDE};
+
+    struct HideList {
+        process_id: u32,
+        windows: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn collect_thread_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let list = &mut *(lparam as *mut HideList);
+        let mut process_id = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut process_id);
+        if process_id != 0 && process_id == list.process_id {
+            list.windows.push(hwnd);
+        }
+        1
+    }
+
+    let mut list = HideList {
+        process_id: std::process::id(),
+        windows: Vec::new(),
+    };
+    unsafe {
+        EnumThreadWindows(
+            winapi::um::processthreadsapi::GetCurrentThreadId(),
+            Some(collect_thread_window),
+            &mut list as *mut HideList as LPARAM,
+        );
+        for hwnd in list.windows {
+            set_window_cloaked(hwnd, true);
+            ShowWindow(hwnd, SW_HIDE);
+        }
         DwmFlush();
     }
 }
@@ -988,6 +1055,15 @@ pub fn post_window_rect(
         let mut posted = POSTED_RECT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if posted.as_ref().is_some_and(|existing| {
+            existing.left == rect.left
+                && existing.top == rect.top
+                && existing.width == rect.width()
+                && existing.height == rect.height()
+                && existing.cover_required == cover_required
+        }) {
+            return true;
+        }
         *posted = Some(PostedRect {
             left: rect.left,
             top: rect.top,
@@ -2079,6 +2155,10 @@ fn set_tool_window_style(hwnd: HWND, tool_window: bool) {
 /// window is still visible to the compositor — it paints, just where nothing can be seen — so the
 /// loop keeps running and those windows stay alive, and the tool-window style keeps the parked
 /// window out of the taskbar and Alt+Tab meanwhile.
+///
+/// The parked window is DWM-cloaked as well: a display topology change while it stands outside
+/// the desktop can otherwise leave the visible-but-offscreen window exposed on a display. An
+/// existing cloak from another owner is left untouched.
 pub fn park_window_offscreen(hwnd: HWND) -> bool {
     use winapi::um::winuser::{
         GetSystemMetrics, SetWindowPos, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -2087,6 +2167,9 @@ pub fn park_window_offscreen(hwnd: HWND) -> bool {
 
     if hwnd.is_null() {
         return false;
+    }
+    if !is_window_cloaked(hwnd) {
+        let _ = set_window_cloaked(hwnd, true);
     }
     // Right of the *whole* virtual desktop, not right of the display the window is on: a
     // monitor standing to its right would otherwise catch the parked window, which is what made
@@ -2112,6 +2195,13 @@ pub fn park_window_offscreen(hwnd: HWND) -> bool {
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         ) != 0
     }
+}
+
+/// True while the window is minimized (`IsIconic`).
+pub fn is_window_minimized(hwnd: HWND) -> bool {
+    use winapi::um::winuser::IsIconic;
+
+    !hwnd.is_null() && unsafe { IsIconic(hwnd) != 0 }
 }
 
 /// Undoes `park_window_offscreen`: the window belongs on the taskbar again, and the caller puts
@@ -2196,6 +2286,24 @@ fn in_dpi_change() -> bool {
 /// `WM_WINDOWPOSCHANGING` messages winit's own `SetWindowPos` generates.
 static DPI_TARGET_RECT: std::sync::Mutex<Option<crate::window_geometry::Rect>> =
     std::sync::Mutex::new(None);
+
+/// The physical rectangle a floating zoom session is settling the main window onto under the
+/// zoom stage. While set, a `WM_DPICHANGED` triggered by that placement must preserve this
+/// exact rectangle instead of recomputing a stale chord/settled target.
+static ZOOM_SETTLE_TARGET_RECT: std::sync::Mutex<Option<crate::window_geometry::Rect>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_zoom_settle_target_rect(rect: Option<crate::window_geometry::Rect>) {
+    *ZOOM_SETTLE_TARGET_RECT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = rect;
+}
+
+fn zoom_settle_target_rect() -> Option<crate::window_geometry::Rect> {
+    *ZOOM_SETTLE_TARGET_RECT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn dpi_target_rect() -> Option<crate::window_geometry::Rect> {
     *DPI_TARGET_RECT
@@ -2542,7 +2650,7 @@ fn chord_anchor() -> Option<crate::window_geometry::Rect> {
 }
 
 /// Moves a window without touching its size, its place in the z-order or the focus.
-unsafe fn set_window_position(hwnd: HWND, x: i32, y: i32) {
+unsafe fn set_window_position(hwnd: HWND, x: i32, y: i32) -> bool {
     use winapi::um::winuser::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
 
     SetWindowPos(
@@ -2553,7 +2661,63 @@ unsafe fn set_window_position(hwnd: HWND, x: i32, y: i32) {
         0,
         0,
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-    );
+    ) != 0
+}
+
+/// Whether a chord placement for `window` must be routed to the UI thread through
+/// `WM_PLACE_RECT` (covered) instead of written directly from the watcher thread.
+///
+/// The main viewer's chord moves are covered transitions: only the UI thread may show the
+/// layered ghost, cloak the window and arm the reveal. Side windows are moved with plain
+/// `SetWindowPos`, which is thread-safe and never touches ghost APIs.
+fn chord_placement_must_post_to_ui(window: HWND, main_viewer: Option<HWND>) -> bool {
+    !window.is_null() && main_viewer.is_some_and(|main| main == window)
+}
+
+/// Moves a window for a chord, routing the main viewer's placement through the covered
+/// `WM_PLACE_RECT` path on the UI thread.
+fn move_chord_window_to(hwnd: HWND, x: i32, y: i32) -> bool {
+    if chord_placement_must_post_to_ui(hwnd, installed_viewer_hwnd()) {
+        let Some(now) = window_rect(hwnd) else {
+            return false;
+        };
+        let rect = crate::window_geometry::Rect::new(
+            x,
+            y,
+            x + (now.right - now.left),
+            y + (now.bottom - now.top),
+        );
+        return post_window_rect(hwnd, rect, true);
+    }
+    unsafe { set_window_position(hwnd, x, y) }
+}
+
+/// Places a window on an exact rectangle for a chord, routing the main viewer's placement
+/// through the covered `WM_PLACE_RECT` path on the UI thread.
+fn place_chord_window_rect(hwnd: HWND, rect: crate::window_geometry::Rect, cover: bool) -> bool {
+    if chord_placement_must_post_to_ui(hwnd, installed_viewer_hwnd()) {
+        post_window_rect(hwnd, rect, cover)
+    } else {
+        set_window_rect(hwnd, rect.left, rect.top, rect.width(), rect.height())
+    }
+}
+
+/// Restores a window to its maximized/restored state for the chord watcher, routing the main
+/// viewer through the covered `WM_NATIVE_WINDOW_STATE` path on the UI thread.
+fn restore_chord_window_state(
+    hwnd: HWND,
+    maximize: bool,
+    restore_target: Option<crate::window_geometry::Rect>,
+) -> bool {
+    if chord_placement_must_post_to_ui(hwnd, installed_viewer_hwnd()) {
+        let target = if maximize {
+            native_maximize_target(hwnd)
+        } else {
+            restore_target
+        };
+        return target.is_some_and(|target| post_native_window_state(hwnd, maximize, target, None));
+    }
+    set_window_maximized(hwnd, maximize)
 }
 
 /// The position the window belongs at after a chord from `from` towards `direction`.
@@ -3653,6 +3817,34 @@ fn compute_dpi_target(
     })
 }
 
+/// Chooses the rectangle a `WM_DPICHANGED` handler applies.
+///
+/// While a floating zoom session is settling the main window under the zoom stage, the zoom's
+/// own target rectangle is authoritative: a chord anchor or settled rectangle from before the
+/// zoom is stale and must never replace it. When no zoom session is active the normal geometry
+/// calculation runs unchanged.
+fn choose_dpi_target<F>(
+    zoom_session_active: bool,
+    zoom_target: Option<crate::window_geometry::Rect>,
+    compute_normal: F,
+) -> Option<DpiTarget>
+where
+    F: FnOnce() -> Option<DpiTarget>,
+{
+    if zoom_session_active {
+        let rect = zoom_target?;
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return None;
+        }
+        return Some(DpiTarget {
+            rect,
+            restored: false,
+            fullscreen: false,
+        });
+    }
+    compute_normal()
+}
+
 /// Rewrites the placement written for a Win+Shift+arrow before it is applied.
 ///
 /// The shell's own placement leaves the window straddling the seam, and this app then carries it
@@ -3802,8 +3994,6 @@ fn carry_to_neighbour(
     direction: i32,
     from: crate::window_geometry::Rect,
 ) -> Option<(i32, i32)> {
-    use winapi::um::winuser::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
-
     let monitors = monitor_rects();
     let current = crate::window_geometry::display_for_window_centre(from)?.monitor;
 
@@ -3818,15 +4008,33 @@ fn carry_to_neighbour(
             return None;
         }
     }
+    if chord_placement_must_post_to_ui(hwnd, installed_viewer_hwnd()) {
+        let Some(now) = window_rect(hwnd) else {
+            return None;
+        };
+        let rect = crate::window_geometry::Rect::new(
+            x,
+            y,
+            x + (now.right - now.left),
+            y + (now.bottom - now.top),
+        );
+        let posted = post_window_rect(hwnd, rect, true);
+        if posted {
+            LAST_CARRY_MS.store(chord_clock_ms().max(1), Ordering::SeqCst);
+        }
+        return posted.then_some((x, y));
+    }
     let moved = unsafe {
-        SetWindowPos(
+        winapi::um::winuser::SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
             x,
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            winapi::um::winuser::SWP_NOSIZE
+                | winapi::um::winuser::SWP_NOZORDER
+                | winapi::um::winuser::SWP_NOACTIVATE,
         ) != 0
     };
     if moved {
@@ -3986,27 +4194,48 @@ fn win_chord_watch(hwnd: HWND) {
             }
         }
         if let Some((window, target, zoomed, since)) = restore {
-            RESTORE_WRITE.store(true, Ordering::SeqCst);
-            let zoomed_now = is_window_maximized(window);
-            if zoomed && !zoomed_now {
-                set_window_maximized(window, true);
-            } else if !zoomed && zoomed_now {
-                set_window_maximized(window, false);
-            }
-            if !zoomed {
-                let width = target.right - target.left;
-                let height = target.bottom - target.top;
-                let elsewhere = window_rect(window).is_none_or(|now| {
-                    (now.left - target.left).abs() > 2
-                        || (now.top - target.top).abs() > 2
-                        || (now.right - now.left - width).abs() > 2
-                        || (now.bottom - now.top - height).abs() > 2
-                });
-                if elsewhere {
-                    set_window_rect(window, target.left, target.top, width, height);
+            if is_main_viewer_window(window) {
+                // A snap restore on the viewer is a covered placement: the watcher thread only
+                // posts it onto the UI thread so the ghost, cloak and reveal run there.
+                let zoomed_now = is_window_maximized(window);
+                if zoomed != zoomed_now {
+                    let _ = restore_chord_window_state(window, zoomed, Some(target));
+                } else if !zoomed {
+                    let width = target.width();
+                    let height = target.height();
+                    let elsewhere = window_rect(window).is_none_or(|now| {
+                        (now.left - target.left).abs() > 2
+                            || (now.top - target.top).abs() > 2
+                            || (now.right - now.left - width).abs() > 2
+                            || (now.bottom - now.top - height).abs() > 2
+                    });
+                    if elsewhere {
+                        let _ = place_chord_window_rect(window, target, true);
+                    }
                 }
+            } else {
+                RESTORE_WRITE.store(true, Ordering::SeqCst);
+                let zoomed_now = is_window_maximized(window);
+                if zoomed && !zoomed_now {
+                    set_window_maximized(window, true);
+                } else if !zoomed && zoomed_now {
+                    set_window_maximized(window, false);
+                }
+                if !zoomed {
+                    let width = target.right - target.left;
+                    let height = target.bottom - target.top;
+                    let elsewhere = window_rect(window).is_none_or(|now| {
+                        (now.left - target.left).abs() > 2
+                            || (now.top - target.top).abs() > 2
+                            || (now.right - now.left - width).abs() > 2
+                            || (now.bottom - now.top - height).abs() > 2
+                    });
+                    if elsewhere {
+                        set_window_rect(window, target.left, target.top, width, height);
+                    }
+                }
+                RESTORE_WRITE.store(false, Ordering::SeqCst);
             }
-            RESTORE_WRITE.store(false, Ordering::SeqCst);
             if since.elapsed() >= std::time::Duration::from_millis(700) {
                 restore = None;
             }
@@ -4022,11 +4251,12 @@ fn win_chord_watch(hwnd: HWND) {
                 // shell's rectangle arrives at a window that is already where it is going, and
                 // nothing shows the window anywhere else on the way.
                 if let Some((x, y)) = neighbour_position(from, direction) {
-                    unsafe { set_window_position(hwnd, x, y) };
-                    LAST_CARRY_MS.store(chord_clock_ms().max(1), Ordering::SeqCst);
-                    note_win_chord();
-                    verify = Some(((x, y), Instant::now()));
-                    crate::diag::trace("chord", &format!("carried on the press to ({x},{y})"));
+                    if move_chord_window_to(hwnd, x, y) {
+                        LAST_CARRY_MS.store(chord_clock_ms().max(1), Ordering::SeqCst);
+                        note_win_chord();
+                        verify = Some(((x, y), Instant::now()));
+                        crate::diag::trace("chord", &format!("carried on the press to ({x},{y})"));
+                    }
                 }
             }
         }
@@ -4058,8 +4288,9 @@ fn win_chord_watch(hwnd: HWND) {
                     "chord",
                     &format!("re-asserting the move to ({},{})", position.0, position.1),
                 );
-                unsafe { set_window_position(hwnd, position.0, position.1) };
-                note_win_chord();
+                if move_chord_window_to(hwnd, position.0, position.1) {
+                    note_win_chord();
+                }
             }
             if since.elapsed() >= std::time::Duration::from_millis(400) {
                 verify = None;
@@ -4876,7 +5107,10 @@ unsafe extern "system" fn scale_change_wndproc(
     // from the chord anchor or the last settled rectangle, never from the live one unless both
     // are unknown. Winit reads this through `WM_WINDOWPOSCHANGING` and its own `SetWindowPos`
     // applies the final rect in one shot instead of 2x/4x with a monitor nudge.
-    let target = compute_dpi_target(hwnd, suggested, live);
+    let zoom_session_active = crate::windows_zoom_stage::is_zoom_session_active();
+    let target = choose_dpi_target(zoom_session_active, zoom_settle_target_rect(), || {
+        compute_dpi_target(hwnd, suggested, live)
+    });
     if let Some(target) = target {
         arm_transition_cloak(hwnd, target.rect);
     }
@@ -5698,9 +5932,11 @@ pub fn install_scale_change_guard(hwnd: HWND) {
         let hook = scale_change_wndproc as *const () as usize as isize;
         let previous = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if previous == 0 || previous == hook {
+            MAIN_VIEWER_HWND.store(hwnd as isize, Ordering::SeqCst);
             return;
         }
         PREVIOUS_WNDPROC.store(previous, Ordering::SeqCst);
+        MAIN_VIEWER_HWND.store(hwnd as isize, Ordering::SeqCst);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook);
     }
     install_app_icons(hwnd);
@@ -5719,6 +5955,9 @@ pub fn remove_scale_change_guard(hwnd: HWND) {
     let previous = PREVIOUS_WNDPROC.swap(0, Ordering::SeqCst);
     if hwnd.is_null() || previous == 0 {
         return;
+    }
+    if MAIN_VIEWER_HWND.load(Ordering::SeqCst) == hwnd as isize {
+        MAIN_VIEWER_HWND.store(0, Ordering::SeqCst);
     }
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previous);
@@ -6513,5 +6752,71 @@ mod dpi_change_tests {
             (work.left, work.top, work.width(), work.height()),
             (3440, 0, 3840, 2112)
         );
+    }
+
+    #[test]
+    fn active_maximize_uses_the_installed_viewer_hwnd_not_the_foreground_window() {
+        assert_eq!(viewer_maximized_target(0), None);
+        let installed = 0x1234isize;
+        assert_eq!(viewer_maximized_target(installed), Some(installed as HWND));
+    }
+
+    #[test]
+    fn chord_placements_route_only_the_main_viewer_through_wm_place_rect() {
+        let main = 0x1234 as HWND;
+        let side = 0x5678 as HWND;
+        assert!(chord_placement_must_post_to_ui(main, Some(main)));
+        assert!(
+            !chord_placement_must_post_to_ui(side, Some(main)),
+            "side-window chord moves stay direct and never touch ghost APIs off-thread"
+        );
+        assert!(!chord_placement_must_post_to_ui(main, None));
+        assert!(!chord_placement_must_post_to_ui(
+            std::ptr::null_mut(),
+            Some(main)
+        ));
+    }
+
+    #[test]
+    fn zoom_dpi_change_preserves_the_zoom_settle_target_and_skips_stale_normal_target() {
+        let zoom_target = Rect::new(4440, 400, 5440, 1200);
+        let stale_normal = DpiTarget {
+            rect: Rect::new(1000, 400, 2000, 1200),
+            restored: true,
+            fullscreen: false,
+        };
+        let mut normal_consulted = false;
+        let chosen = choose_dpi_target(true, Some(zoom_target), || {
+            normal_consulted = true;
+            Some(stale_normal)
+        });
+        assert!(!normal_consulted);
+        assert_eq!(
+            chosen,
+            Some(DpiTarget {
+                rect: zoom_target,
+                restored: false,
+                fullscreen: false,
+            })
+        );
+
+        // A zoom session without a recorded settle target must not fall back to the stale
+        // chord/settled rectangle either.
+        let mut normal_consulted = false;
+        let chosen = choose_dpi_target(true, None, || {
+            normal_consulted = true;
+            Some(stale_normal)
+        });
+        assert!(!normal_consulted);
+        assert_eq!(chosen, None);
+
+        // Outside a zoom session the normal geometry path is used unchanged.
+        let mut normal_consulted = false;
+        let chosen = choose_dpi_target(false, Some(zoom_target), || {
+            normal_consulted = true;
+            Some(stale_normal)
+        });
+        assert!(normal_consulted);
+        assert_eq!(chosen, Some(stale_normal));
     }
 }

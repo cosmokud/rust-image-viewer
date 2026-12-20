@@ -267,6 +267,156 @@ pub(crate) fn startup_reveal_uncloaks_on_mismatched_frame_cap_and_deadline() {
 }
 
 #[test]
+pub(crate) fn parked_reopen_reveal_uses_live_physical_client_size_with_timeout_safety() {
+    let t0 = Instant::now();
+    let target = crate::window_geometry::Rect::new(100, 50, 1380, 770);
+    let mut reveal = super::parked_reopen_reveal_state(Some(target), 1.25, t0);
+    assert!(!reveal.ready_to_uncloak(t0));
+
+    // The lagging point size still looks like the target, but the live physical client rect is
+    // the old parked size: it must not count as the fresh target-sized frame.
+    reveal.note_painted_frame_live(Some((800, 600)), egui::vec2(1280.0, 720.0));
+    assert!(!reveal.ready_to_uncloak(t0 + Duration::from_millis(16)));
+
+    reveal.note_painted_frame_live(Some((1281, 719)), egui::vec2(0.0, 0.0));
+    assert!(reveal.ready_to_uncloak(t0 + Duration::from_millis(32)));
+
+    // Timeout safety: a window that never reaches the target still reveals (never stuck cloaked).
+    let mut mismatched = super::parked_reopen_reveal_state(Some(target), 1.25, t0);
+    for _ in 0..3 {
+        mismatched.note_painted_frame_live(Some((800, 600)), egui::Vec2::ZERO);
+    }
+    assert!(mismatched.ready_to_uncloak(t0 + Duration::from_millis(48)));
+
+    let by_deadline = super::parked_reopen_reveal_state(Some(target), 1.25, t0);
+    assert!(!by_deadline.ready_to_uncloak(t0 + Duration::from_millis(149)));
+    assert!(by_deadline.ready_to_uncloak(t0 + super::STARTUP_REVEAL_TIMEOUT));
+
+    let mut no_target = super::parked_reopen_reveal_state(None, 1.25, t0);
+    assert!(!no_target.ready_to_uncloak(t0));
+    no_target.note_painted_frame_live(Some((800, 600)), egui::Vec2::ZERO);
+    assert!(no_target.ready_to_uncloak(t0 + Duration::from_millis(16)));
+}
+
+#[test]
+pub(crate) fn floating_resize_physical_rect_anchors_opposite_edges_without_drift() {
+    let start_outer = egui::pos2(100.0, 50.0);
+    let start_inner = egui::vec2(800.0, 600.0);
+    let ppp = 1.25f32;
+    let start_left = (100.0f32 * ppp).round() as i32;
+    let start_top = (50.0f32 * ppp).round() as i32;
+    let start_right = ((100.0f32 + 800.0) * ppp).round() as i32;
+    let start_bottom = ((50.0f32 + 600.0) * ppp).round() as i32;
+
+    let (l, _t, r, _b) = super::floating_resize_physical_rect(
+        start_outer,
+        start_inner,
+        egui::pos2(0.0, 12.5),
+        egui::vec2(900.0, 675.0),
+        ppp,
+        ResizeDirection::Left,
+    )
+    .unwrap();
+    assert_eq!(
+        r, start_right,
+        "left-edge drag keeps the right physical edge fixed"
+    );
+    assert_eq!(r - l, (900.0f32 * ppp).round() as i32);
+
+    let (l2, _t2, _r2, _b2) = super::floating_resize_physical_rect(
+        start_outer,
+        start_inner,
+        egui::pos2(100.0, 12.5),
+        egui::vec2(900.0, 675.0),
+        ppp,
+        ResizeDirection::Right,
+    )
+    .unwrap();
+    assert_eq!(
+        l2, start_left,
+        "right-edge drag keeps the left physical edge fixed"
+    );
+
+    let (_l3, t3, _r3, b3) = super::floating_resize_physical_rect(
+        start_outer,
+        start_inner,
+        egui::pos2(50.0, 0.0),
+        egui::vec2(900.0, 675.0),
+        ppp,
+        ResizeDirection::Top,
+    )
+    .unwrap();
+    assert_eq!(
+        b3, start_bottom,
+        "top-edge drag keeps the bottom physical edge fixed"
+    );
+    assert_eq!(b3 - t3, (675.0f32 * ppp).round() as i32);
+
+    let (_l4, t4, _r4, _b4) = super::floating_resize_physical_rect(
+        start_outer,
+        start_inner,
+        egui::pos2(50.0, 50.0),
+        egui::vec2(900.0, 675.0),
+        ppp,
+        ResizeDirection::Bottom,
+    )
+    .unwrap();
+    assert_eq!(
+        t4, start_top,
+        "bottom-edge drag keeps the top physical edge fixed"
+    );
+
+    let (l5, t5, r5, b5) = super::floating_resize_physical_rect(
+        start_outer,
+        start_inner,
+        egui::pos2(0.0, 0.0),
+        egui::vec2(900.0, 675.0),
+        ppp,
+        ResizeDirection::TopLeft,
+    )
+    .unwrap();
+    assert_eq!((r5, b5), (start_right, start_bottom));
+    assert_eq!(
+        (r5 - l5, b5 - t5),
+        (
+            (900.0f32 * ppp).round() as i32,
+            (675.0f32 * ppp).round() as i32
+        )
+    );
+
+    assert_eq!(
+        super::floating_resize_physical_rect(
+            start_outer,
+            start_inner,
+            start_outer,
+            start_inner,
+            0.0,
+            ResizeDirection::Right,
+        ),
+        None
+    );
+    assert_eq!(
+        super::floating_resize_physical_rect(
+            start_outer,
+            start_inner,
+            start_outer,
+            start_inner,
+            ppp,
+            ResizeDirection::None,
+        ),
+        None
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn zoom_cancel_flushes_compose_only_when_cloaked_and_not_exiting_or_minimizing() {
+    assert!(super::zoom_stage_cancel_needs_compose_flush(true, false));
+    assert!(!super::zoom_stage_cancel_needs_compose_flush(true, true));
+    assert!(!super::zoom_stage_cancel_needs_compose_flush(false, false));
+}
+
+#[test]
 pub(crate) fn solo_probe_offsets_interleave_without_momentum() {
     let offsets = ImageViewer::build_solo_probe_offsets(SoloPreloadMomentum::Neutral, 3, 2);
 

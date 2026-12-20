@@ -94,6 +94,9 @@ pub fn is_zoom_capture_armed() -> bool {
 
 pub fn set_zoom_session_active(active: bool) {
     ZOOM_SESSION_ACTIVE.store(active, Ordering::SeqCst);
+    if !active {
+        crate::windows_env::set_zoom_settle_target_rect(None);
+    }
 }
 
 pub fn is_zoom_session_active() -> bool {

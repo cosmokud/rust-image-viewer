@@ -2152,6 +2152,7 @@ impl ImageViewer {
 
 impl Drop for ImageViewer {
     fn drop(&mut self) {
+        self.should_exit = true;
         self.cancel_floating_zoom_stage_immediately();
         #[cfg(target_os = "windows")]
         {

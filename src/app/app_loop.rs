@@ -932,6 +932,9 @@ impl ImageViewer {
             && self.startup_window_shown
             && !skip_drawing
         {
+            #[cfg(target_os = "windows")]
+            self.note_startup_reveal_frame_painted_live(ctx);
+            #[cfg(not(target_os = "windows"))]
             self.note_startup_reveal_frame_painted(ctx.content_rect().size());
         }
 

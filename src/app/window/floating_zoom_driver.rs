@@ -79,6 +79,18 @@ fn zoom_trace_prefix(
 }
 
 #[cfg(target_os = "windows")]
+/// True when cancelling a zoom session while the main window is cloaked must wait for DWM to
+/// compose the uncloaked main window before the stage is removed. Exiting or minimizing skips the
+/// wait: the window is about to be hidden or minimized by the OS, so a composition pause would
+/// only delay teardown.
+#[cfg(target_os = "windows")]
+pub(crate) fn zoom_stage_cancel_needs_compose_flush(
+    main_cloaked: bool,
+    exiting_or_minimizing: bool,
+) -> bool {
+    main_cloaked && !exiting_or_minimizing
+}
+
 pub(crate) enum FloatingZoomPhase {
     Travelling {
         last_tick: Instant,
@@ -414,8 +426,16 @@ impl ImageViewer {
             self.clear_zoom_stage_click_handoff_state();
             if let Some(session) = self.floating_zoom_session.take() {
                 let main_hwnd = self.resolved_main_hwnd();
+                let minimizing = crate::windows_env::is_window_minimized(main_hwnd);
+                let flush_before_hide = zoom_stage_cancel_needs_compose_flush(
+                    session.main_cloaked,
+                    self.should_exit || self.viewer_window_hidden || minimizing,
+                );
                 if session.main_cloaked && !main_hwnd.is_null() {
                     crate::windows_env::set_window_cloaked(main_hwnd, false);
+                }
+                if flush_before_hide {
+                    crate::windows_zoom_stage::dwm_flush();
                 }
                 if let Some(stage) = self.zoom_stage_window.as_mut() {
                     stage.hide();
@@ -426,6 +446,7 @@ impl ImageViewer {
             } else if let Some(stage) = self.zoom_stage_window.as_mut() {
                 stage.hide();
             }
+            crate::windows_zoom_stage::set_zoom_session_active(false);
         }
     }
 
@@ -1383,6 +1404,12 @@ impl ImageViewer {
                 && r.right == target_rect.right
                 && r.bottom == target_rect.bottom
         });
+        crate::windows_env::set_zoom_settle_target_rect(Some(crate::window_geometry::Rect::new(
+            target_rect.left,
+            target_rect.top,
+            target_rect.right,
+            target_rect.bottom,
+        )));
 
         if !rect_already_matches {
             let zoom_hwnd = self
