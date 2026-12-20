@@ -60,6 +60,13 @@ pub(crate) fn binding_to_string(binding: &InputBinding) -> String {
         InputBinding::ShiftScrollDown => "shift+scroll_down".to_string(),
         InputBinding::ShiftScrollLeft => "shift+scroll_left".to_string(),
         InputBinding::ShiftScrollRight => "shift+scroll_right".to_string(),
+        InputBinding::ScrollWithModifiers(direction, modifiers) => {
+            if modifiers.is_empty() {
+                direction.as_str().to_string()
+            } else {
+                format!("{}+{}", modifiers.as_str(), direction.as_str())
+            }
+        }
         InputBinding::KeyWithCtrl(key) => format!("ctrl+{}", key_to_string(key)),
         InputBinding::KeyWithShift(key) => format!("shift+{}", key_to_string(key)),
         InputBinding::KeyWithAlt(key) => format!("alt+{}", key_to_string(key)),

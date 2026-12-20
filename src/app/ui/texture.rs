@@ -604,7 +604,8 @@ impl ImageViewer {
                         | InputBinding::ShiftScrollUp
                         | InputBinding::ShiftScrollDown
                         | InputBinding::ShiftScrollLeft
-                        | InputBinding::ShiftScrollRight => {}
+                        | InputBinding::ShiftScrollRight
+                        | InputBinding::ScrollWithModifiers(_, _) => {}
                         InputBinding::MouseLeft | InputBinding::MouseRight => {}
                     }
                 }

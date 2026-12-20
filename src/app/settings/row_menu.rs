@@ -441,8 +441,8 @@ impl ImageViewer {
         )
     }
 
-    /// The binding a wheel event records, on its dominant axis, with the
-    /// held ctrl/shift modifier folded in.
+    /// The binding a wheel event records, on its dominant axis, with the full
+    /// held ctrl/shift/alt modifier combination folded in.
     fn capture_binding_for_wheel(
         delta: egui::Vec2,
         modifiers: egui::Modifiers,
@@ -450,28 +450,25 @@ impl ImageViewer {
         if delta == egui::Vec2::ZERO {
             return None;
         }
-        let horizontal = delta.x.abs() > delta.y.abs();
-        let positive = if horizontal {
-            delta.x > 0.0
+        let direction = if delta.x.abs() > delta.y.abs() {
+            if delta.x > 0.0 {
+                ScrollDirection::Right
+            } else {
+                ScrollDirection::Left
+            }
+        } else if delta.y > 0.0 {
+            ScrollDirection::Up
         } else {
-            delta.y > 0.0
+            ScrollDirection::Down
         };
-        Some(
-            match (horizontal, positive, modifiers.ctrl, modifiers.shift) {
-                (false, true, true, _) => InputBinding::CtrlScrollUp,
-                (false, false, true, _) => InputBinding::CtrlScrollDown,
-                (false, true, _, true) => InputBinding::ShiftScrollUp,
-                (false, false, _, true) => InputBinding::ShiftScrollDown,
-                (false, true, ..) => InputBinding::ScrollUp,
-                (false, false, ..) => InputBinding::ScrollDown,
-                (true, true, true, _) => InputBinding::CtrlScrollRight,
-                (true, false, true, _) => InputBinding::CtrlScrollLeft,
-                (true, true, _, true) => InputBinding::ShiftScrollRight,
-                (true, false, _, true) => InputBinding::ShiftScrollLeft,
-                (true, true, ..) => InputBinding::ScrollRight,
-                (true, false, ..) => InputBinding::ScrollLeft,
+        Some(InputBinding::scroll_with_modifiers(
+            direction,
+            ShortcutModifier {
+                ctrl: modifiers.ctrl,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
             },
-        )
+        ))
     }
 
     /// The first non-mouse input captured this frame, in event order: key presses
@@ -1577,8 +1574,39 @@ mod tests {
             Some(InputBinding::ShiftScrollLeft)
         );
         assert_eq!(
-            ImageViewer::capture_binding_for_wheel(egui::vec2(0.0, 1.0), ctrl_shift,),
-            Some(InputBinding::CtrlScrollUp)
+            ImageViewer::capture_binding_for_wheel(egui::vec2(0.0, 1.0), ctrl_shift),
+            Some(InputBinding::ScrollWithModifiers(
+                ScrollDirection::Up,
+                ShortcutModifier {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                }
+            ))
+        );
+        assert_eq!(
+            ImageViewer::capture_binding_for_wheel(egui::vec2(0.0, 1.0), ctrl_alt_shift),
+            Some(InputBinding::ScrollWithModifiers(
+                ScrollDirection::Up,
+                ShortcutModifier {
+                    ctrl: true,
+                    shift: true,
+                    alt: true,
+                }
+            ))
+        );
+        let mut alt = plain;
+        alt.alt = true;
+        assert_eq!(
+            ImageViewer::capture_binding_for_wheel(egui::vec2(-1.0, 0.0), alt),
+            Some(InputBinding::ScrollWithModifiers(
+                ScrollDirection::Left,
+                ShortcutModifier {
+                    ctrl: false,
+                    shift: false,
+                    alt: true,
+                }
+            ))
         );
     }
 
@@ -1629,6 +1657,37 @@ mod tests {
                 .as_ref()
                 .and_then(|c| c.captured.as_deref()),
             Some("scroll_right")
+        );
+    }
+
+    #[test]
+    fn capture_poll_records_multi_modifier_wheel() {
+        let ctx = egui::Context::default();
+        let mut viewer = ImageViewer::default();
+        let id = crate::settings_registry::setting_index_for_key("next_image").unwrap();
+        viewer.begin_settings_capture(&ctx, id);
+        let mut modifiers = egui::Modifiers::NONE;
+        modifiers.ctrl = true;
+        modifiers.shift = true;
+        modifiers.alt = true;
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::ModifiersChanged(modifiers));
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        });
+        run_capture_frame(&mut viewer, &ctx, raw);
+        let armed = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(armed.captured, None, "modifiers still held");
+        assert_eq!(armed.pending.as_deref(), Some("ctrl+shift+alt+scroll_down"));
+        run_capture_frame(&mut viewer, &ctx, modifiers_raw(1.1, egui::Modifiers::NONE));
+        let capture = viewer.settings.capture.clone().expect("capture armed");
+        assert_eq!(
+            capture.captured.as_deref(),
+            Some("ctrl+shift+alt+scroll_down")
         );
     }
 

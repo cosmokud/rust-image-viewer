@@ -5,7 +5,7 @@
 
 pub(crate) use crate::config::{
     Action, Config, CopyPathSeparator, InputBinding, MangaVirtualizationBackend, MouseGesture,
-    NumpadKey, ShortcutKey, ShortcutModifier, StartupWindowMode, VideoSeekPolicy,
+    NumpadKey, ScrollDirection, ShortcutKey, ShortcutModifier, StartupWindowMode, VideoSeekPolicy,
     WindowTitlePathMode,
 };
 
