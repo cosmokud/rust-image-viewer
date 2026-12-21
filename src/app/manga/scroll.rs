@@ -144,7 +144,138 @@ impl ImageViewer {
                     media_type: target_media_type,
                 });
             }
+            return;
         }
+
+        if let Some((texture, dims)) =
+            self.build_tiled_strip_mode_switch_placeholder(index, target_media_type)
+        {
+            self.pending_mode_switch_placeholder = Some(ModeSwitchPlaceholder {
+                payload: ModeSwitchPlaceholderPayload::Texture(texture),
+                dims,
+                media_type: target_media_type,
+            });
+        }
+    }
+
+    /// Builds an aspect-preserved, downscaled full-page placeholder from a tiled strip entry.
+    ///
+    /// Returns `None` when the item is not tiled, incompatible with `target_media_type`, has
+    /// degenerate source dimensions/slots, or no egui context is available to upload with.
+    fn build_tiled_strip_mode_switch_placeholder(
+        &self,
+        index: usize,
+        target_media_type: MediaType,
+    ) -> Option<(egui::TextureHandle, (u32, u32))> {
+        let path = self.image_list.get(index)?;
+        let (tex_w, tex_h, _tile_height) = self
+            .manga_texture_cache
+            .peek_tiled_dimensions_for_path(index, path.as_path())?;
+        if tex_w == 0 || tex_h == 0 {
+            return None;
+        }
+        let (_, _, manga_media_type, _) = self
+            .manga_texture_cache
+            .peek_texture_mipmap_info_for_path(index, path.as_path())?;
+        let compatible = matches!(
+            (target_media_type, manga_media_type),
+            (MediaType::Image, MangaMediaType::StaticImage)
+                | (MediaType::Image, MangaMediaType::AnimatedImage)
+                | (MediaType::Video, MangaMediaType::Video)
+        );
+        if !compatible {
+            return None;
+        }
+        let ctx = self.egui_ctx.clone()?;
+        let image = Self::tiled_strip_placeholder_image(
+            self.manga_texture_cache
+                .peek_tiled_for_path(index, path.as_path())?,
+            tex_w,
+            tex_h,
+        )?;
+        let texture = ctx.load_texture(
+            format!("strip_tiled_placeholder_{index}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let dims = self
+            .manga_item_source_dimensions(index)
+            .unwrap_or((tex_w, tex_h));
+        Some((texture, dims))
+    }
+
+    /// Downscales a vertically tiled page into one aspect-preserving `ColorImage` capped at
+    /// `TILED_PLACEHOLDER_MAX_SIDE` on its longest side.
+    pub(crate) fn tiled_strip_placeholder_image(
+        tiled: &crate::manga_loader::TiledMangaTexture,
+        tex_w: u32,
+        tex_h: u32,
+    ) -> Option<egui::ColorImage> {
+        const TILED_PLACEHOLDER_MAX_SIDE: u32 = 1024;
+        if tex_w == 0 || tex_h == 0 || tiled.slots.is_empty() {
+            return None;
+        }
+        let (out_w, out_h) = if tex_w >= tex_h {
+            if tex_w <= TILED_PLACEHOLDER_MAX_SIDE {
+                (tex_w, tex_h)
+            } else {
+                let w = TILED_PLACEHOLDER_MAX_SIDE;
+                let h = ((tex_h as f64 * w as f64 / tex_w as f64).round() as u32)
+                    .clamp(1, TILED_PLACEHOLDER_MAX_SIDE);
+                (w, h)
+            }
+        } else if tex_h <= TILED_PLACEHOLDER_MAX_SIDE {
+            (tex_w, tex_h)
+        } else {
+            let h = TILED_PLACEHOLDER_MAX_SIDE;
+            let w = ((tex_w as f64 * h as f64 / tex_h as f64).round() as u32)
+                .clamp(1, TILED_PLACEHOLDER_MAX_SIDE);
+            (w, h)
+        };
+        let out_w_usize = out_w as usize;
+        let out_h_usize = out_h as usize;
+        let mut pixels =
+            vec![egui::Color32::from_gray(30); out_w_usize.saturating_mul(out_h_usize)];
+        let mut wrote_any = false;
+        for slot in &tiled.slots {
+            let [src_w, src_h] = slot.source.size;
+            if src_w == 0 || src_h == 0 || slot.height == 0 {
+                continue;
+            }
+            let slot_y0 = slot.y_start;
+            let slot_y1 = slot.y_start.saturating_add(slot.height).min(tex_h);
+            if slot_y1 <= slot_y0 {
+                continue;
+            }
+            let row_start = ((slot_y0 as f64 / tex_h as f64) * out_h as f64).floor() as u32;
+            let row_end =
+                (((slot_y1 as f64 / tex_h as f64) * out_h as f64).ceil() as u32).min(out_h);
+            if row_end <= row_start {
+                continue;
+            }
+            for out_y in row_start..row_end {
+                let sy_full = ((out_y as f64 + 0.5) * tex_h as f64 / out_h as f64)
+                    .clamp(slot_y0 as f64, (slot_y1 - 1) as f64);
+                let src_y = ((sy_full - slot_y0 as f64) * src_h as f64 / slot.height as f64).floor()
+                    as usize;
+                let src_y = src_y.min(src_h as usize - 1);
+                let src_row_start = src_y * src_w as usize;
+                let dst_row_start = out_y as usize * out_w_usize;
+                for out_x in 0..out_w_usize {
+                    let src_x = (((out_x as f64 + 0.5) * src_w as f64 / out_w as f64).floor()
+                        as usize)
+                        .min(src_w as usize - 1);
+                    if let Some(pixel) = slot.source.pixels.get(src_row_start + src_x) {
+                        pixels[dst_row_start + out_x] = *pixel;
+                        wrote_any = true;
+                    }
+                }
+            }
+        }
+        if !wrote_any {
+            return None;
+        }
+        Some(egui::ColorImage::new([out_w_usize, out_h_usize], pixels))
     }
 
     /// Capture the current manga scroll position as a stable **center-of-viewport** anchor.

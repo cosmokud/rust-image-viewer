@@ -54,6 +54,7 @@ impl ImageViewer {
         self.masonry_layout_len = 0;
         self.masonry_layout_list_signature = 0;
         self.masonry_layout_valid = false;
+        self.masonry_layout_is_gallery = false;
         self.masonry_spatial_index = None;
         self.manga_total_height_cache_valid = false;
         self.manga_layout_offsets.clear();

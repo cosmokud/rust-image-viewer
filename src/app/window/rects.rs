@@ -121,6 +121,8 @@ impl ImageViewer {
             return;
         }
 
+        let pending_titlebar_restore = self.mode_state.titlebar_pending_restore_layout().is_some();
+
         // Carried to another display, and the camera belongs to the one it came from. The window
         // can arrive already the right size there — a window too big for the display it left is
         // resized on the way — so the resize being needed says nothing about whether the fit is.
@@ -129,13 +131,23 @@ impl ImageViewer {
             None => self.fullscreen_display_origin = Some(origin),
             Some(previous) if previous != origin => {
                 self.fullscreen_display_origin = Some(origin);
-                self.pending_display_refit = true;
-                self.refresh_display_refresh_hz(true);
+                if !pending_titlebar_restore {
+                    self.pending_display_refit = true;
+                    self.refresh_display_refresh_hz(true);
+                }
             }
             _ => {}
         }
 
         if on_display {
+            if pending_titlebar_restore {
+                // The titlebar strip restore applies its own layout once the target rect is
+                // ready; refitting the intermediate solo view here would invalidate the
+                // preserved grid layout before the strip restore reads it.
+                self.pending_display_refit = false;
+                ctx.request_repaint();
+                return;
+            }
             // The window is where it belongs: fit the camera to the display it arrived on, now
             // that the viewport really is that display's size.
             if self.pending_display_refit {
@@ -166,8 +178,10 @@ impl ImageViewer {
             ),
         );
         self.request_borderless_fullscreen_rect(ctx);
-        self.pending_media_layout = true;
-        self.pending_display_refit = true;
+        if !pending_titlebar_restore {
+            self.pending_media_layout = true;
+            self.pending_display_refit = true;
+        }
         ctx.request_repaint();
     }
 

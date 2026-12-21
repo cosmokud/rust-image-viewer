@@ -538,7 +538,10 @@ impl ImageViewer {
                         chrome.layout_button_text,
                     );
 
-                    if response.clicked() {
+                    if response.clicked()
+                        && !self.mode_state.pending_fullscreen_layout()
+                        && self.pending_viewer_rect.is_none()
+                    {
                         // When solo fullscreen was opened from strip mode, route button-based
                         // returns through the same strip-return path as center right-click.
                         if self.mode().is_fullscreen()

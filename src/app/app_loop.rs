@@ -47,6 +47,7 @@ impl ImageViewer {
     pub(crate) fn draw_frame(&mut self, ui: &mut egui::Ui) {
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
+        self.egui_ctx = Some(ctx.clone());
         // Message handlers outside the frame loop (OS maximize/restore, DPI, chord redirects) need
         // a way to wake an idle winit/eframe loop to step a covered transition's reveal.
         #[cfg(target_os = "windows")]
@@ -322,36 +323,12 @@ impl ImageViewer {
         let window_is_maximized = self.current_window_is_maximized(ctx);
 
         // Apply layout changes after image changes.
-        if self.image_changed {
-            self.pending_floating_layout = None;
-            self.clear_zoom_stage_click_handoff_state();
-            // If we're about to enter fullscreen (startup or user toggle), skip applying
-            // a floating layout first to avoid a one-frame flash.
-            if !self.mode().is_fullscreen() && self.toggle_fullscreen {
-                // Fullscreen entry logic will apply the appropriate layout.
-                self.image_changed = false;
-            } else {
-                if self.mode_state.force_floating_layout_once() && window_is_maximized {
-                    self.pending_media_layout = true;
-                } else if self.mode_state.force_floating_layout_once() {
-                    self.apply_floating_layout_for_media_swap(ctx);
-                    self.mode_state.set_force_floating_layout_once(false);
-                } else if self.mode().is_fullscreen() {
-                    // Fullscreen: keep fullscreen and fit vertically, centered.
-                    self.apply_fullscreen_layout_for_current_image(ctx);
-                } else if window_is_maximized {
-                    self.apply_maximized_layout_for_current_image(ctx);
-                } else {
-                    // Floating: size exactly to image (fit-to-screen if needed) and center window.
-                    self.apply_floating_layout_for_media_swap(ctx);
-                }
-                self.image_changed = false;
-            }
-        }
+        self.apply_image_changed_layout(ctx, window_is_maximized);
 
         // Apply layout changes after image rotation (resize window to match new dimensions)
         if self.image_rotated {
             self.pending_floating_layout = None;
+            self.strip_exit_placeholder_dims = None;
             if self.mode().is_fullscreen() {
                 // Fullscreen: fit vertically to screen, centered.
                 // Don't call apply_fullscreen_layout_for_current_image here because it would
@@ -385,30 +362,7 @@ impl ImageViewer {
 
         // For videos, the first frame (and therefore dimensions) may arrive after the initial load.
         // Retry layout once we have dimensions so next/prev video switches obey the sizing rules.
-        if self.pending_media_layout {
-            if self.media_display_dimensions().is_some() {
-                if self.mode_state.force_floating_layout_once() && window_is_maximized {
-                    ctx.request_repaint_after(Duration::from_millis(16));
-                } else if self.mode_state.force_floating_layout_once() {
-                    self.apply_floating_layout_for_media_swap(ctx);
-                    self.mode_state.set_force_floating_layout_once(false);
-                    self.pending_media_layout = false;
-                } else if self.mode().is_fullscreen() {
-                    if self.mode_state.pending_fullscreen_layout() {
-                        ctx.request_repaint_after(Duration::from_millis(16));
-                    } else {
-                        self.apply_fullscreen_layout_for_current_image(ctx);
-                        self.pending_media_layout = false;
-                    }
-                } else if window_is_maximized {
-                    self.apply_maximized_layout_for_current_image(ctx);
-                    self.pending_media_layout = false;
-                } else {
-                    self.apply_floating_layout_for_media_swap(ctx);
-                    self.pending_media_layout = false;
-                }
-            }
-        }
+        self.apply_pending_media_layout(ctx, window_is_maximized);
 
         // Process viewport commands
         if self.should_exit {
@@ -437,6 +391,7 @@ impl ImageViewer {
             self.stop_manga_autoscroll();
             // A floating layout armed by a previous transition belongs to the mode being left.
             self.pending_floating_layout = None;
+            self.strip_exit_placeholder_dims = None;
             let entering_fullscreen = !self.mode().is_fullscreen();
             let toggled_from_titlebar = self.toggle_fullscreen_from_titlebar;
             let window_was_maximized = self.current_window_is_maximized(ctx);
@@ -466,6 +421,11 @@ impl ImageViewer {
                     self.mode_state.titlebar_previous_mode(),
                     Some(TitlebarToggleReturnMode::Manga(_))
                 );
+            let preserve_fullscreen_floating_view_state = !entering_fullscreen
+                && self.mode().preserves_floating_view_on_exit(
+                    self.config.fullscreen_reset_fit_on_mode_switch,
+                );
+            let reset_floating_fit = !preserve_fullscreen_floating_view_state;
 
             if !toggled_from_titlebar {
                 self.mode_state.clear_titlebar_latches();
@@ -486,10 +446,6 @@ impl ImageViewer {
                 self.clear_floating_transition_snapshot();
                 self.return_to_strip_mode_from_fullscreen_toggle();
             } else {
-                let preserve_fullscreen_floating_view_state = !entering_fullscreen
-                    && self.mode().preserves_floating_view_on_exit(
-                        self.config.fullscreen_reset_fit_on_mode_switch,
-                    );
                 // Startup fullscreen is not a floating entry: there is no settled floating view
                 // to carry into fullscreen or return to on its first exit.
                 let skip_floating_entry = entering_titlebar_strip || !self.startup_window_shown;
@@ -516,46 +472,13 @@ impl ImageViewer {
                     self.fullscreen_transition = 1.0;
                     self.fullscreen_transition_target = 1.0;
 
-                    if use_native_transition {
-                        if window_was_maximized {
-                            self.set_pending_fullscreen_layout(false);
-                            if !entering_titlebar_strip {
-                                self.apply_fullscreen_layout_for_current_image(ctx);
-                            }
-                        } else {
-                            self.set_pending_fullscreen_layout(!entering_titlebar_strip);
-                            self.request_native_maximize = Some(true);
-                        }
-                    } else {
-                        if entering_titlebar_strip {
-                            self.set_pending_fullscreen_layout(false);
-                        } else {
-                            // Keep the floating zoom/render while the window takes the fullscreen
-                            // rect: switching to the fullscreen fit before the window is that size
-                            // crops the media inside the floating window. The layout applies in
-                            // the pending block once the content rect matches the target.
-                            self.set_pending_fullscreen_layout(true);
-                        }
-
-                        // Use borderless "pseudo-fullscreen" instead of OS fullscreen.
-                        // This avoids a brief desktop flash on Windows caused by toggling window styles/swapchain.
-                        // The rect comes from the display the window is on, in physical pixels, so a
-                        // window moved to monitor 2 fills monitor 2 with no scale-derived gap.
-                        self.request_borderless_fullscreen_rect(ctx);
-                        // Every floating-to-fullscreen toggle places behind the covered transition
-                        // (screenshot cover or solid background fallback, with the main window
-                        // cloaked only behind that cover) — solo, strip/manga, titlebar reentry
-                        // and empty views alike. Nothing is cloaked while the screenshot cover is
-                        // still being waited for.
-                        #[cfg(target_os = "windows")]
-                        if self
-                            .entry_transition_cloak_target(mode_before_toggle)
-                            .is_some()
-                        {
-                            self.cover_next_placement = true;
-                            ctx.request_repaint();
-                        }
-                    }
+                    self.arm_fullscreen_entry_pending_layout(
+                        ctx,
+                        entering_titlebar_strip,
+                        use_native_transition,
+                        window_was_maximized,
+                        mode_before_toggle,
+                    );
                 } else {
                     // Exiting fullscreen - use delayed resize to prevent flash
                     self.fullscreen_transition = 0.0;
@@ -616,7 +539,10 @@ impl ImageViewer {
                         }
 
                         if let Some(path) = target_path {
-                            self.load_image(&path);
+                            self.load_strip_exit_media_preserving_snapshot(
+                                &path,
+                                reset_floating_fit,
+                            );
                         }
                     }
 
@@ -629,7 +555,6 @@ impl ImageViewer {
                     self.mode_state
                         .set_force_floating_layout_once(!preserve_fullscreen_floating_view_state);
 
-                    let reset_floating_fit = !preserve_fullscreen_floating_view_state;
                     let defer_floating_layout = self.media_display_dimensions().is_some();
                     if use_native_transition && window_was_maximized {
                         self.request_native_maximize = Some(false);
@@ -639,9 +564,13 @@ impl ImageViewer {
                         // fit is deferred until the content rect matches the target size (or the
                         // bounded fallback expires), so no small floating picture is painted
                         // inside the still-fullscreen window.
-                        self.begin_deferred_floating_layout(ctx, reset_floating_fit);
-                        self.mode_state.set_force_floating_layout_once(false);
-                        self.pending_media_layout = false;
+                        if mode_before_toggle.is_manga() {
+                            self.begin_strip_exit_deferred_floating_layout(ctx, reset_floating_fit);
+                        } else {
+                            self.begin_deferred_floating_layout(ctx, reset_floating_fit);
+                            self.mode_state.set_force_floating_layout_once(false);
+                            self.pending_media_layout = false;
+                        }
                     } else {
                         self.floating_transition_snapshot = None;
                         self.pending_media_layout = reset_floating_fit
@@ -754,21 +683,9 @@ impl ImageViewer {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        if self.mode_state.pending_fullscreen_layout() {
-            let timed_out = self
-                .pending_fullscreen_layout_armed_at
-                .is_some_and(|armed| armed.elapsed() >= PENDING_FULLSCREEN_LAYOUT_TIMEOUT);
-            if self.fullscreen_layout_ready(ctx) || timed_out {
-                self.apply_fullscreen_layout_for_current_image(ctx);
-                self.set_pending_fullscreen_layout(false);
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            }
-        }
-
-        self.drive_pending_floating_layout(ctx);
-
         self.apply_pending_titlebar_restore_layout(ctx);
+        self.drive_pending_fullscreen_layout(ctx);
+        self.drive_pending_floating_layout(ctx);
 
         if self.mode_state.pending_maximized_layout() {
             if self.fullscreen_layout_ready(ctx) {
@@ -1460,5 +1377,155 @@ impl ImageViewer {
             || (self.mode().is_manga()
                 && !self.mode().is_masonry()
                 && self.manga_strip_deferred_dim_min_idx.is_some())
+    }
+
+    /// Applies the layout response to `image_changed`, keeping a Strip -> Floating exit's
+    /// deferred transition armed across same-item async completion.
+    pub(crate) fn apply_image_changed_layout(
+        &mut self,
+        ctx: &egui::Context,
+        window_is_maximized: bool,
+    ) {
+        if !self.image_changed {
+            return;
+        }
+        if self
+            .pending_floating_layout
+            .is_some_and(|p| p.from_strip_exit)
+        {
+            let current_dims = self.media_display_dimensions();
+            let dims_changed =
+                current_dims.is_some() && current_dims != self.strip_exit_placeholder_dims;
+            if dims_changed {
+                if let Some(pending) = self.pending_floating_layout {
+                    let still_fullscreen_sized = !Self::floating_layout_size_matches_target(
+                        self.screen_size,
+                        pending.target_inner_size,
+                    );
+                    if still_fullscreen_sized {
+                        if let Some((w, h)) = current_dims {
+                            let bounds = self.screen_size.max(egui::vec2(1.0, 1.0));
+                            let fit = self
+                                .fit_zoom_for_target_bounds(bounds, egui::vec2(w as f32, h as f32));
+                            self.apply_floating_zoom_only(fit);
+                        }
+                    }
+                }
+                self.pending_media_layout = true;
+            }
+            self.image_changed = false;
+            return;
+        }
+
+        self.pending_floating_layout = None;
+        self.strip_exit_placeholder_dims = None;
+        self.clear_zoom_stage_click_handoff_state();
+        // If we're about to enter fullscreen (startup or user toggle), skip applying
+        // a floating layout first to avoid a one-frame flash.
+        if !self.mode().is_fullscreen() && self.toggle_fullscreen {
+            // Fullscreen entry logic will apply the appropriate layout.
+            self.image_changed = false;
+            return;
+        }
+        if self.mode_state.force_floating_layout_once() && window_is_maximized {
+            self.pending_media_layout = true;
+        } else if self.mode_state.force_floating_layout_once() {
+            self.apply_floating_layout_for_media_swap(ctx);
+            self.mode_state.set_force_floating_layout_once(false);
+        } else if self.mode().is_fullscreen() {
+            if self.mode_state.titlebar_pending_restore_layout().is_some() {
+                // The titlebar strip restore applies its own layout once the target rect lands;
+                // never fit the intermediate solo view against the floating-sized window.
+                self.image_changed = false;
+                return;
+            }
+            // Fullscreen: keep fullscreen and fit vertically, centered.
+            self.apply_fullscreen_layout_for_current_image(ctx);
+        } else if window_is_maximized {
+            self.apply_maximized_layout_for_current_image(ctx);
+        } else {
+            // Floating: size exactly to image (fit-to-screen if needed) and center window.
+            self.apply_floating_layout_for_media_swap(ctx);
+        }
+        self.image_changed = false;
+    }
+
+    /// Retries the layout once media dimensions arrive (e.g. the first video frame), deferring
+    /// while a Strip -> Floating exit's pending placement owns the frame.
+    pub(crate) fn apply_pending_media_layout(
+        &mut self,
+        ctx: &egui::Context,
+        window_is_maximized: bool,
+    ) {
+        if !self.pending_media_layout {
+            return;
+        }
+        if self
+            .pending_floating_layout
+            .is_some_and(|p| p.from_strip_exit)
+        {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        if self.media_display_dimensions().is_some() {
+            if self.mode_state.force_floating_layout_once() && window_is_maximized {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else if self.mode_state.force_floating_layout_once() {
+                self.apply_floating_layout_for_media_swap(ctx);
+                self.mode_state.set_force_floating_layout_once(false);
+                self.pending_media_layout = false;
+            } else if self.mode().is_fullscreen() {
+                if self.mode_state.pending_fullscreen_layout() {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                } else {
+                    self.apply_fullscreen_layout_for_current_image(ctx);
+                    self.pending_media_layout = false;
+                }
+            } else if window_is_maximized {
+                self.apply_maximized_layout_for_current_image(ctx);
+                self.pending_media_layout = false;
+            } else {
+                self.apply_floating_layout_for_media_swap(ctx);
+                self.pending_media_layout = false;
+            }
+        }
+    }
+
+    /// Arms a Strip -> Floating exit's deferred floating layout, keeping the fullscreen-fit
+    /// frame until the window reaches the floating target size.
+    pub(crate) fn begin_strip_exit_deferred_floating_layout(
+        &mut self,
+        ctx: &egui::Context,
+        reset_fit: bool,
+    ) {
+        self.begin_deferred_floating_layout(ctx, reset_fit);
+        let Some(pending) = self.pending_floating_layout.as_mut() else {
+            return;
+        };
+        pending.from_strip_exit = true;
+        self.image_changed = false;
+        let current_dims = self.media_display_dimensions();
+        self.strip_exit_placeholder_dims = current_dims;
+        if let Some((w, h)) = current_dims {
+            let bounds = self.screen_size.max(egui::vec2(1.0, 1.0));
+            let fit_zoom = self.fit_zoom_for_target_bounds(bounds, egui::vec2(w as f32, h as f32));
+            self.apply_floating_zoom_only(fit_zoom);
+        }
+        self.mode_state.set_force_floating_layout_once(false);
+        self.pending_media_layout = false;
+    }
+
+    /// Loads the visible strip item for a fullscreen exit while preserving the captured floating
+    /// snapshot's outer centre when reset fit is used.
+    pub(crate) fn load_strip_exit_media_preserving_snapshot(
+        &mut self,
+        path: &PathBuf,
+        reset_floating_fit: bool,
+    ) {
+        let saved_snapshot_pos = self.floating_transition_snapshot;
+        self.load_image(path);
+        if reset_floating_fit && self.floating_transition_snapshot.is_none() {
+            self.floating_transition_snapshot = saved_snapshot_pos;
+        }
     }
 }

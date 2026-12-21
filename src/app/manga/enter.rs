@@ -81,6 +81,13 @@ impl ImageViewer {
         let reuse_strip_cache = layout_mode == MangaLayoutMode::LongStrip;
 
         self.mode_state.set_layout(layout_mode);
+        if (layout_mode).is_grid()
+            && self.masonry_layout_is_gallery != (layout_mode == MangaLayoutMode::Gallery)
+        {
+            // The preserved grid layout belongs to the other layout kind: rebuild it for the
+            // layout being restored instead of reusing the stale rects.
+            self.invalidate_manga_layout_cache();
+        }
         if (layout_mode).is_grid() {
             self.mark_masonry_runtime_cache_resident();
         }
@@ -151,8 +158,11 @@ impl ImageViewer {
 
         self.clear_strip_return_context();
         // Returning to the strip keeps the fullscreen rectangle: the mode latch must not cover
-        // some later, unrelated placement with the frame captured here.
-        self.cover_next_placement = false;
+        // some later, unrelated placement with the frame captured here. A real covered
+        // placement already in flight keeps its latch.
+        if self.pending_viewer_rect.is_none() {
+            self.cover_next_placement = false;
+        }
     }
 
     pub(crate) fn manga_should_force_triangle_filters(&self) -> bool {

@@ -243,6 +243,9 @@ impl ImageViewer {
             self.install_captured_solo_anim(return_anim_capture);
 
             self.manga_force_immediate_preload_update();
+            if self.pending_viewer_rect.is_none() {
+                self.cover_next_placement = false;
+            }
             return;
         }
 
@@ -286,6 +289,9 @@ impl ImageViewer {
         if let Some(path) = target_path {
             // Load the selected page into normal fullscreen mode.
             self.load_image(&path);
+        }
+        if self.pending_viewer_rect.is_none() {
+            self.cover_next_placement = false;
         }
     }
 }

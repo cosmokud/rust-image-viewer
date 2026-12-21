@@ -80,6 +80,7 @@ impl ImageViewer {
             self.masonry_layout_total_height = 0.0;
             self.masonry_layout_list_signature = 0;
             self.masonry_layout_valid = false;
+            self.masonry_layout_is_gallery = false;
             return;
         }
 
@@ -94,6 +95,7 @@ impl ImageViewer {
             .clamp(2, self.masonry_items_per_row_cap());
 
         let needs_recompute = !self.masonry_layout_valid
+            || self.masonry_layout_is_gallery != self.mode().is_gallery()
             || (self.masonry_layout_screen_x - screen_x).abs() > 1e-6
             || self.masonry_layout_items_per_row != items_per_row
             || self.masonry_layout_len != len
@@ -177,6 +179,7 @@ impl ImageViewer {
         self.masonry_layout_len = len;
         self.masonry_layout_list_signature = self.image_list_signature;
         self.masonry_layout_valid = true;
+        self.masonry_layout_is_gallery = self.mode().is_gallery();
         self.masonry_spatial_index = None;
         self.perf_metrics
             .record(Metric::MasonryLayoutRebuildMs, rebuild_started.elapsed());

@@ -119,6 +119,7 @@ impl ImageViewer {
             self.cover_next_placement = true;
             // A deferred floating layout belongs to the mode being left.
             self.pending_floating_layout = None;
+            self.strip_exit_placeholder_dims = None;
             self.latch_bottom_overlays_hidden();
         }
         after

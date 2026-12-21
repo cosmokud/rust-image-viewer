@@ -294,6 +294,7 @@ impl ImageViewer {
             self.masonry_layout_len = snapshot.layout_len;
             self.masonry_layout_list_signature = self.image_list_signature;
             self.masonry_layout_valid = true;
+            self.masonry_layout_is_gallery = expected_gallery_layout;
         } else {
             self.masonry_layout_items.clear();
             self.masonry_layout_total_height = 0.0;
@@ -302,6 +303,7 @@ impl ImageViewer {
             self.masonry_layout_len = 0;
             self.masonry_layout_list_signature = 0;
             self.masonry_layout_valid = false;
+            self.masonry_layout_is_gallery = expected_gallery_layout;
         }
         self.masonry_spatial_index = None;
 

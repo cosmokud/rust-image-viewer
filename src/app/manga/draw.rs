@@ -1455,6 +1455,113 @@ impl ImageViewer {
             || self.manga_tile_uploads_pending_repaint
     }
 
+    /// Whether the strip view has at least one visible item with uploaded content ready to paint.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn has_renderable_strip_frame(&self) -> bool {
+        if self.image_list.is_empty() || self.error_message.is_some() {
+            return true;
+        }
+        if self.mode().is_masonry() && !self.masonry_layout_valid {
+            return false;
+        }
+        if self.manga_visible_indices_draw_scratch.is_empty() {
+            return false;
+        }
+        let viewport_top = 0.0f32;
+        let viewport_bottom = self.screen_size.y.max(1.0);
+        for &idx in &self.manga_visible_indices_draw_scratch {
+            let Some(path) = self.image_list.get(idx) else {
+                continue;
+            };
+            let path = path.as_path();
+            if self
+                .manga_texture_cache
+                .has_single_texture_for_path(idx, path)
+            {
+                return true;
+            }
+            if let Some(tiled) = self.manga_texture_cache.peek_tiled_for_path(idx, path) {
+                let uploaded_any = tiled.slots.iter().any(|slot| slot.gpu.is_some());
+                if !uploaded_any {
+                    continue;
+                }
+                if let Some((tex_w, tex_h, tile_height)) = self
+                    .manga_texture_cache
+                    .peek_tiled_dimensions_for_path(idx, path)
+                {
+                    if let Some(draw_rect) = self.strip_ready_tiled_draw_rect(idx, tex_w, tex_h) {
+                        if let Some(range) = visible_tile_range(
+                            draw_rect.top(),
+                            draw_rect.height(),
+                            viewport_top,
+                            viewport_bottom,
+                            tex_h,
+                            tile_height,
+                            0,
+                        ) {
+                            if range.into_iter().any(|slot_idx| {
+                                tiled
+                                    .slots
+                                    .get(slot_idx)
+                                    .is_some_and(|slot| slot.gpu.is_some())
+                            }) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // No usable layout bounds: fall back to any uploaded slot being ready.
+                return true;
+            }
+            if self.manga_video_texture_matches(idx)
+                && (self.manga_video_gpu_surfaces.contains_key(&idx)
+                    || self.manga_video_textures.contains_key(&idx))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Draw rect bounds used by the strip readiness check for a tiled item.
+    #[cfg(target_os = "windows")]
+    fn strip_ready_tiled_draw_rect(
+        &self,
+        idx: usize,
+        tex_w: u32,
+        tex_h: u32,
+    ) -> Option<egui::Rect> {
+        let display_rect = if self.mode().is_masonry() {
+            let rect = self.masonry_item_screen_rect(idx)?;
+            if !self.masonry_layout_valid {
+                return None;
+            }
+            rect
+        } else {
+            let start = *self.manga_layout_offsets.get(idx)?;
+            let end = *self.manga_layout_offsets.get(idx + 1)?;
+            let height = (end - start).max(0.0);
+            if height <= 0.0 {
+                return None;
+            }
+            let width = self.manga_get_image_display_width(idx).max(1.0);
+            egui::Rect::from_min_size(
+                egui::pos2(0.0, start - self.manga_scroll_offset),
+                egui::vec2(width, height),
+            )
+        };
+        if self.mode().is_gallery() && tex_w > 0 && tex_h > 0 {
+            let fitted = Self::fit_size_preserving_aspect(
+                egui::vec2(tex_w as f32, tex_h as f32),
+                display_rect.size(),
+            );
+            Some(egui::Rect::from_center_size(display_rect.center(), fitted))
+        } else {
+            Some(display_rect)
+        }
+    }
+
     /// Evict GPU tile handles on any cached tiled page far outside the viewport
     /// (`> MANGA_TILE_EVICT_VIEWPORT_PADDING` viewport heights away) to keep VRAM bounded.
     fn manga_evict_distant_tiled_gpu_handles(&mut self, screen_height: f32) {

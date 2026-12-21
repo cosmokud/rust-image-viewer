@@ -16,6 +16,7 @@ impl ImageViewer {
     pub(crate) fn can_reuse_preserved_masonry_layout(&self) -> bool {
         self.mode().is_grid()
             && self.masonry_layout_valid
+            && self.masonry_layout_is_gallery == self.mode().is_gallery()
             && !self.masonry_layout_items.is_empty()
             && self.masonry_layout_list_signature == self.image_list_signature
             && self.manga_dimension_cache_list_signature == self.image_list_signature

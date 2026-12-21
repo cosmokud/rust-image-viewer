@@ -343,9 +343,10 @@ impl ImageViewer {
             current_image_is_animated,
         );
 
-        // The fullscreen traversal may have discovered new dimensions for the currently viewed file.
-        // Rebuild strip layout with the latest metadata before restoring viewport position.
-        if current_dims_changed {
+        // The fullscreen traversal may have discovered new dimensions for the currently viewed file,
+        // or the restored layout may belong to the other grid kind. Rebuild strip layout before
+        // restoring viewport position.
+        if current_dims_changed || self.masonry_layout_is_gallery != self.mode().is_gallery() {
             self.invalidate_manga_layout_cache();
         }
     }

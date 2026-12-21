@@ -87,6 +87,7 @@ impl ImageViewer {
                             reset_fit: true,
                             target_zoom: fit_zoom,
                             restore_view: None,
+                            from_strip_exit: false,
                         });
                     }
                 } else {
@@ -2156,6 +2157,7 @@ mod tests {
             reset_fit: true,
             target_zoom: 9.0,
             restore_view: None,
+            from_strip_exit: false,
         });
         reset_floating_view_at_content_size(&mut viewer, &ctx, desired);
 

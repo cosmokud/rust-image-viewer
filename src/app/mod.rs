@@ -181,6 +181,9 @@ pub(crate) struct PendingFloatingLayout {
     pub(crate) target_zoom: f32,
     /// Exact floating view restored when a non-reset exit reaches its target size.
     pub(crate) restore_view: Option<FloatingViewRestore>,
+    /// Armed by a Strip -> Floating exit, whose fullscreen-fit frame must survive the swap's
+    /// async media completion until the window reaches the floating target size.
+    pub(crate) from_strip_exit: bool,
 }
 
 /// The `#1` floating window's view captured when fullscreen is entered, so leaving fullscreen
@@ -514,6 +517,8 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_fullscreen_layout_armed_at: Option<Instant>,
     /// A floating layout waiting for the window to reach its target size before the zoom changes.
     pub(crate) pending_floating_layout: Option<PendingFloatingLayout>,
+    /// Media display dimensions the current `from_strip_exit` pending layout was armed for.
+    pub(crate) strip_exit_placeholder_dims: Option<(u32, u32)>,
     /// The fullscreen window was carried to another display and its camera still belongs to the
     /// one it came from: fit it once the new rectangle has landed.
     pub(crate) pending_display_refit: bool,
@@ -992,6 +997,8 @@ pub(crate) struct ImageViewer {
     pub(crate) masonry_layout_len: usize,
     pub(crate) masonry_layout_list_signature: u64,
     pub(crate) masonry_layout_valid: bool,
+    /// Whether the cached masonry layout was built for Gallery (`true`) or Masonry (`false`).
+    pub(crate) masonry_layout_is_gallery: bool,
     /// Dimension/layout updates received while masonry navigation is active.
     /// These are applied once motion settles to avoid repeated expensive relayouts.
     pub(crate) masonry_layout_invalidation_deferred: bool,
@@ -1001,6 +1008,8 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_visible_mipmap_upgrade_pending: bool,
     /// Pending masonry dimension updates waiting to be committed into layout.
     pub(crate) masonry_pending_dimension_updates: HashSet<usize>,
+    /// Context used for lazy transient uploads (such as tiled strip placeholders).
+    pub(crate) egui_ctx: Option<egui::Context>,
     /// Reusable per-frame scratch buffers to avoid hot-path allocations.
     pub(crate) manga_visible_indices_scratch: Vec<usize>,
     pub(crate) manga_visible_indices_draw_scratch: Vec<usize>,
@@ -1514,6 +1523,7 @@ impl ImageViewer {
             pending_media_layout: false,
             pending_fullscreen_layout_armed_at: None,
             pending_floating_layout: None,
+            strip_exit_placeholder_dims: None,
             pending_display_refit: false,
             fullscreen_display_origin: None,
             screen_size: egui::Vec2::new(1920.0, 1080.0),
@@ -1729,10 +1739,12 @@ impl ImageViewer {
             masonry_layout_len: 0,
             masonry_layout_list_signature: 0,
             masonry_layout_valid: false,
+            masonry_layout_is_gallery: false,
             masonry_layout_invalidation_deferred: false,
             manga_strip_deferred_dim_min_idx: None,
             manga_visible_mipmap_upgrade_pending: false,
             masonry_pending_dimension_updates: HashSet::new(),
+            egui_ctx: None,
             manga_visible_indices_scratch: Vec::new(),
             manga_visible_indices_draw_scratch: Vec::new(),
             manga_visible_set_scratch: HashSet::new(),

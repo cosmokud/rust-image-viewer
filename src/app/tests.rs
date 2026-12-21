@@ -2278,6 +2278,7 @@ pub(crate) fn scale_change_rescales_pending_floating_layout_targets() {
             inside_window_locked: true,
             floating_size_cap: Some(egui::vec2(800.0, 600.0)),
         }),
+        from_strip_exit: false,
     });
 
     let ctx = egui::Context::default();
@@ -10426,5 +10427,448 @@ fn solo_frame_loop_corpus_cost_is_under_a_tenth_of_a_millisecond() {
     assert!(
         per_frame_ms < 0.1,
         "frame tick too slow: {per_frame_ms:.4} ms/frame"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn strip_exit_deferred_floating_layout_keeps_fullscreen_fit_across_same_item_image_changed(
+) {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.mode_state.set_force_floating_layout_once(true);
+    viewer.image_changed = true;
+
+    let ctx = egui::Context::default();
+    run_with_screen_size(&ctx, egui::vec2(1920.0, 1080.0), |ctx| {
+        viewer.begin_strip_exit_deferred_floating_layout(ctx, true);
+    });
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("strip exit must arm a deferred floating layout");
+    assert!(pending.from_strip_exit);
+    assert!(!viewer.image_changed);
+    assert!(!viewer.mode_state.force_floating_layout_once());
+    assert!(!viewer.pending_media_layout);
+
+    let expected_fit =
+        viewer.fit_zoom_for_target_bounds(egui::vec2(1920.0, 1080.0), egui::vec2(400.0, 300.0));
+    assert!(expected_fit > 1.0);
+    assert!((viewer.zoom - expected_fit).abs() < 1e-5);
+    assert!((viewer.zoom_target - expected_fit).abs() < 1e-5);
+    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(viewer.zoom != 1.0);
+
+    // Same-item async completion with unchanged dims keeps the pending layout and frame intact.
+    viewer.image_changed = true;
+    viewer.apply_image_changed_layout(&ctx, false);
+    assert!(viewer
+        .pending_floating_layout
+        .is_some_and(|pending| pending.from_strip_exit));
+    assert!(!viewer.image_changed);
+    assert!(!viewer.pending_media_layout);
+    assert!((viewer.zoom - expected_fit).abs() < 1e-5);
+
+    // Same-item completion with changed true dims updates the fullscreen fit while the window
+    // is still fullscreen-sized and asks for a floating refit after the pending layout lands.
+    viewer.image_texture_dims = Some((800, 300));
+    viewer.image_changed = true;
+    viewer.apply_image_changed_layout(&ctx, false);
+    assert!(viewer
+        .pending_floating_layout
+        .is_some_and(|pending| pending.from_strip_exit));
+    assert!(!viewer.image_changed);
+    assert!(viewer.pending_media_layout);
+    let updated_fit =
+        viewer.fit_zoom_for_target_bounds(egui::vec2(1920.0, 1080.0), egui::vec2(800.0, 300.0));
+    assert!((viewer.zoom - updated_fit).abs() < 1e-5);
+    assert!(viewer.zoom != pending.target_zoom);
+
+    // The pending media layout cannot clobber the strip-exit fullscreen frame.
+    run_with_screen_size(&ctx, egui::vec2(1920.0, 1080.0), |ctx| {
+        viewer.apply_pending_media_layout(ctx, false);
+    });
+    assert!(viewer.pending_media_layout);
+    assert!((viewer.zoom - updated_fit).abs() < 1e-5);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn strip_exit_media_load_preserves_snapshot_outer_centre_without_leaking_view() {
+    let mut viewer = floating_media_viewer(400, 300);
+    viewer.floating_transition_snapshot = Some(FloatingTransitionSnapshot {
+        outer_rect_physical: crate::window_geometry::Rect::new(200, 100, 1600, 1000),
+        ppp: 1.0,
+        inner_size: egui::vec2(1184.0, 840.0),
+        zoom: 2.0,
+        zoom_target: 2.5,
+        offset: egui::vec2(40.0, -20.0),
+        inside_window_locked: true,
+        floating_size_cap: Some(egui::vec2(800.0, 600.0)),
+    });
+    assert!(viewer.floating_transition_snapshot.is_some());
+
+    viewer.load_strip_exit_media_preserving_snapshot(&PathBuf::from("sample.png"), true);
+    assert!(
+        viewer.floating_transition_snapshot.is_some(),
+        "snapshot centre must survive the swapping load's view reset"
+    );
+
+    // The swapping load cleared the placeholder; restore the media state the deferred layout
+    // reads so the snapshot's outer centre can be checked through the real arming path.
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.retained_media_placeholder_visible = true;
+    viewer.image_texture_dims = Some((400, 300));
+    viewer.image = None;
+    viewer.screen_size = egui::vec2(1920.0, 1080.0);
+    viewer.zoom = 1.0;
+    viewer.zoom_target = 1.0;
+    viewer.offset = egui::vec2(5.0, 5.0);
+
+    let ctx = egui::Context::default();
+    run_with_screen_size(&ctx, egui::vec2(1920.0, 1080.0), |ctx| {
+        viewer.begin_strip_exit_deferred_floating_layout(ctx, true);
+    });
+
+    let pending = viewer
+        .pending_floating_layout
+        .expect("deferred floating layout must be armed");
+    assert!(pending.reset_fit);
+    assert!(pending.from_strip_exit);
+    assert_eq!(pending.restore_view, None, "snapshot view must not leak");
+    assert_eq!(viewer.offset, egui::Vec2::ZERO);
+    assert!(
+        (viewer.zoom - 3.6).abs() < 1e-4,
+        "fullscreen fit, not the snapshot's 2.0 zoom, must apply"
+    );
+    assert!(viewer.floating_transition_snapshot.is_none());
+    // Snapshot outer centre (900, 550) physical drives the 400x300 target placement.
+    assert_eq!(
+        viewer.pending_viewer_rect,
+        Some(crate::window_geometry::Rect::new(700, 400, 1100, 700))
+    );
+}
+
+#[test]
+pub(crate) fn tiled_strip_placeholder_image_is_aspect_preserving_and_safe_on_empty_input() {
+    use crate::manga_loader::{MangaTileSlot, TiledMangaTexture};
+
+    let tiled = TiledMangaTexture {
+        tile_height: 4,
+        slots: vec![
+            MangaTileSlot {
+                y_start: 0,
+                height: 4,
+                source: std::sync::Arc::new(egui::ColorImage::filled(
+                    [2, 4],
+                    egui::Color32::from_rgb(255, 0, 0),
+                )),
+                gpu: None,
+            },
+            MangaTileSlot {
+                y_start: 4,
+                height: 4,
+                source: std::sync::Arc::new(egui::ColorImage::filled(
+                    [2, 4],
+                    egui::Color32::from_rgb(0, 0, 255),
+                )),
+                gpu: None,
+            },
+        ],
+    };
+    let image = ImageViewer::tiled_strip_placeholder_image(&tiled, 2, 8)
+        .expect("multi-slot tiled texture must build a placeholder");
+    assert_eq!(image.size, [2, 8]);
+    assert_eq!(image.pixels[0], egui::Color32::from_rgb(255, 0, 0));
+    assert_eq!(image.pixels[8], egui::Color32::from_rgb(0, 0, 255));
+
+    let tall = TiledMangaTexture {
+        tile_height: 20000,
+        slots: vec![MangaTileSlot {
+            y_start: 0,
+            height: 20000,
+            source: std::sync::Arc::new(egui::ColorImage::filled([4, 4], egui::Color32::WHITE)),
+            gpu: None,
+        }],
+    };
+    let capped = ImageViewer::tiled_strip_placeholder_image(&tall, 800, 20000)
+        .expect("tall tiled page must build a capped placeholder");
+    assert_eq!(capped.size[1], 1024);
+    assert_eq!(capped.size[0], 41);
+    let aspect = capped.size[0] as f32 / capped.size[1] as f32;
+    assert!((aspect - 800.0 / 20000.0).abs() < 0.001);
+
+    assert!(ImageViewer::tiled_strip_placeholder_image(&tiled, 0, 8).is_none());
+    assert!(ImageViewer::tiled_strip_placeholder_image(&tiled, 2, 0).is_none());
+    let empty = TiledMangaTexture {
+        tile_height: 4,
+        slots: Vec::new(),
+    };
+    assert!(ImageViewer::tiled_strip_placeholder_image(&empty, 2, 8).is_none());
+    let empty_slot = TiledMangaTexture {
+        tile_height: 4,
+        slots: vec![MangaTileSlot {
+            y_start: 0,
+            height: 4,
+            source: std::sync::Arc::new(egui::ColorImage::filled([0, 0], egui::Color32::RED)),
+            gpu: None,
+        }],
+    };
+    assert!(ImageViewer::tiled_strip_placeholder_image(&empty_slot, 2, 8).is_none());
+
+    // The mode-switch placeholder path uploads a Texture payload using the true source dims.
+    let ctx = egui::Context::default();
+    let mut viewer = ImageViewer::default();
+    viewer.set_image_list_raw(vec![PathBuf::from("page.png")]);
+    viewer.egui_ctx = Some(ctx.clone());
+    viewer.manga_texture_cache.insert_tiled(
+        0,
+        PathBuf::from("page.png"),
+        tiled,
+        2,
+        8,
+        MangaMediaType::StaticImage,
+    );
+    viewer.prepare_mode_switch_placeholder_from_manga_index(0, Some(MediaType::Image));
+    match viewer
+        .pending_mode_switch_placeholder
+        .as_ref()
+        .map(|p| (&p.payload, p.dims, p.media_type))
+    {
+        Some((ModeSwitchPlaceholderPayload::Texture(_), (2, 8), MediaType::Image)) => {}
+        _ => panic!("expected a tiled Texture placeholder"),
+    }
+}
+
+#[test]
+pub(crate) fn entering_titlebar_strip_defers_solo_fit_until_target_rect_is_ready() {
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(&mut viewer, Mode::FullscreenSolo(MangaLayoutMode::Masonry));
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    viewer
+        .mode_state
+        .set_titlebar_pending_restore_layout(Some(MangaLayoutMode::Masonry));
+    viewer.pending_floating_layout = None;
+    viewer.zoom = 0.5;
+    viewer.zoom_target = 0.5;
+    viewer.offset = egui::vec2(3.0, 4.0);
+    viewer.screen_size = egui::vec2(400.0, 300.0);
+
+    let ctx = egui::Context::default();
+    run_with_screen_size(&ctx, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.arm_fullscreen_entry_pending_layout(
+            ctx,
+            true,
+            false,
+            false,
+            Mode::FloatingSolo(MangaLayoutMode::Masonry),
+        );
+    });
+    assert!(
+        viewer.mode_state.pending_fullscreen_layout(),
+        "titlebar strip reentry must keep the fullscreen layout wait armed"
+    );
+
+    viewer.pending_media_layout = true;
+    run_with_screen_size(&ctx, egui::vec2(400.0, 300.0), |ctx| {
+        assert!(viewer.apply_pending_titlebar_restore_layout(ctx));
+        viewer.apply_pending_media_layout(ctx, false);
+        viewer.drive_pending_fullscreen_layout(ctx);
+    });
+    assert_eq!(
+        viewer.zoom, 0.5,
+        "no solo fullscreen fit may run against the floating-sized window"
+    );
+    assert_eq!(viewer.zoom_target, 0.5);
+    assert!(
+        viewer.mode_state.pending_fullscreen_layout(),
+        "the fullscreen layout wait stays active until the target rect lands"
+    );
+    assert!(viewer
+        .mode_state
+        .titlebar_pending_restore_layout()
+        .is_some());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn strip_frame_readiness_waits_for_layout_and_visible_uploaded_content() {
+    use crate::manga_loader::{MangaTileSlot, TiledMangaTexture};
+
+    let ctx = egui::Context::default();
+
+    // Empty/error views never stall the cloak.
+    let mut empty = ImageViewer::default();
+    set_test_mode(&mut empty, Mode::Strip(MangaLayoutMode::Masonry));
+    assert!(empty.has_renderable_strip_frame());
+    empty.set_image_list_raw(vec![PathBuf::from("page0.png")]);
+    empty.error_message = Some("failed".to_string());
+    assert!(empty.has_renderable_strip_frame());
+    empty.error_message = None;
+    assert!(
+        !empty.has_renderable_strip_frame(),
+        "non-empty gridded strip with no valid layout must not count as ready"
+    );
+
+    // Long strip: no visible indices, then no uploaded texture, then a single texture ready.
+    let mut strip = ImageViewer::default();
+    strip.screen_size = egui::vec2(1000.0, 1000.0);
+    strip.set_image_list_raw(vec![PathBuf::from("page0.png")]);
+    set_test_mode(&mut strip, Mode::Strip(MangaLayoutMode::LongStrip));
+    assert!(!strip.has_renderable_strip_frame());
+    strip.manga_visible_indices_draw_scratch = vec![0];
+    assert!(!strip.has_renderable_strip_frame());
+    strip.manga_texture_cache.insert_with_type(
+        0,
+        PathBuf::from("page0.png"),
+        ctx.load_texture(
+            "strip_ready_single",
+            egui::ColorImage::filled([4, 4], egui::Color32::RED),
+            egui::TextureOptions::default(),
+        ),
+        4,
+        4,
+        MangaMediaType::StaticImage,
+    );
+    assert!(strip.has_renderable_strip_frame());
+
+    // Tiled item: only an offscreen uploaded slot is not ready; a visible uploaded slot is.
+    let mut tiled_viewer = ImageViewer::default();
+    tiled_viewer.screen_size = egui::vec2(1000.0, 500.0);
+    tiled_viewer.set_image_list_raw(vec![PathBuf::from("tall.png")]);
+    set_test_mode(&mut tiled_viewer, Mode::Strip(MangaLayoutMode::LongStrip));
+    tiled_viewer.manga_visible_indices_draw_scratch = vec![0];
+    tiled_viewer.manga_layout_offsets = vec![0.0, 1000.0];
+    let tiled = TiledMangaTexture {
+        tile_height: 2048,
+        slots: vec![
+            MangaTileSlot {
+                y_start: 0,
+                height: 2048,
+                source: std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::RED)),
+                gpu: None,
+            },
+            MangaTileSlot {
+                y_start: 2048,
+                height: 2048,
+                source: std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLUE)),
+                gpu: Some(ctx.load_texture(
+                    "strip_ready_offscreen_slot",
+                    egui::ColorImage::filled([2, 2], egui::Color32::BLUE),
+                    egui::TextureOptions::default(),
+                )),
+            },
+        ],
+    };
+    tiled_viewer.manga_texture_cache.insert_tiled(
+        0,
+        PathBuf::from("tall.png"),
+        tiled,
+        2,
+        4096,
+        MangaMediaType::StaticImage,
+    );
+    assert!(
+        !tiled_viewer.has_renderable_strip_frame(),
+        "only an offscreen tile slot is uploaded"
+    );
+    assert!(tiled_viewer.manga_texture_cache.set_tiled_slot_gpu(
+        0,
+        Path::new("tall.png"),
+        0,
+        ctx.load_texture(
+            "strip_ready_visible_slot",
+            egui::ColorImage::filled([2, 2], egui::Color32::RED),
+            egui::TextureOptions::default(),
+        ),
+    ));
+    assert!(tiled_viewer.has_renderable_strip_frame());
+
+    // Video item with a matching uploaded surface is ready.
+    let mut video_viewer = ImageViewer::default();
+    video_viewer.set_image_list_raw(vec![PathBuf::from("clip.mp4")]);
+    set_test_mode(&mut video_viewer, Mode::Strip(MangaLayoutMode::LongStrip));
+    video_viewer.manga_visible_indices_draw_scratch = vec![0];
+    assert!(!video_viewer.has_renderable_strip_frame());
+    video_viewer
+        .manga_video_texture_paths
+        .insert(0, PathBuf::from("clip.mp4"));
+    video_viewer
+        .manga_video_gpu_surfaces
+        .insert(0, (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 640, 480));
+    assert!(video_viewer.has_renderable_strip_frame());
+
+    // Pending fullscreen layout never counts as ready; no-file solo stays ready.
+    let mut pending = ImageViewer::default();
+    pending.set_pending_fullscreen_layout(true);
+    assert!(!pending.transition_cloak_frame_ready());
+    pending.set_pending_fullscreen_layout(false);
+    pending.current_media_type = None;
+    assert!(pending.transition_cloak_frame_ready());
+}
+
+#[test]
+pub(crate) fn toggle_manga_mode_clears_stale_cover_only_without_pending_placement() {
+    let mut entering = ImageViewer::default();
+    set_test_mode(
+        &mut entering,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    entering.set_image_list_raw(vec![PathBuf::from("sample.png")]);
+    entering.set_current_index_clamped(0);
+    entering.pending_viewer_rect = None;
+    entering.cover_next_placement = false;
+    entering.toggle_manga_mode();
+    assert!(entering.mode().is_manga());
+    assert!(!entering.cover_next_placement);
+
+    let mut leaving = ImageViewer::default();
+    set_test_mode(&mut leaving, Mode::Strip(MangaLayoutMode::Masonry));
+    leaving.pending_viewer_rect = None;
+    leaving.cover_next_placement = false;
+    leaving.toggle_manga_mode();
+    assert!(!leaving.mode().is_manga());
+    assert!(!leaving.cover_next_placement);
+
+    let mut pending = ImageViewer::default();
+    set_test_mode(
+        &mut pending,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    pending.set_image_list_raw(vec![PathBuf::from("sample.png")]);
+    pending.set_current_index_clamped(0);
+    pending.pending_viewer_rect = Some(crate::window_geometry::Rect::new(0, 0, 1920, 1080));
+    pending.cover_next_placement = false;
+    pending.toggle_manga_mode();
+    assert!(pending.mode().is_manga());
+    assert!(
+        pending.cover_next_placement,
+        "a real covered placement in flight must keep its cover latch"
+    );
+}
+
+#[test]
+pub(crate) fn masonry_layout_cache_distinguishes_gallery_from_masonry() {
+    let mut viewer = masonry_test_viewer(1920.0, 8);
+    assert!(viewer.masonry_layout_valid);
+    assert!(!viewer.masonry_layout_is_gallery);
+    assert!(viewer.can_reuse_preserved_masonry_layout());
+    let masonry_before = masonry_rects(&viewer);
+
+    viewer.mode_state.set_layout(MangaLayoutMode::Gallery);
+    assert!(
+        !viewer.can_reuse_preserved_masonry_layout(),
+        "mismatched grid kind must not reuse the preserved layout"
+    );
+
+    viewer.masonry_ensure_layout_cache();
+    assert!(viewer.masonry_layout_valid);
+    assert!(viewer.masonry_layout_is_gallery);
+    assert!(viewer.can_reuse_preserved_masonry_layout());
+    assert_ne!(
+        masonry_rects(&viewer),
+        masonry_before,
+        "Gallery must rebuild square tiles instead of reusing Masonry rects"
     );
 }

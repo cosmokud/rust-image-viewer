@@ -307,6 +307,13 @@ impl MangaTextureCache {
         })
     }
 
+    /// Read-only check for a single uploaded texture handle matching `path` (tiled entries
+    /// return `false`; use `peek_tiled_for_path` for those).
+    pub fn has_single_texture_for_path(&self, index: usize, path: &Path) -> bool {
+        self.peek_entry(index)
+            .is_some_and(|entry| entry.path.as_path() == path && entry.texture().is_some())
+    }
+
     pub fn get_entry_dimensions_for_path(
         &mut self,
         index: usize,

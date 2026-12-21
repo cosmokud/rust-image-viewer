@@ -21,6 +21,15 @@ impl ImageViewer {
         path: &PathBuf,
         retain_visible_media_until_ready: bool,
     ) {
+        // A new explicit load supersedes a deferred Strip -> Floating exit placement; its
+        // same-item async completion is the only `image_changed` that keeps it armed.
+        if self
+            .pending_floating_layout
+            .is_some_and(|p| p.from_strip_exit)
+        {
+            self.pending_floating_layout = None;
+            self.strip_exit_placeholder_dims = None;
+        }
         let load_media_start = Instant::now();
         // An explicit open is the retry the failure memo exists to allow. Navigation loads
         // (next/previous) keep the dimension memo so the prefetched neighbor's computed
