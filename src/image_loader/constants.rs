@@ -31,7 +31,7 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
-pub(crate) const ZUNE_STATIC_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "psd"];
+pub(crate) const ZUNE_STATIC_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "bmp", "psd"];
 
 /// Camera RAW extensions decoded through Windows WIC (Microsoft Raw Image Extension).
 /// Installed codecs vary per machine, so a listed extension is a request, not a promise:

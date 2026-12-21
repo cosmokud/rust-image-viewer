@@ -19,7 +19,13 @@ turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 # GUI framework
-eframe = "0.37"
+# Same as eframe's default features minus `links` (webbrowser/url), which the viewer
+# never opens: nothing calls `open_url` or renders `egui::Link`.
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "web_screen_reader", "wgpu", "x11"] }
+# eframe's default features also include `winit/default`, which cannot be named in a
+# dependency's feature list; this direct dependency (same version eframe resolves) keeps
+# winit's default features on now that eframe's defaults are off.
+winit = "0.30"
 egui = "0.37"
 egui-wgpu = "0.37"
 # egui_extras powers SVG/icon loaders for egui::Image::include_image usage.
@@ -31,10 +37,11 @@ image = { version = "0.25", default-features = false, features = ["webp", "ico",
 zune-core = "0.5"
 zune-jpeg = "0.5"
 zune-png = "0.5"
-# `jpeg-xl` is not used for JPEG XL: no extension list in src/ accepts the format.
-# zune-image 0.5's webp codec has an unconditional `use jxl_oxide::color::WhitePoint::E`
-# (src/codecs/webp.rs:6 upstream), so the feature is what keeps webp compiling.
-zune-image = { version = "0.5", default-features = false, features = ["jpeg", "png", "webp", "bmp", "psd", "jpeg-xl", "simd"] }
+# Static WebP decodes through native libwebp first and falls back to the `image` crate
+# (`image-webp`); animated WebP uses `webp-animation`. `zune-image`'s own webp codec is
+# unused and has an unconditional `use jxl_oxide::...` upstream, so its `webp` feature
+# would also drag JPEG XL (`jxl-oxide`, `zune-jpegxl`) into the build.
+zune-image = { version = "0.5", default-features = false, features = ["jpeg", "png", "bmp", "psd", "simd"] }
 webp-animation = "0.10"
 libwebp-sys2 = "0.2"
 kamadak-exif = "0.6"
@@ -73,7 +80,7 @@ image-simd = { package = "wide", version = "0.7" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 puffin = "0.19"
-tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time", "net"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time"] }
 mimalloc = { version = "0.1", optional = true }
 trash = "5.2"
 directories = "6.0"

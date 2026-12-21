@@ -18,7 +18,6 @@ fn build_runtime() -> Option<tokio::runtime::Runtime> {
         .max_blocking_threads(worker_threads.saturating_mul(4).max(8))
         .thread_name("riv-tokio")
         .enable_time()
-        .enable_io()
         .build()
         .ok()
 }

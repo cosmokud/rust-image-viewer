@@ -524,21 +524,15 @@ fn riff_chunk(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 fn encode_webp(width: u32, height: u32) -> Vec<u8> {
-    use zune_core::colorspace::ColorSpace;
-    use zune_image::codecs::webp::ZuneWebpImageEncoder;
-    use zune_image::image::Image as ZuneImage;
-    use zune_image::traits::EncoderTrait;
-
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
             rgba.extend([((x * 5) % 256) as u8, ((y * 5) % 256) as u8, 64, 255]);
         }
     }
-    let img = ZuneImage::from_u8(&rgba, width as usize, height as usize, ColorSpace::RGBA);
     let mut out = Vec::new();
-    ZuneWebpImageEncoder::new()
-        .encode(&img, &mut out)
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .encode(&rgba, width, height, image::ExtendedColorType::Rgba8)
         .expect("encode synthetic WebP");
     out
 }

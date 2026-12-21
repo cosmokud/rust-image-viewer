@@ -17,6 +17,9 @@ Text: [`Apache-2.0.txt`](Apache-2.0.txt)
 - [ab_glyph 0.2.32](https://github.com/alexheretic/ab-glyph) -- by Alex Butler
 - [ab_glyph_rasterizer 0.1.10](https://github.com/alexheretic/ab-glyph) -- by Alex Butler
 - [accesskit_winit 0.34.2](https://github.com/AccessKit/accesskit) -- by The AccessKit contributors
+- [ciborium 0.2.2](https://github.com/enarx/ciborium) -- by Nathaniel McCallum
+- [ciborium-io 0.2.2](https://github.com/enarx/ciborium) -- by Nathaniel McCallum
+- [ciborium-ll 0.2.2](https://github.com/enarx/ciborium) -- by Nathaniel McCallum
 - [codespan-reporting 0.13.1](https://github.com/brendanzab/codespan) -- by Brendan Zabarauskas
 - [dpi 0.1.2](https://github.com/rust-windowing/winit) -- `Apache-2.0 AND MIT` -- Copyright (c) 2018 Jorge Aparicio; Copyright © 1993,2004 Sun Microsystems or; Copyright © 2003-2009 Bruce D. Evans or; Copyright © 2003-2009 Steven G. Kargl or; Copyright © 2003-2011 David Schultz or; Copyright © 2005-2020 Rich Felker, et al.; Copyright © 2008 Stephen L. Moshier or; Copyright © 2017-2018 Arm Limited
 - [gethostname 1.1.0](https://codeberg.org/swsnr/gethostname.rs.git) -- by Sebastian Wiesner
@@ -46,8 +49,6 @@ Text: [`BSD-2-Clause.txt`](BSD-2-Clause.txt)
 
 Text: [`BSD-3-Clause.txt`](BSD-3-Clause.txt)
 
-- [alloc-no-stdlib 2.0.4](https://github.com/dropbox/rust-alloc-no-stdlib) -- Copyright (c) 2016 Dropbox, Inc.
-- [alloc-stdlib 0.2.2](https://github.com/dropbox/rust-alloc-no-stdlib) -- by Daniel Reiter Horn
 - [libwebp-sys2 0.1.11](https://github.com/qnighy/libwebp-sys2-rs) -- Copyright 2018-2021 Masaki Hara
 - [libwebp-sys2 0.2.0](https://github.com/qnighy/libwebp-sys2-rs) -- Copyright 2018-2021 Masaki Hara
 - [tiny-skia 0.11.4](https://github.com/RazrFalcon/tiny-skia) -- Copyright (c) 2011 Google Inc. All rights reserved.; Copyright (c) 2020 Yevhenii Reizner All rights reserved.
@@ -119,7 +120,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [block2 0.5.1](https://github.com/madsmtm/objc2) -- by Steven Sheldon, Mads Marquart
 - [block2 0.6.2](https://github.com/madsmtm/objc2) -- by Mads Marquart
 - [blocking 1.6.2](https://github.com/smol-rs/blocking) -- `Apache-2.0 OR MIT` -- by Stjepan Glavina
-- [brotli-decompressor 5.0.0](https://github.com/dropbox/rust-brotli-decompressor) -- `BSD-3-Clause/MIT` -- Copyright (c) 2016 Dropbox, Inc.
 - [bumpalo 3.19.1](https://github.com/fitzgen/bumpalo) -- `MIT OR Apache-2.0` -- Copyright (c) 2019 Nick Fitzgerald
 - [bytemuck 1.25.2](https://github.com/Lokathor/bytemuck) -- `Zlib OR Apache-2.0 OR MIT` -- Copyright (c) 2019 Daniel "Lokathor" Gee.
 - [bytemuck_derive 1.10.2](https://github.com/Lokathor/bytemuck) -- `Zlib OR Apache-2.0 OR MIT` -- Copyright (c) 2019 Daniel "Lokathor" Gee.
@@ -156,7 +156,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [dirs-sys 0.5.0](https://github.com/dirs-dev/dirs-sys-rs) -- `MIT OR Apache-2.0` -- Copyright (c) 2018-2019 dirs-rs contributors
 - [dispatch 0.2.0](http://github.com/SSheldon/rust-dispatch) -- by Steven Sheldon
 - [dispatch2 0.3.0](https://github.com/madsmtm/objc2) -- `Zlib OR Apache-2.0 OR MIT` -- by Mads Marquart, Mary
-- [displaydoc 0.2.5](https://github.com/yaahc/displaydoc) -- `MIT OR Apache-2.0` -- by Jane Lusby
 - [dlib 0.5.2](https://github.com/elinorbgr/dlib) -- Copyright (c) 2015 Victor Berger
 - [document-features 0.2.12](https://github.com/slint-ui/document-features) -- `MIT OR Apache-2.0` -- Copyright (c) 2020 Olivier Goffart <ogoffart@sixtyfps.io>
 - [downcast-rs 1.2.1](https://github.com/marcianx/downcast-rs) -- `MIT/Apache-2.0` -- Copyright (c) 2020 Ashish Myles and contributors
@@ -197,7 +196,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [foreign-types 0.5.0](https://github.com/sfackler/foreign-types) -- `MIT/Apache-2.0` -- Copyright (c) 2017 The foreign-types Developers
 - [foreign-types-macros 0.2.3](https://github.com/sfackler/foreign-types) -- `MIT/Apache-2.0` -- Copyright (c) 2017 The foreign-types Developers
 - [foreign-types-shared 0.3.1](https://github.com/sfackler/foreign-types) -- `MIT/Apache-2.0` -- Copyright (c) 2017 The foreign-types Developers
-- [form_urlencoded 1.2.2](https://github.com/servo/rust-url) -- `MIT OR Apache-2.0` -- Copyright (c) 2013-2016 The rust-url developers
 - [futures-channel 0.3.31](https://github.com/rust-lang/futures-rs) -- `MIT OR Apache-2.0` -- Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
 - [futures-core 0.3.31](https://github.com/rust-lang/futures-rs) -- `MIT OR Apache-2.0` -- Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
 - [futures-executor 0.3.31](https://github.com/rust-lang/futures-rs) -- `MIT OR Apache-2.0` -- Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
@@ -244,8 +242,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [iana-time-zone 0.1.65](https://github.com/strawlab/iana-time-zone) -- `MIT OR Apache-2.0` -- Copyright (c) 2020 Andrew D. Straw; Copyright 2020 Andrew Straw
 - [iana-time-zone-haiku 0.1.2](https://github.com/strawlab/iana-time-zone) -- `MIT OR Apache-2.0` -- Copyright (c) 2020 Andrew D. Straw; Copyright 2020 Andrew Straw
 - [id-arena 2.3.0](https://github.com/fitzgen/id-arena) -- `MIT/Apache-2.0` -- Copyright (c) 2014 Alex Crichton
-- [idna 1.1.0](https://github.com/servo/rust-url/) -- `MIT OR Apache-2.0` -- Copyright (c) 2013-2025 The rust-url developers
-- [idna_adapter 1.2.1](https://github.com/hsivonen/idna_adapter) -- `Apache-2.0 OR MIT` -- Copyright (c) The rust-url developers
 - [image 0.25.10](https://github.com/image-rs/image) -- `MIT OR Apache-2.0` -- by The image-rs Developers
 - [image-webp 0.2.4](https://github.com/image-rs/image-webp) -- `MIT OR Apache-2.0`
 - [imagesize 0.13.0](https://github.com/Roughsketch/imagesize) -- Copyright (c) 2017 Maiddog
@@ -255,27 +251,11 @@ Text: [`MIT.txt`](MIT.txt)
 - [itertools 0.15.0](https://github.com/rust-itertools/itertools) -- `MIT OR Apache-2.0` -- Copyright (c) 2015
 - [itoa 1.0.17](https://github.com/dtolnay/itoa) -- `MIT OR Apache-2.0` -- by David Tolnay
 - [jni 0.21.1](https://github.com/jni-rs/jni-rs) -- `MIT/Apache-2.0` -- Copyright (c) 2016 Prevoty, Inc. and jni-rs contributors
-- [jni 0.22.4](https://github.com/jni-rs/jni-rs) -- `MIT OR Apache-2.0` -- by jni team
-- [jni-macros 0.22.4](https://github.com/jni-rs/jni-rs) -- `MIT OR Apache-2.0`
 - [jni-sys 0.3.0](https://github.com/sfackler/rust-jni-sys) -- `MIT/Apache-2.0` -- Copyright (c) 2015 The rust-jni-sys Developers
-- [jni-sys 0.4.1](https://github.com/jni-rs/jni-sys) -- `MIT OR Apache-2.0` -- Copyright (c) 2015 The rust-jni-sys Developers
-- [jni-sys-macros 0.4.1](https://github.com/jni-rs/jni-sys) -- `MIT OR Apache-2.0` -- by Robert Bragg
 - [jpeg-encoder 0.7.0](https://github.com/vstroebel/jpeg-encoder) -- `(MIT OR Apache-2.0) AND IJG` -- Copyright (c) 2021 Volker Ströbel <volkerstroebel@mysurdity.de>
 - [js-sys 0.3.107](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys) -- `MIT OR Apache-2.0` -- Copyright (c) 2014 Alex Crichton
+- [jumbf 0.7.0](https://github.com/scouten-adobe/jumbf-rs) -- `MIT OR Apache-2.0` -- Copyright 2024 Adobe; © Copyright 2024 Adobe. All rights reserved.
 - [jwalk 0.8.1](https://github.com/byron/jwalk) -- Copyright (c) 2019 Jesse Grosjean
-- [jxl-bitstream 1.1.0](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-coding 1.0.1](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-color 0.11.0](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-frame 0.13.3](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-grid 0.6.1](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-image 0.13.0](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-jbr 0.2.1](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-modular 0.11.2](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-oxide 0.12.5](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-oxide-common 1.0.0](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-render 0.12.3](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-threadpool 1.0.0](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
-- [jxl-vardct 0.11.1](https://github.com/tirr-c/jxl-oxide.git) -- `MIT OR Apache-2.0` -- by Wonwoo Choi
 - [khronos-egl 6.0.0](https://github.com/timothee-haudebourg/khronos-egl) -- `MIT/Apache-2.0` -- by Timothée Haudebourg, Sean Kerr
 - [kurbo 0.11.3](https://github.com/linebender/kurbo) -- `Apache-2.0 OR MIT` -- Copyright (c) 2018 Raph Levien
 - [kurbo 0.13.1](https://github.com/linebender/kurbo) -- `Apache-2.0 OR MIT` -- Copyright (c) 2018 Raph Levien
@@ -299,7 +279,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [mime_guess2 2.3.1](https://github.com/ttys3/mime_guess2) -- Copyright (c) 2015 Austin Bonander
 - [minimal-lexical 0.2.1](https://github.com/Alexhuszagh/minimal-lexical) -- `MIT/Apache-2.0` -- Copyright (c) 2009 The Go Authors. All rights reserved.
 - [miniz_oxide 0.8.9](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) -- `MIT OR Zlib OR Apache-2.0` -- Copyright (c) 2017 Frommi; Copyright (c) 2017-2024 oyvindln; Copyright (c) 2020 Frommi; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC; Copyright 2013-2014 RAD Game Tools and Valve Software
-- [mio 1.1.1](https://github.com/tokio-rs/mio) -- Copyright (c) 2014 Carl Lerche and other MIO contributors
 - [moka 0.12.14](https://github.com/moka-rs/moka) -- `(MIT OR Apache-2.0) AND Apache-2.0` -- Copyright (c) 2020 - 2026 Tatsuya Kawano; Copyright 2020 - 2026 Tatsuya Kawano -- [NOTICE](notices/moka-0.12.14.txt)
 - [muldiv 1.0.1](https://github.com/sdroege/rust-muldiv) -- Copyright (c) 2017 Sebastian Dröge <sebastian@centricular.com>.
 - [naga 30.0.2](https://github.com/gfx-rs/wgpu) -- `MIT OR Apache-2.0` -- Copyright (c) 2025 The gfx-rs developers
@@ -424,8 +403,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [sharded-slab 0.1.7](https://github.com/hawkw/sharded-slab) -- Copyright (c) 2019 Eliza Weisman
 - [signal-hook-registry 1.4.8](https://github.com/vorner/signal-hook) -- `MIT OR Apache-2.0` -- Copyright (c) 2017 tokio-jsonrpc developers
 - [simd-adler32 0.3.8](https://github.com/mcountryman/simd-adler32) -- Copyright (c) [2021] [Marvin Countryman]
-- [simd_cesu8 1.2.0](https://github.com/seancroach/simd_cesu8) -- `Apache-2.0 OR MIT` -- by Sean C. Roach
-- [simdutf8 0.1.5](https://github.com/rusticstuff/simdutf8) -- `MIT OR Apache-2.0` -- by Hans Kratz
 - [simplecss 0.2.2](https://github.com/linebender/simplecss) -- `Apache-2.0 OR MIT` -- Copyright (c) 2018 Reizner Evgeniy
 - [siphasher 1.0.1](https://github.com/jedisct1/rust-siphash) -- `MIT/Apache-2.0` -- Copyright 2012-2016 The Rust Project Developers.; Copyright 2016-2024 Frank Denis.
 - [skrifa 0.44.0](https://github.com/googlefonts/fontations) -- `MIT OR Apache-2.0` -- Copyright (c) 2019 Fontations Developers; Copyright 2019 Fontations Developers
@@ -435,14 +412,12 @@ Text: [`MIT.txt`](MIT.txt)
 - [smithay-client-toolkit 0.20.0](https://github.com/smithay/client-toolkit) -- Copyright (c) 2018 Victor Berger
 - [smithay-clipboard 0.7.3](https://github.com/smithay/smithay-clipboard) -- Copyright (c) 2018 Lucas Timmins & Victor Berger
 - [smol_str 0.2.2](https://github.com/rust-analyzer/smol_str) -- `MIT OR Apache-2.0` -- by Aleksey Kladov
-- [socket2 0.6.2](https://github.com/rust-lang/socket2) -- `MIT OR Apache-2.0` -- Copyright (c) 2014 Alex Crichton
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait) -- `MIT OR Apache-2.0` -- Copyright (c) 2017 Robert Grosse
 - [static_assertions 1.1.0](https://github.com/nvzqz/static-assertions-rs) -- `MIT OR Apache-2.0` -- Copyright (c) 2017 Nikolai Vazquez
 - [strict-num 0.1.1](https://github.com/RazrFalcon/strict-num) -- Copyright (c) 2022 Yevhenii Reizner
 - [svgtypes 0.15.3](https://github.com/linebender/svgtypes) -- `Apache-2.0 OR MIT` -- Copyright (c) 2018 Yevhenii Reizner
 - [syn 2.0.111](https://github.com/dtolnay/syn) -- `MIT OR Apache-2.0` -- by David Tolnay
 - [syn 3.0.10](https://github.com/dtolnay/syn) -- `MIT OR Apache-2.0` -- by David Tolnay
-- [synstructure 0.13.2](https://github.com/mystor/synstructure) -- Copyright 2016 Nika Layzell
 - [sys-locale 0.3.2](https://github.com/1Password/sys-locale) -- `MIT OR Apache-2.0` -- Copyright (c) 2021 1Password
 - [tagptr 0.2.0](https://github.com/oliver-giersch/tagptr.git) -- `MIT/Apache-2.0` -- Copyright (c) 2021 Oliver Giersch; Copyright 2021 Oliver Giersch
 - [tempfile 3.24.0](https://github.com/Stebalien/tempfile) -- `MIT OR Apache-2.0` -- Copyright (c) 2015 Steven Allen
@@ -474,10 +449,8 @@ Text: [`MIT.txt`](MIT.txt)
 - [unicode-segmentation 1.13.3](https://github.com/unicode-rs/unicode-segmentation) -- `MIT OR Apache-2.0` -- Copyright (c) 2015 The Rust Project Developers
 - [unicode-width 0.1.14](https://github.com/unicode-rs/unicode-width) -- `MIT OR Apache-2.0` -- Copyright (c) 2015 The Rust Project Developers
 - [unicode-xid 0.2.6](https://github.com/unicode-rs/unicode-xid) -- `MIT OR Apache-2.0` -- Copyright (c) 2015 The Rust Project Developers
-- [url 2.5.7](https://github.com/servo/rust-url) -- `MIT OR Apache-2.0` -- Copyright (c) 2013-2025 The rust-url developers
 - [urlencoding 2.1.3](https://github.com/kornelski/rust_urlencoding) -- © 2016 Bertram Truong; © 2021 Kornel Lesiński
 - [usvg 0.45.1](https://github.com/linebender/resvg) -- `Apache-2.0 OR MIT` -- Copyright 2017 the Resvg Authors
-- [utf8_iter 1.0.4](https://github.com/hsivonen/utf8_iter) -- `Apache-2.0 OR MIT` -- Copyright Mozilla Foundation
 - [uuid 1.22.0](https://github.com/uuid-rs/uuid) -- `Apache-2.0 OR MIT` -- Copyright (c) 2014 The Rust Project Developers; Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
 - [valuable 0.1.1](https://github.com/tokio-rs/valuable)
 - [vello_common 0.2.0](https://github.com/linebender/vello) -- `Apache-2.0 OR MIT` -- Copyright 2020 the Vello Authors
@@ -506,7 +479,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [wayland-sys 0.31.7](https://github.com/smithay/wayland-rs) -- Copyright (c) 2015 Elinor Berger
 - [web-sys 0.3.107](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys) -- `MIT OR Apache-2.0` -- Copyright (c) 2014 Alex Crichton
 - [web-time 1.1.0](https://github.com/daxpedda/web-time) -- `MIT OR Apache-2.0` -- Copyright (c) 2023 dAxpeDDa; Copyright 2023 dAxpeDDa
-- [webbrowser 1.2.7](https://github.com/amodm/webbrowser-rs) -- `MIT OR Apache-2.0` -- Copyright (c) 2015-2022 Amod Malviya
 - [webp-animation 0.10.0](https://github.com/blaind/webp-animation) -- `MIT OR Apache-2.0` -- by Mika Vatanen
 - [weezl 0.1.12](https://github.com/image-rs/weezl) -- `MIT OR Apache-2.0` -- Copyright (c) HeroicKatora 2020
 - [wgpu 30.0.2](https://github.com/gfx-rs/wgpu) -- `MIT OR Apache-2.0` -- Copyright (c) 2025 The gfx-rs developers
@@ -603,7 +575,6 @@ Text: [`MIT.txt`](MIT.txt)
 - [zune-image 0.5.0](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-image) -- `MIT OR Apache-2.0 OR Zlib` -- Copyright (c) zune-image developers
 - [zune-inflate 0.2.54](https://crates.io/crates/zune-inflate) -- `MIT OR Apache-2.0 OR Zlib`
 - [zune-jpeg 0.5.12](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) -- `MIT OR Apache-2.0 OR Zlib` -- Copyright (c) zune-image developers
-- [zune-jpegxl 0.5.2](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpegxl) -- `MIT OR Apache-2.0 OR Zlib` -- Copyright (c) zune-image developers
 - [zune-png 0.5.1](https://github.com/etemesi254/zune-image/tree/dev/zune-png) -- `MIT OR Apache-2.0 OR Zlib` -- Copyright (c) zune-image developers
 - [zune-psd 0.5.1](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-psd) -- `MIT OR Apache-2.0 OR Zlib` -- Copyright (c) zune-image developers
 - [zvariant 5.15.1](https://github.com/z-galaxy/zbus/) -- Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
@@ -632,26 +603,8 @@ Text: [`Ubuntu-font-1.0.txt`](Ubuntu-font-1.0.txt)
 
 Text: [`Unicode-3.0.txt`](Unicode-3.0.txt)
 
-- [icu_collections 2.1.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [icu_locale_core 2.1.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [icu_normalizer 2.1.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [icu_normalizer_data 2.1.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [icu_properties 2.1.2](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [icu_properties_data 2.1.2](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [icu_provider 2.1.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [litemap 0.8.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [potential_utf 0.1.4](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [tinystr 0.8.2](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
 - [unicode-ident 1.0.22](https://github.com/dtolnay/unicode-ident) -- `(MIT OR Apache-2.0) AND Unicode-3.0` -- Copyright © 1991-2023 Unicode, Inc.
 - [unicode-properties 0.1.5](https://github.com/unicode-rs/unicode-properties) -- `(MIT OR Apache-2.0) AND Unicode-3.0` -- Copyright (c) 2015 The Rust Project Developers; Copyright © 1991-2026 Unicode, Inc.
-- [writeable 0.6.2](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [yoke 0.8.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [yoke-derive 0.8.1](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [zerofrom 0.1.6](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [zerofrom-derive 0.1.6](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [zerotrie 0.2.3](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [zerovec 0.11.5](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
-- [zerovec-derive 0.11.2](https://github.com/unicode-org/icu4x) -- Copyright © 2020-2024 Unicode, Inc.
 
 ## Zlib
 
