@@ -430,6 +430,7 @@ impl MangaLoader {
                             decode_max_side,
                             &req.metadata_options,
                             true,
+                            None,
                         )
                         .ok()?;
 
@@ -507,6 +508,7 @@ impl MangaLoader {
                         gif_filter,
                         &req.metadata_options,
                         true,
+                        None,
                     )
                     .ok()?
                 };

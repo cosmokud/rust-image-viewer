@@ -194,6 +194,7 @@ fn decode_static_applies_all_orientations() {
             FilterType::Triangle,
             &no_metadata(),
             false,
+            None,
         )
         .expect("base decode");
         assert_eq!(base.display_dimensions(), (120, 80));
@@ -204,6 +205,7 @@ fn decode_static_applies_all_orientations() {
             FilterType::Triangle,
             &exif_on(),
             false,
+            None,
         )
         .expect("oriented decode");
         let expected_dims = apply_orientation_dims(120, 80, orientation as u8);
@@ -225,7 +227,7 @@ fn decode_static_applies_all_orientations() {
 
         // The tiled/raw path applies the same transform before tiles are sliced.
         let (source_w, source_h, tiled_w, tiled_h, tiled_pixels) =
-            LoadedImage::load_static_raw_rgba_with_options(&path, None, &exif_on(), false)
+            LoadedImage::load_static_raw_rgba_with_options(&path, None, &exif_on(), false, None)
                 .expect("tiled decode");
         assert_eq!((source_w, source_h), expected_dims);
         assert_eq!((tiled_w, tiled_h), (expected_w, expected_h));
@@ -235,6 +237,71 @@ fn decode_static_applies_all_orientations() {
         );
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+/// Without an XMP crop the texture-side downscale runs before the EXIF rotation: every
+/// orientation must give the same dimensions and the same rotated pixels as rotating at full
+/// resolution first (non-square source, side limit cutting both axes).
+#[test]
+fn downscale_before_orientation_matches_rotate_then_downscale_for_all_orientations() {
+    let (src_w, src_h) = (120u32, 80u32);
+    let max_side = 60u32;
+    let mut pixels = vec![0u8; (src_w * src_h * 4) as usize];
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let i = ((y * src_w + x) * 4) as usize;
+            // Distinct corner quadrants plus per-axis variation so resampling matters.
+            let corner = match (x < src_w / 2, y < src_h / 2) {
+                (true, true) => [220u8, 30, 30],
+                (false, true) => [30, 220, 30],
+                (true, false) => [30, 30, 220],
+                (false, false) => [220, 220, 40],
+            };
+            pixels[i] = corner[0].saturating_sub((x % 17) as u8);
+            pixels[i + 1] = corner[1].saturating_sub((y % 19) as u8);
+            pixels[i + 2] = corner[2];
+            pixels[i + 3] = 255;
+        }
+    }
+
+    for orientation in 1..=8u8 {
+        let visual = EffectiveVisualMetadata {
+            orientation,
+            ..Default::default()
+        };
+        let (w_before, h_before, downscaled_before) = apply_visual_metadata(
+            pixels.clone(),
+            src_w,
+            src_h,
+            Some(max_side),
+            FilterType::Triangle,
+            &visual,
+        )
+        .expect("downscale-before-orientation");
+
+        // Reference order: rotate at full resolution, then downscale.
+        let (rotated, rw, rh) = apply_orientation_rgba8(pixels.clone(), src_w, src_h, orientation);
+        let (tw, th) = LoadedImage::target_dimensions(rw, rh, Some(max_side));
+        let downscaled_after = resize_rgba(rw, rh, &rotated, tw, th, FilterType::Triangle)
+            .expect("rotate-then-downscale reference");
+
+        assert_eq!(
+            (w_before, h_before),
+            (tw, th),
+            "dimensions for orientation {orientation}"
+        );
+        assert_eq!(downscaled_before.len(), downscaled_after.len());
+        let max_delta = downscaled_before
+            .iter()
+            .zip(downscaled_after.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_delta <= 1,
+            "orientation {orientation}: max channel delta {max_delta} between downscale-before and rotate-first"
+        );
     }
 }
 
@@ -250,7 +317,7 @@ fn tiled_raw_path_orients_then_scales() {
     .expect("write jpeg");
 
     let (source_w, source_h, width, height, pixels) =
-        LoadedImage::load_static_raw_rgba_with_options(&path, Some(64), &exif_on(), false)
+        LoadedImage::load_static_raw_rgba_with_options(&path, Some(64), &exif_on(), false, None)
             .expect("tiled decode");
     assert_eq!((source_w, source_h), (80, 120));
     let (expected_w, expected_h) = LoadedImage::target_dimensions(80, 120, Some(64));
@@ -272,12 +339,24 @@ fn decode_applies_icc_profile_when_enabled() {
         icc: true,
         ..MetadataOptions::none()
     };
-    let base =
-        LoadedImage::load_static_with_options(&path, None, FilterType::Triangle, &opts_off, false)
-            .expect("base decode");
-    let converted =
-        LoadedImage::load_static_with_options(&path, None, FilterType::Triangle, &opts_on, false)
-            .expect("icc decode");
+    let base = LoadedImage::load_static_with_options(
+        &path,
+        None,
+        FilterType::Triangle,
+        &opts_off,
+        false,
+        None,
+    )
+    .expect("base decode");
+    let converted = LoadedImage::load_static_with_options(
+        &path,
+        None,
+        FilterType::Triangle,
+        &opts_on,
+        false,
+        None,
+    )
+    .expect("icc decode");
 
     let base_frame = base.current_frame_data();
     let mut expected = base_frame.pixels.clone();
@@ -326,11 +405,18 @@ fn decode_applies_xmp_orientation_and_crop() {
         FilterType::Triangle,
         &no_metadata(),
         false,
+        None,
     )
     .expect("base decode");
-    let loaded =
-        LoadedImage::load_static_with_options(&path, None, FilterType::Triangle, &opts, false)
-            .expect("xmp decode");
+    let loaded = LoadedImage::load_static_with_options(
+        &path,
+        None,
+        FilterType::Triangle,
+        &opts,
+        false,
+        None,
+    )
+    .expect("xmp decode");
 
     let mut visual = EffectiveVisualMetadata {
         orientation: 6,

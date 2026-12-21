@@ -229,6 +229,12 @@ impl ImageViewer {
                 egui_ctx.request_repaint();
             });
         }
+        {
+            let egui_ctx = cc.egui_ctx.clone();
+            viewer.media_load_coordinator.set_wake_callback(move || {
+                egui_ctx.request_repaint();
+            });
+        }
 
         // If window started visible, mark it as shown already
         viewer.startup_window_shown = start_visible;
@@ -236,9 +242,48 @@ impl ImageViewer {
         // Mark the start of the hidden startup period.
         viewer.startup_hide_started_at = Instant::now();
 
+        // Determine the maximum texture size supported by the active wgpu device;
+        // oversized textures can trigger wgpu validation errors. Read before the scaling
+        // warm-up below: the startup scaling prediction needs the same texture budget the
+        // prewarm decode used.
+        let queried_max_texture_side = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|render_state| render_state.device.limits().max_texture_dimension_2d)
+            .filter(|side| *side >= 512);
+
+        // Fall back to a modern-safe default when the backend cannot report limits.
+        viewer.max_texture_side = queried_max_texture_side.unwrap_or(8192);
+
+        // Predict which scaling pipeline tier the startup image will draw with so a heavy
+        // (Lanczos3 / Lanczos2) FXC compile can run in the background alongside the fast-tier
+        // compile instead of synchronously on the first scaled frame.
+        let warm_scaling_tier = path.as_ref().map_or(
+            crate::wgpu_shaders::scaling::ScalingPipelineTier::Fast,
+            |path| {
+                crate::app::startup_prewarm::predicted_startup_scaling_tier(
+                    path,
+                    &viewer.config,
+                    viewer.max_texture_side,
+                    cc.egui_ctx.pixels_per_point(),
+                )
+            },
+        );
+
         // Capture egui-wgpu render state and register custom WGSL scaling, NV12, and D3D zero-copy pipelines.
         viewer.wgpu_render_state = cc.wgpu_render_state.clone();
         if let Some(ref render_state) = viewer.wgpu_render_state {
+            // Compile the fast-tier scaling pipeline on a worker thread now that the device
+            // exists, while the window is still hidden: the first painted image never blocks
+            // on FXC, and `paint_scaled_image` falls back to egui's quad until it lands. When
+            // the startup draw is predicted to need Lanczos, its pipeline is compiled on a
+            // concurrent heavy warm-up thread using the same layout handles.
+            let wake_ctx = cc.egui_ctx.clone();
+            crate::wgpu_shaders::scaling::start_fast_scaling_warmup(
+                render_state,
+                move || wake_ctx.request_repaint(),
+                warm_scaling_tier,
+            );
             // The backend decides whether the zero-copy D3D12 interop and the DXGI diagnostics
             // are available at all, and the two backends fail differently; name it in the log
             // before the first frame.
@@ -258,17 +303,6 @@ impl ImageViewer {
             // Frame 1 compiling unused WGSL shaders.
             crate::app::device_loss::install(render_state);
         }
-
-        // Determine the maximum texture size supported by the active wgpu device;
-        // oversized textures can trigger wgpu validation errors.
-        let queried_max_texture_side = cc
-            .wgpu_render_state
-            .as_ref()
-            .map(|render_state| render_state.device.limits().max_texture_dimension_2d)
-            .filter(|side| *side >= 512);
-
-        // Fall back to a modern-safe default when the backend cannot report limits.
-        viewer.max_texture_side = queried_max_texture_side.unwrap_or(8192);
 
         // Configure visuals for both Dark and Light OS themes up front. Neither carries the
         // viewer canvas background in `window_fill`/`panel_fill`: egui fills default-framed
@@ -340,7 +374,19 @@ impl ImageViewer {
         }
 
         if let Some(path) = path {
+            // Startup image prewarm: wake this thread as soon as the prewarm thread sends a
+            // result, then seed the RAM dimension memo from the probe it already ran so
+            // `solo_target_texture_side_for_path(..., true)` is a memo hit (no UI-thread
+            // `lod_sync_probe`). The metadata cache stays disabled: nothing was written.
+            let egui_ctx = cc.egui_ctx.clone();
+            let wake: MediaLoadWakeCallback = Arc::new(move || egui_ctx.request_repaint());
+            if crate::app::startup_prewarm::register_prewarm_wake_callback(&path, wake) {
+                cc.egui_ctx.request_repaint();
+            }
+            let _ = crate::app::startup_prewarm::seed_dim_memo_from_prewarm(viewer, &path);
             viewer.load_image(&path);
+            // Consumed by the load above (adopted or rejected); never leave it stale.
+            crate::app::startup_prewarm::discard();
         }
     }
 

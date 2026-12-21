@@ -199,6 +199,12 @@ impl ImageViewer {
         }
 
         let solo_current_display_min_side = self.solo_current_display_min_side();
+        // On the frame a new image arrives, the layout that sets its fit zoom runs after this
+        // upload; use the pending layout's expected display size so the first upload picks the
+        // settled mipmap policy instead of re-uploading on the next frame.
+        let solo_static_display_min_side = self
+            .solo_pending_layout_display_min_side(ctx)
+            .unwrap_or(solo_current_display_min_side);
         // While the previous video is retained and still playing during next/previous loading,
         // it remains the active video identity until the replacement player is installed.
         let current_video_path = self
@@ -211,7 +217,7 @@ impl ImageViewer {
             .unwrap_or(self.max_texture_side.max(1));
         let solo_video_upload_filter = self.config.downscale_filter.to_image_filter();
         let mut solo_static_inputs = base_upload_policy_inputs(self);
-        solo_static_inputs.display_min_side = solo_current_display_min_side;
+        solo_static_inputs.display_min_side = solo_static_display_min_side;
         let solo_video_policy =
             base_upload_policy_inputs(self).policy(crate::texture_upload::UploadKind::VideoFrame);
 

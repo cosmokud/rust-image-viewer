@@ -49,6 +49,7 @@ impl LoadedImage {
             max_texture_side,
             &MetadataOptions::default(),
             false,
+            None,
         )
     }
 
@@ -57,13 +58,17 @@ impl LoadedImage {
     /// Returns `(display_width, display_height, texture_width, texture_height, rgba)`: the
     /// first pair is the oriented/cropped on-screen size, the second what the pixels actually
     /// are after the texture-side limit.
+    ///
+    /// `prefetched_probe` is a probe the caller already ran (startup prewarm); `None` probes
+    /// the file here as usual.
     pub(crate) fn load_static_raw_rgba_with_options(
         path: &Path,
         max_texture_side: Option<u32>,
         opts: &MetadataOptions,
         prefer_raw_thumbnail_or_scaled: bool,
+        prefetched_probe: Option<ProbedImage>,
     ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
-        let probed = probe_image(path, opts);
+        let probed = prefetched_probe.or_else(|| probe_image(path, opts));
         let mut visual = probed
             .as_ref()
             .map(|probed| probed.visual.clone())
@@ -145,6 +150,7 @@ impl LoadedImage {
             downscale_filter,
             &MetadataOptions::default(),
             false,
+            None,
         )
     }
 
@@ -155,6 +161,7 @@ impl LoadedImage {
         downscale_filter: FilterType,
         opts: &MetadataOptions,
         prefer_raw_thumbnail_or_scaled: bool,
+        prefetched_probe: Option<ProbedImage>,
     ) -> Result<Self, String> {
         if let Some(max_side) =
             max_texture_side.filter(|&s| s > 0 && s <= MAX_EXIF_THUMBNAIL_TARGET_SIDE)
@@ -181,6 +188,7 @@ impl LoadedImage {
                 max_texture_side,
                 opts,
                 prefer_raw_thumbnail_or_scaled,
+                prefetched_probe,
             )?;
 
         let frame = ImageFrame::from_rgba(pixels, width, height, 0);
@@ -199,7 +207,9 @@ impl LoadedImage {
 
 /// Applies the enabled display metadata to decoded pixels, in the order that keeps quality:
 /// orientation, crop (still at full resolution), downscale to the texture side, then the
-/// colour/tonal work on the far smaller result.
+/// colour/tonal work on the far smaller result. Without an XMP crop the downscale runs
+/// before the orientation rotation: the side limit bounds the long edge, which is invariant
+/// under 90°/270° swaps, so the rotation only has to touch the already-shrunk buffer.
 pub(crate) fn apply_visual_metadata(
     pixels: Vec<u8>,
     width: u32,
@@ -208,16 +218,24 @@ pub(crate) fn apply_visual_metadata(
     filter: FilterType,
     visual: &EffectiveVisualMetadata,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let (pixels, width, height) =
-        apply_orientation_rgba8(pixels, width, height, visual.orientation);
-
     let (pixels, width, height) = match &visual.xmp_adjustments {
-        Some(adjustments) => apply_xmp_crop_rgba8(pixels, width, height, adjustments),
-        None => (pixels, width, height),
+        // An XMP crop is expressed in stored-orientation coordinates, so orientation and crop
+        // must stay at full resolution ahead of the texture-side downscale.
+        Some(adjustments) => {
+            let (pixels, width, height) =
+                apply_orientation_rgba8(pixels, width, height, visual.orientation);
+            let (pixels, width, height) = apply_xmp_crop_rgba8(pixels, width, height, adjustments);
+            let (width, height, pixels) =
+                downscale_to_texture_side(pixels, width, height, max_texture_side, filter)?;
+            (pixels, width, height)
+        }
+        // No XMP crop: downscale the stored frame first, then rotate the smaller result.
+        None => {
+            let (width, height, pixels) =
+                downscale_to_texture_side(pixels, width, height, max_texture_side, filter)?;
+            apply_orientation_rgba8(pixels, width, height, visual.orientation)
+        }
     };
-
-    let (width, height, pixels) =
-        downscale_to_texture_side(pixels, width, height, max_texture_side, filter)?;
 
     let (mut pixels, mut width, mut height) = match &visual.icc_profile {
         Some(profile) => {

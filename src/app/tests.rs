@@ -193,7 +193,7 @@ pub(crate) fn startup_image_waits_for_decoded_texture_then_falls_back() {
     viewer.pending_media_layout = false;
 
     // Nothing decoded yet: stay hidden.
-    assert!(!viewer.startup_ready_to_show());
+    assert!(!viewer.startup_ready_to_show(&ctx));
 
     // Decoded image without an uploaded texture is not ready yet.
     viewer.image = Some(LoadedImage::from_single_frame(
@@ -202,25 +202,60 @@ pub(crate) fn startup_image_waits_for_decoded_texture_then_falls_back() {
         2,
         2,
     ));
-    assert!(!viewer.startup_ready_to_show());
+    assert!(!viewer.startup_ready_to_show(&ctx));
 
     viewer.texture = Some(ctx.load_texture(
         "startup_image_texture",
         egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
         egui::TextureOptions::default(),
     ));
-    assert!(viewer.startup_ready_to_show());
+    assert!(viewer.startup_ready_to_show(&ctx));
 
     // Pending layout still holds the window until the image has its final size.
     viewer.pending_media_layout = true;
-    assert!(!viewer.startup_ready_to_show());
+    assert!(!viewer.startup_ready_to_show(&ctx));
     viewer.pending_media_layout = false;
 
     // A slow or corrupt decode still reveals after the safety timeout.
     viewer.image = None;
     viewer.texture = None;
     viewer.startup_hide_started_at = Instant::now() - Duration::from_secs(3);
-    assert!(viewer.startup_ready_to_show());
+    assert!(viewer.startup_ready_to_show(&ctx));
+}
+
+#[test]
+fn startup_draw_scaling_mode_matches_the_drawn_filter_regime() {
+    let ctx = egui::Context::default();
+    let path = std::path::PathBuf::from("startup-mode.png");
+    let mut viewer = ImageViewer::default();
+    viewer.current_media_type = Some(MediaType::Image);
+    assert_eq!(viewer.startup_draw_scaling_mode(&ctx), None);
+
+    // 1:1 texture at zoom 1: egui's own quad is pixel-exact, so no scaling shader is needed.
+    viewer.image = Some(LoadedImage::from_single_frame(
+        path,
+        ImageFrame::from_rgba(vec![255, 255, 255, 255], 2, 2, 0),
+        2,
+        2,
+    ));
+    assert_eq!(
+        viewer.startup_draw_scaling_mode(&ctx),
+        Some(crate::wgpu_shaders::scaling::ScalingFilterMode::Exact1To1)
+    );
+
+    // Magnification needs the fast-tier Catmull-Rom shader.
+    viewer.zoom = 2.0;
+    assert_eq!(
+        viewer.startup_draw_scaling_mode(&ctx),
+        Some(crate::wgpu_shaders::scaling::ScalingFilterMode::CatmullRom)
+    );
+
+    // The user's Nearest filter resolves to the fast-tier nearest shader.
+    viewer.config.texture_filter_static = crate::config::TextureFilter::Nearest;
+    assert_eq!(
+        viewer.startup_draw_scaling_mode(&ctx),
+        Some(crate::wgpu_shaders::scaling::ScalingFilterMode::Nearest)
+    );
 }
 
 #[test]
@@ -684,6 +719,7 @@ pub(crate) fn floating_solo_preloads_both_lookback_and_lookfront_neighbors() {
         });
     viewer.current_index = 2;
     viewer.current_media_type = Some(MediaType::Image);
+    viewer.startup_window_shown = true;
 
     viewer.schedule_solo_probe_window(&paths[2], Some(MediaType::Image));
 

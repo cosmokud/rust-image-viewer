@@ -2552,7 +2552,7 @@ mod tests {
         // Tiled path: metadata is applied before tiles are sliced, so the buffer is the
         // oriented display size, not the stored frame size.
         let (source_w, source_h, _, _, pixels) =
-            LoadedImage::load_static_raw_rgba_with_options(&sample, Some(512), &opts, true)
+            LoadedImage::load_static_raw_rgba_with_options(&sample, Some(512), &opts, true, None)
                 .expect("RAW tiled decode");
         assert!(source_w > 0 && source_h > 0);
         assert!(!pixels.is_empty());

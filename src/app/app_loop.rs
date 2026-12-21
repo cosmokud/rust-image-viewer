@@ -709,7 +709,7 @@ impl ImageViewer {
             // texture that only the skipped draw path uploads (until the 2s fallback).
             self.ensure_current_solo_image_texture_uploaded(ctx);
         }
-        let skip_startup_media_draw = startup_media_hidden && !self.startup_ready_to_show();
+        let skip_startup_media_draw = startup_media_hidden && !self.startup_ready_to_show(ctx);
         // While the Win32 layered floating zoom stage is `Travelling`, `main_hwnd` is DWM-cloaked
         // and invisible: skip expensive egui chrome/controls/input layout work. Instead of leaving
         // the frame clear-only, paint the frozen solo media below so both `FLIP_DISCARD` swapchain

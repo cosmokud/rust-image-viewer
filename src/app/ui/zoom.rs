@@ -42,10 +42,58 @@ impl ImageViewer {
         fit_x.min(fit_y).max(0.0001).min(self.max_zoom_factor())
     }
 
-    pub(crate) fn startup_ready_to_show(&self) -> bool {
+    /// The filter mode the next solo image frame will be drawn with, from the loaded display
+    /// dimensions, the decoded texture size, the current zoom and the window DPI scale.
+    ///
+    /// Mirrors what [`crate::wgpu_shaders::scaling::ScalingPaintCallback::prepare`] resolves
+    /// (`dst_size_px = draw_size_pt * pixels_per_point`, single-mip egui texture, no user
+    /// rotation at startup). `None` when there is no decoded frame or the draw is not a
+    /// cardinal rotation (rotated mesh fallback).
+    pub(crate) fn startup_draw_scaling_mode(
+        &self,
+        ctx: &egui::Context,
+    ) -> Option<crate::wgpu_shaders::scaling::ScalingFilterMode> {
+        let image = self.image.as_ref()?;
+        let (img_w, img_h) = image.display_dimensions();
+        let frame = image.current_frame_data();
+        if img_w == 0 || img_h == 0 || frame.width == 0 || frame.height == 0 {
+            return None;
+        }
+        let rotation_steps = crate::wgpu_shaders::scaling::exact_rotation_steps_from_degrees(
+            self.current_precise_rotation_angle_degrees(),
+        )?;
+        let ppp = ctx.pixels_per_point();
+        let ppp = if ppp.is_finite() && ppp > 0.01 {
+            ppp
+        } else {
+            1.0
+        };
+        let is_animated_image =
+            self.current_media_type == Some(MediaType::Image) && image.is_animated();
+        let texture_filter = if is_animated_image {
+            self.config.texture_filter_animated
+        } else {
+            self.config.texture_filter_static
+        };
+        let dst_size_px = (
+            (img_w as f32 * self.zoom * ppp).max(1.0),
+            (img_h as f32 * self.zoom * ppp).max(1.0),
+        );
+        Some(crate::wgpu_shaders::scaling::select_scaling_filter_mode(
+            texture_filter,
+            (frame.width, frame.height),
+            dst_size_px,
+            rotation_steps,
+            false,
+        ))
+    }
+
+    pub(crate) fn startup_ready_to_show(&self, ctx: &egui::Context) -> bool {
         if self.error_message.is_some() || self.is_video_playback_unavailable_active() {
             return true;
         }
+
+        let within_warmup_budget = self.startup_hide_started_at.elapsed() <= Duration::from_secs(2);
 
         match self.current_media_type {
             None => true,
@@ -58,9 +106,39 @@ impl ImageViewer {
                     && self.texture.is_some()
                     && !self.pending_media_layout
                     && !self.mode_state.pending_fullscreen_layout();
-                ready || self.startup_hide_started_at.elapsed() > Duration::from_secs(2)
+                if !ready {
+                    return !within_warmup_budget;
+                }
+                // Images paint through the custom scaling pipeline: keep the startup window
+                // hidden (and the reveal unarmed) while the shader it needs is still compiling
+                // on a warm-up thread, instead of revealing a fallback frame or blocking FXC on
+                // the UI thread. An Exact1To1 draw is pixel-exact through egui's own textured
+                // quad too (each texel is sampled at its center), so it does not wait for the
+                // fast-tier shader; paint_scaled_image swaps to the shader path on a later
+                // frame. A heavy (Lanczos) draw also waits for the background heavy warm-up
+                // so the image never pops from bilinear to Lanczos after reveal. The 2s
+                // fallback above bounds every wait.
+                if within_warmup_budget {
+                    let mode = self.startup_draw_scaling_mode(ctx);
+                    let exact_1to1 =
+                        mode == Some(crate::wgpu_shaders::scaling::ScalingFilterMode::Exact1To1);
+                    if !exact_1to1 && !crate::wgpu_shaders::scaling::fast_scaling_ready() {
+                        return false;
+                    }
+                    if mode.is_some_and(|mode| mode.needs_heavy_pipeline(false))
+                        && !crate::wgpu_shaders::scaling::heavy_scaling_ready()
+                    {
+                        return false;
+                    }
+                }
+                true
             }
             Some(MediaType::Video) => {
+                // Keep the startup reveal behind the fast-tier shader compile (bounded by the
+                // 2s fallback), as before.
+                if !crate::wgpu_shaders::scaling::fast_scaling_ready() && within_warmup_budget {
+                    return false;
+                }
                 // For videos, we need ALL of these conditions to show the window:
                 // 1. Video dimensions are known (first frame decoded)
                 // 2. Layout has been applied (pending_media_layout is false)
@@ -71,7 +149,7 @@ impl ImageViewer {
                     && !self.pending_media_layout
                     && !self.mode_state.pending_fullscreen_layout()
                     && self.has_solo_video_surface();
-                ready || self.startup_hide_started_at.elapsed() > Duration::from_secs(2)
+                ready || !within_warmup_budget
             }
         }
     }

@@ -1,18 +1,15 @@
-// High-quality GPU image scaling shader (Catmull-Rom bicubic magnification,
-// adaptive Lanczos3 for mild/small-surface downscaling, mipmapped trilinear for
-// minification past scale 0.90 on mipmapped textures and Lanczos2 > 4x without,
-// Catmull-Rom on >1.5MP surfaces without mipmaps, 1:1 fast path, and crisp
-// nearest-neighbor). The host picks the mode (`select_scaling_filter_mode`) so a
-// fitted 4K frame never pays the 121-169 tap Lanczos3 kernel.
+// Fast-tier high-quality image scaling shader: 1:1, nearest-neighbour, Catmull-Rom
+// bicubic, and the hardware trilinear fetch used by mipmapped minification.
+//
+// Deliberately carries no Lanczos kernels (no `sin`, no nested loops): the HLSL
+// backend emits every function in the module, so keeping the heavy Lanczos3/Lanczos2
+// kernels in `scaling_heavy.wgsl` lets FXC compile this startup-tier pipeline in a
+// fraction of the time and leaves the heavy pipeline to load lazily on first use.
 //
 // Color space & blending match egui-wgpu's Rgba8Unorm premultiplied-alpha
 // convention so there is zero gamma or brightness shift across surfaces.
 
-const PI: f32 = 3.141592653589793;
-
 const FILTER_CATMULL_ROM: u32 = 0u;
-const FILTER_LANCZOS3: u32 = 1u;
-const FILTER_EXTREME_MINIFY: u32 = 2u;
 const FILTER_EXACT_1TO1: u32 = 3u;
 const FILTER_NEAREST: u32 = 4u;
 
@@ -123,122 +120,6 @@ fn sample_catmull_rom(tex_uv: vec2<f32>) -> vec4<f32> {
     return r0 * wy.x + r1 * wy.y + r2 * wy.z + r3 * wy.w;
 }
 
-fn sinc(x: f32) -> f32 {
-    if abs(x) < 1e-4 {
-        return 1.0;
-    }
-    let px = PI * x;
-    return sin(px) / px;
-}
-
-fn lanczos(x: f32, lobes: f32) -> f32 {
-    let ax = abs(x);
-    if ax >= lobes {
-        return 0.0;
-    }
-    return sinc(x) * sinc(x / lobes);
-}
-
-fn sample_lanczos3(tex_uv: vec2<f32>, tex_scale: vec2<f32>) -> vec4<f32> {
-    let dims_i = vec2<i32>(textureDimensions(r_tex, 0));
-    let dims_f = vec2<f32>(dims_i);
-    let max_coord = dims_i - vec2<i32>(1, 1);
-
-    let center = tex_uv * dims_f - vec2<f32>(0.5, 0.5);
-    let sx = clamp(tex_scale.x, 1.0, 4.0);
-    let sy = clamp(tex_scale.y, 1.0, 4.0);
-
-    // Step by 2 texels via hardware bilinear midpoint sampling when scale > 2x to keep
-    // tap counts bounded (<= 12x12) even at 4x downscale.
-    let use_bilinear_step = sx > 2.0 || sy > 2.0;
-    let step_x = select(1, 2, sx > 2.0);
-    let step_y = select(1, 2, sy > 2.0);
-    let half_offset_x = select(0.0, 0.5, sx > 2.0);
-    let half_offset_y = select(0.0, 0.5, sy > 2.0);
-
-    let rx = i32(ceil(3.0 * sx));
-    let ry = i32(ceil(3.0 * sy));
-    let base_x = i32(floor(center.x));
-    let base_y = i32(floor(center.y));
-
-    let min_x = base_x - rx;
-    let max_x = base_x + rx;
-    let min_y = base_y - ry;
-    let max_y = base_y + ry;
-
-    var accum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var weight_sum = 0.0;
-
-    for (var iy = min_y; iy <= max_y; iy += step_y) {
-        let py = f32(iy) + half_offset_y;
-        let wy = lanczos((py - center.y) / sy, 3.0);
-        if wy == 0.0 {
-            continue;
-        }
-        let v = (py + 0.5) / dims_f.y;
-        var row_accum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        var row_weight = 0.0;
-
-        for (var ix = min_x; ix <= max_x; ix += step_x) {
-            let px = f32(ix) + half_offset_x;
-            let wx = lanczos((px - center.x) / sx, 3.0);
-            if wx != 0.0 {
-                var c: vec4<f32>;
-                if use_bilinear_step {
-                    let u = (px + 0.5) / dims_f.x;
-                    let sample_uv = clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0));
-                    c = textureSampleLevel(r_tex, r_linear_sampler, sample_uv, 0.0);
-                } else {
-                    c = textureLoad(r_tex, clamp(vec2<i32>(ix, iy), vec2<i32>(0), max_coord), 0);
-                }
-                row_accum += c * wx;
-                row_weight += wx;
-            }
-        }
-        accum += row_accum * wy;
-        weight_sum += row_weight * wy;
-    }
-
-    if weight_sum > 1e-6 {
-        return accum / weight_sum;
-    }
-    return textureSampleLevel(r_tex, r_linear_sampler, tex_uv, 0.0);
-}
-
-// Constant-cost 8x8 Lanczos2 bilinear super-sampling fallback for > 4x downscale
-// when the source texture has a single mip level (as egui-wgpu allocates).
-fn sample_lanczos2_downscale(tex_uv: vec2<f32>, tex_scale: vec2<f32>) -> vec4<f32> {
-    let dims_f = vec2<f32>(textureDimensions(r_tex, 0));
-    let step_uv = tex_scale / max(dims_f, vec2<f32>(1.0, 1.0));
-
-    var accum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    var weight_sum = 0.0;
-
-    for (var j = 0; j < 8; j += 1) {
-        let uy = (f32(j) - 3.5) * 0.48;
-        let wy = lanczos(uy, 2.0);
-        var row_accum = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        var row_weight = 0.0;
-
-        for (var i = 0; i < 8; i += 1) {
-            let ux = (f32(i) - 3.5) * 0.48;
-            let wx = lanczos(ux, 2.0);
-            let offset_uv = vec2<f32>(ux, uy) * step_uv;
-            let sample_uv = clamp(tex_uv + offset_uv, vec2<f32>(0.0), vec2<f32>(1.0));
-            let c = textureSampleLevel(r_tex, r_linear_sampler, sample_uv, 0.0);
-            row_accum += c * wx;
-            row_weight += wx;
-        }
-        accum += row_accum * wy;
-        weight_sum += row_weight * wy;
-    }
-
-    if weight_sum > 1e-6 {
-        return accum / weight_sum;
-    }
-    return textureSampleLevel(r_tex, r_linear_sampler, tex_uv, 0.0);
-}
-
 fn sample_nearest(tex_uv: vec2<f32>) -> vec4<f32> {
     let dims_i = vec2<i32>(textureDimensions(r_tex, 0));
     let max_coord = dims_i - vec2<i32>(1, 1);
@@ -254,12 +135,6 @@ fn evaluate_color(in: VertexOutput) -> vec4<f32> {
         uniforms.flip_v,
     );
     let tex_uv = mix(uniforms.uv_min, uniforms.uv_max, t);
-    let dst_for_tex = select(
-        uniforms.dst_size,
-        uniforms.dst_size.yx,
-        (uniforms.rotation_steps & 1u) != 0u,
-    );
-    let tex_scale = uniforms.tex_size / max(dst_for_tex, vec2<f32>(1.0, 1.0));
 
     var raw_color: vec4<f32>;
     if uniforms.filter_mode == FILTER_NEAREST {
@@ -268,17 +143,12 @@ fn evaluate_color(in: VertexOutput) -> vec4<f32> {
         raw_color = textureSample(r_tex, r_linear_sampler, tex_uv);
     } else if uniforms.filter_mode == FILTER_CATMULL_ROM {
         raw_color = sample_catmull_rom(tex_uv);
-    } else if uniforms.filter_mode == FILTER_LANCZOS3 {
-        raw_color = sample_lanczos3(tex_uv, tex_scale);
     } else {
-        if uniforms.has_mipmaps != 0u {
-            raw_color = textureSample(r_tex, r_linear_sampler, tex_uv);
-        } else {
-            raw_color = sample_lanczos2_downscale(tex_uv, tex_scale);
-        }
+        // Mipmapped minification: plain hardware trilinear fetch.
+        raw_color = textureSample(r_tex, r_linear_sampler, tex_uv);
     }
 
-    // Clamp to valid premultiplied-alpha bounds so negative Catmull-Rom/Lanczos lobes
+    // Clamp to valid premultiplied-alpha bounds so negative Catmull-Rom lobes
     // never produce out-of-range RGB values or dark halos.
     let alpha = clamp(raw_color.a, 0.0, 1.0);
     let rgb = clamp(raw_color.rgb, vec3<f32>(0.0), vec3<f32>(alpha));

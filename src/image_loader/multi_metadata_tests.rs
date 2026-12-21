@@ -116,6 +116,7 @@ fn multi_metadata_option_matrix_across_decode_entry_points() {
             FilterType::Nearest,
             &opts,
             false,
+            None,
         )
         .unwrap_or_else(|err| panic!("load failed for {opts:?}: {err}"));
         assert_eq!(loaded.display_dimensions(), expected_dims, "{opts:?}");
@@ -128,12 +129,13 @@ fn multi_metadata_option_matrix_across_decode_entry_points() {
             FilterType::Nearest,
             &opts,
             false,
+            None,
         )
         .unwrap_or_else(|err| panic!("unbounded load failed for {opts:?}: {err}"));
 
         // Vertical tiling slices this buffer, so it must already be transformed.
         let (source_w, source_h, width, height, pixels) =
-            LoadedImage::load_static_raw_rgba_with_options(&path, Some(1024), &opts, false)
+            LoadedImage::load_static_raw_rgba_with_options(&path, Some(1024), &opts, false, None)
                 .unwrap_or_else(|err| panic!("tiled decode failed for {opts:?}: {err}"));
         assert_eq!((source_w, source_h), expected_dims, "{opts:?}");
         assert_eq!(pixels.len(), width as usize * height as usize * 4);
@@ -189,7 +191,7 @@ fn vertical_tiling_slices_after_orientation_and_crop() {
 
     let all = MetadataOptions::all_enabled();
     let (source_w, source_h, width, height, pixels) =
-        LoadedImage::load_static_raw_rgba_with_options(&path, Some(256), &all, true)
+        LoadedImage::load_static_raw_rgba_with_options(&path, Some(256), &all, true, None)
             .expect("tiled decode");
     assert_ne!((source_w, source_h), probe_raw_dimensions(&path).unwrap());
     assert_eq!(pixels.len(), width as usize * height as usize * 4);
@@ -253,11 +255,12 @@ fn corrupt_multi_metadata_still_decodes() {
             FilterType::Nearest,
             &all,
             false,
+            None,
         )
         .unwrap_or_else(|err| panic!("{name} must decode: {err}"));
         assert!(loaded.frame_count() >= 1);
         let (_, _, width, height, pixels) =
-            LoadedImage::load_static_raw_rgba_with_options(&path, Some(512), &all, true)
+            LoadedImage::load_static_raw_rgba_with_options(&path, Some(512), &all, true, None)
                 .unwrap_or_else(|err| panic!("{name} tiled decode: {err}"));
         assert_eq!(pixels.len(), width as usize * height as usize * 4);
         let _ = probe_metadata_cached(&path, &all);
@@ -288,6 +291,7 @@ fn multi_metadata_containers_decode_with_all_toggles() {
             FilterType::Nearest,
             &all,
             false,
+            None,
         );
         match loaded {
             Ok(loaded) => assert!(loaded.frame_count() >= 1, "{name}"),
@@ -644,6 +648,7 @@ fn real_samples_audit() {
                 FilterType::Nearest,
                 &all,
                 prefer_raw,
+                None,
             ) {
                 Ok(loaded) => {
                     decoded += 1;
@@ -698,7 +703,9 @@ fn real_samples_audit() {
                 ];
                 for (name, opts, orientation) in cases {
                     if let Ok((_, _, tex_w, tex_h, _)) =
-                        LoadedImage::load_static_raw_rgba_with_options(path, None, &opts, false)
+                        LoadedImage::load_static_raw_rgba_with_options(
+                            path, None, &opts, false, None,
+                        )
                     {
                         let (expected_w, expected_h) =
                             crate::image_metadata::apply_orientation_dims(
@@ -915,6 +922,7 @@ fn sixteen_bit_png_with_gray_icc_and_exif_decodes() {
         FilterType::Nearest,
         &all,
         false,
+        None,
     )
     .expect("16-bit PNG decodes");
     assert_eq!(loaded.display_dimensions(), (height, width));

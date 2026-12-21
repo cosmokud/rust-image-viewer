@@ -37,12 +37,17 @@ impl ImageViewer {
         self.clear_solo_decode_failure(path);
         if !retain_visible_media_until_ready {
             let options_mask = self.metadata_options().options_mask();
-            self.solo_dim_memo
-                .borrow_mut()
-                .remove(&(path.clone(), options_mask));
-            self.solo_dim_pending
-                .borrow_mut()
-                .remove(&(path.clone(), options_mask));
+            // The startup prewarm has just probed this exact path under these options and
+            // seeded the memo from that probe: keep it for the startup load so its target
+            // texture side is a RAM hit instead of a UI-thread re-probe.
+            if !crate::app::startup_prewarm::has_seeded_probe_for(path.as_path(), options_mask) {
+                self.solo_dim_memo
+                    .borrow_mut()
+                    .remove(&(path.clone(), options_mask));
+                self.solo_dim_pending
+                    .borrow_mut()
+                    .remove(&(path.clone(), options_mask));
+            }
             self.set_solo_preload_momentum(SoloPreloadMomentum::Neutral);
         }
         self.pending_solo_navigation = None;
@@ -331,6 +336,10 @@ impl ImageViewer {
                 .position(|candidate| candidate == path)
                 .unwrap_or(0),
         );
+        // `set_image_list` clears the RAM dimension memo when the list changes, which
+        // drops the startup prewarm probe seeded in `init_viewer`; re-seed it here so the
+        // target texture side lookup below stays a memo hit (no UI-thread header probe).
+        let _ = crate::app::startup_prewarm::seed_dim_memo_from_prewarm(self, path);
 
         match media_type {
             Some(MediaType::Video) => {
@@ -431,6 +440,7 @@ impl ImageViewer {
                 // + live stream) moves over untouched, so Solo continues at the parked
                 // frame with no re-decode pause, like the video player handoff.
                 if self.try_install_solo_anim_handoff(path, max_tex, false) {
+                    crate::app::startup_prewarm::discard();
                     self.schedule_solo_probe_window(path, media_type);
                     self.perf_metrics
                         .record(Metric::LoadMediaPrepareMs, load_media_start.elapsed());
@@ -438,6 +448,7 @@ impl ImageViewer {
                 }
 
                 if self.try_load_image_from_decoded_cache(path, max_tex, gif_filter, false) {
+                    crate::app::startup_prewarm::discard();
                     self.schedule_solo_probe_window(path, media_type);
                     self.perf_metrics
                         .record(Metric::LoadMediaPrepareMs, load_media_start.elapsed());
@@ -447,7 +458,7 @@ impl ImageViewer {
                 if !self.mode().is_fullscreen() && !keep_current_view_until_swap {
                     self.pending_media_layout = true;
                 }
-                self.start_async_image_load(path.clone(), max_tex, downscale_filter, gif_filter);
+                self.start_image_load_or_adopt_prewarm(path, max_tex, downscale_filter, gif_filter);
             }
             None => {
                 self.discard_retained_solo_media_on_failure();
@@ -513,6 +524,7 @@ impl ImageViewer {
 
     pub(crate) fn clear_pending_media_load(&mut self) {
         self.pending_media_load = None;
+        self.startup_prewarm_rx = None;
         self.clear_staged_solo_video_upgrade();
         self.retained_media_placeholder_visible = false;
         self.defer_media_view_reset = false;
@@ -522,6 +534,7 @@ impl ImageViewer {
     /// previous image/video visible so a quick next/previous press keeps it on screen.
     pub(crate) fn cancel_pending_media_load_keeping_retained_media(&mut self) {
         self.pending_media_load = None;
+        self.startup_prewarm_rx = None;
         self.pending_solo_video_upgrade_request_id = None;
         self.clear_staged_solo_video_upgrade();
     }

@@ -92,13 +92,7 @@ impl ImageViewer {
 
     pub(crate) fn manga_lod_target_scale_factor(&self) -> f32 {
         if !self.mode().is_masonry() {
-            if self.screen_size.x >= 3200.0 {
-                1.06
-            } else if self.screen_size.x >= 2560.0 {
-                1.03
-            } else {
-                1.0
-            }
+            Self::solo_lod_target_scale(self.screen_size.x)
         } else {
             let visible_hint = self.masonry_visible_density_hint();
             let row_cap = self.masonry_items_per_row_cap();

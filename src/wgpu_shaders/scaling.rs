@@ -2,22 +2,28 @@
 
 use std::borrow::Cow;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 use eframe::{egui, egui_wgpu, epaint, wgpu};
 use lru::LruCache;
+use parking_lot::Mutex;
 
 use crate::config::TextureFilter;
 
-/// Embedded WGSL source for high-quality image scaling.
-pub const SCALING_WGSL: &str = include_str!("scaling.wgsl");
+/// Fast-tier WGSL source: 1:1, nearest, Catmull-Rom and mipmapped trilinear only.
+pub const SCALING_FAST_WGSL: &str = include_str!("scaling_fast.wgsl");
+/// Heavy-tier WGSL source for Lanczos3 downscaling (the common large-photo fit).
+pub const SCALING_LANCZOS3_WGSL: &str = include_str!("scaling_lanczos3.wgsl");
+/// Heavy-tier WGSL source for the 8x8 Lanczos2 fallback used by unmipmapped >4x minify.
+pub const SCALING_LANCZOS2_WGSL: &str = include_str!("scaling_lanczos2.wgsl");
 
 const UNIFORM_SIZE_BYTES: usize = 64;
 const INITIAL_UNIFORM_BUFFER_SLOTS: usize = 64;
 const DEFAULT_BIND_GROUP_CACHE_CAP: usize = 128;
 const BIND_GROUP_STALE_PASS_THRESHOLD: u64 = 16;
 
-/// Filter mode passed into `scaling.wgsl`.
+/// Filter mode passed into the scaling WGSL modules.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalingFilterMode {
@@ -33,6 +39,64 @@ pub enum ScalingFilterMode {
     Nearest = 4,
 }
 
+impl ScalingFilterMode {
+    /// Whether drawing this mode needs a heavy (Lanczos) shader pipeline. Only
+    /// `Lanczos3` and unmipmapped `ExtremeMinify` (which falls back to the 8x8 Lanczos2
+    /// kernel) execute the heavy kernels; mipmapped `ExtremeMinify` is a plain trilinear
+    /// fetch and stays on the fast tier.
+    pub fn needs_heavy_pipeline(self, has_mipmaps: bool) -> bool {
+        ScalingPipelineTier::for_mode(self, has_mipmaps) != ScalingPipelineTier::Fast
+    }
+}
+
+/// Which compiled scaling pipeline a draw resolves to. The two heavy kernels live in
+/// separate WGSL modules so a Lanczos3 frame never pays for compiling the 8x8 Lanczos2
+/// loop (the HLSL backend emits every function in a module).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalingPipelineTier {
+    Fast = 0,
+    Lanczos3 = 1,
+    Lanczos2 = 2,
+}
+
+impl ScalingPipelineTier {
+    pub(crate) fn for_mode(mode: ScalingFilterMode, has_mipmaps: bool) -> Self {
+        match mode {
+            ScalingFilterMode::Lanczos3 => Self::Lanczos3,
+            ScalingFilterMode::ExtremeMinify if !has_mipmaps => Self::Lanczos2,
+            ScalingFilterMode::ExtremeMinify
+            | ScalingFilterMode::CatmullRom
+            | ScalingFilterMode::Exact1To1
+            | ScalingFilterMode::Nearest => Self::Fast,
+        }
+    }
+
+    fn from_u32(value: u32) -> Self {
+        match value {
+            1 => Self::Lanczos3,
+            2 => Self::Lanczos2,
+            _ => Self::Fast,
+        }
+    }
+
+    fn wgsl(self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Fast => None,
+            Self::Lanczos3 => Some((
+                SCALING_LANCZOS3_WGSL,
+                "riv_scaling_shader_lanczos3",
+                "riv_scaling_pipeline_lanczos3",
+            )),
+            Self::Lanczos2 => Some((
+                SCALING_LANCZOS2_WGSL,
+                "riv_scaling_shader_lanczos2",
+                "riv_scaling_pipeline_lanczos2",
+            )),
+        }
+    }
+}
+
 /// Clipped destination rect and its corresponding texture sub-UV bounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClippedSubUv {
@@ -41,7 +105,7 @@ pub struct ClippedSubUv {
     pub uv_max: [f32; 2],
 }
 
-/// Uniform payload matching `ScalingUniforms` in `scaling.wgsl` (64 bytes, 16-byte aligned).
+/// Uniform payload matching `ScalingUniforms` in the scaling WGSL modules (64 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScalingUniforms {
@@ -233,8 +297,16 @@ struct CachedTextureBindGroup {
 
 /// GPU pipeline, uniform ring staging, and cached per-texture bind groups registered in
 /// `egui_wgpu::CallbackResources`.
+///
+/// The fast-tier pipeline is built eagerly in [`Self::new`]; the heavy Lanczos3 and Lanczos2
+/// pipelines are compiled lazily on the first draw that requests them (or warmed in the
+/// background when startup predicts a Lanczos3 frame).
 pub struct ScalingPipelineResources {
     pipeline: wgpu::RenderPipeline,
+    lanczos3_pipeline: Option<wgpu::RenderPipeline>,
+    lanczos2_pipeline: Option<wgpu::RenderPipeline>,
+    pipeline_layout: wgpu::PipelineLayout,
+    target_format: wgpu::TextureFormat,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
@@ -248,15 +320,17 @@ pub struct ScalingPipelineResources {
     bind_groups: LruCache<egui::TextureId, CachedTextureBindGroup>,
 }
 
-impl ScalingPipelineResources {
-    /// Builds the scaling render pipeline matching `egui`'s exact `target_format` and
-    /// premultiplied-alpha `BlendState`.
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("riv_scaling_shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SCALING_WGSL)),
-        });
+/// Bind-group and pipeline layouts shared by the fast and heavy scaling pipelines. Created
+/// first, before either FXC compile, so the heavy warm-up thread can start its pipeline
+/// concurrently with the fast one using the exact same layout handles.
+struct ScalingLayouts {
+    uniform_bind_group_layout: wgpu::BindGroupLayout,
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+}
 
+impl ScalingLayouts {
+    fn new(device: &wgpu::Device) -> Self {
         let uniform_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("riv_scaling_uniform_bgl"),
@@ -304,6 +378,103 @@ impl ScalingPipelineResources {
             immediate_size: 0,
         });
 
+        Self {
+            uniform_bind_group_layout,
+            texture_bind_group_layout,
+            pipeline_layout,
+        }
+    }
+}
+
+impl ScalingPipelineResources {
+    /// Builds the scaling render pipeline matching `egui`'s exact `target_format` and
+    /// premultiplied-alpha `BlendState`.
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        Self::from_layouts(ScalingLayouts::new(device), device, target_format)
+    }
+
+    /// Builds the fast-tier resources on layouts the warm-up already created (and possibly
+    /// handed to the heavy warm-up thread).
+    fn from_layouts(
+        layouts: ScalingLayouts,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let ScalingLayouts {
+            uniform_bind_group_layout,
+            texture_bind_group_layout,
+            pipeline_layout,
+        } = layouts;
+
+        // Startup only ever draws Exact1To1 / CatmullRom: compile just the fast module here.
+        // The heavy Lanczos module is compiled on demand (or warmed in the background when
+        // startup predicts a Lanczos frame).
+        let pipeline = Self::create_pipeline(
+            device,
+            &pipeline_layout,
+            target_format,
+            SCALING_FAST_WGSL,
+            "riv_scaling_shader_fast",
+            "riv_scaling_pipeline_fast",
+        );
+
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("riv_scaling_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(16) as usize;
+        let uniform_stride = align_up(UNIFORM_SIZE_BYTES, min_align) as u32;
+        let uniform_buffer_capacity =
+            (uniform_stride as u64) * (INITIAL_UNIFORM_BUFFER_SLOTS as u64);
+
+        let (uniform_buffer, uniform_bind_group) = Self::create_uniform_buffer_and_bind_group(
+            device,
+            &uniform_bind_group_layout,
+            uniform_buffer_capacity,
+        );
+
+        Self {
+            pipeline,
+            lanczos3_pipeline: None,
+            lanczos2_pipeline: None,
+            pipeline_layout,
+            target_format,
+            uniform_bind_group_layout,
+            texture_bind_group_layout,
+            linear_sampler,
+            uniform_buffer,
+            uniform_buffer_capacity,
+            uniform_bind_group,
+            uniform_stride,
+            staging_data: Vec::with_capacity((uniform_stride as usize) * 8),
+            needs_upload: false,
+            pass_counter: 0,
+            bind_groups: LruCache::new(NonZeroUsize::new(DEFAULT_BIND_GROUP_CACHE_CAP).unwrap()),
+        }
+    }
+
+    /// Creates one scaling render pipeline from a WGSL module, sharing the uniform/texture
+    /// layouts, pipeline layout and blend state of this resource set.
+    fn create_pipeline(
+        device: &wgpu::Device,
+        pipeline_layout: &wgpu::PipelineLayout,
+        target_format: wgpu::TextureFormat,
+        wgsl: &'static str,
+        shader_label: &'static str,
+        pipeline_label: &'static str,
+    ) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(shader_label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+        });
+
         let fragment_entry = if target_format.is_srgb() {
             "fs_main_linear"
         } else {
@@ -324,9 +495,9 @@ impl ScalingPipelineResources {
             },
         };
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("riv_scaling_pipeline"),
-            layout: Some(&pipeline_layout),
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(pipeline_label),
+            layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
@@ -360,43 +531,50 @@ impl ScalingPipelineResources {
             }),
             multiview_mask: None,
             cache: None,
-        });
+        })
+    }
 
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("riv_scaling_linear_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-
-        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(16) as usize;
-        let uniform_stride = align_up(UNIFORM_SIZE_BYTES, min_align) as u32;
-        let uniform_buffer_capacity =
-            (uniform_stride as u64) * (INITIAL_UNIFORM_BUFFER_SLOTS as u64);
-
-        let (uniform_buffer, uniform_bind_group) = Self::create_uniform_buffer_and_bind_group(
+    /// Compiles the heavy pipeline for `tier` on first demand, adopting a pipeline the
+    /// background warm-up already produced when one is waiting.
+    fn ensure_heavy_pipeline(&mut self, device: &wgpu::Device, tier: ScalingPipelineTier) {
+        let Some((wgsl, shader_label, pipeline_label)) = tier.wgsl() else {
+            return;
+        };
+        let slot = match tier {
+            ScalingPipelineTier::Fast => return,
+            ScalingPipelineTier::Lanczos3 => &mut self.lanczos3_pipeline,
+            ScalingPipelineTier::Lanczos2 => &mut self.lanczos2_pipeline,
+        };
+        if slot.is_some() {
+            return;
+        }
+        if let Some(pipeline) = take_warm_heavy_pipeline(tier) {
+            *slot = Some(pipeline);
+            return;
+        }
+        let pipeline = Self::create_pipeline(
             device,
-            &uniform_bind_group_layout,
-            uniform_buffer_capacity,
+            &self.pipeline_layout,
+            self.target_format,
+            wgsl,
+            shader_label,
+            pipeline_label,
         );
+        *slot = Some(pipeline);
+    }
 
-        Self {
-            pipeline,
-            uniform_bind_group_layout,
-            texture_bind_group_layout,
-            linear_sampler,
-            uniform_buffer,
-            uniform_buffer_capacity,
-            uniform_bind_group,
-            uniform_stride,
-            staging_data: Vec::with_capacity((uniform_stride as usize) * 8),
-            needs_upload: false,
-            pass_counter: 0,
-            bind_groups: LruCache::new(NonZeroUsize::new(DEFAULT_BIND_GROUP_CACHE_CAP).unwrap()),
+    /// The pipeline for a draw resolved to a scaling tier.
+    fn pipeline_for(&self, tier: ScalingPipelineTier) -> &wgpu::RenderPipeline {
+        match tier {
+            ScalingPipelineTier::Fast => &self.pipeline,
+            ScalingPipelineTier::Lanczos3 => self
+                .lanczos3_pipeline
+                .as_ref()
+                .expect("Lanczos3 scaling pipeline must be initialized before painting"),
+            ScalingPipelineTier::Lanczos2 => self
+                .lanczos2_pipeline
+                .as_ref()
+                .expect("Lanczos2 scaling pipeline must be initialized before painting"),
         }
     }
 
@@ -565,6 +743,235 @@ pub fn register_scaling_resources(render_state: &egui_wgpu::RenderState) {
     }
 }
 
+/// Fast-tier pipeline built on a background thread while startup frames render.
+struct ScalingWarmup {
+    finished: AtomicBool,
+    resources: Mutex<Option<ScalingPipelineResources>>,
+}
+
+impl ScalingWarmup {
+    fn new() -> Self {
+        Self {
+            finished: AtomicBool::new(false),
+            resources: Mutex::new(None),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    fn take_resources(&self) -> Option<ScalingPipelineResources> {
+        self.resources.lock().take()
+    }
+}
+
+/// Marks a warm-up attempt finished even if the compiler panics, so painting falls back to a
+/// synchronous compile instead of waiting on a dead thread forever.
+struct WarmupFinishGuard(Arc<ScalingWarmup>);
+
+impl Drop for WarmupFinishGuard {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::Release);
+        SCALING_FAST_READY.store(true, Ordering::Release);
+    }
+}
+
+/// Heavy-tier pipeline built on a `"scaling-heavy-warmup"` thread while startup runs, when
+/// the startup draw is predicted to need Lanczos3 or the unmipmapped Lanczos2 fallback.
+struct ScalingHeavyWarmup {
+    tier: ScalingPipelineTier,
+    finished: AtomicBool,
+    pipeline: Mutex<Option<wgpu::RenderPipeline>>,
+}
+
+impl ScalingHeavyWarmup {
+    fn new(tier: ScalingPipelineTier) -> Self {
+        Self {
+            tier,
+            finished: AtomicBool::new(false),
+            pipeline: Mutex::new(None),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    fn take_pipeline(&self) -> Option<wgpu::RenderPipeline> {
+        self.pipeline.lock().take()
+    }
+}
+
+/// Marks a heavy warm-up attempt finished even if the compiler panics, so `startup_ready_to_show`
+/// never waits on a dead thread and painting falls back to a synchronous compile.
+struct HeavyWarmupFinishGuard(Arc<ScalingHeavyWarmup>);
+
+impl Drop for HeavyWarmupFinishGuard {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::Release);
+        SCALING_HEAVY_READY.store(true, Ordering::Release);
+    }
+}
+
+static SCALING_FAST_WARMUP: Mutex<Option<Arc<ScalingWarmup>>> = Mutex::new(None);
+/// Lock-free readiness for the paint hot path: `true` when no warm-up is pending.
+static SCALING_FAST_READY: AtomicBool = AtomicBool::new(true);
+static SCALING_HEAVY_WARMUP: Mutex<Option<Arc<ScalingHeavyWarmup>>> = Mutex::new(None);
+/// `true` when no heavy warm-up is pending, or the predicted one has finished compiling.
+static SCALING_HEAVY_READY: AtomicBool = AtomicBool::new(true);
+
+/// Starts compiling the fast-tier scaling pipeline on a `"scaling-fast-warmup"` worker
+/// thread, without holding the renderer lock, so the first painted image does not block on
+/// the fast-module FXC compile. When `warm_tier` is a heavy tier (startup predicts a
+/// Lanczos frame), that tier's pipeline is compiled on `"scaling-heavy-warmup"` concurrently
+/// using the same layout handles. The finished resources are adopted into
+/// `CallbackResources` on first use; `wake` repaints the UI when either compile lands.
+pub(crate) fn start_fast_scaling_warmup(
+    render_state: &egui_wgpu::RenderState,
+    wake: impl Fn() + Send + Sync + 'static,
+    warm_tier: ScalingPipelineTier,
+) {
+    if render_state
+        .renderer
+        .read()
+        .callback_resources
+        .contains::<ScalingPipelineResources>()
+    {
+        return;
+    }
+    let mut slot = SCALING_FAST_WARMUP.lock();
+    if slot.is_some() {
+        return;
+    }
+    let warmup = Arc::new(ScalingWarmup::new());
+    *slot = Some(Arc::clone(&warmup));
+    SCALING_FAST_READY.store(false, Ordering::Release);
+    let heavy_warmup = if warm_tier != ScalingPipelineTier::Fast {
+        let heavy = Arc::new(ScalingHeavyWarmup::new(warm_tier));
+        *SCALING_HEAVY_WARMUP.lock() = Some(Arc::clone(&heavy));
+        SCALING_HEAVY_READY.store(false, Ordering::Release);
+        Some(heavy)
+    } else {
+        None
+    };
+    drop(slot);
+
+    let device = render_state.device.clone();
+    let target_format = render_state.target_format;
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+    let worker_warmup = Arc::clone(&warmup);
+    let spawned = std::thread::Builder::new()
+        .name("scaling-fast-warmup".to_string())
+        .spawn(move || {
+            let guard = WarmupFinishGuard(Arc::clone(&worker_warmup));
+            let layouts = ScalingLayouts::new(&device);
+            if let Some(heavy) = heavy_warmup {
+                spawn_heavy_scaling_warmup(
+                    &device,
+                    layouts.pipeline_layout.clone(),
+                    target_format,
+                    Arc::clone(&wake),
+                    heavy,
+                );
+            }
+            let resources = ScalingPipelineResources::from_layouts(layouts, &device, target_format);
+            *worker_warmup.resources.lock() = Some(resources);
+            worker_warmup.finished.store(true, Ordering::Release);
+            SCALING_FAST_READY.store(true, Ordering::Release);
+            drop(guard);
+            wake();
+        });
+    if spawned.is_err() {
+        warmup.finished.store(true, Ordering::Release);
+        SCALING_FAST_READY.store(true, Ordering::Release);
+        SCALING_HEAVY_READY.store(true, Ordering::Release);
+        *SCALING_HEAVY_WARMUP.lock() = None;
+    }
+}
+
+/// Spawns the `"scaling-heavy-warmup"` worker on layouts published by the fast warm-up
+/// thread, so both FXC compiles can run concurrently.
+fn spawn_heavy_scaling_warmup(
+    device: &wgpu::Device,
+    pipeline_layout: wgpu::PipelineLayout,
+    target_format: wgpu::TextureFormat,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    warmup: Arc<ScalingHeavyWarmup>,
+) {
+    let Some((wgsl, shader_label, pipeline_label)) = warmup.tier.wgsl() else {
+        warmup.finished.store(true, Ordering::Release);
+        SCALING_HEAVY_READY.store(true, Ordering::Release);
+        return;
+    };
+    let device = device.clone();
+    let worker_warmup = Arc::clone(&warmup);
+    let spawned = std::thread::Builder::new()
+        .name("scaling-heavy-warmup".to_string())
+        .spawn(move || {
+            let guard = HeavyWarmupFinishGuard(Arc::clone(&worker_warmup));
+            let pipeline = ScalingPipelineResources::create_pipeline(
+                &device,
+                &pipeline_layout,
+                target_format,
+                wgsl,
+                shader_label,
+                pipeline_label,
+            );
+            *worker_warmup.pipeline.lock() = Some(pipeline);
+            worker_warmup.finished.store(true, Ordering::Release);
+            SCALING_HEAVY_READY.store(true, Ordering::Release);
+            drop(guard);
+            wake();
+        });
+    if spawned.is_err() {
+        warmup.finished.store(true, Ordering::Release);
+        SCALING_HEAVY_READY.store(true, Ordering::Release);
+    }
+}
+
+/// True once no warm-up is pending (or none was started): painting may build the fast
+/// pipeline synchronously in that case. While a warm-up thread is still compiling, painting
+/// falls back to egui's quad and asks for another repaint instead of blocking on FXC.
+pub(crate) fn fast_scaling_ready() -> bool {
+    SCALING_FAST_READY.load(Ordering::Acquire)
+}
+
+/// True once no heavy warm-up is pending (or none was started): the startup reveal does not
+/// have to wait for a Lanczos pipeline that will never be drawn.
+pub(crate) fn heavy_scaling_ready() -> bool {
+    SCALING_HEAVY_READY.load(Ordering::Acquire)
+}
+
+/// Takes the prebuilt fast-tier resources when the background warm-up finished, clearing the
+/// shared slot so they are inserted into egui's callback resources exactly once.
+pub(crate) fn take_warm_scaling_resources() -> Option<ScalingPipelineResources> {
+    let mut slot = SCALING_FAST_WARMUP.lock();
+    let warmup = slot.clone()?;
+    let resources = warmup.take_resources();
+    if warmup.is_ready() {
+        *slot = None;
+    }
+    resources
+}
+
+/// Takes the prebuilt heavy-tier pipeline for `tier` when the background warm-up finished,
+/// clearing the shared slot so it is adopted into `ScalingPipelineResources` exactly once.
+/// A warm-up for the other heavy tier is dropped: a predicted draw did not land there.
+fn take_warm_heavy_pipeline(tier: ScalingPipelineTier) -> Option<wgpu::RenderPipeline> {
+    let mut slot = SCALING_HEAVY_WARMUP.lock();
+    let warmup = slot.clone()?;
+    let pipeline = warmup.take_pipeline();
+    if pipeline.is_some() || warmup.is_ready() {
+        *slot = None;
+    }
+    if warmup.tier == tier {
+        pipeline
+    } else {
+        None
+    }
+}
+
 struct ScalingPaintCallback {
     texture_id: egui::TextureId,
     texture: wgpu::Texture,
@@ -577,6 +984,8 @@ struct ScalingPaintCallback {
     tint_alpha: f32,
     target_format: wgpu::TextureFormat,
     uniform_offset: AtomicU32,
+    /// Set during `prepare`: the [`ScalingPipelineTier`] this draw resolved to.
+    pipeline_tier: AtomicU32,
 }
 
 impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
@@ -588,13 +997,35 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if !callback_resources.contains::<ScalingPipelineResources>() {
-            callback_resources.insert(ScalingPipelineResources::new(device, self.target_format));
+        if callback_resources.contains::<ScalingPipelineResources>() {
+            // Already registered: drop any unused background warm-up result.
+            let _ = crate::wgpu_shaders::scaling::take_warm_scaling_resources();
+        } else {
+            let resources = crate::wgpu_shaders::scaling::take_warm_scaling_resources()
+                .unwrap_or_else(|| ScalingPipelineResources::new(device, self.target_format));
+            callback_resources.insert(resources);
         }
 
         let resources = callback_resources
             .get_mut::<ScalingPipelineResources>()
             .expect("ScalingPipelineResources inserted above");
+        // Adopt a finished background heavy pipeline into its matching slot (or drop it
+        // when that slot already holds one).
+        for tier in [ScalingPipelineTier::Lanczos3, ScalingPipelineTier::Lanczos2] {
+            let existing = match tier {
+                ScalingPipelineTier::Lanczos3 => resources.lanczos3_pipeline.is_some(),
+                ScalingPipelineTier::Lanczos2 => resources.lanczos2_pipeline.is_some(),
+                ScalingPipelineTier::Fast => true,
+            };
+            let warm = take_warm_heavy_pipeline(tier);
+            if !existing {
+                match tier {
+                    ScalingPipelineTier::Lanczos3 => resources.lanczos3_pipeline = warm,
+                    ScalingPipelineTier::Lanczos2 => resources.lanczos2_pipeline = warm,
+                    ScalingPipelineTier::Fast => {}
+                }
+            }
+        }
 
         let ppp = screen_descriptor.pixels_per_point.max(0.01);
         let dst_size_px = (
@@ -603,13 +1034,20 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
         );
         let tex_w = self.texture.width().max(1);
         let tex_h = self.texture.height().max(1);
+        let has_mipmaps = self.texture.mip_level_count() > 1;
         let filter_mode = select_scaling_filter_mode(
             self.texture_filter,
             (tex_w, tex_h),
             dst_size_px,
             self.rotation_steps,
-            self.texture.mip_level_count() > 1,
+            has_mipmaps,
         );
+        let pipeline_tier = ScalingPipelineTier::for_mode(filter_mode, has_mipmaps);
+        if pipeline_tier != ScalingPipelineTier::Fast {
+            resources.ensure_heavy_pipeline(device, pipeline_tier);
+        }
+        self.pipeline_tier
+            .store(pipeline_tier as u32, Ordering::Relaxed);
 
         let uniforms = ScalingUniforms {
             uv_min: self.clipped_sub_uv.uv_min,
@@ -621,7 +1059,7 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
             flip_v: u32::from(self.flip_v),
             filter_mode: filter_mode as u32,
             tint_alpha: self.tint_alpha.clamp(0.0, 1.0),
-            has_mipmaps: u32::from(self.texture.mip_level_count() > 1),
+            has_mipmaps: u32::from(has_mipmaps),
             _pad0: 0,
             _pad1: 0,
         };
@@ -663,7 +1101,8 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
         }
 
         let offset = self.uniform_offset.load(Ordering::Relaxed);
-        render_pass.set_pipeline(&resources.pipeline);
+        let tier = ScalingPipelineTier::from_u32(self.pipeline_tier.load(Ordering::Relaxed));
+        render_pass.set_pipeline(resources.pipeline_for(tier));
         render_pass.set_bind_group(0, &resources.uniform_bind_group, &[offset]);
         render_pass.set_bind_group(1, &cached_tex.bind_group, &[]);
         render_pass.draw(0..3, 0..1);
@@ -693,6 +1132,13 @@ pub(crate) fn paint_scaled_image(
     let Some(render_state) = render_state else {
         return false;
     };
+
+    // The fast-tier pipeline is still compiling on its warm-up thread: let egui's quad
+    // paint this frame and repaint into the shader path once it lands, never blocking FXC.
+    if !crate::wgpu_shaders::scaling::fast_scaling_ready() {
+        ctx.request_repaint();
+        return false;
+    }
 
     // Only pure white-alpha tints match premultiplied `tint_alpha` without RGB channel modulation.
     if !(tint.r() == tint.a() && tint.g() == tint.a() && tint.b() == tint.a()) {
@@ -746,6 +1192,7 @@ pub(crate) fn paint_scaled_image(
             tint_alpha: f32::from(tint.a()) / 255.0,
             target_format: render_state.target_format,
             uniform_offset: AtomicU32::new(0),
+            pipeline_tier: AtomicU32::new(0),
         },
     );
 
@@ -768,27 +1215,86 @@ mod tests {
 
     #[test]
     fn wgsl_shader_parses_and_validates_with_naga() {
-        let module = wgpu::naga::front::wgsl::parse_str(SCALING_WGSL)
-            .expect("scaling.wgsl must parse cleanly with Naga WGSL frontend");
-        let mut validator = wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        );
-        let info = validator
-            .validate(&module)
-            .expect("scaling.wgsl must pass Naga full validation");
+        for (label, source) in [
+            ("scaling_fast.wgsl", SCALING_FAST_WGSL),
+            ("scaling_lanczos3.wgsl", SCALING_LANCZOS3_WGSL),
+            ("scaling_lanczos2.wgsl", SCALING_LANCZOS2_WGSL),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|err| panic!("{label} must parse cleanly with Naga: {err:?}"));
+            let mut validator = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            );
+            let info = validator
+                .validate(&module)
+                .unwrap_or_else(|err| panic!("{label} must pass Naga full validation: {err:?}"));
 
-        let entry_names: Vec<&str> = module
-            .entry_points
-            .iter()
-            .map(|ep| ep.name.as_str())
-            .collect();
-        assert_eq!(module.entry_points.len(), 3);
-        assert!(entry_names.contains(&"vs_main"));
-        assert!(entry_names.contains(&"fs_main_gamma"));
-        assert!(entry_names.contains(&"fs_main_linear"));
-        assert!(!info.get_entry_point(1).sampling_set.is_empty());
-        assert!(!info.get_entry_point(2).sampling_set.is_empty());
+            let entry_names: Vec<&str> = module
+                .entry_points
+                .iter()
+                .map(|ep| ep.name.as_str())
+                .collect();
+            assert_eq!(module.entry_points.len(), 3, "{label} entry points");
+            assert!(entry_names.contains(&"vs_main"), "{label}");
+            assert!(entry_names.contains(&"fs_main_gamma"), "{label}");
+            assert!(entry_names.contains(&"fs_main_linear"), "{label}");
+            assert!(
+                !info.get_entry_point(1).sampling_set.is_empty(),
+                "{label} first fragment entry must sample"
+            );
+            assert!(
+                !info.get_entry_point(2).sampling_set.is_empty(),
+                "{label} second fragment entry must sample"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_modes_route_to_the_matching_shader_tier() {
+        // Fast tier: never needs the Lanczos/heavy pipeline.
+        for mode in [
+            ScalingFilterMode::Exact1To1,
+            ScalingFilterMode::Nearest,
+            ScalingFilterMode::CatmullRom,
+        ] {
+            assert!(!mode.needs_heavy_pipeline(false), "{mode:?}");
+            assert!(!mode.needs_heavy_pipeline(true), "{mode:?}");
+        }
+        // Heavy tier: Lanczos3 always; ExtremeMinify only without mipmaps (Lanczos2 fallback).
+        assert!(ScalingFilterMode::Lanczos3.needs_heavy_pipeline(false));
+        assert!(ScalingFilterMode::Lanczos3.needs_heavy_pipeline(true));
+        assert!(ScalingFilterMode::ExtremeMinify.needs_heavy_pipeline(false));
+        assert!(!ScalingFilterMode::ExtremeMinify.needs_heavy_pipeline(true));
+
+        // The two heavy kernels map to distinct pipeline tiers.
+        assert_eq!(
+            ScalingPipelineTier::for_mode(ScalingFilterMode::Lanczos3, false),
+            ScalingPipelineTier::Lanczos3
+        );
+        assert_eq!(
+            ScalingPipelineTier::for_mode(ScalingFilterMode::Lanczos3, true),
+            ScalingPipelineTier::Lanczos3
+        );
+        assert_eq!(
+            ScalingPipelineTier::for_mode(ScalingFilterMode::ExtremeMinify, false),
+            ScalingPipelineTier::Lanczos2
+        );
+        assert_eq!(
+            ScalingPipelineTier::for_mode(ScalingFilterMode::ExtremeMinify, true),
+            ScalingPipelineTier::Fast
+        );
+        for mode in [
+            ScalingFilterMode::Exact1To1,
+            ScalingFilterMode::Nearest,
+            ScalingFilterMode::CatmullRom,
+        ] {
+            assert_eq!(
+                ScalingPipelineTier::for_mode(mode, false),
+                ScalingPipelineTier::Fast,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
@@ -1275,6 +1781,12 @@ mod tests {
             let offset = resources.push_uniforms(&uniforms);
             resources.ensure_texture_bind_group(&device, tex_id, tex);
             resources.flush_uploads_and_prune(&device, &queue);
+            let has_mipmaps = tex.mip_level_count() > 1;
+            let tier = ScalingPipelineTier::for_mode(mode, has_mipmaps);
+            if tier != ScalingPipelineTier::Fast {
+                resources.ensure_heavy_pipeline(&device, tier);
+            }
+            let pipeline = resources.pipeline_for(tier);
             let bind_group = resources
                 .bind_groups
                 .peek(&tex_id)
@@ -1306,7 +1818,7 @@ mod tests {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    pass.set_pipeline(&resources.pipeline);
+                    pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &resources.uniform_bind_group, &[offset]);
                     pass.set_bind_group(1, &bind_group, &[]);
                     pass.draw(0..3, 0..1);

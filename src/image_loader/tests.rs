@@ -1351,3 +1351,283 @@ pub(crate) fn apng_poster_is_skipped_and_stream_delivers_rest() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+// ============ Direct zune-jpeg / zune-png static decode ============
+
+/// Reference RGBA decode through the generic `zune-image` path (planar deinterleave, RGBA
+/// conversion, re-interleave) that the direct decoders must match pixel-for-pixel.
+fn zune_image_rgba_reference(path: &Path) -> (u32, u32, Vec<u8>) {
+    let (w, h) = probe_raw_dimensions(path).unwrap_or((0, 0));
+    let options = static_zune_decoder_options(path, 512 * 1024 * 1024, w, h);
+    let reader = open_media_reader(path).unwrap();
+    let mut img = zune_image::image::Image::read(reader, options).unwrap();
+    img.convert_color(ColorSpace::RGBA).unwrap();
+    let (w, h) = img.dimensions();
+    let pixels = img.flatten_to_u8().into_iter().next().unwrap();
+    (w as u32, h as u32, pixels)
+}
+
+/// One PNG chunk (length, type, data, CRC-32 over type+data).
+fn test_png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+    out
+}
+
+/// Builds a minimal PNG file: IHDR (`color_type`, `bit_depth`, `interlace`), optional extra
+/// chunks (PLTE/tRNS), a zlib-compressed IDAT and IEND. `raw_rows` must already include each
+/// scanline's leading filter byte.
+fn write_test_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    color_type: u8,
+    bit_depth: u8,
+    interlace: u8,
+    extra_chunks: &[(&[u8; 4], Vec<u8>)],
+    raw_rows: &[u8],
+) {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(bit_depth);
+    ihdr.push(color_type);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(interlace);
+    png.extend(test_png_chunk(b"IHDR", &ihdr));
+    for (kind, data) in extra_chunks {
+        png.extend(test_png_chunk(kind, data));
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw_rows).unwrap();
+    let idat = encoder.finish().unwrap();
+    png.extend(test_png_chunk(b"IDAT", &idat));
+    png.extend(test_png_chunk(b"IEND", &[]));
+    fs::write(path, png).unwrap();
+}
+
+fn assert_direct_matches_reference(
+    path: &Path,
+    expect_direct: bool,
+    label: &str,
+) -> (u32, u32, Vec<u8>) {
+    let reference = zune_image_rgba_reference(path);
+    let (w, h) = probe_raw_dimensions(path).unwrap_or((0, 0));
+    let options = static_zune_decoder_options(path, 512 * 1024 * 1024, w, h);
+    let direct = if extension_matches(path, ZUNE_JPEG_EXTENSIONS) {
+        decode_static_jpeg_direct(path, options).unwrap()
+    } else {
+        decode_static_png_direct(path, options).unwrap()
+    };
+    if expect_direct {
+        let direct = direct.unwrap_or_else(|| panic!("{label}: direct decode must be taken"));
+        assert_eq!(
+            (direct.0, direct.1, direct.2.len()),
+            (reference.0, reference.1, reference.2.len()),
+            "{label}: dimensions/buffer length must match the zune-image reference"
+        );
+        assert!(
+            direct.2 == reference.2,
+            "{label}: direct decode pixels must match the zune-image reference"
+        );
+    } else {
+        assert!(
+            direct.is_none(),
+            "{label}: direct decode must decline so zune-image keeps its exact output"
+        );
+    }
+    let full = decode_static_with_zune_limits(path).unwrap();
+    assert_eq!(
+        (full.0, full.1, full.2.as_slice()),
+        (reference.0, reference.1, reference.2.as_slice()),
+        "{label}: decode_static_with_zune_limits must match the reference"
+    );
+    reference
+}
+
+#[test]
+pub(crate) fn direct_jpeg_decode_matches_zune_image_reference() {
+    use zune_image::codecs::jpeg::JpegEncoder;
+    use zune_image::image::Image as ZuneImage;
+    use zune_image::traits::EncoderTrait;
+
+    let root = unique_temp_dir("image_loader_direct_jpeg");
+    fs::create_dir_all(&root).unwrap();
+
+    // RGB colour gradient.
+    let (w, h) = (37usize, 23usize);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push((x * 7 % 256) as u8);
+            rgb.push((y * 11 % 256) as u8);
+            rgb.push(((x + y) * 5 % 256) as u8);
+        }
+    }
+    let rgb_path = root.join("colors.jpg");
+    {
+        let image = ZuneImage::from_u8(&rgb, w, h, ColorSpace::RGB);
+        let mut out = Vec::new();
+        JpegEncoder::new().encode(&image, &mut out).unwrap();
+        fs::write(&rgb_path, &out).unwrap();
+    }
+    let (dw, dh, pixels) = assert_direct_matches_reference(&rgb_path, true, "rgb jpeg");
+    assert_eq!((dw, dh), (w as u32, h as u32));
+    assert_eq!(pixels.len(), w * h * 4);
+
+    // Grayscale JPEG (out colorspace RGBA with replicated luma and opaque alpha).
+    let luma: Vec<u8> = (0..w * h).map(|i| ((i * 13) % 256) as u8).collect();
+    let gray_path = root.join("gray.jpg");
+    {
+        let image = ZuneImage::from_u8(&luma, w, h, ColorSpace::Luma);
+        let mut out = Vec::new();
+        JpegEncoder::new().encode(&image, &mut out).unwrap();
+        fs::write(&gray_path, &out).unwrap();
+    }
+    assert_direct_matches_reference(&gray_path, true, "grayscale jpeg");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+pub(crate) fn direct_png_decode_matches_zune_image_reference() {
+    let root = unique_temp_dir("image_loader_direct_png");
+    fs::create_dir_all(&root).unwrap();
+
+    // RGBA with an alpha gradient: the zune-png buffer is already interleaved RGBA.
+    let rgba_path = root.join("rgba.png");
+    let rgba = image::RgbaImage::from_fn(31, 17, |x, y| {
+        image::Rgba([
+            (x * 8 % 256) as u8,
+            (y * 15 % 256) as u8,
+            ((x + y) * 3 % 256) as u8,
+            (40 + (x + y) * 4 % 200) as u8,
+        ])
+    });
+    rgba.save(&rgba_path).unwrap();
+    let (dw, dh, pixels) = assert_direct_matches_reference(&rgba_path, true, "rgba png");
+    assert_eq!((dw, dh), (31, 17));
+    assert_eq!(pixels.len(), 31 * 17 * 4);
+
+    // RGB (no alpha): direct path expands to RGBA with opaque alpha.
+    let rgb_path = root.join("rgb.png");
+    let rgb = image::RgbImage::from_fn(29, 13, |x, y| {
+        image::Rgb([(x * 9 % 256) as u8, (y * 19 % 256) as u8, 200])
+    });
+    rgb.save(&rgb_path).unwrap();
+    assert_direct_matches_reference(&rgb_path, true, "rgb png");
+
+    // Grayscale (Luma): expanded to RGBA with replicated luma and opaque alpha.
+    let gray_path = root.join("gray.png");
+    let gray =
+        image::GrayImage::from_fn(23, 11, |x, y| image::Luma([((x * 11 + y * 7) % 256) as u8]));
+    gray.save(&gray_path).unwrap();
+    assert_direct_matches_reference(&gray_path, true, "gray png");
+
+    // Grayscale + alpha (LumaA): expanded to RGBA carrying the alpha channel.
+    let gray_alpha_path = root.join("gray_alpha.png");
+    let gray_alpha = image::ImageBuffer::<image::LumaA<u8>, Vec<u8>>::from_fn(19, 9, |x, y| {
+        image::LumaA([((x * 13) % 256) as u8, (30 + (x + y) * 9 % 200) as u8])
+    });
+    gray_alpha.save(&gray_alpha_path).unwrap();
+    assert_direct_matches_reference(&gray_alpha_path, true, "gray+alpha png");
+
+    // Palette PNG without tRNS (zune-png expands the palette to RGB; direct RGB->RGBA).
+    let palette_path = root.join("palette.png");
+    let plte = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30];
+    let indices = [0u8, 1, 2, 3, 3, 2, 1, 0];
+    let mut rows = Vec::new();
+    for row in indices.chunks_exact(4) {
+        rows.push(0);
+        rows.extend_from_slice(row);
+    }
+    write_test_png(
+        &palette_path,
+        4,
+        2,
+        3,
+        8,
+        0,
+        &[(b"PLTE", plte.clone())],
+        &rows,
+    );
+    assert_direct_matches_reference(&palette_path, true, "palette png");
+
+    // Palette PNG with tRNS (palette expands straight to RGBA).
+    let palette_trns_path = root.join("palette_trns.png");
+    write_test_png(
+        &palette_trns_path,
+        4,
+        2,
+        3,
+        8,
+        0,
+        &[(b"PLTE", plte), (b"tRNS", vec![255, 128, 0])],
+        &rows,
+    );
+    assert_direct_matches_reference(&palette_trns_path, true, "palette+tRNS png");
+
+    // 4-bit grayscale (sub-byte samples expand to 8-bit Luma first).
+    let gray4_path = root.join("gray4.png");
+    write_test_png(&gray4_path, 3, 1, 0, 4, 0, &[], &[0, 0x0F, 0x80]);
+    assert_direct_matches_reference(&gray4_path, true, "4-bit gray png");
+
+    // 16-bit RGB: direct path declines so zune-image's depth conversion stays exact.
+    let rgb16_path = root.join("rgb16.png");
+    let mut rows16 = Vec::new();
+    for _ in 0..2 {
+        rows16.push(0);
+        for value in [0x0102u16, 0x00FF, 0xFF01, 0x1234, 0x8000, 0x7FFF] {
+            rows16.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+    write_test_png(&rgb16_path, 2, 2, 2, 16, 0, &[], &rows16);
+    assert_direct_matches_reference(&rgb16_path, false, "16-bit rgb png");
+
+    // Adam7 interlaced RGBA (5x3): zune-png deinterlaces; direct decode returns the frame.
+    let interlaced_path = root.join("interlaced_rgba.png");
+    const INTERLACED_RGBA_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x03, 0x08, 0x06, 0x00, 0x00, 0x01, 0x2C,
+        0x31, 0xF5, 0x6E, 0x00, 0x00, 0x00, 0x45, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x0D, 0xC9,
+        0xA1, 0x01, 0x80, 0x30, 0x0C, 0x45, 0xC1, 0x37, 0x44, 0x87, 0xC8, 0x10, 0x7F, 0x88, 0x0C,
+        0x11, 0x83, 0xA9, 0xC1, 0x7C, 0x83, 0xA9, 0xC1, 0xD4, 0x60, 0xD0, 0x19, 0x15, 0xCE, 0x1E,
+        0x40, 0xD1, 0xE4, 0x26, 0x09, 0x83, 0x63, 0xA6, 0x73, 0xB5, 0xFD, 0x12, 0x8C, 0x69, 0xB4,
+        0xFE, 0x90, 0xED, 0xDA, 0xA0, 0x71, 0x84, 0xE2, 0x4C, 0xE9, 0xB2, 0xF2, 0x6E, 0xD5, 0xF3,
+        0x01, 0x3F, 0x2A, 0x13, 0x0C, 0x89, 0x7F, 0xFB, 0x93, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    fs::write(&interlaced_path, INTERLACED_RGBA_PNG).unwrap();
+    let (dw, dh, pixels) =
+        assert_direct_matches_reference(&interlaced_path, true, "interlaced png");
+    assert_eq!((dw, dh), (5, 3));
+    // Spot-check that the deinterlaced frame really carries the generated pixels.
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let o = (y * 5 + x) * 4;
+        [pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]]
+    };
+    assert_eq!(pixel(0, 0), [0, 0, 0, 100]);
+    assert_eq!(pixel(4, 2), [160, 120, 120, 150]);
+
+    let _ = fs::remove_dir_all(&root);
+}

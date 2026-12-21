@@ -168,12 +168,36 @@ impl ImageViewer {
         }
     }
 
+    /// Runs the neighbour-probe window that was deferred while the startup window was hidden or
+    /// still DWM-cloaked.
+    pub(crate) fn resume_deferred_solo_probe_after_reveal(&mut self) {
+        if !self.solo_probe_reschedule_pending
+            || !self.startup_window_shown
+            || self.startup_window_cloaked
+        {
+            return;
+        }
+        self.solo_probe_reschedule_pending = false;
+        if self.mode().is_solo() && self.image_list.len() > 1 {
+            if let Some(path) = self.current_media_path() {
+                let media_type = self.current_media_type;
+                self.schedule_solo_probe_window(&path, media_type);
+            }
+        }
+    }
+
     pub(crate) fn schedule_solo_probe_window(
         &mut self,
         current_path: &PathBuf,
         current_media_type: Option<MediaType>,
     ) {
         if self.mode().is_manga() || self.image_list.len() <= 1 {
+            return;
+        }
+        // Neighbour decodes must not compete with the startup reveal: remember the request and
+        // submit it once the window is shown and uncloaked.
+        if !self.startup_window_shown || self.startup_window_cloaked {
+            self.solo_probe_reschedule_pending = true;
             return;
         }
 
@@ -488,7 +512,11 @@ impl ImageViewer {
         // A dimension probe finished: rebuild the window so the neighbor's Image probe is
         // submitted next. Wait until the current batch drains so an in-flight decode is never
         // resubmitted (the worker would otherwise restart the same request).
-        if self.solo_probe_reschedule_pending && !self.solo_probe_coordinator.has_pending_work() {
+        if self.solo_probe_reschedule_pending
+            && self.startup_window_shown
+            && !self.startup_window_cloaked
+            && !self.solo_probe_coordinator.has_pending_work()
+        {
             self.solo_probe_reschedule_pending = false;
             if self.mode().is_solo() && self.image_list.len() > 1 {
                 if let Some(path) = self.current_media_path() {

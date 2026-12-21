@@ -152,6 +152,7 @@ impl LoadedImage {
                     downscale_filter,
                     opts,
                     prefer_raw_thumbnail_or_scaled,
+                    None,
                 ),
             };
         }
@@ -167,6 +168,7 @@ impl LoadedImage {
                     downscale_filter,
                     opts,
                     prefer_raw_thumbnail_or_scaled,
+                    None,
                 ),
             }
         } else {
@@ -178,6 +180,7 @@ impl LoadedImage {
                 gif_filter,
                 opts,
                 prefer_raw_thumbnail_or_scaled,
+                None,
             )
         }
     }

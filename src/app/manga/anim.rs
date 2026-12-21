@@ -218,6 +218,7 @@ impl ImageViewer {
                     gif_filter,
                     &opts,
                     true,
+                    None,
                 )
                 .map(MangaAnimPrepResult::Complete),
             };

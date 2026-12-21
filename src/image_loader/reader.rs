@@ -46,6 +46,36 @@ pub(crate) fn open_media_reader(path: &Path) -> Result<Box<dyn BufReadSeek>, Str
     }
 }
 
+/// Whole-file bytes for an in-memory decoder: a read-only memory map when one can be created,
+/// an owned copy otherwise (empty files, permission/platform constraints).
+pub(crate) enum MediaBytes {
+    Mapped(memmap2::Mmap),
+    Owned(Vec<u8>),
+}
+
+impl MediaBytes {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mapped(mapped) => mapped,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+/// Opens `path` as a contiguous byte slice without copying when memory mapping succeeds; a
+/// `std::io::Cursor` over the slice implements the `BufRead + Seek` bound the zune decoders take.
+pub(crate) fn open_media_bytes(path: &Path) -> Result<MediaBytes, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open file: {}", e))?;
+    // SAFETY: the map is read-only and owned by the returned value; the file is never mutated.
+    match unsafe { MmapOptions::new().map(&file) } {
+        Ok(mapped) => Ok(MediaBytes::Mapped(mapped)),
+        Err(_) => {
+            let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {}", e))?;
+            Ok(MediaBytes::Owned(bytes))
+        }
+    }
+}
+
 pub(crate) fn read_webp_animation_buffer(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("Failed to read WEBP file: {}", e))
 }

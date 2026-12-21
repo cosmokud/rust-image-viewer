@@ -31,6 +31,7 @@ pub(crate) mod platform;
 pub(crate) mod runtime_diag;
 pub(crate) mod settings;
 pub(crate) mod solo;
+pub(crate) mod startup_prewarm;
 pub(crate) mod stash;
 pub(crate) mod state;
 #[cfg(test)]
@@ -66,6 +67,7 @@ pub(crate) use platform::*;
 pub(crate) use runtime_diag::*;
 pub(crate) use settings::*;
 pub(crate) use solo::*;
+pub(crate) use startup_prewarm::*;
 pub(crate) use stash::*;
 pub(crate) use state::*;
 pub(crate) use theme::*;
@@ -315,6 +317,8 @@ pub(crate) struct ImageViewer {
     pub(crate) solo_probe_coordinator: SoloProbeCoordinator,
     /// Active non-blocking media load (if any).
     pub(crate) pending_media_load: Option<PendingMediaLoad>,
+    /// Startup image prewarm receiver adopted for the active pending image load.
+    pub(crate) startup_prewarm_rx: Option<StartupPrewarmReceiver>,
     /// Monotonic request id for async manga-focused video startup.
     pub(crate) next_manga_video_load_request_id: u64,
     /// Latest-only coordinator for async manga-focused video startup.
@@ -1435,6 +1439,7 @@ impl ImageViewer {
             media_load_coordinator: MediaLoadCoordinator::new(),
             solo_probe_coordinator: SoloProbeCoordinator::new(),
             pending_media_load: None,
+            startup_prewarm_rx: None,
             next_manga_video_load_request_id: 1,
             manga_video_load_coordinator: MangaFocusedVideoLoadCoordinator::new(),
             pending_manga_video_load: None,

@@ -285,10 +285,241 @@ impl ImageViewer {
         });
     }
 
+    /// Starts the async image load, or adopts the startup prewarm decode when it was run for
+    /// this exact path and texture side. A rejected/absent prewarm falls back to the normal
+    /// coordinator request.
+    pub(crate) fn start_image_load_or_adopt_prewarm(
+        &mut self,
+        path: &PathBuf,
+        max_texture_side: u32,
+        downscale_filter: FilterType,
+        gif_filter: FilterType,
+    ) {
+        match crate::app::startup_prewarm::adopt_for_load(path, max_texture_side) {
+            PrewarmAdoption::Adopted(rx) => {
+                let request_id = self.next_media_load_request_id;
+                self.next_media_load_request_id =
+                    self.next_media_load_request_id.saturating_add(1).max(1);
+                self.pending_media_load = Some(PendingMediaLoad {
+                    request_id,
+                    path: path.clone(),
+                    kind: PendingMediaLoadKind::Image,
+                    max_texture_side: Some(max_texture_side),
+                    preserve_view_on_complete: false,
+                    started_at: Instant::now(),
+                    show_loading_overlay: true,
+                });
+                self.startup_prewarm_rx = Some(StartupPrewarmReceiver { request_id, rx });
+            }
+            PrewarmAdoption::Rejected | PrewarmAdoption::Absent => {
+                self.start_async_image_load(
+                    path.clone(),
+                    max_texture_side,
+                    downscale_filter,
+                    gif_filter,
+                );
+            }
+        }
+    }
+
+    /// Installs a completed image decode (ordinary worker result or startup prewarm result)
+    /// into the viewer state. Returns `true` when the caller must `continue` the poll loop
+    /// because a streaming animation was started.
+    fn install_pending_image_result(
+        &mut self,
+        preserve_view_on_complete: bool,
+        path: PathBuf,
+        result: Result<AsyncImageLoad, String>,
+    ) -> bool {
+        match result {
+            Ok(loaded) => {
+                // A still frame that completes while a retained placeholder is on
+                // screen keeps that placeholder texture and frozen view until
+                // `update_texture` swaps the new frame in. Closing the gap here
+                // means a Next/Prev pressed in this same frame (before
+                // `update_texture` runs) still captures the visible placeholder
+                // instead of dropping the view to background for a frame.
+                let keep_placeholder_until_texture_upload = self.texture.is_some()
+                    && self.anim_resume_pending.is_none()
+                    && loaded.stream_kind.is_none();
+                if !preserve_view_on_complete && !keep_placeholder_until_texture_upload {
+                    self.consume_deferred_media_view_reset();
+                }
+                self.clear_retained_solo_video_for_image_swap();
+                if !keep_placeholder_until_texture_upload {
+                    self.retained_media_placeholder_visible = false;
+                }
+                // No dimension store here: these are already-oriented display dims, and
+                // the metadata cache stores the raw frame size plus its orientation.
+                // The header probe on the next visit fills it correctly.
+
+                self.cache_loaded_image_first_frame(
+                    &path,
+                    loaded.max_texture_side,
+                    &loaded.image,
+                    loaded.stream_kind,
+                );
+                self.clear_solo_decode_failure(&path);
+                self.solo_dim_memo_store(
+                    &path,
+                    self.metadata_options().options_mask(),
+                    loaded.image.display_dimensions(),
+                );
+                // Resume where the manga placeholder was parked, like video preview
+                // handoff: streamed animations apply it when the stream reaches the
+                // frame; complete/windowed loads apply it immediately. The retained
+                // placeholder texture is cleared only once that is settled below —
+                // clearing it up front flashed frame 0 while the stream caught up.
+                let resume_frame = self.manga_anim_resume_by_path.get(&path).copied();
+                self.image = Some(loaded.image);
+                self.image_changed =
+                    Self::solo_image_load_completion_should_apply_layout(preserve_view_on_complete);
+                if !preserve_view_on_complete {
+                    self.pending_media_layout = false;
+                }
+                self.error_message = None;
+                self.clear_video_playback_unavailable_state();
+                self.schedule_solo_probe_window(&path, Some(MediaType::Image));
+
+                if loaded.stream_kind.is_some() {
+                    if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
+                        &path,
+                        Some(loaded.max_texture_side),
+                        loaded.gif_filter,
+                        &self.metadata_options(),
+                        1,
+                    ) {
+                        self.anim_stream_rx = Some(rx);
+                        self.anim_stream_path = Some(path);
+                        self.anim_stream_done = false;
+                        self.anim_seekbar_total_frames = Some(
+                            self.image
+                                .as_ref()
+                                .map(|image| image.frame_count())
+                                .unwrap_or(1),
+                        );
+                        if resume_frame.is_some_and(|frame| frame > 0) {
+                            self.anim_resume_pending = resume_frame;
+                            self.retained_media_placeholder_visible = true;
+                            self.texture_frame = usize::MAX;
+                        } else {
+                            self.clear_current_image_texture_upload();
+                        }
+                        return true;
+                    }
+                }
+                if keep_placeholder_until_texture_upload {
+                    // Force `update_texture` to upload the completed frame even though
+                    // the previous placeholder texture is still bound.
+                    self.texture_frame = usize::MAX;
+                } else {
+                    self.clear_current_image_texture_upload();
+                }
+                if loaded.stream_kind.is_none() {
+                    if let (Some(frame), Some(img)) = (resume_frame, self.image.as_mut()) {
+                        img.set_frame(frame);
+                    }
+                }
+            }
+            Err(err) => {
+                // Remember the failure: zoom/pan ticks must not resubmit this file.
+                self.memoize_solo_decode_failure(&path);
+                self.discard_retained_solo_media_on_failure();
+                self.error_message = Some(err);
+            }
+        }
+        false
+    }
+
     pub(crate) fn poll_pending_media_load(&mut self, ctx: &egui::Context) {
         let mut applied_any = false;
 
         loop {
+            // A startup prewarm result arrives on its own channel; drain it when it belongs
+            // to the pending image request and feed it through the same installation helper
+            // as a worker result.
+            let prewarm_matches_pending = self
+                .startup_prewarm_rx
+                .as_ref()
+                .zip(self.pending_media_load.as_ref())
+                .is_some_and(|(prewarm, pending)| {
+                    prewarm.request_id == pending.request_id
+                        && pending.kind == PendingMediaLoadKind::Image
+                });
+            if self.startup_prewarm_rx.is_some() && !prewarm_matches_pending {
+                self.startup_prewarm_rx = None;
+            }
+            if prewarm_matches_pending {
+                let polled = self
+                    .startup_prewarm_rx
+                    .as_ref()
+                    .map(|prewarm| prewarm.rx.try_recv());
+                match polled {
+                    Some(Ok(outcome)) => {
+                        let Some(prewarm) = self.startup_prewarm_rx.take() else {
+                            continue;
+                        };
+                        let Some(pending) = self.pending_media_load.take() else {
+                            continue;
+                        };
+                        if prewarm.request_id != pending.request_id {
+                            continue;
+                        }
+                        let worker_elapsed = outcome.worker_elapsed;
+                        let total_elapsed = outcome.started_at.elapsed();
+                        self.perf_metrics
+                            .record(Metric::LoadMediaAsyncMs, total_elapsed);
+                        self.perf_metrics
+                            .record(Metric::LoadMediaAsyncWorkerMs, worker_elapsed);
+                        self.perf_metrics.record(
+                            Metric::LoadMediaAsyncQueueMs,
+                            total_elapsed.saturating_sub(worker_elapsed),
+                        );
+                        let max_texture_side =
+                            pending.max_texture_side.unwrap_or(outcome.target_side_used);
+                        let gif_filter = self.config.gif_resize_filter.to_image_filter();
+                        let result = outcome.result.map(|(image, stream_kind)| AsyncImageLoad {
+                            image,
+                            stream_kind,
+                            max_texture_side,
+                            gif_filter,
+                        });
+                        if self.install_pending_image_result(
+                            pending.preserve_view_on_complete,
+                            pending.path,
+                            result,
+                        ) {
+                            continue;
+                        }
+                        applied_any = true;
+                        continue;
+                    }
+                    Some(Err(crossbeam_channel::TryRecvError::Empty)) => {}
+                    Some(Err(crossbeam_channel::TryRecvError::Disconnected)) => {
+                        // The prewarm thread vanished without a result: restart the same
+                        // request on the normal async worker path.
+                        self.startup_prewarm_rx = None;
+                        if let Some(pending) = self.pending_media_load.take() {
+                            let path = pending.path;
+                            let max_texture_side =
+                                pending.max_texture_side.unwrap_or(self.max_texture_side);
+                            let downscale_filter = self.config.downscale_filter.to_image_filter();
+                            let gif_filter = self.config.gif_resize_filter.to_image_filter();
+                            if !pending.preserve_view_on_complete {
+                                self.start_async_image_load(
+                                    path,
+                                    max_texture_side,
+                                    downscale_filter,
+                                    gif_filter,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+
             let result = match self.media_load_coordinator.try_recv() {
                 Ok(result) => result,
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
@@ -326,7 +557,6 @@ impl ImageViewer {
             let Some(pending) = self.pending_media_load.take() else {
                 continue;
             };
-
             let total_elapsed = pending.started_at.elapsed();
             self.perf_metrics
                 .record(Metric::LoadMediaAsyncMs, total_elapsed);
@@ -338,106 +568,15 @@ impl ImageViewer {
             );
 
             match result {
-                MediaLoadResult::Image { path, result, .. } => match result {
-                    Ok(loaded) => {
-                        // A still frame that completes while a retained placeholder is on
-                        // screen keeps that placeholder texture and frozen view until
-                        // `update_texture` swaps the new frame in. Closing the gap here
-                        // means a Next/Prev pressed in this same frame (before
-                        // `update_texture` runs) still captures the visible placeholder
-                        // instead of dropping the view to background for a frame.
-                        let keep_placeholder_until_texture_upload = self.texture.is_some()
-                            && self.anim_resume_pending.is_none()
-                            && loaded.stream_kind.is_none();
-                        if !pending.preserve_view_on_complete
-                            && !keep_placeholder_until_texture_upload
-                        {
-                            self.consume_deferred_media_view_reset();
-                        }
-                        self.clear_retained_solo_video_for_image_swap();
-                        if !keep_placeholder_until_texture_upload {
-                            self.retained_media_placeholder_visible = false;
-                        }
-                        // No dimension store here: these are already-oriented display dims, and
-                        // the metadata cache stores the raw frame size plus its orientation.
-                        // The header probe on the next visit fills it correctly.
-
-                        self.cache_loaded_image_first_frame(
-                            &path,
-                            loaded.max_texture_side,
-                            &loaded.image,
-                            loaded.stream_kind,
-                        );
-                        self.clear_solo_decode_failure(&path);
-                        self.solo_dim_memo_store(
-                            &path,
-                            self.metadata_options().options_mask(),
-                            loaded.image.display_dimensions(),
-                        );
-                        // Resume where the manga placeholder was parked, like video preview
-                        // handoff: streamed animations apply it when the stream reaches the
-                        // frame; complete/windowed loads apply it immediately. The retained
-                        // placeholder texture is cleared only once that is settled below —
-                        // clearing it up front flashed frame 0 while the stream caught up.
-                        let resume_frame = self.manga_anim_resume_by_path.get(&path).copied();
-                        self.image = Some(loaded.image);
-                        self.image_changed = Self::solo_image_load_completion_should_apply_layout(
-                            pending.preserve_view_on_complete,
-                        );
-                        if !pending.preserve_view_on_complete {
-                            self.pending_media_layout = false;
-                        }
-                        self.error_message = None;
-                        self.clear_video_playback_unavailable_state();
-                        self.schedule_solo_probe_window(&path, Some(MediaType::Image));
-
-                        if loaded.stream_kind.is_some() {
-                            if let Some(rx) = LoadedImage::start_streaming_animation_with_options(
-                                &path,
-                                Some(loaded.max_texture_side),
-                                loaded.gif_filter,
-                                &self.metadata_options(),
-                                1,
-                            ) {
-                                self.anim_stream_rx = Some(rx);
-                                self.anim_stream_path = Some(path);
-                                self.anim_stream_done = false;
-                                self.anim_seekbar_total_frames = Some(
-                                    self.image
-                                        .as_ref()
-                                        .map(|image| image.frame_count())
-                                        .unwrap_or(1),
-                                );
-                                if resume_frame.is_some_and(|frame| frame > 0) {
-                                    self.anim_resume_pending = resume_frame;
-                                    self.retained_media_placeholder_visible = true;
-                                    self.texture_frame = usize::MAX;
-                                } else {
-                                    self.clear_current_image_texture_upload();
-                                }
-                                continue;
-                            }
-                        }
-                        if keep_placeholder_until_texture_upload {
-                            // Force `update_texture` to upload the completed frame even though
-                            // the previous placeholder texture is still bound.
-                            self.texture_frame = usize::MAX;
-                        } else {
-                            self.clear_current_image_texture_upload();
-                        }
-                        if loaded.stream_kind.is_none() {
-                            if let (Some(frame), Some(img)) = (resume_frame, self.image.as_mut()) {
-                                img.set_frame(frame);
-                            }
-                        }
+                MediaLoadResult::Image { path, result, .. } => {
+                    if self.install_pending_image_result(
+                        pending.preserve_view_on_complete,
+                        path,
+                        result,
+                    ) {
+                        continue;
                     }
-                    Err(err) => {
-                        // Remember the failure: zoom/pan ticks must not resubmit this file.
-                        self.memoize_solo_decode_failure(&path);
-                        self.discard_retained_solo_media_on_failure();
-                        self.error_message = Some(err);
-                    }
-                },
+                }
                 MediaLoadResult::Video {
                     path,
                     result,

@@ -1608,10 +1608,15 @@ pub(crate) struct MediaLoadCoordinator {
     pub(crate) latest_request: Arc<Mutex<Option<MediaLoadRequest>>>,
     pub(crate) wake_tx: crossbeam_channel::Sender<()>,
     pub(crate) result_rx: crossbeam_channel::Receiver<MediaLoadResult>,
+    /// Asks the UI thread to repaint as soon as the worker sends a result.
+    pub(crate) wake_callback: Arc<Mutex<Option<MediaLoadWakeCallback>>>,
     /// Lets a test deliver a worker result without decoding a file.
     #[cfg(test)]
     pub(crate) test_result_tx: crossbeam_channel::Sender<MediaLoadResult>,
 }
+
+/// Wake callback shared between a background coordinator and the UI event loop.
+pub(crate) type MediaLoadWakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub(crate) struct SoloProbeCoordinator {
     pub(crate) latest_batch: Arc<Mutex<Option<Vec<SoloProbeRequest>>>>,
@@ -1624,23 +1629,36 @@ pub(crate) struct SoloProbeCoordinator {
 impl MediaLoadCoordinator {
     pub(crate) fn new() -> Self {
         let latest_request: Arc<Mutex<Option<MediaLoadRequest>>> = Arc::new(Mutex::new(None));
+        let wake_callback: Arc<Mutex<Option<MediaLoadWakeCallback>>> = Arc::new(Mutex::new(None));
         let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
         let (result_tx, result_rx) = crossbeam_channel::bounded::<MediaLoadResult>(8);
 
         let latest_request_worker = Arc::clone(&latest_request);
+        let wake_callback_worker = Arc::clone(&wake_callback);
         #[cfg(test)]
         let test_result_tx = result_tx.clone();
         crate::async_runtime::spawn_blocking_or_thread("media-load-coordinator", move || {
-            run_media_load_coordinator(latest_request_worker, wake_rx, result_tx);
+            run_media_load_coordinator(
+                latest_request_worker,
+                wake_rx,
+                result_tx,
+                wake_callback_worker,
+            );
         });
 
         Self {
             latest_request,
             wake_tx,
             result_rx,
+            wake_callback,
             #[cfg(test)]
             test_result_tx,
         }
+    }
+
+    /// Registers the callback that wakes the UI thread when a load result is sent.
+    pub(crate) fn set_wake_callback(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *self.wake_callback.lock() = Some(Arc::new(wake));
     }
 
     pub(crate) fn submit(&self, request: MediaLoadRequest) {

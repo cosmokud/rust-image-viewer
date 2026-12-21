@@ -111,7 +111,7 @@ impl ImageViewer {
             return false;
         }
 
-        if !self.startup_ready_to_show() {
+        if !self.startup_ready_to_show(ctx) {
             return false;
         }
 
@@ -156,8 +156,24 @@ impl ImageViewer {
                     let height = (outer.y * ppp).round() as i32;
                     let left = (position.x * ppp).round() as i32;
                     let top = (position.y * ppp).round() as i32;
-                    placed_synchronously =
-                        crate::windows_env::set_window_rect(hwnd, left, top, width, height);
+                    // `window_rect` and `set_window_rect` both address the physical outer window
+                    // rectangle. Skip the placement when the window already sits at the exact
+                    // target: re-issuing it runs winit's SetWindowLongW + SetWindowPos path,
+                    // which emits a spurious WM_SIZE/Resized that reconfigures the surface just
+                    // before reveal.
+                    let already_placed =
+                        crate::windows_env::window_rect(hwnd).is_some_and(|rect| {
+                            rect.left == left
+                                && rect.top == top
+                                && rect.right - rect.left == width
+                                && rect.bottom - rect.top == height
+                        });
+                    if already_placed {
+                        placed_synchronously = true;
+                    } else {
+                        placed_synchronously =
+                            crate::windows_env::set_window_rect(hwnd, left, top, width, height);
+                    }
                 }
             }
             if !placed_synchronously {
@@ -166,7 +182,20 @@ impl ImageViewer {
             }
         }
 
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = self.resolved_main_hwnd();
+            // eframe already calls `set_visible(true)` once the first frame was painted. Asking
+            // for `Visible(true)` on an already visible window re-enters winit's visibility path
+            // and its window-style rewrite, so only send it when the window is still hidden.
+            if hwnd.is_null() || !crate::windows_env::is_window_visible(hwnd) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         self.startup_window_shown = true;
         if self.startup_window_cloaked {
             let ppp = ctx.pixels_per_point();
@@ -180,6 +209,8 @@ impl ImageViewer {
                 Instant::now(),
             ));
             ctx.request_repaint();
+        } else {
+            self.resume_deferred_solo_probe_after_reveal();
         }
         self.needs_repaint = true;
         true
@@ -207,6 +238,7 @@ impl ImageViewer {
         }
         self.startup_window_cloaked = false;
         self.startup_reveal = None;
+        self.resume_deferred_solo_probe_after_reveal();
     }
 
     #[allow(dead_code)]

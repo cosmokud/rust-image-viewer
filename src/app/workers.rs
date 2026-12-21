@@ -10,6 +10,7 @@ pub(crate) fn run_media_load_coordinator(
     latest_request: Arc<Mutex<Option<MediaLoadRequest>>>,
     wake_rx: crossbeam_channel::Receiver<()>,
     result_tx: crossbeam_channel::Sender<MediaLoadResult>,
+    wake_callback: Arc<Mutex<Option<MediaLoadWakeCallback>>>,
 ) {
     while wake_rx.recv().is_ok() {
         loop {
@@ -23,12 +24,58 @@ pub(crate) fn run_media_load_coordinator(
             if result_tx.send(result).is_err() {
                 return;
             }
+            let wake = wake_callback.lock().as_ref().cloned();
+            if let Some(wake) = wake {
+                wake();
+            }
 
             if latest_request.lock().is_none() {
                 break;
             }
         }
     }
+}
+
+/// Shared image decode body for the media-load coordinator and the startup prewarm thread.
+///
+/// `prefetched_probe` carries a probe the caller already ran (the startup prewarm thread)
+/// so the static decode path does not open and parse the file a second time; ordinary worker
+/// requests pass `None`. Returns the decoded image plus its streaming animation format.
+pub(crate) fn decode_image_request(
+    path: &Path,
+    max_texture_side: u32,
+    downscale_filter: FilterType,
+    gif_filter: FilterType,
+    metadata_options: &crate::image_metadata::MetadataOptions,
+    prefetched_probe: Option<crate::image_loader::ProbedImage>,
+) -> Result<(LoadedImage, Option<crate::image_loader::AnimationFormat>), String> {
+    // Primary Solo/Floating load: never trade the frame for an embedded RAW preview.
+    // Streamable animations (WebP, and GIFs under the full-decode budget) load frame 1
+    // here and stream the rest in the background; everything else loads in one piece
+    // (over-budget GIFs take the windowed loader, statics decode normally).
+    let stream_kind =
+        LoadedImage::animation_stream_kind(path, Some(max_texture_side), metadata_options);
+    let loaded = if stream_kind.is_some() {
+        LoadedImage::load_first_frame_only_with_options(
+            path,
+            Some(max_texture_side),
+            downscale_filter,
+            gif_filter,
+            metadata_options,
+            false,
+        )
+    } else {
+        LoadedImage::load_with_max_texture_side_and_options(
+            path,
+            Some(max_texture_side),
+            downscale_filter,
+            gif_filter,
+            metadata_options,
+            false,
+            prefetched_probe,
+        )
+    };
+    loaded.map(|image| (image, stream_kind))
 }
 
 pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoadResult {
@@ -43,35 +90,15 @@ pub(crate) fn process_media_load_request(request: MediaLoadRequest) -> MediaLoad
             gif_filter,
             metadata_options,
         } => {
-            // Primary Solo/Floating load: never trade the frame for an embedded RAW preview.
-            // Streamable animations (WebP, and GIFs under the full-decode budget) load frame 1
-            // here and stream the rest in the background; everything else loads in one piece
-            // (over-budget GIFs take the windowed loader, statics decode normally).
-            let stream_kind = LoadedImage::animation_stream_kind(
+            let result = decode_image_request(
                 &path,
-                Some(max_texture_side),
+                max_texture_side,
+                downscale_filter,
+                gif_filter,
                 &metadata_options,
-            );
-            let loaded = if stream_kind.is_some() {
-                LoadedImage::load_first_frame_only_with_options(
-                    &path,
-                    Some(max_texture_side),
-                    downscale_filter,
-                    gif_filter,
-                    &metadata_options,
-                    false,
-                )
-            } else {
-                LoadedImage::load_with_max_texture_side_and_options(
-                    &path,
-                    Some(max_texture_side),
-                    downscale_filter,
-                    gif_filter,
-                    &metadata_options,
-                    false,
-                )
-            };
-            let result = loaded.map(|image| AsyncImageLoad {
+                None,
+            )
+            .map(|(image, stream_kind)| AsyncImageLoad {
                 image,
                 stream_kind,
                 max_texture_side,

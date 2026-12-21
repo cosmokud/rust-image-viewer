@@ -12,6 +12,7 @@ use crate::prelude::*;
 /// thread-local, and winit's window creation then fails `OleInitialize` with
 /// `RPC_E_CHANGED_MODE` on a main thread already in an MTA. A scoped worker's COM drops
 /// when the thread exits; a panicked probe reads as unknown dimensions.
+#[allow(dead_code)]
 fn probe_dimensions_off_thread(path: &PathBuf, opts: MetadataOptions) -> Option<(u32, u32)> {
     std::thread::scope(|scope| {
         scope
@@ -77,6 +78,10 @@ pub(crate) fn main() -> eframe::Result<()> {
 
     // Load config early to check single_instance setting
     let config = Config::load();
+    // Decoder-rank atomics and the pending GStreamer preference must be in place before any
+    // prewarm worker can decode (no GStreamer init here). `with_config` applies them again,
+    // which is idempotent.
+    crate::app::apply_decoder_preferences_from_config(&config);
     configure_metadata_cache_size_limit(config.metadata_cache_max_size_mb);
     set_metadata_cache_enabled(false);
 
@@ -132,10 +137,15 @@ pub(crate) fn main() -> eframe::Result<()> {
         match get_media_type(file_path) {
             Some(MediaType::Image) => {
                 // Startup sizing intentionally bypasses metadata_cache.redb to keep single-file
-                // launches independent from cache size. Off-thread: see the helper.
-                let (img_w, img_h) =
-                    probe_dimensions_off_thread(file_path, MetadataOptions::from_config(&config))
-                        .unwrap_or((800, 600));
+                // launches independent from cache size. The prewarm thread probes once (off the
+                // UI thread: WIC/COM) and immediately decodes the first image at the texture
+                // side the viewer will request, overlapping that work with eframe/wgpu startup.
+                let (img_w, img_h) = crate::app::startup_prewarm::spawn_startup_image_prewarm(
+                    file_path.clone(),
+                    &config,
+                    screen_size,
+                )
+                .unwrap_or((800, 600));
                 let img_w = img_w as f32;
                 let img_h = img_h as f32;
 
@@ -201,6 +211,13 @@ pub(crate) fn main() -> eframe::Result<()> {
     };
 
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    // Release builds still enable `VALIDATION_INDIRECT_CALL`, which makes wgpu compile its
+    // indirect-call validation compute pipelines even though this viewer never issues indirect
+    // draws/dispatches. Strip it before the env override runs, so an explicit
+    // `WGPU_VALIDATION_INDIRECT_CALL=1` still turns it back on.
+    wgpu_setup.instance_descriptor.flags = (eframe::wgpu::InstanceFlags::from_build_config()
+        & !eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL)
+        .with_env();
     #[cfg(target_os = "windows")]
     {
         wgpu_setup.instance_descriptor.backends =

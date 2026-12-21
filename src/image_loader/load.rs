@@ -54,11 +54,15 @@ impl LoadedImage {
             gif_filter,
             &MetadataOptions::default(),
             false,
+            None,
         )
     }
 
     /// [`Self::load_with_max_texture_side`] with metadata options and the RAW thumbnail
     /// preference.
+    ///
+    /// `prefetched_probe` carries a header probe the caller already ran (the startup
+    /// prewarm thread); every ordinary caller passes `None`.
     pub fn load_with_max_texture_side_and_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -66,6 +70,7 @@ impl LoadedImage {
         gif_filter: FilterType,
         opts: &MetadataOptions,
         prefer_raw_thumbnail_or_scaled: bool,
+        prefetched_probe: Option<ProbedImage>,
     ) -> Result<Self, String> {
         if extension_is(path, "gif") {
             Self::load_gif_with_options(path, max_texture_side, gif_filter, opts)
@@ -80,6 +85,7 @@ impl LoadedImage {
                     downscale_filter,
                     opts,
                     prefer_raw_thumbnail_or_scaled,
+                    prefetched_probe,
                 ),
             }
         } else if extension_is(path, "png") && Self::is_animated_png(path) {
@@ -93,6 +99,7 @@ impl LoadedImage {
                     downscale_filter,
                     opts,
                     prefer_raw_thumbnail_or_scaled,
+                    prefetched_probe,
                 ),
             }
         } else {
@@ -102,6 +109,7 @@ impl LoadedImage {
                 downscale_filter,
                 opts,
                 prefer_raw_thumbnail_or_scaled,
+                prefetched_probe,
             )
         }
     }

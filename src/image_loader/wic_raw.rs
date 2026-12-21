@@ -1302,7 +1302,7 @@ mod tests {
         if let Ok(frame) = load_wic_raw_rgba(&temp, 0, false) {
             let off = crate::image_metadata::MetadataOptions::none();
             let (_, _, off_w, off_h, _) =
-                LoadedImage::load_static_raw_rgba_with_options(&temp, None, &off, false)
+                LoadedImage::load_static_raw_rgba_with_options(&temp, None, &off, false, None)
                     .expect("tiled decode with metadata off");
             assert_eq!(
                 (off_w, off_h),
@@ -1320,7 +1320,7 @@ mod tests {
                 orientation,
             );
             let (_, _, on_w, on_h, _) =
-                LoadedImage::load_static_raw_rgba_with_options(&temp, None, &exif_on, false)
+                LoadedImage::load_static_raw_rgba_with_options(&temp, None, &exif_on, false, None)
                     .expect("tiled decode with EXIF on");
             assert_eq!(
                 (on_w, on_h),

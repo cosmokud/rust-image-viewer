@@ -123,6 +123,15 @@ impl ImageViewer {
         &self,
         item_screen_max_side: f32,
     ) -> u32 {
+        if self.mode().is_solo() {
+            // Solo mode has no strip side cap: the ceiling is the adapter limit, so the
+            // shared pure formula is used verbatim by both the viewer and the startup prewarm.
+            return Self::solo_target_texture_side_for_display_max(
+                item_screen_max_side,
+                self.screen_size.x,
+                self.max_texture_side,
+            );
+        }
         let max_side = self.manga_strip_lod_side_cap();
         let scaled = (item_screen_max_side.max(1.0)
             * Self::MANGA_DYNAMIC_TARGET_OVERSCAN
