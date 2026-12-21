@@ -23,6 +23,7 @@ You will usually need:
 - A Windows machine
 - GStreamer 64-bit MSVC runtime (for video playback)
 - GStreamer development package (if building from source)
+- NASM on `PATH` (builds the `libjpeg-turbo` SIMD kernels for the default `turbojpeg` feature)
 - `PKG_CONFIG_PATH` set to GStreamer's `pkgconfig` folder when auto-detection is not enough
 
 Example PowerShell setup:
