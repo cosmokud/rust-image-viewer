@@ -133,14 +133,33 @@ impl ImageViewer {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 
+    /// Whether a fullscreen toggle keeps the strip-return context latched.
+    ///
+    /// A title-bar restore from solo fullscreen exits to floating while remembering the strip it
+    /// came from: the snapshot, scroll and preserved cache stay intact so re-entering solo
+    /// fullscreen can still return to the exact strip state through right-click / layout buttons.
+    pub(crate) fn preserves_strip_return_on_fullscreen_toggle(
+        &self,
+        entering_fullscreen: bool,
+        toggled_from_titlebar: bool,
+    ) -> bool {
+        !entering_fullscreen
+            && toggled_from_titlebar
+            && self.mode().is_solo_fullscreen()
+            && self.mode_state.strip_return_layout().is_some()
+    }
+
     pub(crate) fn request_shortcut_fullscreen_toggle(&mut self) {
         self.stop_manga_autoscroll();
 
-        self.clear_strip_return_context();
+        let entering_fullscreen = !self.mode().is_fullscreen();
+        if !entering_fullscreen {
+            self.clear_strip_return_context();
+        }
         self.mode_state.clear_titlebar_latches();
         self.toggle_fullscreen_from_titlebar = false;
 
-        if !self.mode().is_fullscreen() {
+        if entering_fullscreen {
             if self.config.maximize_to_borderless_fullscreen {
                 self.toggle_fullscreen_force_borderless = true;
             }

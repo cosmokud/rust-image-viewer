@@ -291,9 +291,11 @@ impl ModeState {
     pub fn current_titlebar_return_mode(&self) -> TitlebarToggleReturnMode {
         if self.mode.is_manga() {
             TitlebarToggleReturnMode::Manga(self.mode.layout())
-        } else if let Some(layout) = self.return_mode_for_fullscreen_toggle() {
-            TitlebarToggleReturnMode::Manga(layout)
         } else {
+            // A solo fullscreen opened from a strip is still solo fullscreen: restoring to
+            // floating and maximizing again must return to that solo state, not force the
+            // strip layout. The strip return context stays latched for the explicit strip
+            // return path (right-click / layout button).
             TitlebarToggleReturnMode::Fullscreen
         }
     }
@@ -594,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn current_titlebar_return_mode_uses_strip_return_in_fullscreen_solo() {
+    fn current_titlebar_return_mode_keeps_fullscreen_solo_from_strip() {
         let mut state = state(strip(MangaLayoutMode::Masonry));
         state.transition(ModeEvent::OpenSolo {
             layout: MangaLayoutMode::Masonry,
@@ -603,7 +605,46 @@ mod tests {
 
         assert_eq!(
             state.current_titlebar_return_mode(),
-            TitlebarToggleReturnMode::Manga(MangaLayoutMode::Masonry)
+            TitlebarToggleReturnMode::Fullscreen
+        );
+        // The explicit strip return context is still intact for right-click/layout button.
+        assert_eq!(state.strip_return_layout(), Some(MangaLayoutMode::Masonry));
+        assert_eq!(
+            state.return_mode_for_fullscreen_toggle(),
+            Some(MangaLayoutMode::Masonry)
+        );
+    }
+
+    #[test]
+    fn titlebar_restore_and_reentry_from_solo_fullscreen_stays_solo_with_strip_return() {
+        let mut state = state(strip(MangaLayoutMode::Gallery));
+        state.transition(ModeEvent::OpenSolo {
+            layout: MangaLayoutMode::Gallery,
+            button_only: false,
+        });
+
+        // Title-bar restore from solo fullscreen: remember solo fullscreen, exit to floating.
+        let return_mode = state.current_titlebar_return_mode();
+        state.set_titlebar_previous(Some(return_mode));
+        assert_eq!(
+            state.transition(ModeEvent::ExitFullscreen),
+            floating(MangaLayoutMode::Gallery)
+        );
+        assert_eq!(state.strip_return_layout(), Some(MangaLayoutMode::Gallery));
+
+        // Title-bar maximize again: back to solo fullscreen, not the strip.
+        let previous = state.titlebar_previous_mode().unwrap();
+        state.transition(ModeEvent::RequestTitlebarReentry(Some(previous)));
+        assert_eq!(state.titlebar_pending_restore_layout(), None);
+        assert_eq!(state.mode(), floating(MangaLayoutMode::Gallery));
+        assert_eq!(
+            state.transition(ModeEvent::EnterFullscreen),
+            fullscreen(MangaLayoutMode::Gallery)
+        );
+        assert_eq!(state.strip_return_layout(), Some(MangaLayoutMode::Gallery));
+        assert_eq!(
+            state.return_mode_for_fullscreen_toggle(),
+            Some(MangaLayoutMode::Gallery)
         );
     }
 

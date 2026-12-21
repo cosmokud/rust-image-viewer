@@ -10859,6 +10859,185 @@ pub(crate) fn titlebar_strip_restore_keeps_display_refit_queued_for_strip() {
 }
 
 #[test]
+pub(crate) fn strip_return_preservation_applies_to_titlebar_exit_from_solo_fullscreen() {
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(&mut viewer, Mode::FullscreenSolo(MangaLayoutMode::Masonry));
+    viewer
+        .mode_state
+        .set_strip_return_layout(MangaLayoutMode::Masonry);
+
+    assert!(viewer.preserves_strip_return_on_fullscreen_toggle(false, true));
+    assert!(
+        !viewer.preserves_strip_return_on_fullscreen_toggle(true, true),
+        "entering fullscreen never discards or needs to preserve the context here"
+    );
+    assert!(
+        !viewer.preserves_strip_return_on_fullscreen_toggle(false, false),
+        "non-titlebar exits use the existing strip-return path"
+    );
+
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    assert!(!viewer.preserves_strip_return_on_fullscreen_toggle(false, true));
+
+    set_test_mode(&mut viewer, Mode::FullscreenSolo(MangaLayoutMode::Masonry));
+    viewer.clear_strip_return_context();
+    assert!(!viewer.preserves_strip_return_on_fullscreen_toggle(false, true));
+}
+
+#[test]
+pub(crate) fn titlebar_exit_from_solo_fullscreen_round_trips_with_strip_return_intact() {
+    let dir =
+        std::env::temp_dir().join(format!("riv-solo-fullscreen-return-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = ["page0.png", "page1.png", "page2.png"]
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            std::fs::write(&path, []).unwrap();
+            path
+        })
+        .collect();
+
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Masonry));
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+    viewer.set_image_list_raw(files);
+    viewer.set_current_index_clamped(1);
+    viewer.zoom = 1.75;
+    viewer.zoom_target = 1.75;
+    viewer.offset = egui::vec2(12.0, -8.0);
+    viewer.manga_scroll_offset = 420.0;
+    viewer.manga_scroll_target = 420.0;
+    viewer.activate_strip_return_context(MangaLayoutMode::Masonry, 1);
+    let expected_state = viewer
+        .strip_return_masonry_state
+        .expect("strip return must capture masonry state");
+    let expected_snapshot = viewer
+        .strip_return_masonry_list_snapshot
+        .clone()
+        .expect("strip return must capture the list snapshot");
+    assert!(viewer.strip_return_preserve_masonry_cache);
+
+    viewer.mode_transition(ModeEvent::OpenSolo {
+        layout: MangaLayoutMode::Masonry,
+        button_only: false,
+    });
+    assert_eq!(
+        viewer.mode(),
+        Mode::FullscreenSolo(MangaLayoutMode::Masonry)
+    );
+
+    // Title-bar Restore exits to floating and must remember solo fullscreen, not force strip.
+    let return_mode = viewer.mode_state.current_titlebar_return_mode();
+    assert_eq!(return_mode, TitlebarToggleReturnMode::Fullscreen);
+    viewer.mode_state.set_titlebar_previous(Some(return_mode));
+    viewer.mode_transition(ModeEvent::ExitFullscreen);
+    assert_eq!(viewer.mode(), Mode::FloatingSolo(MangaLayoutMode::Masonry));
+    assert_eq!(
+        viewer.mode_state.strip_return_layout(),
+        Some(MangaLayoutMode::Masonry)
+    );
+    assert_eq!(
+        viewer.strip_return_masonry_list_snapshot.as_ref(),
+        Some(&expected_snapshot)
+    );
+    assert!(viewer.strip_return_preserve_masonry_cache);
+    let kept_state = viewer.strip_return_masonry_state.expect("kept strip state");
+    assert_eq!(kept_state.zoom, expected_state.zoom);
+    assert_eq!(kept_state.zoom_target, expected_state.zoom_target);
+    assert_eq!(kept_state.offset, expected_state.offset);
+    assert_eq!(kept_state.scroll_offset, expected_state.scroll_offset);
+    assert_eq!(kept_state.scroll_target, expected_state.scroll_target);
+    assert_eq!(kept_state.opened_index, expected_state.opened_index);
+    assert_eq!(kept_state.list_signature, expected_state.list_signature);
+
+    // Title-bar maximize returns to solo fullscreen, not the strip layout.
+    let previous = viewer
+        .mode_state
+        .titlebar_previous_mode()
+        .expect("titlebar restore must remember the return mode");
+    assert_eq!(previous, TitlebarToggleReturnMode::Fullscreen);
+    viewer.request_titlebar_fullscreen_reentry(Some(previous));
+    assert_eq!(viewer.mode_state.titlebar_pending_restore_layout(), None);
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    assert_eq!(
+        viewer.mode(),
+        Mode::FullscreenSolo(MangaLayoutMode::Masonry)
+    );
+    assert_eq!(
+        viewer.mode_state.return_mode_for_fullscreen_toggle(),
+        Some(MangaLayoutMode::Masonry)
+    );
+    viewer.toggle_fullscreen = false;
+    viewer.toggle_fullscreen_from_titlebar = false;
+
+    // The default right-click path still returns to the exact strip state.
+    viewer.request_goto_file_fullscreen_toggle();
+    assert_eq!(viewer.mode(), Mode::Strip(MangaLayoutMode::Masonry));
+    assert_eq!(viewer.current_index, 1);
+    assert_eq!(viewer.zoom, expected_state.zoom);
+    assert_eq!(viewer.zoom_target, expected_state.zoom_target);
+    assert_eq!(viewer.offset, expected_state.offset);
+    assert_eq!(viewer.mode_state.strip_return_layout(), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+pub(crate) fn fullscreen_shortcut_preserves_strip_return_when_entering_from_floating() {
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::Gallery));
+    viewer
+        .mode_state
+        .set_strip_return_layout(MangaLayoutMode::Gallery);
+    viewer.strip_return_masonry_state = Some(MasonryReturnState {
+        zoom: 1.5,
+        zoom_target: 1.5,
+        offset: egui::vec2(4.0, 6.0),
+        scroll_offset: 120.0,
+        scroll_target: 120.0,
+        opened_index: 0,
+        list_signature: 7,
+    });
+    viewer.strip_return_masonry_list_snapshot = Some(vec![PathBuf::from("page0.png")]);
+    viewer.strip_return_preserve_masonry_cache = true;
+    viewer
+        .mode_state
+        .set_titlebar_previous(Some(TitlebarToggleReturnMode::Fullscreen));
+
+    viewer.request_shortcut_fullscreen_toggle();
+
+    assert!(viewer.toggle_fullscreen);
+    assert!(!viewer.toggle_fullscreen_from_titlebar);
+    assert_eq!(
+        viewer.mode_state.strip_return_layout(),
+        Some(MangaLayoutMode::Gallery)
+    );
+    assert_eq!(
+        viewer.mode_state.return_mode_for_fullscreen_toggle(),
+        Some(MangaLayoutMode::Gallery)
+    );
+    assert!(viewer.strip_return_masonry_state.is_some());
+    assert_eq!(
+        viewer.strip_return_masonry_list_snapshot,
+        Some(vec![PathBuf::from("page0.png")])
+    );
+    assert!(viewer.strip_return_preserve_masonry_cache);
+    assert!(viewer.mode_state.titlebar_previous_mode().is_none());
+
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    assert_eq!(
+        viewer.mode(),
+        Mode::FullscreenSolo(MangaLayoutMode::Gallery)
+    );
+    assert_eq!(
+        viewer.mode_state.return_mode_for_fullscreen_toggle(),
+        Some(MangaLayoutMode::Gallery)
+    );
+}
+
+#[test]
 pub(crate) fn return_to_strip_keeps_cover_armed_while_placement_pending() {
     let mut viewer = floating_media_viewer(400, 300);
     set_test_mode(

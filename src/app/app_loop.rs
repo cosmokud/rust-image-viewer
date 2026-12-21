@@ -411,16 +411,10 @@ impl ImageViewer {
             }
             let entering_titlebar_strip = toggled_from_titlebar
                 && self.mode_state.titlebar_pending_restore_layout().is_some();
-            let preserve_strip_return_context = !entering_fullscreen
-                && toggled_from_titlebar
-                && self
-                    .mode_state
-                    .return_mode_for_fullscreen_toggle()
-                    .is_some()
-                && matches!(
-                    self.mode_state.titlebar_previous_mode(),
-                    Some(TitlebarToggleReturnMode::Manga(_))
-                );
+            let preserve_strip_return_context = self.preserves_strip_return_on_fullscreen_toggle(
+                entering_fullscreen,
+                toggled_from_titlebar,
+            );
             let preserve_fullscreen_floating_view_state = !entering_fullscreen
                 && self.mode().preserves_floating_view_on_exit(
                     self.config.fullscreen_reset_fit_on_mode_switch,
