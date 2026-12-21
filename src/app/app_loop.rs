@@ -522,15 +522,11 @@ impl ImageViewer {
                             self.persist_current_masonry_folder_metadata_snapshot();
                         }
 
-                        let keep_resident_masonry_cache = mode_before_toggle.is_grid()
-                            || self.has_resident_masonry_runtime_cache();
                         set_metadata_cache_enabled(false);
-                        if keep_resident_masonry_cache {
-                            self.manga_suspend_runtime_for_solo_fullscreen();
-                        } else {
-                            self.clear_manga_runtime_cache(false);
-                            self.clear_manga_video_resume_except(target_path.as_deref());
-                        }
+                        // Preserve every strip layout's runtime cache across a floating/solo
+                        // excursion: Long Strip pages are the slowest to re-probe and re-upload,
+                        // so clearing them made a floating round-trip freeze and flash on return.
+                        self.manga_suspend_runtime_for_solo_fullscreen();
 
                         if let Some(path) = target_path {
                             self.load_strip_exit_media_preserving_snapshot(

@@ -110,8 +110,32 @@ impl ImageViewer {
 
             self.prepare_enter_manga_mode_state(current_media_type);
 
+            let strip_entry_placeholder_path = self.strip_entry_placeholder_path.clone();
+            let preserved_strip_cache = self.has_resident_masonry_runtime_cache();
             if let Some(anchor_path) = self.current_media_path() {
-                self.refresh_media_list_after_path_mutation(Some(anchor_path));
+                let current_path_missing = !anchor_path.exists();
+                let directory_changed = self
+                    .media_directory_index
+                    .cached_directory_changed_for_path(&anchor_path);
+                if current_path_missing || directory_changed || !preserved_strip_cache {
+                    self.refresh_media_list_after_path_mutation(Some(anchor_path));
+                }
+            }
+            let kept_preserved_strip_cache =
+                preserved_strip_cache && self.has_resident_masonry_runtime_cache();
+            // A refresh clears the runtime cache and with it the strip-entry placeholder; re-arm
+            // it for the incoming solo image/video so the strip never paints a gray gap first.
+            if let Some(path) = strip_entry_placeholder_path {
+                if self.strip_entry_placeholder_path.as_ref() != Some(&path) {
+                    if let Some(index) = self
+                        .image_list
+                        .iter()
+                        .position(|candidate| candidate == &path)
+                    {
+                        self.strip_entry_placeholder_index = Some(index);
+                        self.strip_entry_placeholder_path = Some(path);
+                    }
+                }
             }
 
             let restored_masonry_session = if entering_grid {
@@ -134,9 +158,11 @@ impl ImageViewer {
             }
 
             // Warm the active list from in-memory state or persistent metadata cache before
-            // falling back to background probes for the remaining misses.
+            // falling back to background probes for the remaining misses. A preserved strip
+            // cache already carries exact dimensions; re-probing synchronously froze Long Strip
+            // on every floating round-trip before its first frame could paint.
             if let Some(ref mut loader) = self.manga_loader {
-                if !reuse_preserved_masonry_layout {
+                if !reuse_preserved_masonry_layout && !kept_preserved_strip_cache {
                     loader.prime_dimension_cache(&self.image_list);
                 }
             }
@@ -273,18 +299,11 @@ impl ImageViewer {
         if self.mode().is_true_masonry() || self.has_resident_masonry_runtime_cache() {
             self.persist_current_masonry_folder_metadata_snapshot();
         }
-        let keep_resident_masonry_cache =
-            self.mode().is_grid() || self.has_resident_masonry_runtime_cache();
         let solo_layout = self.mode().layout();
         self.mode_transition(ModeEvent::LeaveStrip);
         self.mode_state.set_layout(solo_layout);
         set_metadata_cache_enabled(false);
-        if keep_resident_masonry_cache {
-            self.manga_suspend_runtime_for_solo_fullscreen();
-        } else {
-            self.clear_manga_runtime_cache(false);
-            self.clear_manga_video_resume_except(target_path.as_deref());
-        }
+        self.manga_suspend_runtime_for_solo_fullscreen();
 
         if let Some(path) = target_path {
             // Load the selected page into normal fullscreen mode.

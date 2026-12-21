@@ -56,6 +56,9 @@ impl ImageViewer {
 
         // Keep texture/dimension caches alive for fast strip restore,
         // but stop active runtime workloads while in solo fullscreen.
+        // Record that the kept cache belongs to this exact folder list: the strip re-entry
+        // keeps it as-is when the folder has not changed instead of clearing and re-probing.
+        self.mark_masonry_runtime_cache_resident();
         if self.mode().layout() == MangaLayoutMode::Masonry {
             self.pause_masonry_metadata_preload();
         } else {

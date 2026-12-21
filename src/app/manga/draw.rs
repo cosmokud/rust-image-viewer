@@ -1479,6 +1479,16 @@ impl ImageViewer {
             if self.is_folder_navigation_entry_path(path) || self.manga_media_is_unloadable(idx) {
                 return true;
             }
+            // The strip-entry fallback paints the solo frame while the strip's own texture
+            // loads; it counts as renderable only while that texture or video surface exists.
+            if self.strip_entry_placeholder_matches(idx)
+                && ((self.strip_entry_image_texture_matches_placeholder_path()
+                    && self.texture.is_some())
+                    || (self.strip_entry_video_texture_matches_placeholder_path()
+                        && self.has_solo_video_surface()))
+            {
+                return true;
+            }
             let is_video_tile = is_supported_video(path)
                 || self
                     .manga_loader

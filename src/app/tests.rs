@@ -11038,6 +11038,103 @@ pub(crate) fn fullscreen_shortcut_preserves_strip_return_when_entering_from_floa
 }
 
 #[test]
+pub(crate) fn long_strip_floating_roundtrip_preserves_cache_and_entry_placeholder() {
+    let dir = std::env::temp_dir().join(format!("riv-longstrip-return-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<PathBuf> = ["page0.png", "page1.png"]
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            std::fs::write(&path, []).unwrap();
+            path
+        })
+        .collect();
+    let directory_modified_at = std::fs::metadata(&dir)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
+
+    let ctx = egui::Context::default();
+    let mut viewer = floating_media_viewer(1280, 720);
+    set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::LongStrip));
+    viewer.screen_size = egui::vec2(1280.0, 720.0);
+    viewer.current_index = 0;
+    viewer.current_media_type = Some(MediaType::Image);
+    viewer.set_image_list_raw(paths.clone());
+    viewer
+        .media_directory_index
+        .apply_directory_scan_result(DirectoryScanResult {
+            directory: dir.clone(),
+            files: paths.clone(),
+            modified_at: directory_modified_at,
+        });
+    let mut loader = MangaLoader::without_workers();
+    for idx in 0..paths.len() {
+        loader
+            .dimension_cache
+            .insert(idx, (800, 1200, MangaMediaType::StaticImage));
+    }
+    viewer.manga_loader = Some(loader);
+    viewer.mark_manga_dimension_cache_current_if_complete();
+    viewer.manga_texture_cache.insert_with_type(
+        0,
+        paths[0].clone(),
+        ctx.load_texture(
+            "longstrip_roundtrip_texture",
+            egui::ColorImage::filled([4, 4], egui::Color32::RED),
+            egui::TextureOptions::default(),
+        ),
+        800,
+        1200,
+        MangaMediaType::StaticImage,
+    );
+    viewer.texture = Some(ctx.load_texture(
+        "solo_entry_texture",
+        egui::ColorImage::filled([4, 4], egui::Color32::BLUE),
+        egui::TextureOptions::default(),
+    ));
+
+    // Long Strip -> floating (or solo fullscreen): the runtime cache is suspended, not cleared.
+    viewer.mode_transition(ModeEvent::ExitFullscreen);
+    viewer.manga_suspend_runtime_for_solo_fullscreen();
+    assert!(viewer.has_resident_masonry_runtime_cache());
+    assert!(viewer.manga_texture_cache.contains_for_path(0, &paths[0]));
+    assert_eq!(
+        viewer
+            .manga_loader
+            .as_ref()
+            .map(|loader| loader.dimension_cache.len()),
+        Some(2),
+        "suspending must keep the probed dimensions for Long Strip"
+    );
+
+    // Floating -> back into fullscreen -> Long Strip again with the folder unchanged.
+    viewer.mode_transition(ModeEvent::EnterFullscreen);
+    viewer.toggle_manga_mode();
+    assert_eq!(viewer.mode(), Mode::Strip(MangaLayoutMode::LongStrip));
+    assert!(
+        viewer.manga_texture_cache.contains_for_path(0, &paths[0]),
+        "a floating round-trip must not clear the preserved Long Strip texture cache"
+    );
+    assert_eq!(viewer.strip_entry_placeholder_index, Some(0));
+    assert_eq!(
+        viewer.strip_entry_placeholder_path.as_ref(),
+        Some(&paths[0])
+    );
+    assert_eq!(
+        viewer
+            .manga_loader
+            .as_ref()
+            .map(|loader| loader.dimension_cache.len()),
+        Some(2),
+        "re-entry must reuse the preserved dimensions instead of re-probing synchronously"
+    );
+    assert!(viewer.manga_total_height_cache_valid);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 pub(crate) fn return_to_strip_keeps_cover_armed_while_placement_pending() {
     let mut viewer = floating_media_viewer(400, 300);
     set_test_mode(

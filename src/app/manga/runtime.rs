@@ -158,19 +158,6 @@ impl ImageViewer {
         }
     }
 
-    pub(crate) fn clear_manga_video_resume_except(&mut self, keep_path: Option<&Path>) {
-        self.manga_video_preview_resume_secs.clear();
-        if let Some(keep_path) = keep_path {
-            self.manga_video_preview_resume_by_path
-                .retain(|path, _| path.as_path() == keep_path);
-            self.manga_anim_resume_by_path
-                .retain(|path, _| path.as_path() == keep_path);
-        } else {
-            self.manga_video_preview_resume_by_path.clear();
-            self.manga_anim_resume_by_path.clear();
-        }
-    }
-
     pub(crate) fn manga_media_type_for_current_media(
         media_type: MediaType,
         current_image_is_animated: bool,
