@@ -67,7 +67,7 @@ It is not a bloated photo editor, cloud-synced cataloger, or heavy DAM. It focus
 
 ## Key Features
 
-- **Borderless Floating Photo & Video Window:** Clean frameless window with a custom title bar, auto-hiding controls, smooth fullscreen transitions, and accurate maximize, window dragging, and per-monitor DPI scaling on Windows 10 and 11.
+- **Borderless Floating Photo & Video Window:** Clean frameless window with a custom title bar, auto-hiding controls, fully covered fullscreen/maximize transitions, native Windows move-loop dragging, and accurate maximize and per-monitor DPI scaling on Windows 10 and 11.
 - **Zero-Flicker Scroll Zoom:** A native layered overlay resizes and repaints above a cloaked window while zooming, handing every queued click, drag, right-click, middle-click, and keyboard shortcut back cleanly without flicker. Zoom, rotation, and filtering run on the GPU through a WGSL shader.
 - **GPU Renderer with Zero-Copy Video:** The viewer draws through `wgpu` on DX12, and decoded video frames are imported as shared D3D12/D3D11 textures instead of being copied through the CPU, so 4K playback and dense grids cost far less memory bandwidth.
 - **Light and Dark Themes:** Follow the Windows light/dark setting or pin either theme, applied instantly to the viewer chrome, Settings, Stash, dialogs, and native title bars.

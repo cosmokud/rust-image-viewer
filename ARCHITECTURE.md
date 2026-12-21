@@ -101,7 +101,7 @@ than one file.
 | `src/wgpu_shaders/` | `scaling` (WGSL Catmull-Rom/Lanczos/nearest scaling + rotation/flip), `nv12_video` (planar Y/UV → RGB), `d3d_video` (imported D3D12/D3D11 shared textures) | The GPU half of the frame: what `egui-wgpu` could not do alone |
 | `src/work_queue.rs` | `WorkQueue`: a shared, re-keyable, droppable priority queue (`(priority, seq)` order, coalesced wakes) | Lets the UI reorder background work up to the instant a worker pops it |
 | `src/window_geometry.rs` | Physical-pixel display/work-area geometry, clamping, DPI transitions | Windows never become unreachable (including fully off the left/top edge) |
-| `src/windows_env.rs` | Win32 glue: registry PATH refresh, maximize/restore, scale-change subclass, icon install, taskbar identity, DWM cloak, native frame theme (`set_window_dark_titlebar`), `main_hwnd` primary-mouse capture, synchronous cursor resync | Native window behaviour |
+| `src/windows_env.rs` | Win32 glue: registry PATH refresh, covered transitions (opaque ghost, DWM cloak, reveal tracker), native maximize/restore and move loop, final-rect DPI placement, Win+arrow chord redirection and settled rectangles, scale-change subclass, icon install, taskbar identity, native frame theme (`set_window_dark_titlebar`), `main_hwnd` primary-mouse capture, synchronous cursor resync | Native window behaviour |
 | `src/windows_zoom_stage.rs` | `ZoomStageWindow`: reusable `WS_EX_LAYERED` window + capacity-bucketed DIB, `UpdateLayeredWindow` commits, wheel/interrupt/mouse queues, `dwm_flush` and composition-refresh pacing | The zero-flicker floating zoom stage |
 | `src/diag.rs` | Opt-in `env.local` forensics: stage timings, counters, hang watchdog, panic hook | The only way to see a real freeze after the fact |
 | `assets/config.ini` | Legacy `config.ini` reference and migration template (migrated into `presets/user.ini` or `presets/legacy*.ini`) | Lists legacy spellings; registry keys in it are read through `INI_ALIASES` |
@@ -112,8 +112,8 @@ than one file.
 
 ### 2.3 `src/app/` — the application module
 
-`app/mod.rs` holds the `ImageViewer` struct (390 fields), the `impl ImageViewer` header, all of
-its associated constants (89 of them), and `Default`/`Drop`. Every method of `ImageViewer` lives
+`app/mod.rs` holds the `ImageViewer` struct (442 fields), the `impl ImageViewer` header, all of
+its associated constants (91 of them), and `Default`/`Drop`. Every method of `ImageViewer` lives
 in a child module as its own `impl ImageViewer` block, and `app/mod.rs` re-exports each child, so
 a method is callable from anywhere in `app/` regardless of which file defines it.
 
@@ -148,7 +148,7 @@ src/app/
 | --- | --- | --- |
 | `ui/` | 19 | palette-driven widgets, overlays, icons, title bar, pointer/autohide, the solo draw, zoom math, floating resize, chrome text selection + Copy menus |
 | `input/` | 6 | `draw_controls` (the whole top/bottom chrome), `handle_input`, action dispatch, binding evaluation, priority shortcuts, physical numpad state |
-| `folder/` | 6 | media list mutation, folder placeholder cards, breadcrumbs, back/forward history, scan polling |
+| `folder/` | 7 | media list mutation, folder placeholder cards, breadcrumbs, back/forward history, scan polling, async folder-jump loading card |
 | `files/` | 9 | mark selection, file action menu, rename, clipboard/cut/copy/paste/delete, context menu, file-size probes, global file shortcuts |
 | `media/` | 8 | `load_media_internal`, async solo image/video loads, media swap placeholders, displayed-size maths, animated (GIF/WebP/APNG) controls |
 | `solo/` | 4 | solo texture cache, LOD target sides, neighbour probing, neighbour preloading |
@@ -255,11 +255,14 @@ Sizing happens *before* `run_native` to avoid a flash of a default-sized window.
   async `WM_PLACE_RECT` queued earlier cannot overwrite the startup rectangle.
 - **Reveal**: `show_window_if_ready` returns true on the exact frame it sets
   `startup_window_shown`, and arms `StartupRevealState`. Every later frame records
-  `note_startup_reveal_frame_painted(content_rect().size())`; `maybe_uncloak_startup_window` runs at
-  the top of the frame *after* one at the target size has swapped
-  (`STARTUP_REVEAL_SIZE_TOLERANCE_PT = 2.0`), falling back to
+  `note_startup_reveal_frame_painted_live`: the live physical client size is compared against the
+  target physical rectangle (2 px) when one is known, falling back to egui's content rect in
+  points (`STARTUP_REVEAL_SIZE_TOLERANCE_PT = 2.0`); `maybe_uncloak_startup_window` runs at the
+  top of the frame *after* one at the target size has swapped, falling back to
   `STARTUP_REVEAL_MAX_MISMATCHED_FRAMES = 3` painted frames or the
-  `STARTUP_REVEAL_TIMEOUT = 150 ms` deadline so an OS-clamped size cannot leave it cloaked.
+  `STARTUP_REVEAL_TIMEOUT = 150 ms` deadline so an OS-clamped size cannot leave it cloaked. A
+  reopened parked viewer arms the same state against its target rectangle
+  (`parked_reopen_reveal_state`, `StartupRevealState::for_physical_rect`).
   While cloaked, the cover, resize ghost, layout clamping, autohide and pointer logic all skip the
   window, and the repaint scheduler never parks: it forces `startup-uncloak` while cloaked and
   `startup-preroll` (16 ms) until `startup_window_shown`.
@@ -336,9 +339,9 @@ deliberate; it is biased toward "consume async results, upload what matters, the
 geometry once".
 
 1. **Exit short-circuit.** Window close / confirmed exit / shortcut → `begin_fast_app_exit`
-   (which DWM-cloaks the main window before discarding media/textures so no clear-color frames
-   show before close); if `should_short_circuit_frame_for_exit`, send the close viewport commands
-   and return.
+   (which DWM-cloaks and hides every top-level window this process's UI thread owns, then sets
+   `should_exit`, before discarding media/textures, so no clear-color frames show before close); if
+   `should_short_circuit_frame_for_exit`, send the close viewport commands and return.
    Before anything else, a lost `wgpu` device is checked first: `device_loss::device_lost()`
    closes the viewer instead of letting the first texture upload panic inside egui-wgpu (§10.8).
 2. **Single-instance handoff** (`logic`, before the frame): a forwarded path is drained from the receiver, loaded, and the viewer is un-minimized and focused before it shows. eframe skips `ui` while the root viewport is minimized or occluded, so polling it in the frame missed every request sent to a minimized window.
@@ -346,10 +349,13 @@ geometry once".
    solo probe results, solo media load, folder placeholder preview scans and thumbnail loads,
    focused manga-video load (skipped while in strip), audio track switches, `poll_updates`
    (the release check and a finished installer), file-size probes, then
-   `ensure_current_file_size_label`.
+   `ensure_current_file_size_label`. A Gallery/Masonry folder jump's background scan is polled
+   here too (`poll_pending_folder_navigation`): its result is applied only if the jump is still
+   the current one, and a superseded request is dropped.
 4. **Sync geometry**: monitor size, `self.screen_size = ctx.content_rect().size()`,
    `track_display_scale_change`, `enforce_floating_window_buttons_on_display`.
-5. **Minimized guard**: pause a playing video, return without requesting a repaint.
+5. **Minimized guard**: cancel any covered transition without uncloaking into a hidden window
+   (`cancel_covered_transition_uncloak`), pause a playing video, return without requesting a repaint.
 6. FPS sampling, lazy Windows CJK font install (only if the filename needs it), one-shot startup
    fullscreen, floating-window position tracking, drag-and-drop.
 7. **Input** (`note_stage("input")`): `prepare_floating_zoom_stage_for_input` first (freeze and
@@ -361,20 +367,34 @@ geometry once".
    media. This runs *before* layout because a video's first frame reveals its real dimensions.
 10. **Floating zoom stage** (Windows): `drive_floating_zoom_stage` advances `Travelling` /
     `Settling` and commits layered frames (§12.9). While it owns the window it is DWM-cloaked, so
-    egui skips the solo image and control layout for that frame.
-11. **Layout**: when `image_changed`, apply floating / maximized / fullscreen once, except when a
-    fullscreen entry is already pending.
-12. **Draw** (`note_stage("draw")`): `draw_image`, then overlays in fixed order — video controls,
+    egui skips the solo image and control layout for that frame, but the frozen media is still
+    painted so both flip-discard backbuffers keep the picture.
+11. **Transition step** (Windows): `step_transition_cloak` runs before this frame paints (§12.4).
+    Once the previous frame counted as final at its target, it flushes and uncloaks the main window
+    underneath the still-covering ghost; one painted frame (or 50 ms) later it hides the ghost. A
+    250 ms cap and a generation-tagged safety message bound the wait.
+12. **Layout**: when `image_changed`, apply floating / maximized / fullscreen once, except when a
+    fullscreen entry is already pending; deferred layout waits (`drive_pending_fullscreen_layout`,
+    `drive_pending_floating_layout`) apply their fit only once the window has reached the target
+    rectangle (120 ms bounded fallback).
+13. **Draw** (`note_stage("draw")`): `draw_image`, then overlays in fixed order — video controls,
     manga video controls, manga zoom bar and toggle, FPS overlay, file action context menu,
-    delete/rename modals, settings window, help. The title-bar cluster reserves room for the update
-    chip before layout (`update_chip_width()`), so the chip appearing never shifts the buttons.
-13. **Repaint schedule** (`note_stage("schedule")`): 0 ms while animating, 7 ms under masonry
+    delete/rename modals, settings window, help, and the full-screen folder-jump loading card while
+    a Gallery/Masonry scan has outlived the navigation delay. The title-bar cluster reserves room
+    for the update chip before layout (`update_chip_width()`), so the chip appearing never shifts
+    the buttons.
+14. **Repaint schedule** (`note_stage("schedule")`): 0 ms while animating, 7 ms under masonry
     navigation, 16 ms while placeholders/queues are live, slower for background decode, a
     deadline for a timed UI auto-hide, and a long idle wait otherwise. An active floating-zoom
     stage keeps repainting through `Travelling` and `Settling`, but idles in ~8 ms slices during the
-    60 ms settle grace so a scroll burst never pays a cloak/uncloak round trip. The event loop still
-    wakes on input, so "idle" costs nothing.
-14. **Diag** (`note_stage("present")`): when `diag::enabled()`, build `diag_frame_stats` (backlog,
+    60 ms settle grace so a scroll burst never pays a cloak/uncloak round trip. An active covered
+    transition keeps 8 ms frames coming until its reveal lands. The event loop still wakes on
+    input, so "idle" costs nothing.
+15. **Diag and frame count** (`note_stage("present")`): just before Present,
+    `note_transition_cloak_frame` counts this frame for an active covered transition only when it
+    is final for the new layout and the live window rectangle matches the target within 2 px (the
+    counted frame is presented after this call, which is why the step above can never uncloak
+    before it is on screen). Then, when `diag::enabled()`, build `diag_frame_stats` (backlog,
     visible count, uploads, TTV samples) and emit one frame record.
 
 ### 4.1 Folder browsing chrome
@@ -383,7 +403,16 @@ Fullscreen manga modes can show a breadcrumb bar under the title bar: back/forwa
 path segments, child-folder popups, and drive roots. History is bounded (256 entries, 10 entries
 in the hover popup, labels trimmed to 3 segments, a hover grace of 220 ms). Visibility persists
 as `show_breadcrumb_bar`. A folder jump stores the travel position (and a masonry metadata
-snapshot) so returning restores scroll context. Each crumb's child-folder popup carries its own
+snapshot) so returning restores scroll context. In Gallery/Masonry the jump itself is resolved
+off the UI thread: a cache hit applies immediately, otherwise `PendingFolderNavigation` holds the
+scan's receiver while the previous folder stays fully rendered. After
+`solo_navigation_loading_delay_ms` the full-screen card (`Loading folder...`, the folder name,
+`Scanning images and videos`, a spinner and **Back**) is drawn; Back or Esc drops the request and
+leaves the folder, list, selection, scroll and breadcrumb history untouched, and a late result is
+discarded because every new jump clears the previous receiver. Address-bar file opens stay
+synchronous (`navigate_to_breadcrumb_directory_sync`) so the requested file can be selected and
+opened in the same call, and a history arrow restores its history index only when the scan
+finishes on the folder it asked for. Each crumb's child-folder popup carries its own
 persistent id and sets its own width from that parent's longest label: egui measures a popup area
 once per id and then keeps that width while it stays open, so a shared id let one folder's long
 name size every other folder's list.
@@ -399,7 +428,7 @@ or the native separator.
 
 Code: `src/app/folder/list.rs` (list + travel), `src/app/folder/browse.rs` (cards, placeholders,
 drive roots), `src/app/folder/breadcrumbs.rs`, `src/app/folder/history.rs`,
-`src/app/folder/scan.rs`.
+`src/app/folder/loading.rs` (pending scan + loading card), `src/app/folder/scan.rs`.
 
 ---
 
@@ -441,6 +470,14 @@ Something meaningful stays on screen while the destination warms up. Sources, in
 
 Code: `src/app/media/swap.rs` (capture/drop/freeze), `src/app/ui/texture.rs` (apply).
 
+The retained placeholder is never mutated in place: an upload allocates a fresh texture when the
+slot is the retained placeholder, a streamed-frame sentinel (`texture_frame == usize::MAX`), or a
+handle shared with `solo_image_texture_cache` (whose entry would otherwise go stale). Its
+dimensions drive drawing, hit-testing, zoom math and the mode-switch camera while it is visible,
+view state is not saved under an incoming path while it owns the camera, and a completed still
+frame keeps it on screen until `update_texture` uploads the new frame, so a same-frame
+Next/Prev still captures the visible view.
+
 Next/previous navigation is the case where the frame must not be replaced: the previous image
 stays painted and a playing video keeps playing until the next file is ready, and only after
 `solo_navigation_loading_delay_ms` (default 500 ms) does a translucent spinner +
@@ -461,7 +498,9 @@ Details that matter:
 - GIFs are never served from the decode cache — one cached frame breaks animation.
 - Animated WebP shows its first frame immediately and streams the rest (`webp_stream.rs`).
 - A small LRU of solo textures (`SOLO_IMAGE_TEXTURE_CACHE_MAX_ENTRIES = 8`) makes neighbour
-  preloads pay off.
+  preloads pay off. A cached entry is rejected and evicted when its GPU handle size no longer
+  matches the recorded dimensions (an in-place upload from another file), and LOD refresh is
+  skipped while a retained placeholder supplies the display dimensions.
 - Non-animated images can request a higher-LOD refresh when zoom or viewport grows; refresh work
   that would not visibly improve is skipped, and a refresh may preserve the current view. A
   refresh is a background load (`start_async_image_lod_refresh` marks it silent), so it never
@@ -787,6 +826,10 @@ and the memory a tall page really costs is spread across the strips that are on 
   content height.
 - Both can build a `manga_spatial` index from those bounds, and both rebuilds are measured
   separately (`MasonryLayoutRebuildMs`, `MasonrySpatialRebuildMs`).
+- The grid layout cache is keyed by layout kind (`masonry_layout_is_gallery`): restoring Gallery
+  with a cached Masonry layout (or the reverse) invalidates it instead of reusing rects from the
+  other kind, and a video-resume traversal rebuilds when discovered dimensions changed or the
+  restored kind differs.
 - Video tiles use *source* dimensions for bounds; downscaled output frame size never feeds back
   into layout.
 
@@ -1392,7 +1435,7 @@ The RGBA → `egui::ColorImage` conversion also lives here (`rgba_slice_to_color
 
 ### 12.3 Settings (`src/settings_registry/`)
 
-- `table.rs`: `SETTINGS` — 200 entries (including 84 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
+- `table.rs`: `SETTINGS` — 201 entries (including 84 shortcuts), each `Setting { id, key, tab, label, group, help, kind,
   applies, unused, action }`. This is the single declaration of every editable value; `id` equals the
   table index (a new entry renumbers the tail, so `api.rs` ids must move with it) and `group` is the
   card the row is drawn under (e.g. Performance holds `Hardware`, `Decode limits`, `Image scaling`,
@@ -1474,19 +1517,116 @@ state preserved (`src/app/window/fullscreen.rs`, `.../layout_apply.rs`,
 (only after explicit interaction), retained media placeholders, masonry runtime signatures so a
 warm cache survives a solo detour, and a titlebar-specific restore path separate from generic
 fullscreen toggles. On Windows, native maximize/restore is used inside the transition so it feels
-native rather than an instant borderless snap.
+native rather than an instant borderless snap. The `#1` floating view itself is snapshotted on
+entry (physical outer centre, inner size, pixels-per-point and exact zoom/target/velocity/offset/
+inside-window lock/size cap) and restored on a non-reset exit once the window reaches its target.
 
 The app supports independent secondary viewports (Settings, Stash, and detached confirmation
 dialogs). Closing the viewer while secondary windows remain open parks the viewer off-screen
-(`windows_env::park_window_offscreen`) instead of terminating the process. Reopening a file or
-activating an item from Stash instantly restores the viewer (`unpark_window_offscreen`), re-applies
-any parked fullscreen camera, or re-enters fullscreen directly if it was closed in fullscreen
-(`reopen_into_fullscreen`). Between folder files, floating mode preserves its window position
-and size ceiling (`floating_mode_remember_position`).
+(`windows_env::park_window_offscreen`, which also DWM-cloaks it and gives it the tool-window style
+so a display topology change cannot expose it) instead of terminating the process. Reopening a
+file or activating an item from Stash instantly restores the viewer (`unpark_window_offscreen`),
+re-applies any parked fullscreen camera, or re-enters fullscreen directly if it was closed in
+fullscreen (`reopen_into_fullscreen`). The reopen writes the remembered physical rectangle before
+any point-based viewport command, since those convert with the scale of the display the window was
+parked on, then re-asserts it for `VIEWER_PLACE_FRAMES` because the move crosses displays and the
+OS answers with a DPI adjustment. If the window is still cloaked when it is unparked, the startup
+reveal state is armed against the target rectangle so the stale parked swapchain frame is never
+shown (with its usual timeout fallback). Before parking, queued placements and an in-flight
+covered transition are cancelled (`cancel_viewer_placements_for_park`) so nothing drags the parked
+window back on screen. Between folder files, floating mode preserves its window position and size
+ceiling (`floating_mode_remember_position`).
 
-To eliminate desktop flashing and resize tearing during fullscreen toggles and layout switches, a native snapshot cover overlay (`src/windows_env.rs`, `src/app/window/display.rs`) holds a frozen frame over the window until atomic placement and the replacement layout paint. Secondary windows (Stash, Settings) persist positions in physical pixels to prevent DPI scale drift across mixed-DPI displays. Both cover and resize ghost are gated on `startup_window_shown`, `startup_window_cloaked`, `IsWindowVisible` and `DWMWA_CLOAKED`, so neither runs against a window that has not appeared yet.
+**Covered transitions.** Every placement that can flash uses one pipeline
+(`src/windows_env.rs`, `src/app/window/display.rs`, `src/app/app_loop.rs`): a floating↔fullscreen
+toggle in any mode (solo, Long Strip, Masonry, Gallery, titlebar reentry, empty view), a native
+maximize/restore, a cross-monitor Win+Shift+arrow hop or DPI change, and a deferred floating
+resize. Three parts cooperate:
 
-A next/previous media swap in floating solo that changes the client size arms one pre-distort frame (`apply_floating_layout_for_media_swap`, `arm_floating_resize_pre_distort`, `draw_floating_resize_pre_distort_frame`): the new media fills the old-client surface media-only and the native rectangle is written before Present, so the compositor's non-uniform scale into the new client lands exactly on the media's target aspect and the next frame's resized surface paints the same geometry. This replaces the visible one-frame stretch of the media/old surface without an extra frame or any CPU rescale, and chrome returns on the next frame at the new size. `floating_center_stable_outer_pos` places that resize around the window's centre (navigation swaps and zoom-resize alike) instead of anchoring the new inner size at the old top-left corner, so a window that was never dragged stays centred on its display.
+1. **The cover.** A reusable layered topmost click-through popup (`RustImageViewerResizeGhost`,
+   with DWM's frame removed and transitions disabled) stands over the placement. Before the
+   rectangle is posted, the app hands over the last presented frame as an opaque top-down DIB
+   (`set_pending_cover`); normal placements aspect-fit the whole frame, while a
+   Fullscreen → Floating cover crops the solo media quad (fractional edges round inward, clamped to
+   the frame) and aspect-fills it into the floating target, centre-cropped to its aspect, so
+   fullscreen background bars never enter the cover and the target is filled edge to edge with
+   media pixels. A `StretchBlt` failure refuses to store a blank cover. `post_window_rect` queues
+   the rectangle as `WM_PLACE_RECT`, which the window procedure applies after the frame has been
+   presented; when no screenshot is ready, the handler stands a solid background cover over the
+   target instead (`cover_required`).
+2. **The cloak.** The main window is DWM-cloaked (`DWMWA_CLOAK`) only after the opaque cover is on
+   screen and flushed (`DwmFlush`), and never while startup, exit or the floating zoom stage
+   already owns the cloak.
+3. **The reveal tracker** (`TransitionCloakState`). A frame counts only when it is final for the
+   new layout and the live window rectangle matches the target within 2 px. After
+   `TRANSITION_PAINTED_FRAMES = 2` such frames, the tracker flushes, uncloaks the main window
+   *underneath* the still-covering ghost, and hides the ghost one painted frame (or the 50 ms
+   `GHOST_UNCLOAK_HOLD`) later, so the desktop is never composed between a hidden ghost and a still
+   cloaked window. A 250 ms `TRANSITION_CLOAK_CAP` and a generation-tagged `WM_GHOST_DOWN` safety
+   timer (500 ms) guarantee a reveal even if the UI thread stalls. Retargeting a rapid
+   Win+Shift+Left/Right burst keeps the cover up under a new generation, so a stale timer can never
+   take down a newer cover.
+
+All of this is gated on `startup_window_shown`, `startup_window_cloaked`, `IsWindowVisible` and
+`DWMWA_CLOAKED`, so none of it runs against a window that has not appeared yet.
+
+**Deferred layouts.** A placement is posted (`pending_viewer_rect`) but the fit is not applied
+while the window is still moving: `pending_floating_layout` and `pending_fullscreen_layout` wait
+until the content rectangle reaches the target size (2 pt tolerance) or a 120 ms timeout expires.
+This keeps the current zoom/render on screen through the resize instead of painting a small
+floating picture inside the still-fullscreen window (or a fullscreen-sized frame inside the
+shrinking one), and it is what makes a strip → floating exit keep its fullscreen-fit frame. A
+floating double-click reset is deferred the same way: the old zoom and pan stay frozen until the
+window reaches the fit size, then only the view switches (no second resize). Fullscreen readiness
+checks the actual target rectangle (work area when natively maximized; work area for windowed
+fullscreen with a visible taskbar; whole display otherwise) *and* the outer window rectangle, not
+just the viewport size, so a same-resolution second monitor is told apart. The floating view
+snapshot is restored through the same wait, and a maximize restore keeps its anchor when the
+titlebar restore arms a floating refit.
+
+**Native maximize/restore.** `request_native_maximize` posts `WM_NATIVE_WINDOW_STATE` with the
+target rectangle and an optional park rectangle; the window procedure runs `ShowWindow` inside a
+covered call (`CoveredCallGuard` prevents nested covered transitions, `RestoreWriteGuard` keeps
+the geometry guard out). A maximized window is parked on its own display first, so
+`WM_GETMINMAXINFO` sizes it for the right monitor; a restore lands on the pre-maximize anchor
+rectangle instead of an async `OuterPosition` reassert. The same covered path handles the
+`WM_SYSCOMMAND` maximize/restore the shell sends (Win+Up's maximize is refused as a chord;
+minimize and restore-from-minimized pass through untouched).
+
+**DPI and Win+Shift+arrow.** `WM_DPICHANGED` is answered with one final rectangle computed
+*before* winit handles it: the chord anchor's destination display for a floating move, the
+destination display's fullscreen/work-area target for a fullscreen move, or the zoom settle
+target during a floating zoom session. Every nested placement winit generates is rewritten to that
+rectangle in `WM_WINDOWPOSCHANGING` (`force_windowpos_rect`), the physical size from before the
+change is restored (Windows keeps the logical size, which would rescale the window), and the
+pre-scaled rectangle is never recorded as settled or filled with the background. The shell's own
+chord placement is rewritten in the same message pass to the neighbour-display position, so the
+visible jump into a seam corner never happens; `WM_GETMINMAXINFO` pins the maximize target to
+the display holding the window centre outside a chord and is left to the shell during one, so a
+carried maximized window can land on the new display. Settled rectangles, the chord anchor and
+the `Win` key stamp keep every later geometry pass from dragging the carried window back, and the
+chord watcher re-asserts the carried position if one still does.
+
+**Native drag.** A primary floating drag past the deadzone hands the move to Windows' modal move
+loop (`start_native_window_drag` posts `WM_NCLBUTTONDOWN(HTCAPTION)` with signed cursor
+coordinates). Inside the loop the compositor owns the window: position-only
+`WM_WINDOWPOSCHANGED` steps are kept from winit (no repaint per OS step), `WM_PAINT` /
+`WM_ERASEBKGND` are validated away while the window is only translated (a real `WM_SIZE` resumes
+them), and `WS_THICKFRAME` is filtered from `WM_STYLECHANGING` so winit cannot restore the sizing
+border (and Aero Snap). On exit the settled rectangle is recorded once and the left-button release
+winit would have posted is synthesized at the cursor.
+
+**Exit.** `begin_fast_app_exit` calls `hide_all_app_windows_for_exit` first: every top-level
+window owned by this process's UI thread is DWM-cloaked and `SW_HIDE`n, followed by one
+`DwmFlush`, so no teardown frame reaches the screen. It then sets `should_exit`, cancels the zoom
+stage, saves the side windows' geometry and discards runtime work. The exit path owns the cloak
+from there; covered-transition cancellation never uncloaks into a visible desktop.
+
+Secondary windows (Stash, Settings) persist positions in physical pixels to prevent DPI scale drift
+across mixed-DPI displays, and restore their normal rectangle before maximizing (never writing a
+rectangle after maximizing, which fought the maximized frame).
+
+A next/previous media swap in floating solo that changes the client size arms one pre-distort frame (`apply_floating_layout_for_media_swap`, `arm_floating_resize_pre_distort`, `draw_floating_resize_pre_distort_frame`): the new media fills the old-client surface media-only and the native rectangle is written before Present, so the compositor's non-uniform scale into the new client lands exactly on the media's target aspect and the next frame's resized surface paints the same geometry. This replaces the visible one-frame stretch of the media/old surface without an extra frame or any CPU rescale, and chrome returns on the next frame at the new size. `floating_center_stable_outer_pos` places that resize around the window's centre (navigation swaps and zoom-resize alike) instead of anchoring the new inner size at the old top-left corner, so a window that was never dragged stays centred on its display. The pre-distort frame is skipped while a cover, a deferred layout, a native move, the zoom stage, a retained placeholder or a hidden/startup window owns the frame, so it only ever compensates the ordinary media swap.
 
 File actions that leave the process (`src/app/files/location.rs`) share one path each:
 `reveal_path_in_file_explorer`, `open_path_in_default_app`, and
@@ -1507,8 +1647,10 @@ modal to the viewer HWND). The picker is a shell dialog owned by the viewer, so
 - `src/app/files/shortcuts.rs`: global file-action shortcuts (mark, rename, delete, copy/paste).
 - `src/config/bindings.rs`: `InputBinding`, the binding token model (held modifiers plus a key,
   a mouse button with a click count, or a wheel axis), so `ctrl+shift+a`,
-  `shift+mouse_middle_triple` and `ctrl+scroll_left` parse, match and round-trip through the
-  preset file alike. Panning is split on the same rows: the drag actions (`pan`, `manga_pan`,
+  `shift+mouse_middle_triple`, `ctrl+scroll_left` and `ctrl+shift+alt+scroll_up` parse, match and
+  round-trip through the preset file alike. Plain/Ctrl/Shift wheel tokens keep their dedicated
+  variants; every other combination is `ScrollWithModifiers(ScrollDirection, ShortcutModifier)`.
+  Panning is split on the same rows: the drag actions (`pan`, `manga_pan`,
   `masonry_pan`) keep only mouse-drag panning, while per-direction actions (`pan_up`/`pan_down`/
   `pan_left`/`pan_right` and the manga/masonry equivalents) hold their wheel and key bindings.
 - `src/app/input/numpad.rs`: physical numpad state from the Windows keyboard hook. egui maps
@@ -1517,7 +1659,8 @@ modal to the viewer HWND). The picker is a shell dialog owned by the viewer, so
 - Capture Input (`SettingsCapture` in `src/app/state.rs`, driven by
   `src/app/settings/row_menu.rs`): armed from a row's scan button or its right-click menu, it
   owns the dialog while open and suppresses every other app shortcut. It polls in event order
-  (keys, wheel, Mouse Area clicks), folds held modifiers into the captured token, settles
+  (keys, wheel, Mouse Area clicks), folds held ctrl/shift/alt into the captured token (wheel
+  included: `alt+scroll_up`, `ctrl+shift+scroll_left`, …), settles
   single/double/triple clicks over egui's own 300 ms / 6 px threshold, and only completes a key
   binding after every held modifier is released. Clicks are ignored for
   `CAPTURE_START_GRACE_SECS = 0.25` after arming so the click that opened the modal cannot bind
@@ -1527,9 +1670,10 @@ modal to the viewer HWND). The picker is a shell dialog owned by the viewer, so
 - `wheel_steps_from_input` (`src/app/input/shortcuts.rs`): both wheel axes share one
   normalization and one set of action bindings. Each axis has a power multiplier, a per-event
   step cap and trackpad points per tick (`scroll_*` settings), `invert_*_scroll` flips the
-  interpretation only, and `scroll_left`/`scroll_right` (plus ctrl/shift variants) are bound and
-  handled exactly like `scroll_up`/`scroll_down`. Discrete actions fire once per physical detent,
-  not once per frame of egui's smooth-scroll tail.
+  interpretation only, and every event is split into all eight ctrl/shift/alt buckets per axis
+  (`WheelSteps::y_for`/`x_for`), so multi-modifier wheel bindings match exactly like plain ones.
+  `scroll_left`/`scroll_right` are bound and handled exactly like `scroll_up`/`scroll_down`.
+  Discrete actions fire once per physical detent, not once per frame of egui's smooth-scroll tail.
 
 Priority order in `handle_input`: skip everything when the window is not focusable or a modal /
 file menu is open → global marked-file shortcuts → Ctrl-primary mark → video priority → normal
@@ -1581,7 +1725,12 @@ bindings.
 - Pinned tile gaps and fixed tile sizing ensure stable geometry without grid jumping during resize.
 - Multi-select (rubber-band drag, click selection, Ctrl+A), context menu actions, and chips.
   The menu is a list of `StashMenuEntry` values (actions plus separators), so `Open File Location`,
-  `Open in Default App` and `Open With...` form their own group.
+  `Open in Default App` and `Open With...` form their own group. The delete action is labelled
+  **Remove from Stash** (`StashAction::DeleteFromStash`).
+- Command-bar buttons show their hover text *above* the button (`stash_toolbar_tooltip`), where the
+  default placement would sit under the pointing-hand cursor; the bar reserves
+  `STASH_COMMAND_BAR_TOP_MARGIN = 36` pt at the top so the card fits inside the viewport, and the
+  helper mirrors the text into the accessibility description/label.
 - Full keyboard navigation: arrow keys navigate the grid, `Enter` opens the selection in the viewer
   in-place (preserving current view mode), `Delete` removes items from the stash, and `Esc` deselects
   or dismisses dialogs.
@@ -1624,7 +1773,10 @@ final state is handed back. Three files, one pipeline:
    - Window rects quantize *outward* around the captured centre, which is what makes fractional DPI
      scales and odd sizes free of 1 px wobble.
 2. **Stage window** — `ZoomStageWindow` (`src/windows_zoom_stage.rs`) is one reusable
-   `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` popup kept above `main_hwnd`. Pixels are
+   `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` popup kept above `main_hwnd`, with DWM
+transitions disabled. It ignores `WM_DPICHANGED`: its rectangles are always placed in physical
+pixels, so letting the default procedure apply the OS-suggested rect would misplace or resize it
+across mixed-DPI monitors. Pixels are
    produced by a rayon-parallel 32.32 fixed-point bilinear resampler (`resample_rgba_to_bgra`) into
    a premultiplied-BGRA DIB, then committed **atomically** with `UpdateLayeredWindow`. The DIB is
    bucketed to 256 px capacity steps (`dib_capacity_bucket`), so a resize burst reuses one kernel
@@ -1641,13 +1793,22 @@ final state is handed back. Three files, one pipeline:
    `main_hwnd` (a zoom-out otherwise shows a 1-frame hole) and cloaks it only after one composition.
    From then on the real window is invisible and egui skips its layout (`skip_cloaked_zoom_travelling`).
    - `Travelling`: step the spring, resample, commit. Wheel deltas are consumed from Win32 directly,
-     not from egui, so a burst can never be replayed twice. When the spring rests, a 60 ms
-     `FLOATING_ZOOM_SETTLE_GRACE` keeps the session open and the repaint scheduler idles through it,
-     so rapid scroll bursts pay no cloak/uncloak cost while a settled static image costs no resamples.
+     not from egui, so a burst can never be replayed twice. The app also keeps painting the frozen
+     solo media at the frozen `zoom`/`offset`/flip into `main_hwnd` (`paint_solo_media_only`), so
+     both flip-discard backbuffers hold the picture instead of the clear colour if DWM exposes the
+     cloaked window during a cloak/MPO/G-Sync transition; only existing textures and GPU surfaces
+     are read (a failed GPU video paint falls back to the existing `video_texture`). When the
+     spring rests, a 60 ms `FLOATING_ZOOM_SETTLE_GRACE` keeps the session open and the repaint
+     scheduler idles through it, so rapid scroll bursts pay no cloak/uncloak cost while a settled
+     static image costs no resamples.
    - `Settling`: convert to exact `(zoom, offset)` (`to_eframe_state`, cover-fit aware, so the
      handoff is 0 px), resize and reposition `main_hwnd` under the stage, wait for 2 matching
      client sizes (or 150 ms), then uncloak → `dwm_flush` → hide stage → hand off input. Ordering
-     matters: the stage must leave the screen before any message can land on it.
+     matters: the stage must leave the screen before any message can land on it. The reveal is
+     gated on the live client size, renderable media and painted frames, with the soft/hard
+     settle timeouts as fallbacks; a key interrupt freezes the spring, syncs the view and takes
+     the same path. A `WM_DPICHANGED` triggered by the settle is answered with the zoom's target
+     rectangle (`set_zoom_settle_target_rect`), never a stale chord or settled rectangle.
    - **Input handoff** is the part that makes the feature feel finished. `zoom_hwnd` queues
      primary/secondary/middle/X-button events; on reveal they are replayed exactly once in one of
      seven resolved shapes (`handoff_zoom_stage_inputs`): direct or split double-click
@@ -1662,7 +1823,8 @@ final state is handed back. Three files, one pipeline:
 
 Guards worth remembering: `floating_zoom_settled_zoom` stops autosize from snapping the window back
 over a just-settled zoom, `floating_drag_threshold_crossed` applies a 4 px deadzone before a floating
-drag moves the window, `pan_last_cursor_phys` keeps panning smooth when the pointer leaves the window,
+drag moves the window (past it a primary drag hands the move to the native move loop, §12.4),
+`pan_last_cursor_phys` keeps panning smooth when the pointer leaves the window,
 and the stage is cancelled (`cancel_floating_zoom_stage_immediately`) on exit paths and media changes.
 30 unit tests in `src/app/floating_zoom.rs` cover the spring, quantization, home-return telescope and
 double-click resolution; 2 in `src/windows_zoom_stage.rs` cover the DIB capacity bucket.
@@ -1676,6 +1838,13 @@ wait cloaked → uncloak under stage → wait for presented frames → reveal, w
 `FLOATING_ZOOM_SETTLE_TIMEOUT`, a 500 ms `FLOATING_ZOOM_SETTLE_HARD_TIMEOUT` that forces a reveal
 with a `DwmFlush`, and a key-interrupt path that keeps the stage up for one more painted frame when
 a shortcut resets the zoom mid-settle.
+
+Setting `RIV_ZOOM_TRACE=1` in the process environment appends every state transition of this
+pipeline to `.tmp/zoom-trace/state.log` beside the executable: entry success or failure reason,
+settling starts with their reason, the uncloak under the stage, each reveal branch, key-interrupt
+reveals and cancels, each with numeric rectangles, counters and phase names (never paths or
+names). It is the trail that separates "the stage never committed" from "the main window was not
+ready when the stage left".
 
 ### 12.10 Auto-update (`src/updater.rs`, `src/app/update.rs`)
 
@@ -1751,6 +1920,16 @@ RIV_DIAG_HANG_MS=2000        # hang threshold
 Also `RIV_LOG` (tracing filter, with `RUST_LOG` as fallback) and `RIV_PUFFIN`. When disabled,
 each call site pays a cached `bool` load and nothing else.
 
+`RIV_FS_TRACE=1` (process environment) writes a windowing transition trace to
+`<exe>/.tmp/fs-trace/state.log`: every rectangle the window was given and in what order, its
+visibility and Z-order, and what the frames around it were laid out for (`ghost` cover
+prepared/shown/dropped/hidden, `place` posted placements and native maximize, `maximize`, `style`,
+`erase`, `state`, `watch`). The `RIV_DIAG=1` trace (`diag::trace`) carries `chord` placement
+redirects/settles/re-asserts, the new `drag` move-loop start/exit/cancel and style filtering,
+`rect` DPI targets, `icon` and `frame-theme`. `RIV_FS_AUTOTOGGLE=1` is the driver that toggles
+fullscreen by itself for that trace. `RIV_ZOOM_TRACE=1` does the same for the floating zoom stage
+(§12.9).
+
 Diagnostics provide: stage segments per frame (`update`, `input`, `texture`, `draw`, `schedule`,
 `present`), breadcrumbs, counters (`Counter::{Frames, SlowFrames, GstProbes, ProbeWaits,
 ProbeTimeouts, DimAttempts, DimChunks, DimParked, DimFlushed, DimDropped, AlphaFallback}`), a
@@ -1814,7 +1993,14 @@ active Criterion harness; `benches/` is present but empty.
 | Available-RAM decode guard | `src/image_loader/memory_budget.rs` | One `GlobalMemoryStatusEx` refuses a decode that would thrash the pagefile |
 | Animated WebP streaming | `src/image_loader/webp_stream.rs` | First frame now, rest later |
 | Off-thread cache writes | `src/metadata_cache/writer.rs` | File I/O off the frame path |
-| Hidden cloaked video start | `src/app/bootstrap.rs`, `src/app/window/startup.rs` | No startup flash, valid window rects |
+| Hidden cloaked media start | `src/app/bootstrap.rs`, `src/app/window/startup.rs` | No startup flash, valid window rects |
+| Async folder-jump scan | `src/app/folder/loading.rs`, `src/media_index.rs` | A folder jump never lists the directory on the UI thread; the old folder stays rendered and the scan is cancellable |
+| Frozen media paint during zoom travel | `src/app/ui/draw_image.rs` | Both swapchain backbuffers keep the picture across a cloak/MPO/G-Sync transition |
+| Deferred layout waits | `src/app/window/fullscreen.rs` | The fit applies at the target size, so no mis-sized frame is painted mid-transition |
+| Native move-loop paint suppression | `src/windows_env.rs` | A drag runs at the display's refresh rate without a full frame per OS move step |
+| Covered transitions (opaque ghost + DWM cloak) | `src/windows_env.rs`, `src/app/window/display.rs` | No desktop or background frame on any placement, resize or toggle |
+| Native move loop | `src/windows_env.rs`, `src/app/window/drag.rs` | Dragging follows the compositor at display refresh, not the app frame rate |
+| Final-rect DPI placement | `src/windows_env.rs`, `src/window_geometry.rs` | One placement per cross-monitor hop: no visible jump or double rescale |
 | Layered floating zoom stage | `src/windows_zoom_stage.rs`, `src/app/floating_zoom.rs` | Zero-flicker zoom: no window under compositor racing the picture |
 | Capacity-bucketed DIB reuse | `src/windows_zoom_stage.rs` | One kernel bitmap allocation per scroll burst, not per frame |
 | VSync-paced layered commits | `src/windows_zoom_stage.rs` | Stage never outruns or halves the monitor refresh |

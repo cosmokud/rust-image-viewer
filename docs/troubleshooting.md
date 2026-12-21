@@ -38,6 +38,11 @@
 3. A secondary window's title bar does not follow the theme — that attribute is DWM's immersive dark mode (Windows 10 build 18362+ / Windows 11); older systems keep the system title bar.
 4. The title-bar update chip costs screen space — turn `check_for_updates` off in Settings -> General -> Updates and the chip and the periodic check both stop.
 
+## Window diagnostics
+
+1. Fullscreen, maximize and cross-monitor transitions can be traced: set `RIV_FS_TRACE=1` and the log lands in `.tmp/fs-trace/state.log` beside the executable; `RIV_ZOOM_TRACE=1` traces the floating zoom stage into `.tmp/zoom-trace/state.log`; `RIV_DIAG=1` (via `env.local`) also logs the native drag-loop summary. The logs hold rectangles, counters and phase names, never file paths or names.
+2. A folder jump in Gallery or Masonry shows the `Loading folder...` card after `solo_navigation_loading_delay_ms` (default 500 ms) while a large folder scans on a worker. Back or Esc cancels it and returns to the previous folder; lower the delay if the card feels premature.
+
 ## Crash logs
 
 Panic reports are written to `%TEMP%\rust-image-viewer\panic.log`.

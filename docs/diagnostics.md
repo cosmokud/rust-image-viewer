@@ -29,3 +29,10 @@ Enable with `show_fps = true` in `config.ini`. The overlay appears in the top-ri
 Strip and masonry lines also carry `U` (upload batch limit), `L/D/V` (pending loads, pending
 decoded images, visible tiles). The counters are per-frame values with peaks, so `L3/64` means
 three pending right now and a peak of 64 since the mode was entered.
+
+## Related logs
+
+Windowing transitions and the floating zoom stage can be traced separately: `RIV_FS_TRACE=1`
+writes `.tmp/fs-trace/state.log` and `RIV_ZOOM_TRACE=1` writes `.tmp/zoom-trace/state.log`, both
+beside the executable. `RIV_DIAG=1` also records the native drag-loop summary. The logs hold
+rectangles, counters and phase names only, never file paths or names.
