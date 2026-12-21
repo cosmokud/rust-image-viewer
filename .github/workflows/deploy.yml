@@ -73,14 +73,6 @@ jobs:
           "PKG_CONFIG_PATH=$(Join-Path $prefix 'lib\pkgconfig');$(Join-Path $prefix 'share\pkgconfig')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Join-Path $prefix 'bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Install NASM
-        shell: pwsh
-        run: |
-          # turbojpeg is a default Cargo feature and turbojpeg-sys builds libjpeg-turbo with
-          # REQUIRE_SIMD=ON, which needs NASM to assemble its x86 SIMD kernels.
-          choco install nasm -y --no-progress
-          nasm -v
-
       - name: Install Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:

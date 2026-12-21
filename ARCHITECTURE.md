@@ -955,10 +955,9 @@ fallback (`image_decode.rs`). Techniques:
 - three decode fast paths ahead of the general one (`decode_static.rs`): an embedded **EXIF IFD1
   thumbnail** when the requested side is ≤ `MAX_EXIF_THUMBNAIL_TARGET_SIDE = 512`
   (`exif.rs`), the C **`libwebp`** decoder which scales inside the decoder for static WebP
-  (`webp_native.rs`), and a `libjpeg-turbo` path (`turbojpeg_decode.rs`, the default-on
-  `turbojpeg` feature; `--no-default-features` drops it and JPEGs decode through zune). Each
-  falls through to the zune/`image` path when it declines, so a failed fast path costs a
-  header read, not a failed load,
+  (`webp_native.rs`), and an optional `libjpeg-turbo` path behind `--features turbojpeg`
+  (`turbojpeg_decode.rs`). Each falls through to the zune/`image` path when it declines, so a
+  failed fast path costs a header read, not a failed load,
 - natural sort of directory entries (`sorting.rs`), `.lnk`-to-folder resolution
   (`shortcuts.rs`).
 
@@ -2057,7 +2056,7 @@ active Criterion harness; `benches/` is present but empty.
 | --- | --- |
 | `libwebp-sys2` | FFI to the C `libwebp` decoder, so a static WebP can be scaled during decode |
 | `kamadak-exif` | Reads IFD1 thumbnails for the small-preview fast path |
-| `turbojpeg` | `libjpeg-turbo` decoder with IDCT scaling (default feature; `--no-default-features` omits it) |
+| `turbojpeg` | Optional (`--features turbojpeg`) `libjpeg-turbo` decoder with IDCT scaling |
 
 ### 15.4 Video
 

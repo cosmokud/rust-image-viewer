@@ -55,15 +55,6 @@ $($_.Exception.Message)
     Write-Host $packagerToolsRoot
 }
 
-function Ensure-Nasm {
-    # `turbojpeg` is a default Cargo feature and turbojpeg-sys builds libjpeg-turbo with
-    # REQUIRE_SIMD=ON, which aborts when NASM is missing. Name the missing tool here instead
-    # of letting the build fail deep inside CMake.
-    if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-        throw "NASM is required to build libjpeg-turbo (default turbojpeg feature). Install it (for example: choco install nasm -y) and run from a shell whose PATH includes nasm."
-    }
-}
-
 function Resolve-PackageInfo {
     $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $metadata) {
@@ -517,7 +508,6 @@ function Rename-PackagedInstaller {
 
 }
 
-Ensure-Nasm
 Ensure-CargoPackager
 
 $package = Resolve-PackageInfo

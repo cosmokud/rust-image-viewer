@@ -13,7 +13,7 @@ rust-version = "1.99"
 build = "build.rs"
 
 [features]
-default = ["turbojpeg"]
+default = []
 mimalloc-allocator = ["dep:mimalloc"]
 turbojpeg = ["dep:turbojpeg"]
 

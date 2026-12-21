@@ -3,12 +3,6 @@ include = [
     { path = "release-profile.local.toml", optional = true },
 ]
 
-[env]
-# turbojpeg-sys builds libjpeg-turbo with CMake, and libjpeg-turbo defaults MSVC builds to
-# the static CRT (/MT), whose objects cannot be linked into this /MD Rust binary by
-# rust-lld. The toolchain file sets WITH_CRT_DLL=1 so libjpeg-turbo uses the DLL CRT.
-CMAKE_TOOLCHAIN_FILE = { value = ".cargo/msvc-crt-dll.cmake", relative = true }
-
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
 

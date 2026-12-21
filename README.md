@@ -255,7 +255,6 @@ The binaries are open-source and compiled by a solo developer without an expensi
 - Windows 10 or Windows 11 (64-bit)
 - **Rust 1.99+** (`rustup` / `cargo`)
 - **Visual Studio Build Tools** (MSVC / C++ desktop workload)
-- **NASM** on `PATH` (assembles the `libjpeg-turbo` SIMD kernels used by the default `turbojpeg` feature; `cargo build --release --no-default-features` builds without it and decodes JPEGs through `zune-image`)
 - **GStreamer 64-bit MSVC** runtime and development packages
 
 ### Compile Release Binary

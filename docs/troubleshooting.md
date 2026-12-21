@@ -59,5 +59,5 @@ down.
 
 1. `pkg-config` errors — `PKG_CONFIG_PATH` is not pointing at GStreamer's `pkgconfig` directory.
 2. Linker errors — the GStreamer development package is missing.
-3. The build needs MSVC, NASM (assembles the x86 SIMD kernels of `libjpeg-turbo`, which `turbojpeg` links by default) and the GStreamer 64-bit MSVC development package; the CI builds with GStreamer 1.28.9 installed from its Inno setup, which is the version the release binaries ship against.
-4. `turbojpeg` (default feature) decodes JPEGs through `libjpeg-turbo`; build with `--no-default-features` to drop it and decode JPEGs through `zune-image` instead.
+3. The build needs MSVC and the GStreamer 64-bit MSVC development package; the CI builds with GStreamer 1.28.9 installed from its Inno setup, which is the version the release binaries ship against.
+4. `--features turbojpeg` adds an optional `libjpeg-turbo` decoder; it is off by default, and without it JPEGs decode through `zune-image`.
