@@ -1474,6 +1474,24 @@ impl ImageViewer {
                 continue;
             };
             let path = path.as_path();
+            // Cards that paint immediately without a backing texture: folder entries, unloadable
+            // media and playback-blocked grid video tiles (X card over the placeholder).
+            if self.is_folder_navigation_entry_path(path) || self.manga_media_is_unloadable(idx) {
+                return true;
+            }
+            let is_video_tile = is_supported_video(path)
+                || self
+                    .manga_loader
+                    .as_ref()
+                    .and_then(|loader| loader.get_media_type(idx))
+                    == Some(MangaMediaType::Video);
+            if is_video_tile
+                && self.mode().is_masonry()
+                && !self.manga_video_players.contains_key(&idx)
+                && self.masonry_video_playback_block(idx).is_some()
+            {
+                return true;
+            }
             if self
                 .manga_texture_cache
                 .has_single_texture_for_path(idx, path)
@@ -1511,8 +1529,9 @@ impl ImageViewer {
                         continue;
                     }
                 }
-                // No usable layout bounds: fall back to any uploaded slot being ready.
-                return true;
+                // No usable layout bounds: an uploaded slot cannot say where it lands, so it
+                // must not mark the visible cloak frame ready over a gray placeholder.
+                continue;
             }
             if self.manga_video_texture_matches(idx)
                 && (self.manga_video_gpu_surfaces.contains_key(&idx)

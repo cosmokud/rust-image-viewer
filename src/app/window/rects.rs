@@ -126,25 +126,14 @@ impl ImageViewer {
         // Carried to another display, and the camera belongs to the one it came from. The window
         // can arrive already the right size there — a window too big for the display it left is
         // resized on the way — so the resize being needed says nothing about whether the fit is.
-        let origin = (display.monitor.left, display.monitor.top);
-        match self.fullscreen_display_origin {
-            None => self.fullscreen_display_origin = Some(origin),
-            Some(previous) if previous != origin => {
-                self.fullscreen_display_origin = Some(origin);
-                if !pending_titlebar_restore {
-                    self.pending_display_refit = true;
-                    self.refresh_display_refresh_hz(true);
-                }
-            }
-            _ => {}
-        }
+        self.note_fullscreen_display_origin((display.monitor.left, display.monitor.top));
 
         if on_display {
             if pending_titlebar_restore {
                 // The titlebar strip restore applies its own layout once the target rect is
                 // ready; refitting the intermediate solo view here would invalidate the
-                // preserved grid layout before the strip restore reads it.
-                self.pending_display_refit = false;
+                // preserved grid layout before the strip restore reads it. A queued display
+                // refit stays pending for the strip mode the restore lands in.
                 ctx.request_repaint();
                 return;
             }
@@ -183,6 +172,22 @@ impl ImageViewer {
             self.pending_display_refit = true;
         }
         ctx.request_repaint();
+    }
+
+    /// Records the display origin the fullscreen window is on and queues a display refit when
+    /// it moved to another display. The refit stays queued across a titlebar strip restore and
+    /// runs once the restored strip mode owns the window.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn note_fullscreen_display_origin(&mut self, origin: (i32, i32)) {
+        match self.fullscreen_display_origin {
+            None => self.fullscreen_display_origin = Some(origin),
+            Some(previous) if previous != origin => {
+                self.fullscreen_display_origin = Some(origin);
+                self.pending_display_refit = true;
+                self.refresh_display_refresh_hz(true);
+            }
+            _ => {}
+        }
     }
 
     #[cfg(not(target_os = "windows"))]

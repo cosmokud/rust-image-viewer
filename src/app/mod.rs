@@ -184,6 +184,10 @@ pub(crate) struct PendingFloatingLayout {
     /// Armed by a Strip -> Floating exit, whose fullscreen-fit frame must survive the swap's
     /// async media completion until the window reaches the floating target size.
     pub(crate) from_strip_exit: bool,
+    /// Fullscreen fit bounds captured when a Strip -> Floating exit armed the layout, so a
+    /// later same-item dimension update fits against the fullscreen size while the window is
+    /// still shrinking to the floating target.
+    pub(crate) fullscreen_bounds: Option<egui::Vec2>,
 }
 
 /// The `#1` floating window's view captured when fullscreen is entered, so leaving fullscreen

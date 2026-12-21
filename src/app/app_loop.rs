@@ -1404,13 +1404,16 @@ impl ImageViewer {
                     );
                     if still_fullscreen_sized {
                         if let Some((w, h)) = current_dims {
-                            let bounds = self.screen_size.max(egui::vec2(1.0, 1.0));
+                            let bounds = pending
+                                .fullscreen_bounds
+                                .unwrap_or_else(|| self.screen_size.max(egui::vec2(1.0, 1.0)));
                             let fit = self
                                 .fit_zoom_for_target_bounds(bounds, egui::vec2(w as f32, h as f32));
                             self.apply_floating_zoom_only(fit);
                         }
                     }
                 }
+                self.strip_exit_placeholder_dims = current_dims;
                 self.pending_media_layout = true;
             }
             self.image_changed = false;
@@ -1498,17 +1501,31 @@ impl ImageViewer {
         ctx: &egui::Context,
         reset_fit: bool,
     ) {
+        let snapshot_outer_centre = self
+            .floating_transition_snapshot
+            .map(|snapshot| snapshot.outer_centre_physical());
         self.begin_deferred_floating_layout(ctx, reset_fit);
-        let Some(pending) = self.pending_floating_layout.as_mut() else {
+        if self.pending_floating_layout.is_none() {
+            self.mode_state.set_force_floating_layout_once(false);
+            self.pending_media_layout = false;
             return;
-        };
-        pending.from_strip_exit = true;
-        self.image_changed = false;
+        }
+        if let Some(centre) = snapshot_outer_centre {
+            // Keep the remembered outer centre on the placement the snapshot asked for, so the
+            // floating layout applied after a same-item dimension update re-centres there.
+            self.floating_window_centre_physical = Some(centre);
+        }
         let current_dims = self.media_display_dimensions();
+        let fullscreen_bounds = self.screen_size.max(egui::vec2(1.0, 1.0));
+        if let Some(pending) = self.pending_floating_layout.as_mut() {
+            pending.from_strip_exit = true;
+            pending.fullscreen_bounds = Some(fullscreen_bounds);
+        }
+        self.image_changed = false;
         self.strip_exit_placeholder_dims = current_dims;
         if let Some((w, h)) = current_dims {
-            let bounds = self.screen_size.max(egui::vec2(1.0, 1.0));
-            let fit_zoom = self.fit_zoom_for_target_bounds(bounds, egui::vec2(w as f32, h as f32));
+            let fit_zoom =
+                self.fit_zoom_for_target_bounds(fullscreen_bounds, egui::vec2(w as f32, h as f32));
             self.apply_floating_zoom_only(fit_zoom);
         }
         self.mode_state.set_force_floating_layout_once(false);

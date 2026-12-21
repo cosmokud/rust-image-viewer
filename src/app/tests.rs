@@ -2279,6 +2279,7 @@ pub(crate) fn scale_change_rescales_pending_floating_layout_targets() {
             floating_size_cap: Some(egui::vec2(800.0, 600.0)),
         }),
         from_strip_exit: false,
+        fullscreen_bounds: None,
     });
 
     let ctx = egui::Context::default();
@@ -10480,17 +10481,39 @@ pub(crate) fn strip_exit_deferred_floating_layout_keeps_fullscreen_fit_across_sa
         .is_some_and(|pending| pending.from_strip_exit));
     assert!(!viewer.image_changed);
     assert!(viewer.pending_media_layout);
+    assert_eq!(viewer.strip_exit_placeholder_dims, Some((800, 300)));
     let updated_fit =
         viewer.fit_zoom_for_target_bounds(egui::vec2(1920.0, 1080.0), egui::vec2(800.0, 300.0));
     assert!((viewer.zoom - updated_fit).abs() < 1e-5);
     assert!(viewer.zoom != pending.target_zoom);
 
+    // A repeated same-item completion with the same dims must not re-enter the dims branch.
+    viewer.pending_media_layout = false;
+    viewer.image_changed = true;
+    viewer.apply_image_changed_layout(&ctx, false);
+    assert!(!viewer.image_changed);
+    assert!(!viewer.pending_media_layout);
+    assert_eq!(viewer.strip_exit_placeholder_dims, Some((800, 300)));
+    assert!((viewer.zoom - updated_fit).abs() < 1e-5);
+
     // The pending media layout cannot clobber the strip-exit fullscreen frame.
+    viewer.pending_media_layout = true;
     run_with_screen_size(&ctx, egui::vec2(1920.0, 1080.0), |ctx| {
         viewer.apply_pending_media_layout(ctx, false);
     });
     assert!(viewer.pending_media_layout);
     assert!((viewer.zoom - updated_fit).abs() < 1e-5);
+
+    // Drive the deferred layout through to landing: the final floating fit replaces the
+    // fullscreen fit and the pending state is cleared.
+    viewer.pending_media_layout = true;
+    run_with_screen_size(&ctx, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    assert!(viewer.strip_exit_placeholder_dims.is_none());
+    assert!((viewer.zoom - pending.target_zoom).abs() < 1e-5);
+    assert!((viewer.zoom - updated_fit).abs() > 1e-3);
 }
 
 #[cfg(target_os = "windows")]
@@ -10548,6 +10571,32 @@ pub(crate) fn strip_exit_media_load_preserves_snapshot_outer_centre_without_leak
         viewer.pending_viewer_rect,
         Some(crate::window_geometry::Rect::new(700, 400, 1100, 700))
     );
+
+    // A same-item dimension update before landing queues the floating layout; driving the
+    // deferred placement to land and then applying that floating layout keeps the snapshot's
+    // outer centre instead of recentring on the display.
+    viewer.image_texture_dims = Some((800, 300));
+    viewer.image_changed = true;
+    viewer.apply_image_changed_layout(&ctx, false);
+    assert!(viewer.pending_media_layout);
+    assert_eq!(viewer.strip_exit_placeholder_dims, Some((800, 300)));
+    run_with_screen_size(&ctx, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.drive_pending_floating_layout(ctx);
+    });
+    assert!(viewer.pending_floating_layout.is_none());
+    assert!(viewer.strip_exit_placeholder_dims.is_none());
+    run_with_screen_size(&ctx, egui::vec2(400.0, 300.0), |ctx| {
+        viewer.apply_pending_media_layout(ctx, false);
+    });
+    assert!(!viewer.pending_media_layout);
+    let placed = viewer
+        .pending_viewer_rect
+        .expect("floating media layout must place the resized window");
+    let centre_physical = egui::pos2(
+        placed.left as f32 + placed.width() as f32 * 0.5,
+        placed.top as f32 + placed.height() as f32 * 0.5,
+    );
+    assert_eq!(centre_physical, egui::pos2(900.0, 550.0));
 }
 
 #[test]
@@ -10691,6 +10740,147 @@ pub(crate) fn entering_titlebar_strip_defers_solo_fit_until_target_rect_is_ready
         .is_some());
 }
 
+#[test]
+pub(crate) fn titlebar_restore_early_bail_clears_armed_fullscreen_wait() {
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
+    viewer
+        .mode_state
+        .set_titlebar_pending_restore_layout(Some(MangaLayoutMode::LongStrip));
+    viewer.set_pending_fullscreen_layout(true);
+    let ctx = egui::Context::default();
+    assert!(!viewer.apply_pending_titlebar_restore_layout(&ctx));
+    assert!(viewer
+        .mode_state
+        .titlebar_pending_restore_layout()
+        .is_none());
+    assert!(!viewer.mode_state.pending_fullscreen_layout());
+    assert!(viewer.pending_fullscreen_layout_armed_at.is_none());
+}
+
+#[test]
+pub(crate) fn titlebar_restore_times_out_and_completes_strip_restore() {
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(
+        &mut viewer,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+    viewer
+        .mode_state
+        .set_strip_return_layout(MangaLayoutMode::LongStrip);
+    viewer
+        .mode_state
+        .set_titlebar_pending_restore_layout(Some(MangaLayoutMode::LongStrip));
+    viewer.set_pending_fullscreen_layout(true);
+    viewer.pending_fullscreen_layout_armed_at =
+        Some(Instant::now() - PENDING_FULLSCREEN_LAYOUT_TIMEOUT - Duration::from_millis(10));
+    viewer.pending_viewer_rect = Some(crate::window_geometry::Rect::new(0, 0, 1920, 1080));
+
+    let ctx = egui::Context::default();
+    run_with_screen_size(&ctx, egui::vec2(400.0, 300.0), |ctx| {
+        assert!(viewer.apply_pending_titlebar_restore_layout(ctx));
+    });
+    assert!(viewer.mode().is_manga());
+    assert!(viewer
+        .mode_state
+        .titlebar_pending_restore_layout()
+        .is_none());
+    assert!(!viewer.mode_state.pending_fullscreen_layout());
+    assert!(viewer.pending_fullscreen_layout_armed_at.is_none());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn titlebar_restore_completes_strip_restore_when_target_lands() {
+    let display = crate::window_geometry::display_at((0, 0)).expect("primary display");
+    let mut viewer = floating_media_viewer(400, 300);
+    let target = viewer.fullscreen_target_rect(display);
+    let ppp = 1.0f32;
+    let target_rect = egui::Rect::from_min_max(
+        egui::pos2(target.left as f32 / ppp, target.top as f32 / ppp),
+        egui::pos2(target.right as f32 / ppp, target.bottom as f32 / ppp),
+    );
+    set_test_mode(
+        &mut viewer,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    // Invalid handle forces `main_window_rect_physical` to read the raw viewport rect.
+    viewer.main_hwnd = isize::MAX;
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+    viewer
+        .mode_state
+        .set_strip_return_layout(MangaLayoutMode::LongStrip);
+    viewer
+        .mode_state
+        .set_titlebar_pending_restore_layout(Some(MangaLayoutMode::LongStrip));
+    viewer.set_pending_fullscreen_layout(true);
+
+    let ctx = egui::Context::default();
+    let mut raw = raw_with_viewport_rects(target_rect, Some(target_rect), Some(target_rect));
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(ppp);
+    let mut out = ctx.run_ui(raw, |ui| {
+        assert!(viewer.apply_pending_titlebar_restore_layout(ui.ctx()));
+    });
+    out.textures_delta.clear();
+    viewer.main_hwnd = 0;
+
+    assert!(viewer.mode().is_manga());
+    assert_eq!(viewer.mode().layout(), MangaLayoutMode::LongStrip);
+    assert!(viewer
+        .mode_state
+        .titlebar_pending_restore_layout()
+        .is_none());
+    assert!(!viewer.mode_state.pending_fullscreen_layout());
+    assert!(viewer.pending_fullscreen_layout_armed_at.is_none());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+pub(crate) fn titlebar_strip_restore_keeps_display_refit_queued_for_strip() {
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(&mut viewer, Mode::FullscreenSolo(MangaLayoutMode::Masonry));
+    viewer
+        .mode_state
+        .set_titlebar_pending_restore_layout(Some(MangaLayoutMode::Masonry));
+    viewer.fullscreen_display_origin = Some((0, 0));
+    viewer.pending_display_refit = false;
+
+    viewer.note_fullscreen_display_origin((1920, 0));
+
+    assert_eq!(viewer.fullscreen_display_origin, Some((1920, 0)));
+    assert!(
+        viewer.pending_display_refit,
+        "a cross-display origin change must stay queued through titlebar restore"
+    );
+}
+
+#[test]
+pub(crate) fn return_to_strip_keeps_cover_armed_while_placement_pending() {
+    let mut viewer = floating_media_viewer(400, 300);
+    set_test_mode(
+        &mut viewer,
+        Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
+    );
+    viewer.manga_loader = Some(MangaLoader::without_workers());
+    viewer
+        .mode_state
+        .set_strip_return_layout(MangaLayoutMode::LongStrip);
+    viewer.pending_viewer_rect = Some(crate::window_geometry::Rect::new(0, 0, 1920, 1080));
+    viewer.cover_next_placement = true;
+
+    viewer.return_to_strip_mode_from_fullscreen_toggle();
+
+    assert!(viewer.mode().is_manga());
+    assert!(
+        viewer.cover_next_placement,
+        "a real covered placement in flight keeps its cover latch across strip return"
+    );
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 pub(crate) fn strip_frame_readiness_waits_for_layout_and_visible_uploaded_content() {
@@ -10784,6 +10974,35 @@ pub(crate) fn strip_frame_readiness_waits_for_layout_and_visible_uploaded_conten
         ),
     ));
     assert!(tiled_viewer.has_renderable_strip_frame());
+    tiled_viewer.manga_layout_offsets.clear();
+    assert!(
+        !tiled_viewer.has_renderable_strip_frame(),
+        "tiled entry with no usable layout bounds must not count an uploaded slot"
+    );
+
+    // Folder-entry, unloadable and playback-blocked cards paint without a backing texture.
+    let mut folder_viewer = ImageViewer::default();
+    folder_viewer.set_image_list_raw(vec![PathBuf::from("a/b/[]...]")]);
+    set_test_mode(&mut folder_viewer, Mode::Strip(MangaLayoutMode::LongStrip));
+    folder_viewer.manga_visible_indices_draw_scratch = vec![0];
+    assert!(folder_viewer.has_renderable_strip_frame());
+
+    let mut unloadable = ImageViewer::default();
+    unloadable.set_image_list_raw(vec![PathBuf::from("broken.png")]);
+    set_test_mode(&mut unloadable, Mode::Strip(MangaLayoutMode::LongStrip));
+    unloadable.manga_visible_indices_draw_scratch = vec![0];
+    assert!(!unloadable.has_renderable_strip_frame());
+    unloadable.manga_mark_media_unloadable(0);
+    assert!(unloadable.has_renderable_strip_frame());
+
+    let mut blocked_video = ImageViewer::default();
+    blocked_video.set_image_list_raw(vec![PathBuf::from("clip.mp4")]);
+    set_test_mode(&mut blocked_video, Mode::Strip(MangaLayoutMode::Masonry));
+    blocked_video.masonry_layout_valid = true;
+    blocked_video.manga_visible_indices_draw_scratch = vec![0];
+    assert!(!blocked_video.has_renderable_strip_frame());
+    blocked_video.manga_video_failed.insert(0, Instant::now());
+    assert!(blocked_video.has_renderable_strip_frame());
 
     // Video item with a matching uploaded surface is ready.
     let mut video_viewer = ImageViewer::default();
@@ -10871,4 +11090,27 @@ pub(crate) fn masonry_layout_cache_distinguishes_gallery_from_masonry() {
         masonry_before,
         "Gallery must rebuild square tiles instead of reusing Masonry rects"
     );
+}
+
+#[test]
+pub(crate) fn masonry_session_snapshot_keeps_grid_layout_kind() {
+    let mut viewer = masonry_test_viewer(1920.0, 4);
+    viewer.capture_masonry_mode_session_snapshot();
+    assert!(viewer
+        .masonry_mode_session_snapshot
+        .as_ref()
+        .is_some_and(|snapshot| !snapshot.layout_is_gallery));
+
+    viewer.mode_state.set_layout(MangaLayoutMode::Gallery);
+    viewer.masonry_ensure_layout_cache();
+    assert!(viewer.masonry_layout_is_gallery);
+    assert!(
+        !viewer.try_restore_masonry_mode_session_snapshot(None),
+        "a Masonry session snapshot must not restore into Gallery"
+    );
+    assert!(viewer.masonry_layout_is_gallery);
+
+    viewer.mode_state.set_layout(MangaLayoutMode::Masonry);
+    assert!(viewer.try_restore_masonry_mode_session_snapshot(None));
+    assert!(!viewer.masonry_layout_is_gallery);
 }

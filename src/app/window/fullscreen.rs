@@ -201,10 +201,26 @@ impl ImageViewer {
 
         if !self.mode().is_fullscreen() || self.mode().is_manga() {
             self.mode_state.set_titlebar_pending_restore_layout(None);
+            // The titlebar restore is gone; an armed wait that was only waiting for a Solo
+            // fullscreen entry must not keep repainting forever. A genuine Solo fullscreen
+            // entry keeps its own wait.
+            if self.mode_state.pending_fullscreen_layout() && !self.mode().is_solo_fullscreen() {
+                self.set_pending_fullscreen_layout(false);
+            }
             return false;
         }
 
-        let ready = self.pending_viewer_rect.is_none() && self.fullscreen_layout_ready(ctx);
+        let timed_out = self
+            .pending_fullscreen_layout_armed_at
+            .is_some_and(|armed| armed.elapsed() >= PENDING_FULLSCREEN_LAYOUT_TIMEOUT);
+        #[cfg(target_os = "windows")]
+        let target_landed = self.titlebar_restore_window_on_target(ctx);
+        #[cfg(not(target_os = "windows"))]
+        let target_landed = true;
+        let ready = (self.pending_viewer_rect.is_none()
+            && self.fullscreen_layout_ready(ctx)
+            && target_landed)
+            || timed_out;
 
         if !ready {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -224,6 +240,27 @@ impl ImageViewer {
         self.mode_state.set_layout(layout_mode);
         self.toggle_manga_mode();
         true
+    }
+
+    /// Whether the fullscreen window's outer rectangle is on the current display's target
+    /// rectangle. The viewport size alone cannot tell a same-resolution second monitor apart.
+    #[cfg(target_os = "windows")]
+    fn titlebar_restore_window_on_target(&self, ctx: &egui::Context) -> bool {
+        let Some(display) = self.current_display(ctx) else {
+            return false;
+        };
+        let Some(outer) = self.main_window_rect_physical(ctx) else {
+            return false;
+        };
+        let expected = if self.current_window_is_maximized(ctx) {
+            crate::window_geometry::maximized_rect(display)
+        } else {
+            self.fullscreen_target_rect(display)
+        };
+        (outer.left - expected.left).abs() <= 2
+            && (outer.top - expected.top).abs() <= 2
+            && (outer.width() - expected.width()).abs() <= 2
+            && (outer.height() - expected.height()).abs() <= 2
     }
 
     /// Arms the layout wait for a fullscreen entry, including titlebar strip reentry.
@@ -492,6 +529,7 @@ impl ImageViewer {
                 target_zoom: zoom,
                 restore_view: None,
                 from_strip_exit: false,
+                fullscreen_bounds: None,
             });
         } else if let Some(snapshot) = snapshot {
             let ppp = ctx.pixels_per_point();
@@ -518,6 +556,7 @@ impl ImageViewer {
                 target_zoom: self.zoom,
                 restore_view: Some(snapshot.restored_view(ppp)),
                 from_strip_exit: false,
+                fullscreen_bounds: None,
             });
         } else {
             #[cfg(target_os = "windows")]
@@ -536,6 +575,7 @@ impl ImageViewer {
                 target_zoom: self.zoom,
                 restore_view: None,
                 from_strip_exit: false,
+                fullscreen_bounds: None,
             });
         }
     }
@@ -621,6 +661,7 @@ impl ImageViewer {
             target_zoom,
             restore_view: None,
             from_strip_exit: false,
+            fullscreen_bounds: None,
         });
     }
 
