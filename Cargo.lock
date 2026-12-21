@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "rust-image-viewer"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "bytes",
  "ciborium",

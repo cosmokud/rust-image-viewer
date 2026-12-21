@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.9] - Unreleased
+
+### Fixed
+
+- **Long Strip keeps its cache across a floating round-trip**: entering solo fullscreen (titlebar, layout button, or a strip page click) now suspends every strip layout's runtime instead of clearing it when the cache was not already resident, so Long Strip pages are no longer re-probed and re-uploaded on return, which used to freeze and flash before the first frame painted. Strip re-entry refreshes the media list only when the current path is missing, the folder changed, or no strip cache was preserved, and skips synchronous dimension priming while the preserved cache carries exact dimensions. A refresh that does clear the cache re-arms the strip-entry placeholder for the incoming solo image/video so the strip never paints a gray gap first, the placeholder counts as renderable only while its texture or video surface exists, and the redundant video/animation resume-map clearing helper is gone.
+- **Solo fullscreen survives a floating detour**: a title-bar restore from solo fullscreen (even one opened from a strip) now exits to floating while remembering solo fullscreen, so maximizing again re-enters solo fullscreen instead of forcing the strip layout; the strip return context stays latched for the explicit return path (right-click / layout button). `current_titlebar_return_mode` reports `Fullscreen` for solo fullscreen even when a strip return mode is recorded, and the shortcut fullscreen toggle clears the strip return context only when it leaves fullscreen.
+
 ## [0.5.8] - 2026-12-21
 
 ### Added
