@@ -24,7 +24,7 @@ egui = "0.37"
 egui-wgpu = "0.37"
 # egui_extras powers SVG/icon loaders for egui::Image::include_image usage.
 egui_extras = { version = "0.37", features = ["image", "svg"] }
-wgpu = "30.0"
+wgpu = { version = "30.0", features = ["static-dxc"] }
 
 # Image handling
 image = { version = "0.25", default-features = false, features = ["webp", "ico", "tiff"] }
