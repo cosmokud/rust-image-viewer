@@ -1,27 +1,26 @@
-# The release build that guarantees the exe at the shared target dir is *this* checkout's.
+# Release build that guarantees the exe at the shared target dir is *this* checkout's.
 #
-# With `git config riv.targetDir` set, every checkout on the machine links into one directory, and
-# cargo keys this unit by the checkout's own source path: each checkout keeps its own fingerprint
-# of it, stays fresh against its own last build, and cargo never relinks. So the one
-# `release/rust-image-viewer.exe` on that path holds whichever checkout linked last, which is why
-# launching it after a `cargo build --release` in a different tree runs that tree's code.
+# With `git config riv.targetDir` set, every checkout on the machine links into one directory.
+# Cargo keys this unit by the checkout's own source path: each checkout keeps its own
+# fingerprint, considers it fresh against its own last build, and never relinks. So the single
+# `release/rust-image-viewer.exe` there is whoever linked last -- launching it after a
+# `cargo build --release` in another tree runs that tree's code.
 #
-# `build.rs` stamps the commit into the executable's version block, so the file can be asked what
-# it is: `(Get-Item <exe>).VersionInfo.Comments`. A build whose stamp is not this checkout's HEAD
-# touches `src/main.rs`, which dirties this checkout's own fingerprint through the
-# `cargo:rerun-if-changed=src` the build script prints, and compiles. After the build the stamp is
-# read again and a mismatch is an error rather than a binary to launch: an exe that cannot say it
-# is this checkout's is the bug this script exists for.
+# `build.rs` stamps the commit into the exe's version block, readable as
+# `(Get-Item <exe>).VersionInfo.Comments`. If the stamp is not this checkout's HEAD, this script
+# dirties this checkout's fingerprint (`src/main.rs` + `build.rs`, see inline comment) and builds.
+# After the build it reads the stamp again and throws on mismatch rather than launch a foreign
+# exe: an exe that cannot say it is this checkout's is the bug this script exists for.
 #
 # Stopping a running copy so the link can replace its exe lives here (and in
-# `build-installers.ps1`), not in `build.rs`: a build script cannot tell this build from
+# `build-installers.ps1`), not `build.rs`: a build script cannot tell this build from
 # `cargo test --release`, and tests must not kill the app.
 #
-# Nothing here is interactive: `cargo metadata` and `git` answer into variables, cargo's own output
-# is the console's, and `-Run` starts the app in place of a shell one-liner.
+# Non-interactive: `cargo metadata` and `git` answer into variables, cargo's output goes to the
+# console, and `-Run` starts the verified app in place of a shell one-liner.
 [CmdletBinding()]
 param(
-    # Start the exe once it is this checkout's. The replacement for `start` in a shell one-liner.
+    # After verification, start the exe. Replaces a `start` shell one-liner.
     [switch]$Run,
     # Everything after the switches goes to `cargo build --release` unchanged.
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -37,14 +36,14 @@ $env:CARGO_TERM_COLOR = "never"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-# Seconds with one decimal and a full stop, whatever the machine's culture formats with.
+# Seconds with one decimal and a dot, whatever the machine's culture.
 function Format-Elapsed([TimeSpan]$Span) {
     $seconds = $Span.TotalSeconds.ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
     return "$seconds" + "s"
 }
 
-# The same answer `build.rs` gives, byte for byte: `unknown` where git cannot say, so a source
-# tarball and a repository still agree about what a stamp that names no commit looks like.
+# Same answer as build.rs's `the_commit()`, byte for byte: short `git rev-parse --short HEAD`,
+# or `unknown` where git cannot say, so a source tarball and a repo agree on the no-commit stamp.
 function Get-Commit {
     $commit = $null
     try {
@@ -59,8 +58,8 @@ function Get-Commit {
     return "$commit".Trim()
 }
 
-# The stamp the file carries, or nothing where there is no file yet: a first build is not a foreign
-# one, but it has to compile either way.
+# Stamp the exe carries, or "" if it is missing: "" never equals HEAD, so a first build is
+# dirtied and compiled like a mismatch.
 function Get-Stamp([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) {
         return ""
@@ -68,9 +67,9 @@ function Get-Stamp([string]$Path) {
     return "" + (Get-Item -LiteralPath $Path).VersionInfo.Comments
 }
 
-# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
-# running binary, so the link would fail with "Access is denied" at the very end of the
-# build. Nothing is reported when no copy is running, which is the usual case.
+# Kill a running copy so the link can replace its exe: Windows will not overwrite a running
+# binary, so the link fails with "Access is denied" at the end of the build. Silent when none
+# runs (taskkill non-zero), the usual case.
 function Stop-RunningApp {
     $null = & taskkill /F /IM rust-image-viewer.exe 2>$null
     if ($LASTEXITCODE -eq 0) {
@@ -87,13 +86,11 @@ $head = Get-Commit
 $stamp = Get-Stamp $exe
 if ($stamp -ne $head) {
     Write-Host ("build-release: the exe was '{0}' and this checkout is '{1}', so it is rebuilt" -f $stamp, $head)
-    # Dirt this checkout's own fingerprint, which is what makes cargo compile again: the artifact's
-    # mtime does not count, and neither does another checkout's recorded inputs.
-    #
-    # Two files, because the stamp is the *build script's* output and the crate is only what carries
-    # it: another checkout's build may already have recorded this `build.rs` as unchanged, in which
-    # case recompiling the crate alone relinks the resource of that older script -- an exe with no
-    # stamp in it, which is the mismatch this block is here to clear.
+    # Dirty this checkout's own fingerprint so cargo compiles again: artifact mtime does not count,
+    # nor does another checkout's recorded inputs. Touch two files because the stamp is the *build
+    # script's* output while the crate only carries it: another checkout's build may have recorded
+    # this `build.rs` as unchanged, and recompiling the crate alone would relink the resource of
+    # that older script -- an exe with no stamp, the mismatch this block clears.
     (Get-Item -LiteralPath (Join-Path $repoRoot "src\main.rs")).LastWriteTime = Get-Date
     (Get-Item -LiteralPath (Join-Path $repoRoot "build.rs")).LastWriteTime = Get-Date
 }

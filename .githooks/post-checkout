@@ -1,32 +1,32 @@
 #!/bin/sh
-# The shared cargo target dir is machine-local, so it cannot live in a committed
-# file without leaking a drive letter into every clone. Instead it arrives from
-# `git config riv.targetDir` and is handed to cargo as .cargo/target-dir.local.toml,
-# which .cargo/config.toml includes. Unset means this hook writes nothing and cargo
-# uses the usual per-checkout target/, which is what other machines and CI get.
+# Machine-local cargo config written on checkout: `git config riv.targetDir` (shared target dir)
+# and `git config riv.releaseLto` (thin release profile). Neither may be committed; both land in
+# untracked files `.cargo/config.toml` includes as optional (`target-dir.local.toml`,
+# `release-profile.local.toml`).
 #
-# Every checkout builds into that one dir, so a dependency is compiled once and
-# stored once instead of once per worktree. Cargo's artifact and fingerprint names
-# carry no part of a checkout's path, so this package — the one thing that dir
-# cannot share — keeps one fingerprint that any checkout's build calls fresh, and
-# the artifact path is shared as well: the binary left there is whoever linked last.
-# Cargo never looks at that artifact's mtime, so nothing about a switch invalidates
-# it. Touching src/main.rs below dirties this package through the
-# `cargo:rerun-if-changed=src` that build.rs already prints, so the next build in
-# this checkout recompiles and relinks its own binary instead of leaving another
-# checkout's behind at the path the app is launched from.
+# Shared target dir: every checkout builds into that one dir, so each dependency is compiled and
+# stored once instead of once per worktree. Cargo keys the local package's fingerprint by the
+# checkout's source path, so each checkout keeps its own fingerprint, considers it fresh against
+# its own last build, and never relinks; the artifact path is shared too, so
+# `release/rust-image-viewer.exe` is whoever linked last. Cargo ignores the artifact's mtime, so
+# a checkout switch alone invalidates nothing. Touching src/main.rs below dirties this package via
+# `cargo:rerun-if-changed=src` (printed by build.rs), forcing the next build here to recompile and
+# relink its own binary instead of leaving another checkout's at the launched path.
+#
+# Unset `riv.targetDir`: no target-dir file is written; cargo falls back to the per-checkout
+# target/ (what other machines and CI get). The release-profile check below runs regardless.
 
 set -eu
 
 root=$(git rev-parse --show-toplevel) || exit 0
 root=$(printf '%s' "$root" | tr '\\' '/')
 
-# The release profile is machine-local for the same reason the target dir is: what ships is
-# not built on a workstation, and a workstation should not pay for it on every edit. `thin`
-# is a rebuild in 35s instead of 2m06s, because fat LTO merges all 427 crates into one module
-# and optimizes it on one thread (117s of that build). The committed Cargo.toml keeps
-# `lto = true`, and a CI runner has no `riv.releaseLto` and so no such file, so the binary it
-# builds is unchanged. Unset, or `fat`, removes the file and restores the shipping profile.
+# Release profile is machine-local for the same reason: shipped binaries are not built on a
+# workstation, which should not pay fat LTO on every edit. `thin` makes a rebuild 35s instead of
+# 2m06s (fat LTO merges every crate into one module and optimizes it on one thread, 117s of that
+# build). Cargo.toml keeps `lto = true`; CI has no `riv.releaseLto` so no such file, and its
+# binary is unchanged. Any value other than `thin` (including `fat` or unset) removes the file
+# and restores the committed profile.
 mkdir -p "$root/.cargo"
 case "$(git config --get riv.releaseLto || true)" in
   thin)
@@ -40,13 +40,13 @@ esac
 target=$(git config --get riv.targetDir) || exit 0
 [ -n "$target" ] || exit 0
 
-# TOML wants forward slashes; accept a path pasted from Explorer.
+# TOML needs forward slashes; accept a path pasted from Explorer.
 target=$(printf '%s' "$target" | tr '\\' '/')
 
-# Windows is the only host this tree builds on, and cargo there wants a value with a drive
-# letter: a path that starts at / is not a target dir to it but a relative one, and cargo
-# would quietly build into a `/x` folder inside the checkout. So a value of the wrong shape
-# is left unwritten, and cargo falls back to the usual per-checkout target/.
+# Windows is the only host this tree builds on, and cargo there needs a drive-letter target dir:
+# a value like `/x` is not an absolute Windows path, so cargo would resolve it to the wrong place
+# instead of the shared dir. Wrong-shape values are left unwritten so cargo falls back to the
+# per-checkout target/.
 case "$target" in
   [A-Za-z]:/*) ;;
   *)
@@ -62,7 +62,7 @@ root=$(printf '%s' "$root" | tr '\\' '/')
 mkdir -p "$root/.cargo"
 printf '# Written by .githooks/post-checkout. Machine-local, never committed.\n[build]\ntarget-dir = "%s"\n' "$target" > "$root/.cargo/target-dir.local.toml"
 
-# See the header: a shared fingerprint needs dirtying, and the artifact's mtime does not count.
+# Dirty this checkout's fingerprint (see header): the artifact's mtime does not count.
 if [ -f "$root/src/main.rs" ]; then
   touch "$root/src/main.rs"
 fi

@@ -1,12 +1,20 @@
-// Zero-copy Direct3D12 / Direct3D11 shared BGRA texture video shader.
+// Zero-copy shared D3D12/D3D11 video WGSL. Rust imports the NT-handle texture as
+// Bgra8Unorm with the view pinned to mip 0; sampling yields vec4(R,G,B,A) (channel
+// order is handled by the format, no manual swizzle). Input is treated as straight
+// alpha; fragment entries premultiply rgb * alpha. Rust builds the pipeline with
+// `render_state.target_format` and egui-wgpu's exact premultiplied-alpha BlendState.
 //
-// Samples hardware-shared Bgra8Unorm GPU textures (hardware-swizzled to RGBA
-// on sample), preserves alpha by premultiplying rgb * alpha, and matches
-// egui-wgpu's target_format and premultiplied-alpha BlendState.
+// Dual fragment entries selected by Rust from `target_format.is_srgb()`:
+// `fs_main_linear` outputs linear RGB (sRGB target re-encodes on store);
+// `fs_main_gamma` writes gamma-encoded RGB for linear target formats.
 
+// Must match `D3dFilterMode` in `src/wgpu_shaders/d3d_video.rs` (Linear=0, Nearest=1);
+// only FILTER_NEAREST is tested in WGSL, FILTER_LINEAR documents the enum.
 const FILTER_LINEAR: u32 = 0u;
 const FILTER_NEAREST: u32 = 1u;
 
+// 64-byte layout must match `D3dVideoUniforms` in `src/wgpu_shaders/d3d_video.rs`
+// (`to_bytes`); `tex_size`/`dst_size`/`_pad*` are unused here (layout parity only).
 struct D3dVideoUniforms {
     uv_min: vec2<f32>,
     uv_max: vec2<f32>,
@@ -41,7 +49,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return out;
 }
 
-// 0-1 linear from 0-1 sRGB gamma (matches egui.wgsl for sRGB-aware render targets).
+// Exact sRGB EOTF (piecewise; cutoff 0.04045, 12.92, 1.055, 2.4); matches egui.wgsl.
 fn linear_from_gamma_rgb(srgb: vec3<f32>) -> vec3<f32> {
     let cutoff = srgb < vec3<f32>(0.04045);
     let lower = srgb / vec3<f32>(12.92);
@@ -49,6 +57,9 @@ fn linear_from_gamma_rgb(srgb: vec3<f32>) -> vec3<f32> {
     return select(higher, lower, cutoff);
 }
 
+// Screen-quad UV -> texture UV: inverse clockwise quarter-turn (`steps & 3`) then H/V
+// flips in texture space. Must stay identical to `apply_rotation_and_flip_point` in
+// `scaling.rs`, which precomputes `uv_min`/`uv_max` for clipped draws with it.
 fn apply_rotation_and_flip(
     q: vec2<f32>,
     rotation_steps: u32,
@@ -75,6 +86,8 @@ fn apply_rotation_and_flip(
     return r;
 }
 
+// Nearest: textureLoad at clamped integer texel. Linear: explicit LOD 0 bilinear via
+// the clamped sampler (the texture view exposes mip 0 only; never mip-select).
 fn sample_shared_bgra(tex_uv: vec2<f32>) -> vec4<f32> {
     if uniforms.filter_mode == FILTER_NEAREST {
         let dims_i = vec2<i32>(textureDimensions(r_tex, 0));
@@ -85,6 +98,8 @@ fn sample_shared_bgra(tex_uv: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(r_tex, r_linear_sampler, tex_uv, 0.0);
 }
 
+// Returns straight RGBA: RGB clamped to [0,1], alpha = sampled.a * clamped tint_alpha.
+// Premultiplication happens in the fragment entry points, not here.
 fn evaluate_straight_rgba(in: VertexOutput) -> vec4<f32> {
     let t = apply_rotation_and_flip(
         in.quad_uv,
@@ -99,6 +114,9 @@ fn evaluate_straight_rgba(in: VertexOutput) -> vec4<f32> {
     return vec4<f32>(rgb, alpha);
 }
 
+// Rust picks `fs_main_linear` for sRGB target formats and `fs_main_gamma` for linear
+// targets. Linear path ordering matters: linearize straight RGB first, then multiply by
+// alpha (premultiplying before linearization would darken).
 @fragment
 fn fs_main_gamma(in: VertexOutput) -> @location(0) vec4<f32> {
     let rgba = evaluate_straight_rgba(in);

@@ -3,18 +3,17 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
 
-# Packaging stays with this checkout: the generated packager config and `out-dir`
-# name `target` under it, so a machine-local shared target dir is opted out of here.
+# Force cargo output to this checkout's target/: the generated packager config and out-dir name
+# paths under it, opting out of the machine-local shared target dir (`riv.targetDir`).
 $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
 
-# GStreamer prefix resolution and the GPL plugin exclusion list live here so the
-# attribution generator reports exactly what this script stages.
+# Dot-source scripts\gstreamer-runtime.ps1: prefix resolution and the GPL exclusion lists are
+# shared with generate-attribution.ps1 so attribution reports exactly what this script stages.
 . (Join-Path $repoRoot "scripts\gstreamer-runtime.ps1")
 
-# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
-# running binary, so the link would fail with "Access is denied" at the very end of the
-# build. Lives here rather than in `build.rs` because a build script cannot tell a final
-# binary build from `cargo test --release`, and tests must not kill the app.
+# Kill a running app before linking: Windows refuses to overwrite a running exe, so the link fails
+# "Access is denied" at the end of the build. Not in build.rs because a build script cannot tell a
+# final binary build from `cargo test --release`, and tests must not kill the app.
 function Stop-RunningApp {
     $null = & taskkill /F /IM rust-image-viewer.exe 2>$null
     if ($LASTEXITCODE -eq 0) {
@@ -113,11 +112,11 @@ function Build-LegacyBinary {
         [string]$BinaryName
     )
 
-    # The same profile, asked for the instruction set a machine below AVX2 has. `.cargo/config.toml`
-    # carries `-C target-cpu=x86-64-v3` for every build in this tree, and `RUSTFLAGS` replaces that
-    # list rather than adding to it, so this one variable is the whole of the difference — and a
-    # target directory of its own is what keeps the two binaries from overwriting each other, since
-    # cargo names the artifact after the profile and not after the flags.
+    # Same profile, compiled for hardware below AVX2: `.cargo/config.toml` sets
+    # `-C target-cpu=x86-64-v3` for every build, and `RUSTFLAGS` replaces that list rather than
+    # appending, so this variable is the whole difference. A separate target dir keeps the two
+    # artifacts apart because cargo names the artifact by profile, not by flags. build.rs keys
+    # `riv_legacy_build` (stamped into the binary for the updater) off `target-cpu=x86-64-v2`.
     $binaryPath = Join-Path $RepoRoot ("target\legacy\release\{0}.exe" -f $BinaryName)
     Write-Host "Building the x86-64-v2 binary the legacy artifacts carry..."
 
@@ -230,9 +229,10 @@ function Assert-StagedGStreamerBundle {
         [string]$BinDir
     )
 
-    # What src/video_player.rs builds: playbin/decodebin over the d3d12 decoder, with the
-    # pixel/audio converters and sinks behind it. The GPL exclusion must not take any of
-    # these with it.
+    # What src/video_player/ builds (and the staged set must supply): playbin/playbin3 with
+    # uridecodebin + typefind, d3d12 decode and d3d12upload/d3d12convert zero-copy sink (d3d11
+    # fallback), videoconvert/videoscale fallback, appsink, audioconvert/audioresample/autoaudiosink,
+    # coreelements (queue/filesrc). The GPL exclusion must not take any of these with it.
     $requiredFiles = @(
         "gstplayback.dll",
         "gsttypefindfunctions.dll",
@@ -294,9 +294,8 @@ function Stage-GStreamerBundle {
     $stagedBinDir = Join-Path $gstStageRoot "bin"
 
     $binCount = Copy-MatchingFiles -SourceDir $binSourceDir -DestinationDir $stagedBinDir -Patterns @("*.dll", "gst-plugin-scanner.exe") -Exclude $GStreamerExcludedLibraryDlls -Required
-    # GPL plugins are left out of the copy (list and reasoning in
-    # scripts\gstreamer-runtime.ps1): the player needs no encoders, and an LGPL-only
-    # runtime is what an MIT-licensed installer can redistribute.
+    # GPL plugins are left out (list and rationale in scripts\gstreamer-runtime.ps1) so the
+    # staged bundle is LGPL-only and an MIT-licensed installer can redistribute it.
     $pluginCount = Copy-MatchingFiles -SourceDir $pluginSourceDir -DestinationDir $stagedPluginDir -Patterns @("*.dll") -Exclude $GStreamerExcludedPluginDlls -Required
     $scannerCount = Copy-MatchingFiles -SourceDir (Join-Path $gstPrefix "libexec\gstreamer-1.0") -DestinationDir (Join-Path $gstStageRoot "libexec\gstreamer-1.0") -Patterns @("gst-plugin-scanner.exe")
     $schemaCount = Copy-MatchingFiles -SourceDir (Join-Path $gstPrefix "share\glib-2.0\schemas") -DestinationDir (Join-Path $gstStageRoot "share\glib-2.0\schemas") -Patterns @("*.compiled", "*.xml")
@@ -348,9 +347,8 @@ function Write-PackagerConfig {
         [Parameter(Mandatory = $true)]
         [bool]$IncludeGStreamer,
 
-        # Where the exe this variant installs is, which is the whole of what tells the AVX2
-        # artifacts from the legacy ones: both are `rust-image-viewer.exe`, and only the
-        # directory differs.
+        # Where the exe this variant installs lives. AVX2 and legacy artifacts are both
+        # `rust-image-viewer.exe`; only this directory differs.
         [Parameter(Mandatory = $true)]
         [string]$BinariesDir
     )
@@ -392,13 +390,12 @@ function Write-PackagerConfig {
         $resources += "{ src = ""$tomlGstResourcePath"", target = ""gstreamer"" }"
     }
 
-    # Notices installed beside the exe: LICENSES/THIRD-PARTY.md links into LICENSES/ itself,
-    # so the folder travels whole -- texts, notices/ (the NOTICE files dependencies ship,
-    # moka's Apache-2.0 files, which section 4(d) of that license requires a redistributor
-    # to pass on) and extra/ (the LGPL text for the bundled GStreamer runtime) -- and no
-    # link in the installed manifest resolves to nothing. Our own LICENSE sits at the repo
-    # root and travels beside the folder. Skipped when absent, so packaging works on a
-    # checkout that has not run generate-attribution.ps1.
+    # Notices installed beside the exe: LICENSES/THIRD-PARTY.md links into LICENSES/ itself, so
+    # the whole folder travels -- texts, notices/ (NOTICE files crates ship; moka's Apache-2.0
+    # files, which Apache-2.0 section 4(d) requires a redistributor to pass on) and extra/ (the
+    # LGPL text for the bundled GStreamer runtime) -- so no manifest link resolves to nothing.
+    # The repo-root LICENSE travels beside it. Absent resources are skipped, so packaging works
+    # on a checkout that has not run generate-attribution.ps1.
     $noticeResources = @(
         @{ Path = (Join-Path $repoRootAbs "LICENSES"); Target = "LICENSES" },
         @{ Path = (Join-Path $repoRootAbs "LICENSE"); Target = "LICENSE" }
@@ -484,9 +481,9 @@ function Rename-PackagedInstaller {
         [Parameter(Mandatory = $true)]
         [string]$PackageVersion,
 
-        # What this one carries, appended to the name the packager gives every variant. The
-        # packager names all four the same, so each run has to be renamed before the next writes
-        # over it — and the run that keeps the bare `-setup.exe` name is the one made last.
+        # Rename suffix inserted before `.exe` (`...-setup$Suffix.exe`): the packager gives all four
+        # variants the same name, so each run is renamed before the next overwrites it; the last
+        # run keeps the bare `-setup.exe` name.
         [string]$Suffix = ""
     )
 
@@ -514,17 +511,17 @@ $package = Resolve-PackageInfo
 $packageName = $package.name
 $packageVersion = $package.version
 
-# Two binaries, one program: the AVX2 build every artifact carries by default, and the
-# x86-64-v2 build beside it for hardware below that. Both are built before anything is
-# packaged, so the four installers below only compress what is already on disk.
+# Two binaries, one program: the default AVX2 build plus the x86-64-v2 build for hardware below
+# it. Both are built before any packaging, so the four installer runs only compress what is
+# already on disk.
 Build-ReleaseBinary -RepoRoot $repoRoot -BinaryName "rust-image-viewer"
 Build-LegacyBinary -RepoRoot $repoRoot -BinaryName "rust-image-viewer"
 
 $outputDir = Join-Path $repoRoot "target\packager"
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 
-# Clean old artifacts for this version so each run outputs exactly four installers and the
-# two portables.
+# Drop old installers for this version (matching artifact prefix) so the directory holds only
+# what this run writes: four installers plus the two portables copied below.
 $artifactPrefix = "{0}_{1}_" -f $packageName, $packageVersion
 Get-ChildItem -LiteralPath $outputDir -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Name.StartsWith($artifactPrefix) -and $_.Extension -eq ".exe" } |
@@ -539,8 +536,7 @@ $bundleRoot = Join-Path $outputDir ".with-gstreamer"
 $releaseBinariesDir = Join-Path $repoRoot "target\release"
 $legacyBinariesDir = Join-Path $repoRoot "target\legacy\release"
 
-# Staged once: both bundled installers carry the same runtime, and only their own copy of the
-# executable differs.
+# Staged once: both bundled installers carry the same runtime; only their copy of the exe differs.
 Stage-GStreamerBundle -BundleRoot $bundleRoot
 
 Write-PackagerConfig -ConfigPath $noGstreamerConfig -RepoRoot $repoRoot -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -BinariesDir $releaseBinariesDir -IncludeGStreamer $false
@@ -558,14 +554,14 @@ Write-Host "Building bundled-GStreamer legacy installer (NSIS)..."
 Invoke-Packager -ConfigPath $legacyWithGstreamerConfig -OutputDir $outputDir
 Rename-PackagedInstaller -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -Suffix "-legacy"
 
-# Last, because this is the one that keeps the name the packager gives it: every earlier run
-# wrote `-setup.exe` and was moved off it before this one starts.
+# Last: this variant keeps the packager's bare `-setup.exe` name; every earlier run wrote that
+# name and was renamed off it before this one starts.
 Write-PackagerConfig -ConfigPath $withGstreamerConfig -RepoRoot $repoRoot -OutputDir $outputDir -PackageName $packageName -PackageVersion $packageVersion -BinariesDir $releaseBinariesDir -IncludeGStreamer $true
 Write-Host "Building bundled-GStreamer installer (NSIS)..."
 Invoke-Packager -ConfigPath $withGstreamerConfig -OutputDir $outputDir
 
-# The standalone binaries a release publishes beside the installers. The packager's own names
-# say nothing about an instruction set, so both are copied out under the names a release uses.
+# Standalone binaries a release publishes beside the installers. The packager's names do not
+# encode the instruction set, so both are copied under the release names.
 $portables = @(
     @{ Source = (Join-Path $releaseBinariesDir "rust-image-viewer.exe"); Name = "rust-image-viewer.exe" },
     @{ Source = (Join-Path $legacyBinariesDir "rust-image-viewer.exe"); Name = "rust-image-viewer-legacy.exe" }

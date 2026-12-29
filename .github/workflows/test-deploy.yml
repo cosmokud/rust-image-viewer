@@ -1,26 +1,21 @@
 name: Test Deploy
 
-# Everything `deploy.yml` and `manual-deploy.yml` do, up to and not including the release. What
-# it tests is the latest commit of the default branch — what it does when the input is left
-# empty, and the check to make *before* a tag is pushed — or a tag, branch or commit named in
-# the input. For a reference that is not a tag it asks the version `Cargo.toml` holds there, the
-# changelog section for it, whether that version is newer than the newest tag, and whether the
-# tag is still free to push: so a mistake costs a run rather than a tag, and with immutable
-# releases a tag is not something that can be taken back.
+# Dry run of deploy.yml / manual-deploy.yml up to (not including) the release. Empty
+# `ref_to_test` tests the latest commit of the default branch (the pre-tag check); anything
+# else is a tag, branch or full commit. A non-tag ref is tested as the *next* release: version
+# from Cargo.toml there, its changelog section, newer than the newest tag, and the tag still
+# free to push - so a mistake costs a run, not an immutable tag that cannot be taken back.
 #
-# The guards are also run against tags that must pass and tags that must not, the changelog
-# extraction is asserted, and — where a build is asked for — the installers are built and
-# uploaded as artifacts and checked against the names `deploy.yml` publishes. Nothing here can
-# publish a release, because nothing here is given the permission to.
+# Guards also self-test tag shapes (must pass / must fail) and the changelog extraction; with
+# `build` on, installers are built as artifacts and checked against the names `deploy.yml`
+# publishes. Nothing can release: permissions are `contents: read` only.
 #
-# It is a second copy of what the deploy workflows do rather than a call into them, so that a
-# test failing is never the shared code failing to call itself. What is not shared is asserted
-# instead: the step that reads both workflows refuses the shape a tag must not be written into
-# a shell in.
+# Deliberately a second copy of the deploy steps, not a call into them: a test failure must not
+# come from shared code calling itself. Unshared parts are asserted by reading both deploy
+# workflows (see the grep guards below).
 #
-# Our changelog headings carry the bare version (`## [0.4.2]`) while tags keep the `v`
-# (`v0.4.2`), so the section a release extracts is named by the tag's version, with or without
-# the `v` written into its heading.
+# Changelog headings are bare (`## [0.4.2]`) while tags carry `v` (`v0.4.2`); the section is
+# matched by the tag's version with or without `v` in the heading.
 
 on:
   workflow_dispatch:
@@ -50,14 +45,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # What to test, and the version a release of it would carry. A workflow input cannot
-      # default to something computed — its `default` is a literal string — so an empty box is
-      # what asks for the latest commit of the default branch, which is the check to make before
-      # a tag is pushed. Anything else is taken as a tag that exists, or as a branch or commit;
-      # a reference that is not a tag is tested as the *next* release, whose version is the one
-      # `Cargo.toml` holds there, since no tag names it yet. What is found here goes into this
-      # job's environment, where every step after this one reads it, and into the job's outputs,
-      # for the installers job to check out and name its artifacts by.
+      # What to test and the version a release of it would carry. An input `default` must be a
+      # literal, so empty `ref_to_test` means the latest commit of the default branch (the
+      # pre-tag check). Otherwise the ref is an existing tag, else a branch or full 40-hex commit;
+      # non-tag refs are tested as the *next* release with the version Cargo.toml holds there.
+      # Writes REF/VERSION/TAG/MODE to GITHUB_ENV for later steps and ref/version/tag to job
+      # outputs for the installers job's checkout and artifact names.
       - name: The reference to test, and the version it would release
         id: ref
         shell: bash
@@ -114,8 +107,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The two deploy workflows extract on the tag itself, so both shapes have to be
-          # matched there; this refuses the shape that reads only the tag.
+          # Both deploy workflows must keep the `## [v" version "]` awk arm: tags carry `v`
+          # while headings may not, so matching the raw tag alone misses `## [0.4.2]` headings.
           if ! grep -qF '## [v" version "]' .github/workflows/deploy.yml; then
             echo "::error::deploy.yml matches the changelog heading by the tag alone: a `v0.4.2` tag would find no `## [0.4.2]` section"
             exit 1
@@ -125,8 +118,8 @@ jobs:
             exit 1
           fi
 
-          # And the section really is found for a tag that carries the `v` and for one that does
-          # not, against this branch's changelog, so the case the release runs into is asserted.
+          # Both tag shapes (`v0.4.2`, `0.4.2`) run through the same awk against an inline
+          # fixture changelog: the section must be found and must stop before the older heading.
           fixture=$(printf '%s\n' '# Changelog' '' '## [0.4.2] - 2026-11-10' '' '- a change' '' '## [0.4.1] - 2026-08-12' '' '- an older change')
           for tag in v0.4.2 0.4.2; do
             version="${tag#v}"
@@ -143,8 +136,9 @@ jobs:
             echo "${tag} extracts '## [${version}]'"
           done
 
-      # SECURITY: the shape the injection took — an expression assigned inside a script, where
-      # the shell runs what it holds. `env:` is where a tag belongs.
+      # SECURITY: fails if deploy.yml/manual-deploy.yml assign an Actions expression inside a
+      # script (`=` + expression opener) - the injection shape where the shell executes the
+      # expanded value. Tags belong in `env:` and are read as quoted `"$TAG"`.
       - name: No deploy workflow writes an expression into a script
         shell: bash
         run: |
@@ -159,8 +153,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The one `manual-deploy.yml` validates, and the one the `v*.*.*` trigger in
-          # `deploy.yml` lets through.
+          # shape() is the exact regex manual-deploy.yml validates with; deploy.yml's `v*.*.*`
+          # tag glob is looser, so this shape is the stricter contract both must accept.
           shape() { [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; }
 
           if ! shape "$TAG"; then
@@ -216,12 +210,10 @@ jobs:
           fi
           echo "a tag that does not exist is answered with ${missing}"
 
-      # What `deploy.yml` refuses a release over, read at the reference rather than from this
-      # branch: what a release carries comes from the commit being released, so the manifest and
-      # the notes there are the ones that have to agree with it. Where the reference is a commit
-      # rather than a tag, the questions a pre-flight has to answer are added: that the tag is
-      # free (above), and that the version is newer than the newest tag — a version that was not
-      # bumped is a tag that cannot be pushed.
+      # Read at REF, not this branch: a release carries the manifest and notes of the commit
+      # being released. Asserts Cargo.toml's version matches the tag (deploy.yml never checks
+      # that) and that CHANGELOG.md has the section. For a non-tag ref it also requires the
+      # version to be newer than the newest tag (a version bump); tag-free is checked above.
       - name: The reference, the manifest and the changelog agree
         env:
           REPO: ${{ github.repository }}
@@ -237,8 +229,7 @@ jobs:
             exit 1
           fi
 
-          # The tag carries the `v` and the heading may or may not, so both shapes name the
-          # same section: the tag is reduced to its version before it is matched.
+          # Tag carries `v`, heading may not: strip it and grep both `## [X]` and `## [vX]`.
           version="${TAG#v}"
           if ! grep -qE -e "^## \\[${version}\\]" -e "^## \\[v${version}\\]" changelog-at-ref.md; then
             echo "::error::CHANGELOG.md at ${REF} has no '## [${version}]' or '## [v${version}]' section: deploy.yml would publish empty release notes, or the generated ones"
@@ -263,7 +254,8 @@ jobs:
 
           echo "Cargo.toml and the changelog agree on ${TAG} at ${REF}"
 
-      # The idempotency guard both deploy workflows start with, asked before a tag exists.
+      # Mirrors the deploy workflows' release-exists guard: 200 = a deploy would refuse,
+      # 404 = it would proceed. Informational only; fails just on other HTTP statuses.
       - name: What the release guard would decide
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -281,8 +273,8 @@ jobs:
             *) echo "::error::unexpected status ${status}"; exit 1 ;;
           esac
 
-      # The same extraction `deploy.yml` and `manual-deploy.yml` write, asserted on the notes at
-      # the reference: the section, and nothing past the next version's heading.
+      # Same awk extraction as both deploy workflows, run on CHANGELOG.md at REF: output must be
+      # non-empty and contain no `## [` heading (stopped before the next version's section).
       - name: The changelog section for the tag is the section, and nothing past it
         shell: bash
         run: |
@@ -304,8 +296,8 @@ jobs:
           echo "the section for ${TAG} is $(wc -l < release_notes.md) lines:"
           head -n 3 release_notes.md
 
-      # The regression this is here for: a tag carrying shell syntax reached the script as
-      # command substitution. It reaches it as data now, which is what the canary checks.
+      # Regression canary: a tag containing `$(...)` once reached a script as command
+      # substitution. Here awk -v receives it quoted as data: no canary file, no notes output.
       - name: A tag carrying shell syntax is read as a name and nothing else
         shell: bash
         run: |
@@ -341,28 +333,23 @@ jobs:
             exit 1
           fi
 
-      # A path typed into a fixture is in every clone of the thing under test from the moment a
-      # release exists, and an immutable release is one that cannot be taken back. This is why
-      # the check is here, before a tag is pushed, rather than only in the deploy path after one
-      # has been: it is the last point at which a leak is still a failed run. It is a grep rather
-      # than a cargo test because this job runs on a runner with no toolchain and asks for
-      # nothing heavier than an answer. The shapes are `.githooks/pre-push`'s two, plus the two
-      # Windows ones a hook cannot ask about where a link carries a drive letter.
+      # Leak check before a tag is pushed, not only after a release exists: a path in a fixture
+      # ships in every clone, and an immutable release cannot be taken back, so this is the
+      # last point a leak is still a failed run. Stays a grep, not a cargo test: the guards job
+      # is ubuntu-latest with no Rust toolchain step. Shapes are `.githooks/pre-push`'s two plus
+      # two Windows drive-letter variants the hook cannot ask about (URLs match them too).
       - name: No path in the reference names an account's own directory
         shell: bash
         run: |
           set -euo pipefail
 
-          # The default checkout is shallow and is not the reference, so the reference is
-          # fetched before it is read. A tag, a branch or a full commit all name a commit this
-          # can fetch. The depth is the whole history rather than one commit, because the second
-          # check below reads the messages of every commit behind the reference and a one-deep
-          # fetch gives it one message to read.
+          # Checkout is shallow and may not be REF, so fetch REF explicitly (tag, branch and
+          # 40-hex commit all work). Depth 2147483647 effectively unshallows the full history
+          # because the git log check below reads every commit behind REF, not a one-deep tip.
           git fetch --depth=2147483647 origin "$REF"
 
-          # Each shape is written as two quoted halves, which bash joins, so that this workflow
-          # file does not match itself: a pattern is a literal string, and a literal string
-          # written whole is found in the very line that writes it.
+          # Shapes are adjacent quoted halves bash joins, so the literal path never appears
+          # whole here and git grep cannot match this workflow's own pattern line.
           SHAPES=$(printf '%s\n' \
             '[:\\/]Users''[:\\/]' \
             ':/Us''ers/' \
@@ -374,10 +361,9 @@ jobs:
             exit 1
           fi
 
-          # A message is not a file, so the check above cannot see one, and a path in a commit
-          # message reaches every clone of the thing under test the same way a path in a fixture
-          # does. This says that something behind the reference names an account directory and
-          # stops; it names no commit, since this job asks for nothing heavier than an answer.
+          # git grep cannot see commit messages, yet a path in one reaches every clone the same
+          # way. Checks author/committer identity and bodies of all commits behind REF; reports
+          # failure without naming the commit.
           if git log --format='%H%n%an%n%ae%n%cn%n%ce%n%B' FETCH_HEAD | grep -qE "$SHAPES"; then
             echo "::error::a commit message behind ${REF} names a profile directory, which is named after the account that owns it"
             exit 1
@@ -418,21 +404,18 @@ jobs:
         env:
           GSTREAMER_VERSION: "1.28.9"
         run: |
-          # Since 1.28 the Windows packages ship as one Inno Setup installer that carries the
-          # runtime and the development headers together, where older releases split them into a
-          # runtime MSI and a devel MSI. There is no MSI for setup-gstreamer to fetch any more, so
-          # the installer is run here and the prefix it writes is exported for the rest of the
-          # job: pkg-config -- what gstreamer-sys resolves GStreamer through -- finds the .pc
-          # files from the prefix its own executable lives in.
+          # GStreamer >=1.28 Windows ships a single Inno Setup installer with runtime + devel
+          # headers (older releases split runtime/devel MSIs; setup-gstreamer has no MSI to fetch).
+          # /ALLUSERS /TYPE=devel lands in $prefix; export the root, PKG_CONFIG_PATH (gstreamer-sys
+          # resolves through pkg-config) and put $prefix\bin on PATH for the rest of the job.
           $prefix = 'C:\Program Files\gstreamer\1.0\msvc_x86_64'
           $version = $env:GSTREAMER_VERSION
           $installer = Join-Path $env:RUNNER_TEMP "gstreamer-$version.exe"
           $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$version/msvc/gstreamer-1.0-msvc-x86_64-$version.exe"
           $ProgressPreference = 'SilentlyContinue'
           Invoke-WebRequest -Uri $url -OutFile $installer
-          # One argument string rather than an array: Start-Process joins the elements of an array
-          # without quoting them, so a path with a space in it would arrive cut in two. The
-          # default directory of an /ALLUSERS install is the prefix above, so none is handed over.
+          # -ArgumentList is one string, not an array: Start-Process joins array elements
+          # unquoted (a space would split a path). No /DIR= needed: /ALLUSERS uses $prefix.
           $install = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS /TYPE=devel'
           if ($install.ExitCode -ne 0) { throw "the GStreamer $version installer exited $($install.ExitCode)" }
           $reported = (& (Join-Path $prefix 'bin\gst-inspect-1.0.exe') --version | Select-Object -First 1)
@@ -462,10 +445,10 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
-      # What `deploy.yml` publishes, done the other way round: the six files a release carries
-      # are named here, and a release whose glob matches none of them fails after a tag has been
-      # pushed. The version is the manifest's, because that is what the packager names the
-      # installers after whatever tag is being built.
+      # Exact packager outputs deploy.yml's release globs must match (4 versioned setup exes +
+      # 2 portables; `version.txt` is added later by deploy.yml). A glob matching nothing fails
+      # the release after the tag is pushed, so names are asserted here; Cargo.toml's version
+      # must match guards' because cargo-packager names installers from the manifest.
       - name: What the release would carry, and whether the names are the ones published
         shell: pwsh
         env:
