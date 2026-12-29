@@ -1,41 +1,115 @@
-# Contributing
+# Contributing to Rust Image Viewer
 
-Thanks for wanting to help. This guide is written for first-time contributors.
+Thank you for your interest in contributing. This guide shows how to set up the project on Windows, what checks to run, and what a good pull request looks like.
 
-This app is a fast image/video viewer for Windows. The main goal is simple: keep it smooth and responsive, even in large folders.
+## Code of Conduct
 
-## Quick start
+This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md). By participating, you agree to follow it. Report unacceptable behavior privately to the repository maintainer through GitHub, as described in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
-1. Fork the repo and create a branch.
-2. Build the app locally.
-3. Make one focused change.
-4. Run formatting + linting.
-5. Manually test the flow you changed.
-6. Open a PR and describe what you tested.
+## Ways to contribute
 
-## Dependencies and setup
+You do not need to write code to help. Useful contributions include:
 
-Development is mainly done on Windows 10/11.
+- Reporting bugs (something does not work as expected).
+- Suggesting new features or improvements.
+- Improving documentation, comments, or guides.
+- Fixing bugs or implementing features.
+- Testing development builds and reporting what you find.
 
-You will usually need:
+## Before you start
 
-- Rust 1.99+
-- A Windows machine
-- GStreamer 64-bit MSVC runtime (for video playback)
-- GStreamer development package (if building from source)
-- `PKG_CONFIG_PATH` set to GStreamer's `pkgconfig` folder when auto-detection is not enough
+1. Check the [open issues](https://github.com/cosmokud/rust-image-viewer/issues) to see if your bug or idea is already reported. If it is, add a comment instead of opening a duplicate.
+2. For a new feature or a large change, open an issue first and describe your idea so maintainers can give feedback early.
+3. If you want to work on an existing issue, leave a comment to say so.
 
-Example PowerShell setup:
+## Prerequisites
+
+Development is Windows-first (Windows 10 or 11, 64-bit). You will need:
+
+- **Rust 1.99+** via `rustup` (`Cargo.toml` declares `rust-version = "1.99"`).
+- **Visual Studio Build Tools** with the MSVC / C++ desktop workload.
+- **GStreamer 1.28.9, 64-bit MSVC** runtime and development packages — the version and layout the release installers and CI use (`C:\Program Files\gstreamer\1.0\msvc_x86_64`).
+- **`PKG_CONFIG_PATH`** pointing at GStreamer's pkg-config folders if `pkg-config` does not find them on its own:
 
 ```powershell
-$env:PKG_CONFIG_PATH = "C:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig"
+$env:PKG_CONFIG_PATH = "C:\Program Files\gstreamer\1.0\msvc_x86_64\lib\pkgconfig;C:\Program Files\gstreamer\1.0\msvc_x86_64\share\pkgconfig"
 ```
+
+## Getting set up
+
+```bash
+git clone https://github.com/cosmokud/rust-image-viewer.git
+cd rust-image-viewer
+cargo build --release
+cargo run --release -- path\to\file.jpg
+```
+
+Release builds target `x86-64-v3` (AVX2); `build-installers.ps1` also builds the legacy `x86-64-v2` binaries shipped as `*-legacy-*`. The release binary is written to `target\release\rust-image-viewer.exe`.
 
 ## Common commands
 
-```powershell
-cargo build --release
-cargo run --release -- path\to\file.jpg
-cargo fmt --all
-cargo clippy --all-targets
+| Command | What it does |
+| --- | --- |
+| `cargo build --release` | Build the optimized release binary. |
+| `cargo run --release -- path\to\file.jpg` | Run the viewer on a file or folder. |
+| `cargo fmt --all -- --check` | Check formatting without rewriting files (`cargo fmt --all` fixes it). |
+| `cargo clippy --all-targets` | Lint every target. The tree already carries known clippy diagnostics, so judge your change by whether it adds new ones. |
+| `cargo test` | Run the test suite. |
+
+Optional Cargo features (off by default):
+
+- `--features turbojpeg` — decode JPEG through native `libjpeg-turbo` with IDCT scaling instead of the default `zune-image` path.
+- `--features mimalloc-allocator` — use `mimalloc` as the global allocator.
+
+For example: `cargo build --release --features turbojpeg,mimalloc-allocator`.
+
+The GitHub workflows build the installers and run release guards; no CI job currently runs `cargo test`, `cargo clippy`, or `cargo fmt`. Run those locally before opening a pull request.
+
+## Hooks
+
+The repository ships optional git hooks in `.githooks/`. Enable them once per clone:
+
+```bash
+git config core.hooksPath .githooks
 ```
+
+- `pre-commit` runs `cargo fmt --all -- --check` and stops the commit if rustfmt would rewrite anything. Clippy is deliberately left out: the tree already carries known diagnostics, so a `-D warnings` gate would be bypassed rather than obeyed. `RIV_SKIP_PRECOMMIT=1 git commit ...` skips the format check for that one commit.
+- `prepare-commit-msg` refuses a commit message given with `-m`/`-F` that spells out a user profile directory (a home-folder path carrying an account name); `--no-verify` does not skip it.
+- `pre-push` searches every tracked file for those home-folder path shapes and stops the push on a match.
+- `post-checkout` only acts if you set `git config riv.targetDir <path>` to share one Cargo target directory across checkouts.
+
+## Generated files and presets
+
+- `LICENSES/THIRD-PARTY.md` is generated by `generate-attribution.ps1` (it runs `cargo tribute` and appends the bundled GStreamer runtime section). Do not hand-edit it; rerun the script after changing dependencies.
+- `assets/presets/default.ini` is the built-in, read-only preset compiled into the app. Change shipped defaults there and in the registry (`src/settings_registry/table.rs`, `src/config/defaults.rs`) rather than editing a copy under `%APPDATA%`.
+
+## No personal paths in the repository
+
+Never commit absolute, home, user, or drive-letter paths in code, comments, tests, fixtures, docs, or commit messages — a home-folder path names the account that owns it. Use repo-relative paths or placeholders such as `<project-root>` and `<user>`; program-folder examples like `C:\Program Files\gstreamer\...` are fine. The hooks and the release preflight guard check tracked files and commit messages for profile paths.
+
+## Opening a pull request
+
+- Fill in the [pull request template](.github/pull_request_template.md): what you changed, why, and how you tested it.
+- Link the issue it fixes, if there is one (for example, `Fixes #12`).
+- Keep the pull request focused on one thing; open a separate issue or pull request for unrelated changes.
+- Update the docs when behaviour or settings change: `README.md`, `docs/configuration.md`, `docs/shortcuts.md`, `docs/diagnostics.md`, `docs/troubleshooting.md`, `GLOSSARY.md`, `ARCHITECTURE.md`, and `CHANGELOG.md` for user-visible changes.
+
+## Reporting bugs and suggesting features
+
+Use the issue templates in `.github/ISSUE_TEMPLATE/`:
+
+- **Bug report** — crashes, hangs, wrong behaviour, or broken format support. See [docs/diagnostics.md](docs/diagnostics.md) for overlay labels and diagnostic logs.
+- **Feature request** — a capability or behaviour change.
+- **Performance issue** — slowness, stutter, dropped frames, or growing memory.
+
+For security vulnerabilities, do **not** open a public issue; follow [SECURITY.md](SECURITY.md).
+
+## Key links
+
+- [README.md](README.md) — overview, formats, installation, and build steps.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — technical deep dive and codebase map.
+- [GLOSSARY.md](GLOSSARY.md) — terms and definitions.
+- [docs/configuration.md](docs/configuration.md) — every preset setting and its default.
+- [docs/shortcuts.md](docs/shortcuts.md) — default keymap and binding syntax.
+- [docs/diagnostics.md](docs/diagnostics.md) — overlay metrics, logs, and probe flags.
+- [docs/troubleshooting.md](docs/troubleshooting.md) — fixing common playback, cache, and build problems.

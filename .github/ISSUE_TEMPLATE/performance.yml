@@ -7,8 +7,16 @@ body:
     attributes:
       value: |
         Performance reports need numbers. If you can, turn on the diagnostics overlay
-        (`show_fps = true` in `config.ini`, labels are defined in `docs/diagnostics.md`) and
-        capture a screenshot at the moment of the problem, plus the `RIV_DIAG` log.
+        (`show_fps = true` under `[Performance]` in your active preset
+        `%APPDATA%\rust-image-viewer\presets\<name>.ini`, or via Settings) and capture a
+        screenshot at the moment of the problem, plus the `RIV_DIAG` log. The labels and log
+        switches are documented in
+        [docs/diagnostics.md](https://github.com/cosmokud/rust-image-viewer/blob/main/docs/diagnostics.md);
+        build steps and local checks are in
+        [CONTRIBUTING.md](https://github.com/cosmokud/rust-image-viewer/blob/main/CONTRIBUTING.md).
+
+        Security issues: do **not** open a public issue; follow
+        [SECURITY.md](https://github.com/cosmokud/rust-image-viewer/blob/main/SECURITY.md).
 
   - type: checkboxes
     id: preflight
@@ -46,7 +54,7 @@ body:
     id: version
     attributes:
       label: App version
-      placeholder: e.g. 0.4.4
+      placeholder: e.g. 0.5.9
     validations:
       required: true
   - type: input
@@ -74,7 +82,7 @@ body:
     id: metrics
     attributes:
       label: Overlay metrics (copy the ones that matter)
-      description: Typical culprits are `TTV p50/p95`, `UP p95`, `QW p95`, `DEC p95`, `RSZ p95`, `UTX p95`, `LY p95`, `VQ p95`, `DC H/M`, `MC ...`.
+      description: Typical culprits are `FPS`, `TTV p50/p95`, `UP p95`, `QW p95`, `DEC p95`, `RSZ p95`, `UTX p95`, `LY p95`, `SI p95`, `VQ p95`, `DC H/M`, `IDX H/M`, and `MC D/M E/V X` (metadata cache hits/misses, expired, evicted, write-drops).
       placeholder: Paste the overlay screenshot or transcribe the lines.
   - type: textarea
     id: steps
@@ -86,7 +94,7 @@ body:
     id: baseline
     attributes:
       label: Comparison baseline
-      placeholder: e.g. 0.4.3 was smooth with the same folder / a generic viewer shows instantly
+      placeholder: e.g. 0.5.8 was smooth with the same folder / a generic viewer shows instantly
   - type: textarea
     id: diag_log
     attributes:
@@ -97,7 +105,9 @@ body:
         Logs: `%TEMP%\rust-image-viewer\diag-<pid>-<unix_ts>.log` (override folder with
         `RIV_DIAG_DIR`). `RIV_DIAG_FRAME_MS` sets the slow-frame threshold (default 16),
         `RIV_DIAG_HANG_MS` the watchdog stall threshold (default 2000).
+        See `docs/diagnostics.md` for every label and log switch.
   - type: textarea
     id: extra
     attributes:
       label: Anything else
+      description: Preset changes (`%APPDATA%\rust-image-viewer\presets\<name>.ini`), sample files (licence/mirror-safe only), screenshots, recordings.

@@ -8,7 +8,14 @@ body:
       value: |
         This viewer is deliberately narrow: open media fast, navigate neighbours fast, keep dense
         fullscreen layouts smooth. It is not a photo manager, editor, or cataloger — see the
-        non-goals in ARCHITECTURE.md §1 before proposing indexing, library, or editing features.
+        non-goals in [ARCHITECTURE.md](https://github.com/cosmokud/rust-image-viewer/blob/main/ARCHITECTURE.md#1-design-goals-and-non-goals)
+        §1 before proposing indexing, library, or editing features. For terms and current
+        settings, see [GLOSSARY.md](https://github.com/cosmokud/rust-image-viewer/blob/main/GLOSSARY.md),
+        [docs/configuration.md](https://github.com/cosmokud/rust-image-viewer/blob/main/docs/configuration.md),
+        and [docs/shortcuts.md](https://github.com/cosmokud/rust-image-viewer/blob/main/docs/shortcuts.md).
+
+        Security issues are not feature requests: do **not** open a public issue; follow
+        [SECURITY.md](https://github.com/cosmokud/rust-image-viewer/blob/main/SECURITY.md).
 
   - type: checkboxes
     id: preflight
@@ -37,7 +44,7 @@ body:
     id: alternatives
     attributes:
       label: Alternatives considered
-      description: Existing keys/settings, another tool, or a manual workaround.
+      description: Existing settings or shortcut keys (see docs/configuration.md and docs/shortcuts.md), another tool, or a manual workaround.
   - type: dropdown
     id: area
     attributes:
@@ -50,9 +57,10 @@ body:
         - Video playback
         - Animated images
         - Stash window
-        - Settings / config.ini
+        - Settings / presets
         - File operations / undo
         - Cache / performance
+        - Diagnostics / logs
         - Startup / installer / CLI
         - Other
   - type: dropdown

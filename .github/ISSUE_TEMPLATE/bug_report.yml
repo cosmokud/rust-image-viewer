@@ -13,6 +13,11 @@ body:
         Security issues: do **not** open a public issue. Use the
         [security policy](https://github.com/cosmokud/rust-image-viewer/blob/main/SECURITY.md).
 
+        New to the project? [CONTRIBUTING.md](https://github.com/cosmokud/rust-image-viewer/blob/main/CONTRIBUTING.md)
+        covers build steps and local checks, and
+        [docs/diagnostics.md](https://github.com/cosmokud/rust-image-viewer/blob/main/docs/diagnostics.md)
+        explains the overlay labels and diagnostic logs.
+
   - type: checkboxes
     id: preflight
     attributes:
@@ -47,7 +52,7 @@ body:
     id: area
     attributes:
       label: Area
-      description: Pick the closest one. See the feature map in ARCHITECTURE.md if unsure.
+      description: Pick the closest one. If unsure, see the codebase map in ARCHITECTURE.md (sections 2 and 12) or GLOSSARY.md.
       options:
         - Window / fullscreen / DPI / multi-monitor
         - Navigation (prev/next, sort order, folder scan)
@@ -56,7 +61,7 @@ body:
         - Video playback
         - Animated GIF / WebP
         - Stash window
-        - Settings window
+        - Settings window / presets
         - File operations (delete / rename / undo / redo)
         - Cache / metadata / performance
         - Drag-and-drop / single-instance handoff
@@ -70,7 +75,7 @@ body:
       options:
         - Not format-specific
         - JPEG
-        - PNG
+        - PNG (including APNG)
         - WebP (static)
         - WebP (animated)
         - GIF (animated)
@@ -78,6 +83,7 @@ body:
         - PSD
         - ICO
         - TIFF
+        - Camera RAW (DNG, CR2, NEF, ARW, ...)
         - MP4
         - MKV
         - WebM
@@ -88,11 +94,13 @@ body:
         - M4V
         - 3GP
         - OGV
+        - Subtitle sidecar (SRT, ASS, SSA, VTT)
+        - Other / unsupported format
   - type: input
     id: version
     attributes:
       label: App version
-      placeholder: e.g. 0.4.4
+      placeholder: e.g. 0.5.9
     validations:
       required: true
   - type: input
@@ -159,12 +167,13 @@ body:
         - PowerShell: `$env:RIV_DIAG='1'`, run the app, reproduce, `Remove-Item Env:RIV_DIAG`
         - cmd: `set RIV_DIAG=1`, run, reproduce
         - Logs land in `%TEMP%\rust-image-viewer\` as `diag-<pid>-<unix_ts>.log`
-          (or set `RIV_DIAG_DIR` to pick the folder). Circle frame times default to 16 ms via
-          `RIV_DIAG_FRAME_MS`, hang threshold via `RIV_DIAG_HANG_MS` (default 2000 ms).
+          (or set `RIV_DIAG_DIR` to pick the folder). Slow-frame threshold defaults to 16 ms via
+          `RIV_DIAG_FRAME_MS`, watchdog hang threshold via `RIV_DIAG_HANG_MS` (default 2000 ms).
         - If the app crashed, also attach `panic.log` from the same folder.
+        - See `docs/diagnostics.md` for what every overlay label and log contains.
       placeholder: Paste the last ~50 lines, or drag the file in.
   - type: textarea
     id: extra
     attributes:
       label: Anything else
-      description: Config changes, sample files (licence/mirror-safe only), screenshots, recordings.
+      description: Preset changes (`%APPDATA%\rust-image-viewer\presets\<name>.ini`), sample files (licence/mirror-safe only), screenshots, recordings.
