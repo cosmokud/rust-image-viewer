@@ -1,20 +1,15 @@
 //! Window geometry on a multi-display desktop, in physical pixels.
 //!
-//! Every rectangle here is physical, and every rectangle comes from the display the *window*
-//! is on rather than from a cached monitor size: a window that moved to another display keeps
-//! its own pixels, and only the display's rectangles say where its edges may go.
-//!
-//! The display is picked by the window's centre (`MonitorFromPoint` on the centre, nearest
-//! falls back to the closest display), so a window straddling the seam belongs to the display
-//! it mostly stands on instead of the one its top-left corner still touches.
-//!
-//! Physical pixels are what the OS moves and resizes a window in. Converting to points and
-//! back is done once by the caller with one scale factor, so no rounding of two different
-//! scales can leave a gap or an overscan at the display's edge.
+//! Every rect is physical and comes from the display under the window's centre
+//! (`MonitorFromPoint(..., MONITOR_DEFAULTTONEAREST)` via `windows_env::monitor_info_at`,
+//! nearest in a gap), never a cached monitor size or the primary display: a window straddling a
+//! seam belongs to the display under its centre, not the one its top-left corner still touches.
+//! Callers convert points <-> pixels once with one scale factor, so two scales cannot leave a
+//! gap or overscan at a display edge.
 //!
 //! `rcMonitor` and `rcWork` answer different questions: borderless fullscreen covers the whole
-//! display, maximize covers the work area the taskbar left. Nothing centres or maximises on
-//! "the primary display" here — the display the window is on is the only answer.
+//! display — maximize and windowed fullscreen with a non-auto-hide taskbar use the work
+//! area. Nothing here centres or maximises on "the primary display".
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -88,13 +83,13 @@ pub fn fullscreen_rect(display: Display) -> Rect {
     display.monitor
 }
 
-/// Maximize covers the work area: the display minus whatever the taskbar occupies.
+/// Maximize covers the work area (`rcWork`): the display minus taskbar and other appbars.
 pub fn maximized_rect(display: Display) -> Rect {
     display.work
 }
 
-/// The rectangle borderless fullscreen takes on a display: the work area for windowed fullscreen
-/// when a taskbar that is not set to auto-hide reserves a strip, the whole display otherwise.
+/// Fullscreen rect on `display`: `work` for windowed fullscreen when a taskbar that is not set
+/// to auto-hide reserves a strip (`uses_work_area`), the whole monitor otherwise.
 pub fn fullscreen_target(display: Display, uses_work_area: bool) -> Rect {
     if uses_work_area {
         display.work
@@ -141,13 +136,9 @@ pub fn clamp_into(work: Rect, rect: Rect) -> (i32, i32) {
     (left, top)
 }
 
-/// Where a window lands when it is carried one display to the left (`direction < 0`) or right:
-/// its size is kept, its offset on the display is kept, and it wraps around to the far side of
-/// the desktop when no display stands further that way.
-///
-/// Only displays sharing the current one's row take part: a display above or below belongs to a
-/// vertical chain a horizontal chord does not cross into. A single-display desktop answers
-/// `None` — there is nowhere to go.
+/// Where a window lands when carried one display left (`direction < 0`) or right: its size and
+/// within-display offset are kept (the offset is clamped onto a smaller target), wrapping at
+/// the row/desktop ends. Row selection and single-display `None` live in `adjacent_display`.
 pub fn adjacent_display_position(
     monitors: &[Rect],
     current: Rect,
@@ -162,11 +153,14 @@ pub fn adjacent_display_position(
     Some((target.left + offset_x, target.top + offset_y))
 }
 
-/// The display one step to the left (`direction < 0`) or right of `current`, wrapping around.
+/// Display one step left (`direction < 0`) or right of `current`, wrapping modulo the row of
+/// monitors vertically overlapping `current`, sorted by `(left, top)`; if no other monitor
+/// shares that row (a vertical stack), all `monitors` are walked instead. `None` when fewer
+/// than two monitors, `direction == 0`, or `current` is not in the list.
 ///
-/// This is the display the chord is *for*, which is not always the one the shell carrying it
-/// ends up choosing: a window too large for the neighbour is left straddling the seam with its
-/// centre still on the display it came from.
+/// This is the display the chord is *for* — not always the one the shell picks: a window
+/// too large for the neighbour ends up straddling the seam with its centre still on the old
+/// display.
 pub fn adjacent_display(monitors: &[Rect], current: Rect, direction: i32) -> Option<Rect> {
     if monitors.len() < 2 || direction == 0 {
         return None;
@@ -177,8 +171,6 @@ pub fn adjacent_display(monitors: &[Rect], current: Rect, direction: i32) -> Opt
         .copied()
         .filter(|monitor| monitor.top < current.bottom && monitor.bottom > current.top)
         .collect();
-    // A desktop whose displays share no row (stacked vertically) still has to answer: the chord
-    // then walks the whole desktop instead of one row of it.
     if row.len() < 2 {
         row = monitors.to_vec();
     }
@@ -189,10 +181,9 @@ pub fn adjacent_display(monitors: &[Rect], current: Rect, direction: i32) -> Opt
     Some(row[(index + step) % row.len()])
 }
 
-/// The monitor whose area holds the centre of `rect`, from a list of monitors.
-///
-/// Used for chord destinations before any window has moved: the anchor rectangle says which
-/// display the chord began on, and the arrow says which neighbour it is for.
+/// First monitor whose half-open area (`left..right` x `top..bottom`) contains `rect.centre()`.
+/// Used for chord destinations before any window moves: the anchor rect identifies the display
+/// the chord began on, and the arrow picks the neighbour.
 pub fn monitor_covering_centre(monitors: &[Rect], rect: Rect) -> Option<Rect> {
     let (cx, cy) = rect.centre();
     monitors.iter().copied().find(|monitor| {
@@ -200,8 +191,8 @@ pub fn monitor_covering_centre(monitors: &[Rect], rect: Rect) -> Option<Rect> {
     })
 }
 
-/// The display a Win+Shift+arrow chord in flight carries a window to: the neighbour of the
-/// display the chord's anchor rectangle sits on, in the arrow's direction.
+/// Display a Win+Shift+arrow chord carries a window to: `adjacent_display` of the display under
+/// `anchor`'s centre, in `direction`.
 pub fn chord_destination_monitor(monitors: &[Rect], anchor: Rect, direction: i32) -> Option<Rect> {
     let current = monitor_covering_centre(monitors, anchor)?;
     adjacent_display(monitors, current, direction)
@@ -321,7 +312,7 @@ mod tests {
 
     #[test]
     fn maximize_target_keeps_a_taskbar_on_the_opposite_edge() {
-        // Taskbar on the left of a display that starts at a negative y.
+        // Taskbar on the left of a display with a negative x origin.
         let monitor = Rect::new(-1920, 0, 0, 1080);
         let work = Rect::new(-1920 + 120, 0, 0, 1080);
 

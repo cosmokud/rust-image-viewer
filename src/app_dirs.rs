@@ -5,11 +5,10 @@ use std::path::PathBuf;
 
 pub const APP_DIR_NAME: &str = "rust-image-viewer";
 
-/// Where tests write instead of the real profile.
-///
-/// A test never gets the user's directory: `ImageViewer::default()` calls `Config::load()`,
-/// and `Drop` saves the active preset straight back, so an unisolated test run overwrites the
-/// live `presets/<name>.ini` with whatever values that test happened to mutate in memory.
+/// Where tests write instead of the real profile: `<temp>/riv-test-config/<pid>`.
+/// `ImageViewer::default()` calls `Config::load()` and `Drop` can flush settings straight back
+/// through `Config::save()` into the live `presets/<name>.ini`, clobbering user config.
+/// Pid-keyed: parallel test *binaries* are isolated; threads inside one binary share this dir.
 #[cfg(test)]
 fn sandbox_dir() -> PathBuf {
     std::env::temp_dir()

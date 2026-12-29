@@ -1,10 +1,9 @@
-//! Single-instance application support for Windows.
+//! Single-instance support for Windows.
 //!
-//! This module ensures only one instance of the application runs at a time.
-//! Secondary instances forward their file path to the primary instance over a
-//! named pipe and then exit.
-//!
-//! The behavior can be toggled via the `single_instance` setting in config.ini.
+//! A named global mutex picks the primary instance; a later process with a startup file path
+//! forwards a newline-terminated `OPEN:<path>` (or `WAKE` on shutdown) over an interprocess local
+//! socket (named pipe on Windows) and returns `Secondary`. `app::bootstrap` calls `try_acquire_lock`
+//! only when a startup media path is given; setting `single_instance` (default true).
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -23,48 +22,54 @@ use winapi::um::handleapi::CloseHandle;
 use winapi::um::synchapi::CreateMutexW;
 use winapi::um::winnt::HANDLE;
 
-/// Unique name for the application mutex (prevents multiple instances).
+/// Named global mutex that serializes primary/secondary launches.
 const MUTEX_NAME: &str = "Global\\RustImageViewer_SingleInstance_A7F3B2C1";
 
-/// Interprocess local socket name used to forward open-file requests.
-/// On Windows this maps to a namespaced transport backed by named pipes.
+/// Interprocess local socket name for open-file forwarding and the shutdown wake; on Windows
+/// this maps to a namespaced transport backed by named pipes.
 const IPC_SOCKET_NAME: &str = "RustImageViewer_SingleInstance_A7F3B2C1.sock";
+/// Message `Drop` sends to unblock the listener's accept loop; the loop breaks only once
+/// `shutdown_flag` is set.
 const IPC_WAKE_MESSAGE: &str = "WAKE";
 
 /// Result of attempting to acquire the single-instance lock.
 pub enum SingleInstanceResult {
-    /// This is the first (primary) instance.
+    /// First holder of the mutex; owns the lock guard and the listener thread.
     Primary(SingleInstanceLock),
-    /// Another instance is already running; the file path was sent to it.
+    /// Another instance holds the mutex; any `file_path` was forwarded best-effort (failures are
+    /// silent) and this process should exit.
     Secondary,
-    /// Single-instance mode is disabled or an error occurred.
+    /// Single-instance mode is disabled, or `CreateMutexW` failed (null handle).
     Disabled,
 }
 
-/// RAII guard that holds the single-instance mutex.
-/// When dropped, releases the mutex allowing another instance to become primary.
+/// RAII guard holding the single-instance mutex. `Drop` sets `shutdown_flag`, wakes and joins the
+/// listener thread, then closes the mutex handle so a later instance can become primary.
 pub struct SingleInstanceLock {
     mutex_handle: HANDLE,
     shutdown_flag: Arc<AtomicBool>,
     listener_thread: Option<thread::JoinHandle<()>>,
 }
 
-// SAFETY: HANDLE is a raw pointer but we manage its lifetime carefully.
+// SAFETY: the raw HANDLE is privately owned (never shared, never dereferenced) and only passed to
+// CloseHandle in Drop, which is thread-agnostic on Windows; the other fields (Arc<AtomicBool>,
+// JoinHandle) are Send. Moving the guard across threads cannot alias the handle or double-close.
 unsafe impl Send for SingleInstanceLock {}
 
 impl Drop for SingleInstanceLock {
     fn drop(&mut self) {
-        // Signal listener shutdown and wake blocked socket accept.
+        // Order matters: set the flag before waking the blocked accept, then join the listener
+        // before closing the mutex so shutdown never races a wake message handler.
         self.shutdown_flag.store(true, Ordering::SeqCst);
         wake_pipe_listener();
 
-        // Wait for listener thread to finish.
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
 
-        // Release the mutex.
         if !self.mutex_handle.is_null() {
+            // SAFETY: non-null handle returned by CreateMutexW and owned solely by this guard,
+            // closed exactly once here (Drop runs once, listener thread already joined).
             unsafe {
                 CloseHandle(self.mutex_handle);
             }
@@ -72,7 +77,7 @@ impl Drop for SingleInstanceLock {
     }
 }
 
-/// Convert a Rust string to a wide (UTF-16) null-terminated string for Windows API.
+/// Encode `s` as a NUL-terminated UTF-16 buffer for Win32 wide-string APIs.
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
         .encode_wide()
@@ -117,9 +122,9 @@ fn wake_pipe_listener() {
 
 /// Attempt to acquire the single-instance lock.
 ///
-/// If `enabled` is false, returns `Disabled` immediately.
-/// If this is the first instance, returns `Primary` with the lock guard.
-/// If another instance exists, sends `file_path` to it and returns `Secondary`.
+/// `Disabled` when `enabled` is false or `CreateMutexW` fails (null handle). The first holder
+/// returns `Primary` with the guard and a running listener thread; an existing mutex holder
+/// closes its own handle, forwards `file_path` (best-effort) when present, and returns `Secondary`.
 pub fn try_acquire_lock(
     enabled: bool,
     file_path: Option<&PathBuf>,
@@ -129,19 +134,25 @@ pub fn try_acquire_lock(
         return SingleInstanceResult::Disabled;
     }
 
-    // Try to create/acquire the mutex.
     let mutex_name_wide = to_wide_null(MUTEX_NAME);
     let mutex_handle =
+        // SAFETY: null LPSECURITY_ATTRIBUTES and bInheritHandle=FALSE are valid; mutex_name_wide
+        // is a live NUL-terminated UTF-16 buffer for the call. Returns NULL on failure (checked
+        // below) or an owned handle; GetLastError is read immediately after, with no intervening
+        // Win32 call.
         unsafe { CreateMutexW(std::ptr::null_mut(), FALSE, mutex_name_wide.as_ptr()) };
 
     if mutex_handle.is_null() {
         return SingleInstanceResult::Disabled;
     }
 
+    // SAFETY: no arguments; per Win32 contract GetLastError must be read immediately after
+    // CreateMutexW (only a null check in between) to observe ERROR_ALREADY_EXISTS.
     let last_error = unsafe { GetLastError() };
 
     if last_error == ERROR_ALREADY_EXISTS {
-        // Another instance already has the mutex - we are secondary.
+        // SAFETY: handle came from CreateMutexW, is non-null (checked above), and is owned solely
+        // by this branch; closed exactly once before returning Secondary.
         unsafe {
             CloseHandle(mutex_handle);
         }
@@ -153,7 +164,6 @@ pub fn try_acquire_lock(
         return SingleInstanceResult::Secondary;
     }
 
-    // We are the primary instance.
     tracing::debug!(target: "single_instance", "primary instance listener starting");
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_flag_clone = Arc::clone(&shutdown_flag);
@@ -169,7 +179,8 @@ pub fn try_acquire_lock(
     })
 }
 
-/// Listen for local-socket messages and call callback when a file path is received.
+/// Listen on the local socket; deliver `OPEN:<path>` messages whose path exists to
+/// `on_file_received`, and stop after a `WAKE` message once `shutdown_flag` is set.
 fn run_socket_listener(
     shutdown_flag: Arc<AtomicBool>,
     on_file_received: impl Fn(PathBuf) + Send + 'static,
@@ -224,7 +235,8 @@ pub struct FileReceiver {
 }
 
 impl FileReceiver {
-    /// Create a new file receiver and return the sender callback.
+    /// Create a channel pair: the returned receiver plus the sender callback handed to
+    /// `try_acquire_lock` (called on the listener thread; wakes the UI after queueing a path).
     pub fn new() -> (Self, impl Fn(PathBuf) + Send + 'static) {
         let (sender, receiver) = crossbeam_channel::unbounded();
         let wake_callback: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));

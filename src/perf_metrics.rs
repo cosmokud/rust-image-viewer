@@ -1,4 +1,5 @@
-//! Lightweight rolling runtime metrics used for in-app performance diagnostics.
+//! Lightweight in-app performance diagnostics: per-metric decaying histogram windows (p95 in ms)
+//! and saturating counters. Read by the diagnostics overlay and the manga upload-budget adapter.
 
 use std::time::Duration;
 
@@ -10,7 +11,8 @@ const HISTOGRAM_MAX_US: u64 = 60 * 1_000_000;
 const HISTOGRAM_SIG_FIGS: u8 = 3;
 const HISTOGRAM_DECAY_MULTIPLIER: usize = 4;
 
-/// All metrics the app records. `as_str` is the display/overlay name.
+/// Every metric the app records. The overlay writes its own compact labels; the test-only
+/// `as_str` below is the canonical snake_case name asserted unique and stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Metric {
     DecodedImageCacheHit,
@@ -60,8 +62,8 @@ pub enum Metric {
     SoloImageTextureCacheMiss,
 }
 
-// Display names + variant list are exercised by the tests only: the overlay formats
-// its own labels, so nothing in the app reads these at runtime.
+// Test-only: `ALL` and `as_str` exist so tests can assert every variant has a unique, stable
+// snake_case name. The overlay formats its own labels and never reads these at runtime.
 #[cfg(test)]
 impl Metric {
     const ALL: [Metric; 45] = [
@@ -185,9 +187,11 @@ impl MetricWindow {
 
     fn push_duration(&mut self, duration: Duration) {
         let raw_micros = duration.as_micros();
+        // Histogram bounds require [1, HISTOGRAM_MAX_US] µs: sub-µs -> 1, >60 s clamps to 60 s.
         let clamped_micros = raw_micros.max(1).min(HISTOGRAM_MAX_US as u128) as u64;
 
-        // Keep the structure fast by periodically decaying old samples.
+        // Decay is a full reset (not a sliding window) once the window holds cap * 4 samples
+        // (960 by default); the sample that triggers the reset becomes the new window's first.
         if self.recorded_samples >= self.max_samples.saturating_mul(HISTOGRAM_DECAY_MULTIPLIER) {
             self.histogram_us.reset();
             self.recorded_samples = 0;
@@ -198,6 +202,8 @@ impl MetricWindow {
         }
     }
 
+    /// `None` until at least one sample is recorded; `percentile` is clamped to [0, 1] and the
+    /// result is milliseconds (f32) from the µs histogram.
     fn percentile_ms(&self, percentile: f32) -> Option<f32> {
         if self.recorded_samples == 0 {
             return None;
@@ -229,6 +235,7 @@ impl PerfMetrics {
             .push_duration(duration);
     }
 
+    /// p95 latency in ms over the metric's current decay window; `None` if never recorded.
     pub fn p95(&self, metric: Metric) -> Option<f32> {
         self.duration_windows
             .get(&metric)

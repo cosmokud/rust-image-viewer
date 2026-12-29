@@ -3,6 +3,9 @@ use std::borrow::Cow;
 use fast_image_resize as fir;
 use image::imageops::FilterType;
 
+// fast_image_resize has no `Nearest` filter; its `Box` is documented as nearest-equivalent for
+// upscaling (area average for downscaling). Other variants map 1:1. The `image` fallback uses the
+// original `FilterType`, so fast path and fallback can differ slightly for `Nearest`.
 fn image_filter_to_fir(filter: FilterType) -> fir::FilterType {
     match filter {
         FilterType::Nearest => fir::FilterType::Box,
@@ -13,6 +16,8 @@ fn image_filter_to_fir(filter: FilterType) -> fir::FilterType {
     }
 }
 
+/// FIR fast path for RGBA8 (U8x4). `None` when `ImageRef::new` rejects the input buffer
+/// (shorter than `width * height * 4`) or the resizer errors; callers must fall back to `image`.
 pub(crate) fn resize_rgba_with_fir(
     width: u32,
     height: u32,
@@ -32,6 +37,8 @@ pub(crate) fn resize_rgba_with_fir(
     Some(dst.into_vec())
 }
 
+/// Resizes RGBA8 via FIR, falling back to `image::imageops::resize` when FIR returns `None`.
+/// Errors only when `pixels.len() != width * height * 4` (the fallback cannot build an RgbaImage).
 pub(crate) fn resize_rgba(
     width: u32,
     height: u32,
@@ -51,6 +58,10 @@ pub(crate) fn resize_rgba(
     Ok(image::imageops::resize(&img, new_w, new_h, filter).into_raw())
 }
 
+/// Fits RGBA8 within `max_texture_side` per side. `max_texture_side == 0` is the "no limit"
+/// sentinel (borrowed return). Scale = min(max/w, max/h), rounded, each side clamped to >= 1 px.
+/// `Cow::Borrowed` when both sides already fit. FIR failure falls back to `image`; if neither
+/// path can resize the buffer, the original dims/pixels are returned borrowed unchanged.
 pub(crate) fn downscale_rgba_if_needed<'a>(
     width: u32,
     height: u32,

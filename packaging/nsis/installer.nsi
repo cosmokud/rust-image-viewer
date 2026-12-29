@@ -1,4 +1,4 @@
-; Set the compression algorithm.
+; Default /SOLID lzma; packager overrides with {{compression}} when set.
 !if "{{compression}}" == ""
   SetCompressor /SOLID lzma
 !else
@@ -55,7 +55,7 @@ VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 
-; Plugins path, currently exists for linux only
+; Linux-host builds: packager supplies its NSIS plugin dir here (empty on native Windows).
 !if "${PLUGINSPATH}" != ""
     !addplugindir "${PLUGINSPATH}"
 !endif
@@ -64,7 +64,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !uninstfinalize '${UNINSTALLERSIGNCOMMAND}'
 !endif
 
-; Handle install mode, `perUser`, `perMachine` or `both`
+; INSTALLMODE is currentUser / perMachine / both (not "perUser"): currentUser requests user
+; level, perMachine requests highest, and both includes MultiUser.nsh below.
 !if "${INSTALLMODE}" == "perMachine"
   RequestExecutionLevel highest
 !endif
@@ -90,50 +91,47 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !include MultiUser.nsh
 !endif
 
-; installer icon
 !if "${INSTALLERICON}" != ""
   !define MUI_ICON "${INSTALLERICON}"
-  ; The uninstaller is a separate executable with its own icon resource; without this it kept
-  ; MUI's stock one, which is what appeared in its own title bar and window.
+  ; MUI_UNICON must be set too: the uninstaller is a separate exe and otherwise keeps MUI's stock icon.
   !define MUI_UNICON "${INSTALLERICON}"
 !endif
 
-; installer sidebar image
 !if "${SIDEBARIMAGE}" != ""
   !define MUI_WELCOMEFINISHPAGE_BITMAP "${SIDEBARIMAGE}"
 !endif
 
-; installer header image
 !if "${HEADERIMAGE}" != ""
   !define MUI_HEADERIMAGE
   !define MUI_HEADERIMAGE_BITMAP  "${HEADERIMAGE}"
 !endif
 
-; Define registry key to store installer language
+; Language persists at HKCU\<MANUPRODUCTKEY>\Installer Language (shared with MUI_UNGETLANGUAGE;
+; uninstall deletes it from HKCU, so this root must stay HKCU).
 !define MUI_LANGDLL_REGISTRY_ROOT "HKCU"
 !define MUI_LANGDLL_REGISTRY_KEY "${MANUPRODUCTKEY}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "Installer Language"
 
-; Installer pages, must be ordered as they appear
-; 1. Welcome Page
+; MUI page order is load-bearing: pages render in the order their macros are inserted here.
+; MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive hides these wizard pages for /P passive mode (InstFiles still shows).
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_WELCOME
 
-; 2. License Page (if defined)
 !if "${LICENSE}" != ""
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !insertmacro MUI_PAGE_LICENSE "${LICENSE}"
 !endif
 
-; 3. Install mode (if it is set to `both`)
 !if "${INSTALLMODE}" == "both"
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
 
-; 4. Custom page to ask user if he wants to reinstall/uninstall
-;    only if a previous installtion was detected
+; Reinstall page (custom; hides itself when no previous install exists). Register contract shared
+; with PageReinstall/PageLeaveReinstall/PageReinstallUpdateSelection/EarlyChecks -- do not renumber:
+;   $R5 = "2" same version, "1" different (upgrade/downgrade); $R0 = SemverCompare(VERSION, installed)
+;   (0 same, 1 installed older, -1 installed newer); $ReinstallPageCheck = last radio (1 or 2).
 Var ReinstallPageCheck
 Var LegacyWixDetected
 Var LegacyWixUninstallString
@@ -145,6 +143,10 @@ Var RegisterFileAssociationsCheckbox
 Var RegisterFileAssociationsState
 {{/if}}
 Page custom PageReinstall PageLeaveReinstall
+; Legacy WiX MSI detection: scan HKCU+HKLM Uninstall keys (native + WOW6432Node) for MSI-shaped
+; entries (key is {GUID} or UninstallString contains "MsiExec") whose DisplayName/Publisher/
+; InstallLocation hits the LEGACYWIX* hints. Captures UninstallString/InstallLocation/
+; DisplayVersion/ProductCode; $R7 is the key name and $R1-$R8 are clobbered.
 Function DetectLegacyWixInstall
   StrCpy $LegacyWixDetected 0
   StrCpy $LegacyWixUninstallString ""
@@ -297,6 +299,9 @@ Function DetectLegacyWixInstall
 
   legacy_wix_not_found:
 FunctionEnd
+; Remove a detected legacy WiX install (msiexec /x for {GUID} codes, else the stored UninstallString).
+; 0/1605/1614/1641/3010 succeed then re-detect; $0 = 0 removed, 1603 still present, 2 ExecWait error,
+; otherwise the uninstaller exit code.
 Function ForceUninstallLegacyWix
   ClearErrors
   StrCpy $0 2
@@ -324,7 +329,7 @@ Function ForceUninstallLegacyWix
   ${EndIf}
 FunctionEnd
 Function PageReinstall
-  ; Check if there is an existing installation, if not, abort the reinstall page
+  ; Abort the page (hides it) unless an NSIS install key or legacy WiX MSI exists.
   ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
   ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
   StrCpy $LegacyWixDetected 0
@@ -335,8 +340,7 @@ Function PageReinstall
     ${EndIf}
   ${EndIf}
 
-  ; Compare this installar version with the existing installation
-  ; and modify the messages presented to the user accordingly
+  ; compare_version has no goto target and $R4 is overwritten by nsDialogs::Create below -- dead code.
   compare_version:
   StrCpy $R4 "$(older)"
   ${If} $LegacyWixDetected == 1
@@ -349,21 +353,18 @@ Function PageReinstall
 
   nsis_tauri_utils::SemverCompare "${VERSION}" $R0
   Pop $R0
-  ; Reinstalling the same version
   ${If} $R0 == 0
     StrCpy $R1 "$(alreadyInstalledLong)"
     StrCpy $R2 "$(addOrReinstall)"
     StrCpy $R3 "$(uninstallApp)"
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
     StrCpy $R5 "2"
-  ; Upgrading
   ${ElseIf} $R0 == 1
     StrCpy $R1 "$(olderOrUnknownVersionInstalled)"
     StrCpy $R2 "$(uninstallBeforeInstalling)"
     StrCpy $R3 "$(dontUninstall)"
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
     StrCpy $R5 "1"
-  ; Downgrading
   ${ElseIf} $R0 == -1
     StrCpy $R1 "$(newerVersionInstalled)"
     StrCpy $R2 "$(uninstallBeforeInstalling)"
@@ -393,15 +394,11 @@ Function PageReinstall
 
   ${NSD_CreateRadioButton} 30u 70u -30u 8u $R3
   Pop $R3
-  ; disable this radio button if downgrading and downgrades are disabled
   !if "${ALLOWDOWNGRADES}" == "false"
     ${IfThen} $R0 == -1 ${|} EnableWindow $R3 0 ${|}
   !endif
   ${NSD_OnClick} $R3 PageReinstallUpdateSelection
 
-  ; Check the first radio button if this the first time
-  ; we enter this page or if the second button wasn't
-  ; selected the last time we were on this page
   ${If} $ReinstallPageCheck != 2
     SendMessage $R2 ${BM_SETCHECK} ${BST_CHECKED} 0
   ${Else}
@@ -422,11 +419,8 @@ FunctionEnd
 Function PageLeaveReinstall
   ${NSD_GetState} $R2 $R1
 
-  ; $R5 holds whether we are reinstalling the same version or not
-  ; $R5 == "1" -> different versions
-  ; $R5 == "2" -> same version
-  ;
-  ; $R1 holds the radio buttons state. its meaning is dependant on the context
+  ; $R5 = "1" different versions, "2" same version. $R1 = 1 (first radio) / 0 (second); the
+  ; radio labels swap meaning between those branches (see inline comments below).
   StrCmp $R5 "1" 0 +2 ; Existing install is not the same version?
     StrCmp $R1 "1" reinst_uninstall reinst_done ; $R1 == "1", then user chose to uninstall existing version, otherwise skip uninstalling
   StrCmp $R1 "1" reinst_done ; Same version? skip uninstalling
@@ -435,6 +429,8 @@ Function PageLeaveReinstall
     HideWindow
     ClearErrors
 
+    ; Legacy WiX -> ForceUninstallLegacyWix; NSIS -> run registered uninstaller in place with
+    ; /P and _?=$4 ($4 = MANUPRODUCTKEY saved install dir), then delete its exe below.
     ${If} $LegacyWixDetected == 1
       Call ForceUninstallLegacyWix
     ${Else}
@@ -468,17 +464,15 @@ Function PageLeaveReinstall
   reinst_done:
 FunctionEnd
 
-; 5. Choose install directoy page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
-; 6. Start menu shortcut page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 Var AppStartMenuFolder
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
 {{#if file_associations}}
-; 7. File associations toggle page
+; Optional associations page (opt out); defaults to checked in .onInit, consumed by Section Install.
 Page custom PageFileAssociations PageLeaveFileAssociations
 Function PageFileAssociations
   Call SkipIfPassive
@@ -506,32 +500,28 @@ Function PageLeaveFileAssociations
 FunctionEnd
 {{/if}}
 
-; 7. Installation page
 !insertmacro MUI_PAGE_INSTFILES
 
-; 8. Finish page
-;
-; Don't auto jump to finish page after installation page,
-; because the installation page has useful info that can be used debug any issues with the installer.
+; Keep install details visible until Next (NOAUTOCLOSE) so failures can be read.
+; SHOWREADME is repurposed as the "create desktop shortcut" checkbox (no readme opens).
+; RUN opens third-party notices with notepad; RUN_NOTCHECKED keeps it opt-in.
+; $INSTDIR\LICENSES\THIRD-PARTY.md exists only when build-installers.ps1 staged LICENSES;
+; ShowThirdPartyNotices checks FileExists at runtime, so nothing here needs a compile-time guard.
 !define MUI_FINISHPAGE_NOAUTOCLOSE
-; Use show readme button in the finish page as a button create a desktop shortcut
 !define MUI_FINISHPAGE_SHOWREADME
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
-; Third-party notices are installed beside the exe. Nothing here fails to compile when
-; the packager did not ship them (build-installers.ps1 skips what is missing); the
-; function just opens nothing.
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "View third-party licenses"
 !define MUI_FINISHPAGE_RUN_FUNCTION ShowThirdPartyNotices
-; Opening Notepad must be opted into, not the default for every install.
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_FINISH
 
-; Uninstaller Pages
-; 1. Confirm uninstall page
+; Uninstaller pages: confirm (plus optional appdata checkbox below) then uninstalling.
 {{#if appdata_paths}}
+; MUI unconfirm has no nsDialogs: raw CreateWindowEx on inner #32770 (RTL-aware) in un.ConfirmShow;
+; un.ConfirmLeave reads BM_GETCHECK into $DeleteAppDataCheckboxState for Section Uninstall.
 Var DeleteAppDataCheckbox
 Var DeleteAppDataCheckboxState
 !define /ifndef WS_EX_LAYOUTRTL         0x00400000
@@ -554,10 +544,9 @@ FunctionEnd
 {{/if}}
 !insertmacro MUI_UNPAGE_CONFIRM
 
-; 2. Uninstalling Page
 !insertmacro MUI_UNPAGE_INSTFILES
 
-;Languages
+; Packager expands languages (MUI_LANGUAGE) and language_files (!include) here.
 {{#each languages}}
 !insertmacro MUI_LANGUAGE "{{this}}"
 {{/each}}
@@ -567,6 +556,8 @@ FunctionEnd
 {{/each}}
 
 !macro SetContext
+  ; Used in .onInit/un.onInit before any SHCTX or registry work: sets shell context + registry view.
+  ; For INSTALLMODE both, MULTIUSER_INIT/MULTIUSER_UNINIT runs after and overrides the context.
   !if "${INSTALLMODE}" == "currentUser"
     SetShellVarContext current
   !else if "${INSTALLMODE}" == "perMachine"
@@ -586,6 +577,7 @@ FunctionEnd
 
 Var PassiveMode
 Function .onInit
+  ; /P = passive mode: SkipIfPassive aborts pages and InstFiles auto-closes (/S is NSIS silent).
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   IfErrors +2 0
     StrCpy $PassiveMode 1
@@ -600,7 +592,8 @@ Function .onInit
 
   !insertmacro SetContext
 
-  ; Migration path: force-remove legacy WiX MSI before continuing with NSIS install.
+  ; Remove any legacy WiX MSI before the NSIS install; $0 != 0 aborts (message box in GUI,
+  ; plain Abort in silent mode).
   Call DetectLegacyWixInstall
   ${If} $LegacyWixDetected == 1
     Call ForceUninstallLegacyWix
@@ -613,7 +606,6 @@ Function .onInit
   ${EndIf}
 
   ${If} $INSTDIR == ""
-    ; Set default install location
     !if "${INSTALLMODE}" == "perMachine"
       ${If} ${RunningX64}
         !if "${ARCH}" == "x64"
@@ -641,10 +633,11 @@ FunctionEnd
 
 
 Section EarlyChecks
-  ; Abort silent installer if downgrades is disabled
+  ; Silent only: when ALLOWDOWNGRADES=false, abort instead of installing over a newer build.
+  ; Relies on $R0 left by PageReinstall's SemverCompare (-1 = installed version is newer);
+  ; keep that contract if page callbacks/sections are reordered.
   !if "${ALLOWDOWNGRADES}" == "false"
   IfSilent 0 silent_downgrades_done
-    ; If downgrading
     ${If} $R0 == -1
       System::Call 'kernel32::AttachConsole(i -1)i.r0'
       ${If} $0 != 0
@@ -660,9 +653,12 @@ Section EarlyChecks
 SectionEnd
 
 {{#if preinstall_section}}
+; Raw sections injected from the packager preinstall-section (build-installers.ps1: PreInstallPathOverride).
 {{unescape_newlines preinstall_section}}
 {{/if}}
 
+; Kills a running exe before install/uninstall: silent/passive kill automatically, GUI asks; on
+; failure silent writes red text to the parent console (AttachConsole) + aborts, GUI/passive shows a dialog.
 !macro CheckIfAppIsRunning
   nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
   Pop $R0
@@ -699,25 +695,23 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning
 
-  ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
-  ; Create resources directory structure
   {{#each resources_dirs}}
     CreateDirectory "$INSTDIR\\{{this}}"
   {{/each}}
 
-  ; Copy resources
+  ; resources = packager-expanded files (gstreamer/ when bundled, LICENSES/, LICENSE);
+  ; binaries = extra binaries beside MAINBINARYSRCPATH (none in the current config).
   {{#each resources}}
     File /a "/oname={{this}}" "{{@key}}"
   {{/each}}
 
-  ; Copy external binaries
   {{#each binaries}}
     File /a "/oname={{this}}" "{{@key}}"
   {{/each}}
 
-  ; Create file associations
+  ; Associations run only when the PageFileAssociations checkbox is checked (default: checked in .onInit).
   {{#if file_associations}}
   ${If} $RegisterFileAssociationsState == ${BST_CHECKED}
     {{#each file_associations as |association| ~}}
@@ -728,7 +722,7 @@ Section Install
   ${EndIf}
   {{/if}}
 
-  ; Register deep links
+  ; Deep-link handlers under Software\Classes; loop is empty unless packager config defines deep-link-protocols.
   {{#each deep_link_protocols as |protocol| ~}}
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "URL Protocol" ""
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "" "URL:${BUNDLEID} protocol"
@@ -736,19 +730,17 @@ Section Install
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
 
-  ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Save $INSTDIR in registry for future installations
+  ; MANUPRODUCTKEY default value = $INSTDIR (read by RestorePreviousInstallLocation and PageLeaveReinstall's _?=$4).
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
 
   !if "${INSTALLMODE}" == "both"
-    ; Save install mode to be selected by default for the next installation such as updating
-    ; or when uninstalling
+    ; Remember chosen mode for next install/uninstall: value name = mode, data 1, read by MultiUser.nsh.
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
   !endif
 
-  ; Registry information for add/remove programs
+  ; Add/Remove Programs entries; PageReinstall reads DisplayVersion + UninstallString.
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
@@ -759,14 +751,12 @@ Section Install
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "${ESTIMATEDSIZE}"
 
-  ; Create start menu shortcut (GUI)
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateStartMenuShortcut
   !insertmacro MUI_STARTMENU_WRITE_END
 
-  ; Create shortcuts for silent and passive installers, which
-  ; can be disabled by passing `/NS` flag
-  ; GUI installer has buttons for users to control creating them
+  ; Silent/passive have no finish page: auto-create desktop + start menu shortcuts unless
+  ; /NS is passed. (Updater omits /NS on purpose: it suppresses both shortcuts.)
   IfSilent check_ns_flag 0
   ${IfThen} $PassiveMode == 1 ${|} Goto check_ns_flag ${|}
   Goto shortcuts_done
@@ -777,18 +767,19 @@ Section Install
       Call CreateStartMenuShortcut
   shortcuts_done:
 
-  ; Auto close this page for passive mode
+  ; /P passive: auto-close InstFiles.
   ${IfThen} $PassiveMode == 1 ${|} SetAutoClose true ${|}
 SectionEnd
 
 Function .onInstSuccess
-  ; Check for `/R` flag only in silent and passive installers because
-  ; GUI installer has a toggle for the user to (re)start the app
+  ; /R is handled only for silent/passive installs (the updater's path); the GUI finish page has no
+  ; app-launch checkbox (its RUN checkbox was repurposed to open third-party notices).
+  ; `/R=<path>` opens that file in the restarted app; bare `/R` restarts with no argument.
+  ; updater.rs passes the path raw with only the value quoted (GetOptions ignores an option inside quotes).
   IfSilent check_r_flag 0
   ${IfThen} $PassiveMode == 1 ${|} Goto check_r_flag ${|}
   Goto run_done
   check_r_flag:
-    ; `/R=<path>` reopens that file in the restarted app; a bare `/R` just restarts it.
     ${GetOptions} $CMDLINE "/R=" $R0
     IfErrors run_bare 0
       Exec '"$INSTDIR\${MAINBINARYNAME}.exe" "$R0"'
@@ -813,28 +804,26 @@ FunctionEnd
 Section Uninstall
   !insertmacro CheckIfAppIsRunning
 
-  ; Delete the app directory and its content from disk
-  ; Copy main executable
+  ; Delete installed payload files before removing their directories (RMDir below is non-recursive).
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
-  ; Delete resources
   {{#each resources}}
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
 
-  ; Delete external binaries
   {{#each binaries}}
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
 
-  ; Delete app associations
+  ; NOTE: association.ext is not in cargo-packager's file_associations data (Install uses
+  ; association.extensions), so this loop emits nothing and file associations survive uninstall.
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
       !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
     {{/each}}
   {{/each}}
 
-  ; Delete deep links
+  ; Remove deep links only when their open command still points at this $INSTDIR exe (ownership check).
   {{#each deep_link_protocols as |protocol| ~}}
     ReadRegStr $R7 SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
     !if $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
@@ -842,7 +831,6 @@ Section Uninstall
     !endif
   {{/each}}
 
-  ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 
   {{#each resources_dirs}}
@@ -850,15 +838,13 @@ Section Uninstall
   {{/each}}
   RMDir "$INSTDIR"
 
-  ; Remove start menu shortcut
   !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
   Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
   RMDir "$SMPROGRAMS\$AppStartMenuFolder"
 
-  ; Remove desktop shortcuts
   Delete "$DESKTOP\${PRODUCTNAME}.lnk"
 
-  ; Remove registry information for add/remove programs
+  ; Remove ARP key (SHCTX for both, HKLM for perMachine, HKCU for currentUser).
   !if "${INSTALLMODE}" == "both"
     DeleteRegKey SHCTX "${UNINSTKEY}"
   !else if "${INSTALLMODE}" == "perMachine"
@@ -869,7 +855,8 @@ Section Uninstall
 
   DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
 
-  ; Delete app data
+  ; Optional appdata purge (state from un.ConfirmLeave): switch shell context to current so
+  ; $APPDATA/$LOCALAPPDATA resolve to the uninstalling user even on perMachine uninstalls.
   {{#if appdata_paths}}
   ${If} $DeleteAppDataCheckboxState == 1
       SetShellVarContext current
@@ -894,6 +881,8 @@ Function SkipIfPassive
   ${IfThen} $PassiveMode == 1  ${|} Abort ${|}
 FunctionEnd
 
+; ApplicationID::Set stamps ${IDENTIFIER} as the shortcut AppUserModelID; it must match the id the
+; app sets on its own window (src/windows_env.rs APP_USER_MODEL_ID) so taskbar pinning/grouping unifies.
 Function CreateDesktopShortcut
   CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
   ApplicationID::Set "$DESKTOP\${PRODUCTNAME}.lnk" "${IDENTIFIER}"
@@ -907,7 +896,7 @@ FunctionEnd
 
 Function ShowThirdPartyNotices
   ${If} ${FileExists} "$INSTDIR\LICENSES\THIRD-PARTY.md"
-    ; notepad, because a .md file has no default handler of its own on a clean Windows
+    ; Use notepad: a .md file has no default handler on a clean Windows.
     ExecShell "open" "$SYSDIR\notepad.exe" '"$INSTDIR\LICENSES\THIRD-PARTY.md"'
   ${EndIf}
 FunctionEnd

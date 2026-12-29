@@ -80,8 +80,9 @@ impl MangaSpatialIndex {
         let envelope = AABB::from_corners([query_min_x, query_min_y], [query_max_x, query_max_y]);
 
         for entry in self.tree.locate_in_envelope_intersecting(&envelope) {
-            // Keep strict overlap semantics to match the linear viewport checks used in
-            // the pre-existing rendering and preload code paths.
+            // Strict overlap (exclusive edges) matches the linear viewport check
+            // (`top < viewport_bottom && bottom > viewport_top`); rstar's envelope query is
+            // inclusive, and zero-area rects never match.
             let overlaps_x = entry.min[0] < query_max_x && entry.max[0] > query_min_x;
             let overlaps_y = entry.min[1] < query_max_y && entry.max[1] > query_min_y;
 
@@ -90,7 +91,7 @@ impl MangaSpatialIndex {
             }
         }
 
-        // Keep output deterministic so preload/draw behavior remains stable.
+        // Deterministic order for preload/draw; dedup guards duplicate rect indices.
         out.sort_unstable();
         out.dedup();
     }

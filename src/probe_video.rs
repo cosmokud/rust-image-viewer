@@ -1,9 +1,10 @@
 //! Headless video decode probe: `rust-image-viewer.exe --probe-video <path> [path...]`.
 //!
-//! Runs the app's own GStreamer init, dimension probe, first-frame extraction and playback
-//! pipeline (no GUI, no config writes) and reports what the decoder stack actually did. See
-//! `diag.rs` for the log switch: probe lines are appended to the same diag log, because a
-//! `windows_subsystem = "windows"` binary started from Explorer has no stdout.
+//! Runs the app's own GStreamer init, container/dimension probes, first-frame extraction and
+//! playback pipeline (no GUI, no config writes) and reports what the decoder stack actually did.
+//! `app::bootstrap` sets process env `RIV_DIAG=1` and calls `diag::init()` before this runs, so
+//! probe lines land in the diag log even without an `env.local` and despite a
+//! `windows_subsystem = "windows"` binary launched from Explorer having no console/stdout.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ const TAG: &str = "probe-video";
 /// Appsink samples counted after PLAYING; longer than a wedged decoder's first timeout.
 const SAMPLE_WINDOW: Duration = Duration::from_secs(2);
 
-/// `--probe-video` plus every following argument as a path; `None` when the flag is absent.
+/// `--probe-video` plus every following non-`--` argument as a path; `None` when the flag is absent.
 pub fn requested_paths(args: &[String]) -> Option<Vec<PathBuf>> {
     let start = args.iter().position(|arg| arg == FLAG)?;
     Some(
@@ -31,7 +32,7 @@ pub fn requested_paths(args: &[String]) -> Option<Vec<PathBuf>> {
     )
 }
 
-/// Run the probe for every path. `0` only when all of them decoded.
+/// Run the probe for every path; `0` only when the list is non-empty and every path decoded.
 pub fn run(paths: &[PathBuf]) -> i32 {
     attach_parent_console();
     if paths.is_empty() {
@@ -103,8 +104,8 @@ fn probe(path: &Path) -> bool {
         capabilities.hardware_decode_available, capabilities.d3d12_available,
     ));
 
-    // The app's playback pipeline, including its demote-and-retry fallback. The closure runs once
-    // per attempt so a demotion shows up as a second PAUSED/PLAYING pair.
+    // App playback pipeline incl. its demote-and-retry fallback; the closure runs once per
+    // attempt, so a demotion shows up as a second PAUSED/PLAYING pair.
     let mut player = match video_player::create_video_player_with_fallback(
         path,
         true,
@@ -164,8 +165,9 @@ fn probe(path: &Path) -> bool {
     true
 }
 
-/// PAUSED then PLAYING on the app pipeline, timed, with the app's own error text on failure.
-/// Runs inside `create_video_player_with_fallback`, once per decoder-demotion attempt.
+/// PAUSED then PLAYING on the app pipeline, timed, with the app's own error text on failure; runs
+/// once per decoder-demotion attempt, returning only the PLAYING result (PAUSED errors are logged,
+/// then PLAYING still runs).
 fn attempt_states(player: &mut VideoPlayer) -> Result<(), String> {
     let started = Instant::now();
     let paused = player.pause();
@@ -195,8 +197,7 @@ fn result_line(result: &Result<(), String>) -> String {
     }
 }
 
-/// Drain and print every queued bus message; the app's own error handling discards the ones it
-/// does not map to a user-facing string.
+/// Drain and print every queued bus message; the app discards ones it does not map to user-facing text.
 fn report_bus(pipeline: &gst::Pipeline) {
     let Some(bus) = pipeline.bus() else {
         return;
@@ -281,8 +282,7 @@ fn container_caps(path: &Path) -> Option<gst::Caps> {
     found
 }
 
-/// Elements actually instantiated in the live pipeline (the built description), then, per codec
-/// caps found on a decoder's sink pad, every installed candidate factory with rank and override.
+/// Elements instantiated in the live pipeline, then per decoder sink-pad caps every installed candidate factory with rank and override.
 fn report_pipeline(pipeline: &gst::Pipeline) {
     let mut listed: Vec<String> = Vec::new();
     let mut decoders: Vec<String> = Vec::new();
@@ -372,7 +372,8 @@ fn say(line: &str) {
 #[cfg(target_os = "windows")]
 fn attach_parent_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-    // Safety: attaches to the parent console; no memory is shared with it.
+    // SAFETY: FFI call with a constant process-id selector and no pointer arguments; the return
+    // value is ignored (best-effort attach to the launching shell's console).
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }

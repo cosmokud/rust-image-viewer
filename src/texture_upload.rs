@@ -7,18 +7,18 @@ use bytes::Bytes;
 
 use crate::config::TextureFilter;
 
-/// Texture must beat its on-screen size by this factor before mipmaps pay off.
+/// Texture min side must be at least this multiple of the on-screen min side for mipmaps.
 const MEANINGFUL_MINIFY_RATIO: f32 = 1.15;
 
-/// Floor for `manga_mipmap_min_side` so configured 0 cannot disable the check.
+/// Lower bound for `manga_mipmap_min_side` (0 -> 1); only 0-px axes fail it, and `large` bypasses.
 const MIN_MIPMAP_SIDE_FLOOR: u32 = 1;
 
-/// Ceiling for one decoded payload handed to the GPU. `color_image` copies everything again, so
-/// an oversized payload costs 2x its size before texture creation even fails.
+/// Ceiling for one decoded payload handed to the GPU: the `ColorImage` conversion copies the
+/// whole payload again, so an oversized payload costs 2x its size before texture creation fails.
 pub const MAX_UPLOAD_RGBA_BYTES: usize = 256 * 1024 * 1024;
 
-/// `Some(reason)` when a payload must not reach [`upload`]: over the byte ceiling, or a side
-/// larger than the GPU limit (already implies a decode budget escape).
+/// `Some(reason)` when a payload must not reach [`upload`]: RGBA bytes over
+/// `MAX_UPLOAD_RGBA_BYTES`, or either side over `max_texture_side` (clamped to >= 1).
 pub fn oversized_payload_reason(
     size: (u32, u32),
     rgba_bytes: usize,
@@ -41,8 +41,8 @@ pub fn oversized_payload_reason(
     None
 }
 
-/// Validates a vertically-tiled payload per tile against `max_texture_side` and checks that
-/// the aggregate RGBA footprint stays within `MAX_UPLOAD_RGBA_BYTES`.
+/// Rejects an empty tile list, zero-sized tiles, per-tile oversize/ceiling via
+/// `oversized_payload_reason`, and aggregate RGBA bytes over `MAX_UPLOAD_RGBA_BYTES`.
 pub fn oversized_tiled_payload_reason(
     tiles: &[crate::manga_loader::DecodedTile],
     total_rgba_bytes: usize,
@@ -74,14 +74,14 @@ pub fn oversized_tiled_payload_reason(
     None
 }
 
-/// What the pixels are. Selects the filter source and the mipmap gate.
+/// What the pixels are. Selects filter source, mipmap gate, minify check and vetoes via `rule()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadKind {
     StaticImage,
     AnimatedFrame,
     VideoFrame,
     VideoThumbnail,
-    /// Manga/masonry video first-frame thumbnail; masonry navigation vetoes its mipmaps.
+    /// Manga video first-frame thumbnail; manga navigation vetoes its mipmaps.
     MangaVideoThumbnail,
     /// Cached single-frame thumbnail (no display-size hint available).
     StaticThumbnail,
@@ -167,7 +167,7 @@ impl UploadKind {
                 false,
                 false,
             ),
-            // Manga pages block mipmaps while masonry navigation scrolls.
+            // Manga pages block mipmaps while manga navigation (scroll/pan/wheel) is active.
             Self::MangaPage => (
                 FilterSource::Static,
                 MipmapGate::StaticImages,
@@ -182,7 +182,8 @@ impl UploadKind {
                 false,
                 false,
             ),
-            // Thumbnails are vetoed while the frame budget is tight or preview work is deferred.
+            // Placeholder static/video uploads are vetoed while the frame budget is tight or
+            // preview work is deferred; animated placeholders skip that veto.
             Self::Placeholder(PlaceholderKind::StaticImage) => (
                 FilterSource::Static,
                 MipmapGate::StaticImages,
@@ -275,7 +276,8 @@ pub struct UploadPolicy {
 pub enum PixelSource<'a> {
     ColorImage(&'a Arc<egui::ColorImage>),
     Rgba(&'a [u8]),
-    /// Fast video path for opaque RGBA frames; falls back to plain conversion if length mismatches.
+    /// Fast video path whose caller guarantees every alpha byte is 255; length mismatch falls
+    /// back to `from_rgba_unmultiplied`.
     OpaqueBytes(&'a Bytes),
 }
 
@@ -306,21 +308,19 @@ pub(crate) fn is_all_opaque_rgba(rgba: &[u8]) -> bool {
     true
 }
 
-/// Copies already-opaque `[r, g, b, 255]` bytes into a properly aligned `Vec<egui::Color32>`.
-///
-/// In `egui 0.37` (`ecolor::Color32`), `Color32` is `#[repr(C)] #[repr(align(4))]` wrapping `[u8; 4]`,
-/// so an existing `Vec<u8>` (allocated with alignment 1) cannot be reinterpreted via
-/// `Vec::from_raw_parts` without violating allocator layout invariants. Copying into a fresh
-/// `Vec<Color32>` with a single `memcpy` avoids per-pixel conversion loops and keeps deallocation sound.
+/// Copies already-opaque `[r, g, b, 255]` bytes into an aligned `Vec<egui::Color32>`.
+/// `Color32` (egui 0.37) is `#[repr(C)] #[repr(align(4))]` over `[u8; 4]`, so a `Vec<u8>`'s
+/// align-1 allocation cannot be reinterpreted via `from_raw_parts`; one memcpy into a fresh
+/// `Vec` avoids per-pixel loops and keeps deallocation sound.
 fn opaque_rgba_to_color_vec(rgba: &[u8]) -> Vec<egui::Color32> {
     debug_assert_eq!(rgba.len() % 4, 0);
     let pixel_count = rgba.len() / 4;
     let mut out = Vec::<egui::Color32>::with_capacity(pixel_count);
     if pixel_count > 0 {
-        // SAFETY:
-        // - `Color32` is `#[repr(C)] #[repr(align(4))]` wrapping `[u8; 4]` with size 4.
-        // - `out` has capacity for `pixel_count` `Color32`s and alignment 4 >= 1.
-        // - `rgba` has exact byte length `pixel_count * 4` and does not alias `out`.
+        // SAFETY: `pixel_count == rgba.len() / 4`, so `pixel_count * 4 <= rgba.len()` is
+        // readable and callers pass a multiple of 4 (`debug_assert!`). `out` is a fresh
+        // alloc with capacity for `pixel_count` `Color32`s (size 4, align 4), cannot alias
+        // `rgba`, is aligned for the byte copy, and `set_len` marks those elements initialized.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 rgba.as_ptr(),
@@ -334,9 +334,9 @@ fn opaque_rgba_to_color_vec(rgba: &[u8]) -> Vec<egui::Color32> {
 }
 
 /// Converts unmultiplied RGBA bytes into a `ColorImage` for worker-thread preparation.
-///
-/// - If all pixels are opaque (`a == 255`), copies raw bytes with a single `memcpy` (no per-pixel math).
-/// - If any pixel has `a < 255`, premultiplies using `egui::Color32::from_rgba_unmultiplied`.
+/// Opaque inputs (`a == 255` everywhere) take one memcpy; inputs with any `a < 255` go
+/// through `Color32::from_rgba_unmultiplied`. Zero dims, overflow, or `rgba.len() != w*h*4`
+/// return an empty `[0, 0]` image.
 pub fn rgba_slice_to_color_image(width: u32, height: u32, rgba: &[u8]) -> Arc<egui::ColorImage> {
     let w = width as usize;
     let h = height as usize;
@@ -362,7 +362,7 @@ pub fn rgba_slice_to_color_image(width: u32, height: u32, rgba: &[u8]) -> Arc<eg
     Arc::new(egui::ColorImage::new([w, h], pixels))
 }
 
-/// Consumes an owned RGBA `Vec<u8>` on a worker thread and returns an `Arc<egui::ColorImage>`.
+/// Owned-`Vec` wrapper for `rgba_slice_to_color_image`, used on worker threads.
 pub fn rgba_vec_to_color_image(width: u32, height: u32, pixels: Vec<u8>) -> Arc<egui::ColorImage> {
     rgba_slice_to_color_image(width, height, &pixels)
 }
@@ -370,13 +370,15 @@ pub fn rgba_vec_to_color_image(width: u32, height: u32, pixels: Vec<u8>) -> Arc<
 pub struct UploadResult {
     pub handle: egui::TextureHandle,
     pub mipmap_enabled: bool,
-    /// Egui fell back to its built-in placeholder texture: the upload itself failed (the
-    /// texture is still being created, or the payload was refused). Callers use this to tell
-    /// "the frame is on screen" from "the frame can never be shown".
+    /// True only when `upload`'s create path saw `TextureId::default()` (`Managed(0)`, the
+    /// font-atlas id). In egui 0.37 `load_texture` always allocates a fresh `Managed(n)` after
+    /// the font texture and never returns `Managed(0)`, so this is currently always false;
+    /// the `Some(slot)` path also reports false. Callers read it as "frame cannot be shown".
     pub used_placeholder: bool,
 }
 
-/// Uploads into `slot` when it holds a handle, else creates one.
+/// Uploads into `slot` when present (`TextureHandle::set`), else creates via
+/// `ctx.load_texture`; `mipmap_enabled` comes from `wants_mipmap`.
 pub fn upload(
     ctx: &egui::Context,
     name: &str,
@@ -400,7 +402,8 @@ pub fn upload(
         }
         None => {
             let handle = ctx.load_texture(name, image, options);
-            // `0` is egui's "upload failed, here is the placeholder" id.
+            // `TextureId::default()` is `Managed(0)`, the font atlas; egui 0.37 `load_texture`
+            // allocates a fresh id after it, so this comparison currently never matches.
             let used_placeholder = handle.id() == egui::TextureId::default();
             UploadResult {
                 handle,
@@ -411,8 +414,9 @@ pub fn upload(
     }
 }
 
-/// Uploads a frame, reusing `pre_built` zero-copy when `size` already fits within `max_side`.
-/// Falls back to resizing `rgba_pixels` and uploading `PixelSource::Rgba` when downscaling is required.
+/// Uploads one frame: when `max_side == 0` or `size` fits and `pre_built` matches `size`,
+/// uses the zero-copy `PixelSource::ColorImage`; otherwise calls `downscale_rgba_if_needed`
+/// and uploads `Rgba`. Returns the result and the uploaded `(w, h)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upload_frame_with_limit(
     ctx: &egui::Context,
@@ -467,7 +471,8 @@ impl UploadPolicy {
         wants_mipmap(self, size)
     }
 
-    /// True when mipmaps were suppressed solely due to temporary navigation or budget gating.
+    /// True when mipmaps are off only because of the temporary navigation/budget vetoes
+    /// (clearing both would enable them at this size).
     pub fn mipmap_deferred(&self, size: (u32, u32)) -> bool {
         if self.mipmap_enabled(size) {
             return false;
@@ -484,9 +489,9 @@ fn wants_mipmap(policy: &UploadPolicy, size: (u32, u32)) -> bool {
         return false;
     }
     let min_side = size.0.min(size.1);
-    // Large static textures (long side > 512) always earn a mip chain when hardware
-    // filtering is on: a fitted multi-megapixel RAW is minified on most screens, and a
-    // thin panorama must not lose mipmaps just because its short side is under the floor.
+    // Long side > 512 bypasses only the min-side floor (a fitted multi-megapixel RAW is
+    // minified on most screens, and a thin panorama must keep its chain despite a short
+    // side). `mipmap_allowed`, nav/budget vetoes and the display-ratio check below still apply.
     let large = size.0.max(size.1) > 512;
     if min_side < policy.mipmap_min_side.max(MIN_MIPMAP_SIDE_FLOOR) && !large {
         return false;
@@ -694,7 +699,8 @@ mod tests {
         }
     }
 
-    /// One assertion per kind: filter source, mipmap gate, minification check and vetoes.
+    /// One row per kind asserting mipmap gate, minification check and both vetoes (filters
+    /// are covered by the per-source tests above).
     #[test]
     fn upload_kind_policy_table_is_complete() {
         // Both veto inputs are live so a kind that does not consult them stays false.
@@ -750,7 +756,7 @@ mod tests {
 
     #[test]
     fn oversized_payload_is_skipped_before_color_image() {
-        // Byte ceiling: a 20000x20000 RGBA payload (1.6 GiB) must never reach `color_image`.
+        // Byte ceiling: a 20000x20000 RGBA payload (1.6 GB) must be refused before any ColorImage copy.
         let reason = oversized_payload_reason((20_000, 20_000), 1_600_000_000, 16_384)
             .expect("oversized payload must be refused");
         assert!(

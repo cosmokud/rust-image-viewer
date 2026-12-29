@@ -64,6 +64,8 @@ impl MediaDirectoryIndex {
         self.cache.pop(directory);
     }
 
+    /// True when `path`'s parent directory has no cache entry or its entry is stale against the
+    /// current directory mtime (`is_entry_fresh`); a parentless path returns `false`.
     pub fn cached_directory_changed_for_path(&mut self, path: &Path) -> bool {
         let parent = match path.parent() {
             Some(parent) => parent.to_path_buf(),
@@ -77,13 +79,14 @@ impl MediaDirectoryIndex {
         }
     }
 
-    /// Fresh cached listing for `directory`, if one exists.
-    ///
-    /// Used by folder navigation to jump into a recently scanned folder without a
-    /// background round trip. A cache miss leaves the caller to start an async scan.
+    /// Fresh cached listing for `directory`, if one exists; folder navigation uses it to jump
+    /// into a recently scanned folder without a background round trip, and a miss (`None`) leaves
+    /// the caller to start an async scan. Only hits are counted here; misses are counted when a
+    /// scan is requested.
     pub fn cached_media_for_directory(&mut self, directory: &Path) -> Option<Vec<PathBuf>> {
-        // Fast path for rapid navigation in the same directory: avoid a filesystem
-        // metadata syscall on every single next/prev action.
+        // Fast path: a known-mtime entry revalidated within KNOWN_MTIME_REVALIDATE_INTERVAL skips
+        // the metadata syscall on rapid next/prev navigation. `scanned_at` is deliberately not
+        // refreshed here: it timestamps the last directory stat/scan result, not a cache hit.
         if let Some(entry) = self.cache.get(directory) {
             if entry.modified_at.is_some()
                 && entry.scanned_at.elapsed() < KNOWN_MTIME_REVALIDATE_INTERVAL
@@ -107,6 +110,8 @@ impl MediaDirectoryIndex {
         None
     }
 
+    /// Cached listing of `path`'s parent directory. A parentless path is returned as its own
+    /// one-entry listing instead of `None`.
     pub fn try_cached_media_for_path(&mut self, path: &Path) -> Option<Vec<PathBuf>> {
         let parent = match path.parent() {
             Some(parent) => parent.to_path_buf(),
@@ -116,7 +121,8 @@ impl MediaDirectoryIndex {
         self.cached_media_for_directory(&parent)
     }
 
-    /// Start an async scan of `directory` itself and return its one-shot receiver.
+    /// Start an async scan of `directory` itself and return its one-shot receiver (always `Some`;
+    /// the `Option` return is vestigial). Bumps `misses` and `scans`.
     ///
     /// This is the folder-card/breadcrumb path (the target is always a directory), unlike
     /// `request_media_scan_for_path` which anchors the scan to a file's parent directory.
@@ -148,9 +154,8 @@ impl MediaDirectoryIndex {
         path: &Path,
     ) -> Option<crossbeam_channel::Receiver<DirectoryScanResult>> {
         let directory = path.parent()?.to_path_buf();
-        // Always scan the containing directory key we cache under.
-        // This avoids accidentally scanning a child folder when `path`
-        // itself is a folder-navigation entry.
+        // Always scan the containing directory (the key we cache under): a `path` that is itself
+        // a folder-navigation entry must not be scanned as a child folder. Parentless -> `None`.
         self.request_media_scan_for_directory(&directory)
     }
 
@@ -174,6 +179,9 @@ fn directory_modified_time(directory: &Path) -> Option<SystemTime> {
         .and_then(|meta| meta.modified().ok())
 }
 
+/// Known-mtime entries stay fresh while the directory mtime is unchanged (exact equality).
+/// Unknown-mtime entries (stat failed at scan time) are only trusted for
+/// `UNKNOWN_MTIME_RESCAN_INTERVAL`, so a transient failure cannot pin a stale listing.
 fn is_entry_fresh(entry: &DirectoryCacheEntry, modified_at: &Option<SystemTime>) -> bool {
     match (&entry.modified_at, modified_at) {
         (Some(previous), Some(current)) => previous == current,

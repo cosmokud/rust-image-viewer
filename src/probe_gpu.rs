@@ -1,23 +1,23 @@
 //! Headless GPU probe: `rust-image-viewer.exe --probe-gpu <path|folder>...`.
 //!
-//! The masonry loader is CPU-heavy but it still owns a wgpu device, and that device is what
-//! users see disappear when a folder takes the GPU down. This probe reproduces the load
-//! without a window or any input: it keeps a wgpu DX12 device alive, then per file runs the
-//! shell video-dimension probe, the GStreamer dimension probe, the first-frame thumbnail
-//! decode and the mipmapped texture allocation egui would make for the tile. After every
-//! step it polls the device and reports the step that took it down, with DXGI's removal
-//! reason and the VRAM numbers (see `app/device_loss.rs`).
+//! Reproduces the masonry loader's GPU load without a window/input: keeps a wgpu DX12 device
+//! alive (the device users see disappear when a folder takes the GPU down), then per video file
+//! runs the shell + GStreamer dimension probes, the first-frame thumbnail decode and the
+//! mipmapped texture allocation egui would make for the tile, polling after each step and
+//! reporting the step that took it down with DXGI's removal reason and VRAM numbers
+//! (see `app/device_loss.rs`).
 //!
-//! `--probe-gpu-play <path>...` runs the other half: the app's real zero-copy playback path
-//! at native resolution (a `wgpu` render state, the D3D12 shared-texture import, the video
-//! shader resources), pulling frames for a few seconds per file. That is the path a 25 MP
-//! clip takes when it is opened, and its per-frame footprint is what the probe reports.
+//! `--probe-gpu-play <path>...` runs the app's real zero-copy playback path (wgpu render state,
+//! D3D12 shared-texture import, video shader resources), pulling frames for a few seconds per
+//! file. Output defaults to the viewer bound (native unless a side exceeds the 4096 GPU-path
+//! cap; `RIV_GPU_PROBE_OUTPUT_SIDE=native` requests unbounded decode) and reports the per-frame
+//! footprint of a 25 MP clip when opened.
 //!
-//! `RIV_GPU_PROBE_THREADS=n` runs the per-file load steps on n threads, the way the decode
-//! workers do; the default is one. Directories expand to their media files, sorted.
+//! `RIV_GPU_PROBE_THREADS=n` (default 1, clamped 1..=32) runs load steps on n threads, each
+//! worker with its own device; directories expand to sorted, non-recursive media files.
 //!
-//! Like `--probe-video`, this mode turns the diag sink on itself: a `windows_subsystem =
-//! "windows"` binary launched from Explorer has no console to print to.
+//! As with `--probe-video`, `app::bootstrap` turns the diag sink on (`RIV_DIAG=1` in process env)
+//! because a `windows_subsystem = "windows"` binary has no console.
 
 use crate::prelude::*;
 
@@ -31,7 +31,7 @@ pub const PLAY_FLAG: &str = "--probe-gpu-play";
 const TAG: &str = "probe-gpu";
 /// Thumbnail side the masonry tiles ask for at this window size.
 const THUMBNAIL_SIDE: u32 = 660;
-/// How long one poll may block before it is reported as stuck instead of lost.
+/// Max block for one `poll(Wait)`; exceeding it logs a POLL ERROR rather than a device-lost report.
 const POLL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Frames are pulled for this long per file in playback mode.
 const PLAY_SECONDS: Duration = Duration::from_secs(6);
@@ -39,13 +39,13 @@ const PLAY_SECONDS: Duration = Duration::from_secs(6);
 /// Which probe the command line asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeMode {
-    /// Dimension probe, thumbnail decode and tile texture per file.
+    /// Shell + GStreamer dimension probes, thumbnail decode and resident tile texture per file.
     Load,
-    /// Native-resolution zero-copy playback through the video shader.
+    /// Zero-copy playback through the video shader; output follows `output_dimensions_for` (bounded by default).
     Playback,
 }
 
-/// The probe mode plus its paths; `None` when neither flag is present.
+/// The probe mode plus its paths; `None` when neither flag is present (`PLAY_FLAG` wins if both appear).
 pub fn requested(args: &[String]) -> Option<(ProbeMode, Vec<PathBuf>)> {
     if let Some(paths) = collect_paths(args, PLAY_FLAG) {
         return Some((ProbeMode::Playback, paths));
@@ -130,7 +130,7 @@ pub fn run(mode: ProbeMode, paths: &[PathBuf]) -> i32 {
     }
 }
 
-/// Directories expand to the media files they hold; everything else is taken as given.
+/// Directories expand non-recursively to sorted `get_media_type` files; other paths as given; unreadable dirs add nothing.
 fn expand_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for path in paths {
@@ -156,7 +156,7 @@ fn expand_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-/// Which backend the probe creates its device on.
+/// `RIV_GPU_PROBE_BACKEND=vulkan` selects Vulkan; everything else (including `dx12`) is DX12.
 fn probe_backends() -> eframe::wgpu::Backends {
     match crate::diag::setting("RIV_GPU_PROBE_BACKEND") {
         Some(value) if value.trim().eq_ignore_ascii_case("vulkan") => {
@@ -167,7 +167,8 @@ fn probe_backends() -> eframe::wgpu::Backends {
     }
 }
 
-/// The decode surface to request in playback mode; `native` overrides the viewer's bound.
+/// Playback decode surface from `RIV_GPU_PROBE_OUTPUT_SIDE`: `native` -> `None` (unbounded), `=N` -> N-side bound,
+/// unset -> `max_video_output_side`. `None` also when source dims are unknown or already fit; else even-scaled.
 fn output_dimensions_for(
     source_dimensions: Option<(u32, u32)>,
     adapter_max_side: u32,
@@ -182,6 +183,7 @@ fn output_dimensions_for(
     })
 }
 
+/// `RIV_GPU_PROBE_THREADS` clamped to 1..=32; default 1 (unparseable values fall back to 1).
 fn probe_threads() -> usize {
     crate::diag::setting("RIV_GPU_PROBE_THREADS")
         .and_then(|value| value.trim().parse::<usize>().ok())
@@ -207,9 +209,8 @@ impl GpuProbe {
     fn new() -> Option<Self> {
         use eframe::wgpu;
 
-        // DX12 by default: that is the backend the viewer draws through, and the one whose
-        // removal reason and VRAM budget this probe exists to read. `RIV_GPU_PROBE_BACKEND=vulkan`
-        // runs the same steps on the fallback backend, whose device loss carries no reason.
+        // DX12 by default (the viewer's backend; only DX12 exposes the removal reason + VRAM budget).
+        // `RIV_GPU_PROBE_BACKEND=vulkan` runs the same steps on the fallback backend.
         let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         instance_descriptor.backends = probe_backends();
         let instance = wgpu::Instance::new(instance_descriptor);
@@ -291,7 +292,7 @@ impl GpuProbe {
             .unwrap_or_else(|| "<no DXGI memory info>".to_string())
     }
 
-    /// Poll the device, reporting a loss or a stuck GPU. `false` once the probe must stop.
+    /// Blocking poll (`POLL_TIMEOUT`); `false` on device loss or `poll` error (logged as POLL ERROR), else `true`.
     fn poll(&mut self) -> bool {
         use eframe::wgpu;
 
@@ -315,7 +316,7 @@ impl GpuProbe {
         }
     }
 
-    /// One file, step by step; `false` once the device is gone.
+    /// One video file through the four tile-path steps; `false` when the device is lost or a poll fails (non-video -> `true`).
     fn probe_file(&mut self, path: &Path) -> bool {
         let label = path
             .file_name()
@@ -363,7 +364,7 @@ impl GpuProbe {
             return false;
         }
 
-        // 3. First-frame thumbnail: the software-decode path every video tile runs.
+        // 3. First-frame thumbnail: the software-first tile path (force_software_decoding, shell fallback).
         let started = Instant::now();
         let frame = crate::extract_video_first_frame_thumbnail(path, THUMBNAIL_SIDE);
         let frame_report = frame
@@ -399,13 +400,11 @@ impl GpuProbe {
         self.poll()
     }
 
-    /// Play one file the way the solo viewer does: native resolution, zero-copy D3D12 frames
-    /// imported into this device and drawn through the video shader. `false` once the device
-    /// is gone.
-    ///
-    /// Native resolution is the point. A 4096x6216 clip is 101 MiB per BGRA frame, and every
-    /// frame buffer the decoder pool hands out is that size; this reports how far the VRAM
-    /// footprint actually goes.
+    /// Play one file through the solo viewer's zero-copy path: muted D3D12 + zero-copy
+    /// `create_video_player_with_fallback`, frames uploaded via the video shader to `VideoSurfaceKey::Solo`,
+    /// output bounded by `output_dimensions_for`; `false` on poll failure/device loss (non-video and
+    /// player-creation failure return `true`). Per-frame footprint is the point: a 4096x6216 clip is
+    /// ~97 MiB per BGRA frame (101.8 MB) at native resolution; this reports how far VRAM use goes.
     fn play_file(&mut self, path: &Path) -> bool {
         let label = path
             .file_name()
@@ -419,8 +418,8 @@ impl GpuProbe {
             .or_else(|| probe_video_dimensions_with_gstreamer(path));
         let source_pixels =
             source_dimensions.map(|(w, h)| u64::from(w).saturating_mul(u64::from(h)));
-        // Default is what the viewer asks for: native resolution, bounded at the largest surface
-        // the GPU path can carry. `RIV_GPU_PROBE_OUTPUT_SIDE=native` requests the unbounded path
+        // Default is the viewer's request: native resolution, bounded by `max_video_output_side`
+        // (4096 / adapter max). `RIV_GPU_PROBE_OUTPUT_SIDE=native` requests the unbounded path
         // (the one a 4096x6216 clip has no frames for) and `=n` an explicit bound.
         let output_dimensions = output_dimensions_for(
             source_dimensions,
@@ -554,7 +553,8 @@ impl GpuProbe {
         ));
     }
 
-    /// The same steps on `threads` threads, the way the decode workers run them.
+    /// Same steps on `threads` workers (each its own `GpuProbe` device); the first failing
+    /// `probe_file` sets `stop`; first loss + resident textures merge back into `self` after join.
     fn probe_files_parallel(&mut self, files: &[PathBuf], threads: usize) {
         use std::sync::atomic::AtomicU64;
 
@@ -624,7 +624,8 @@ fn say(line: &str) {
 #[cfg(target_os = "windows")]
 fn attach_parent_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-    // Safety: attaches to the parent console; no memory is shared with it.
+    // SAFETY: FFI call with a constant process-id selector and no pointer arguments; the return
+    // value is ignored (best-effort attach to the launching shell's console).
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }

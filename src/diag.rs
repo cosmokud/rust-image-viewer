@@ -5,7 +5,7 @@
 //! beside `rust-image-viewer.exe`:
 //!
 //! ```text
-//! # -- diagnostics on; logs land in <app dir>/logs instead of %TEMP%
+//! # diagnostics on; logs land in <app dir>/logs instead of %TEMP%
 //! RIV_DIAG=1
 //! RIV_DIAG_DIR=logs
 //! RIV_DIAG_FRAME_MS=16
@@ -13,29 +13,26 @@
 //! # RIV_MANGA_TRACE=1
 //! ```
 //!
-//! Syntax: `KEY=VALUE` per line, `#`/`;` comment lines, blank lines skipped, CRLF tolerated,
-//! surrounding quotes and a leading `export ` optional, duplicates resolve to the last one.
-//! Only `RIV_*` keys are read. Search order: executable directory, then the working directory.
+//! Syntax: `KEY=VALUE` lines; `#`/`;` comments, blank lines and lines without `=` skipped; CRLF
+//! tolerated; key trimmed + uppercased (lookup case-insensitive); value trimmed, optional one
+//! matching pair of surrounding quotes and leading `export ` stripped; duplicates: last wins; only
+//! `RIV_*` keys are read. Search order: exe directory, then working directory (first existing file
+//! wins). Config resolves once on first use (`CONFIG` OnceLock), so later env changes do nothing.
+//! Process env beats `env.local` (an empty value shadows the file, then counts as unset):
+//! PowerShell `$env:RIV_DIAG='1'`, run, `Remove-Item Env:RIV_DIAG`; cmd: `set RIV_DIAG=1`.
 //!
-//! Override for one session (process env beats `env.local`):
-//! PowerShell `$env:RIV_DIAG='1'`, run, then `Remove-Item Env:RIV_DIAG`; cmd: `set RIV_DIAG=1`.
+//!   `RIV_DIAG=1`        enable the sink (`flag` true only for literal `1`).
+//!   `RIV_MANGA_TRACE=1` also enables the sink; separately gates `trace_file` + manga trace/heal
+//!                       lines (`RIV_DIAG=1` alone does not).
+//!   `RIV_DIAG_DIR`      log dir, relative = against exe dir (default `<temp>/rust-image-viewer`).
+//!   `RIV_DIAG_FRAME_MS` slow-frame threshold ms (default 16).
+//!   `RIV_DIAG_HANG_MS`  watchdog stall threshold ms (default 2000).
 //!
-//!   `RIV_DIAG=1`       enable the sink below.
-//!   `RIV_MANGA_TRACE=1` alias with the same sink (its heal-rule lines land here too).
-//!   `RIV_DIAG_DIR`     log directory, relative = resolved against the exe dir
-//!                      (default `<temp>/rust-image-viewer`).
-//!   `RIV_DIAG_FRAME_MS` slow-frame threshold in ms (default 16).
-//!   `RIV_DIAG_HANG_MS`  watchdog stall threshold in ms (default 2000).
-//!
-//! Files: `diag-<pid>-<unix_ts>.log`, one flush per line so the tail survives an abort
-//! (`panic = "abort"` in Cargo.toml), 32 MB cap per file, 3 newest files kept.
-//!
-//! `--probe-video <path>...` (see `probe_video.rs`) writes its decode report here too, and turns
-//! this sink on by itself so a headless probe leaves a log even without `RIV_DIAG`.
-//!
-//! Not captured: process thread count and peak RSS. Both need platform calls outside std, and
-//! a diagnostic that pulls in winapi features is a diagnostic nobody enables by default.
-//! shortcut: no thread/RSS snapshot, add GetProcessMemoryInfo if hangs need process-level data.
+//! Files: `diag-<pid>-<unix_ts>.log`, flush per line so the tail survives abort (`panic = "abort"`
+//! in release profiles), ~32 MiB cap (estimated count, truncated in place + boundary line), 3 newest
+//! kept by init. Headless probes (`--probe-video`, `--probe-gpu`, `--probe-gpu-play`) write here
+//! too: `app::bootstrap` sets process env `RIV_DIAG=1` and calls `diag::init()` before them.
+//! Not captured: thread count and peak RSS (needs Win32; add GetProcessMemoryInfo if needed).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -44,7 +41,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Per-file ceiling; past it the file is truncated and a boundary line is written.
+/// Approximate per-file ceiling (`sink.written` counts each line as `len + 16`); past it the file
+/// is truncated in place and a boundary line is written.
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const KEEP_FILES: usize = 3;
 const HANG_TICK: Duration = Duration::from_millis(250);
@@ -173,8 +171,8 @@ pub fn flag(key: &str) -> bool {
     setting(key).as_deref() == Some("1")
 }
 
-/// Every `RIV_*` switch resolves here: process env first, then `env.local`, and an empty value
-/// counts as unset so `RIV_DIAG_DIR=` falls back to the default directory.
+/// Resolve any `RIV_*` key (lookup uppercased): process env wins over `env.local`; an empty value
+/// counts as unset, so `RIV_DIAG_DIR=` falls back to the default directory.
 pub fn setting(key: &str) -> Option<String> {
     config()
         .values
@@ -183,8 +181,7 @@ pub fn setting(key: &str) -> Option<String> {
         .cloned()
 }
 
-/// Line every diag session starts with: switch state, config source, effective values.
-/// Callers print it only when `enabled()`, because a disabled session writes nothing anywhere.
+/// Startup line written by `init` when enabled: switch state, config source, `env_overrides`, effective values, log dir.
 pub fn status_line() -> String {
     let config = config();
     let source = match &config.source {
@@ -233,8 +230,8 @@ fn config() -> &'static Config {
     })
 }
 
-/// Exe directory first, working directory second; first existing file wins. Both roots are
-/// absolute, so the returned path is too. Reads nothing.
+/// Exe directory first, working directory second; first existing `env.local` wins. Both roots are
+/// absolute, so the returned path is too. Only `is_file()` is checked (no content read).
 fn find_config(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
     [exe_dir, cwd]
         .into_iter()
@@ -243,9 +240,10 @@ fn find_config(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// `KEY=VALUE` lines; `#`/`;` comment lines, blank lines skipped, CRLF tolerated, one pair of
-/// surrounding quotes and a leading `export ` stripped. Duplicates: last wins. Non-`RIV_` keys are
-/// dropped at the door, so a stray `PATH=` in the file cannot reach the app.
+/// `KEY=VALUE` lines; `#`/`;` comment lines, blank lines and lines without `=` skipped, CRLF
+/// tolerated; key trimmed/uppercased; value trimmed with one matching pair of surrounding quotes
+/// stripped; a leading `export ` is stripped. Duplicates: last wins. Non-`RIV_` keys are dropped at
+/// the door, so a stray `PATH=` in the file cannot reach the app.
 fn parse_env_file(text: &str) -> HashMap<String, String> {
     let mut values = HashMap::new();
     for line in text.lines() {
@@ -278,7 +276,8 @@ fn unquote(value: &str) -> String {
     }
 }
 
-/// Process env wins over the file, so `$env:RIV_DIAG='0'` still switches one run off.
+/// Process env wins over the file (only `RIV_*` keys, uppercased), so `$env:RIV_DIAG='0'` still
+/// switches one run off. The bool is true when any `RIV_*` env key was present.
 fn merge(
     file: HashMap<String, String>,
     env: impl Iterator<Item = (String, String)>,
@@ -317,7 +316,8 @@ fn origin() -> Instant {
     *ORIGIN.get_or_init(Instant::now)
 }
 
-/// Install the sink, panic hook and watchdog. No-op when disabled.
+/// Install the sink, panic hook and watchdog. No-op when disabled; a sink open failure still
+/// installs the hook/watchdog (writes then no-op).
 pub fn init() {
     if !enabled() {
         return;
@@ -350,8 +350,7 @@ fn log_dir() -> PathBuf {
     )
 }
 
-/// Relative `RIV_DIAG_DIR` resolves against the exe directory so `RIV_DIAG_DIR=logs` keeps the
-/// logs inside the portable folder; absolute paths are used as given.
+/// Relative `RIV_DIAG_DIR` joins the exe dir (so `logs` stays portable); absolute paths are used as given.
 fn resolve_log_dir(value: Option<&str>, exe_dir: Option<&Path>) -> PathBuf {
     match value.filter(|value| !value.is_empty()) {
         Some(value) => {
@@ -376,7 +375,7 @@ fn log_file_name(pid: u32, unix_ts: u64) -> String {
     format!("diag-{pid}-{unix_ts}.log")
 }
 
-/// Sort key embedded in the file name; 0 for names this module did not write.
+/// Unix timestamp embedded in `diag-<pid>-<ts>.log`; `None` for names this module did not write.
 fn log_timestamp(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("diag-")?.strip_suffix(".log")?;
     let (_, stamp) = rest.split_once('-')?;
@@ -472,10 +471,10 @@ pub fn trace_lazy(tag: &str, line: impl FnOnce() -> String) -> bool {
     true
 }
 
-/// Per-file decode/upload forensics: names the file (and its numbers) behind a slow or failed
-/// decode. Gated by `RIV_MANGA_TRACE`, rate-limited to two lines per second so a scroll storm
-/// cannot fill the log. Disabled sessions pay one cached bool load; `line` is a closure so the
-/// formatting work is skipped too.
+/// Per-file decode/upload forensics: names the file behind a slow or failed decode. Gated by
+/// `RIV_MANGA_TRACE` alone (`RIV_DIAG=1` does not enable it), rate-limited to two lines per second
+/// so a scroll storm cannot fill the log. Disabled sessions pay one cached bool load; `line` is a
+/// closure so formatting is skipped too.
 pub fn trace_file(tag: &str, line: impl FnOnce() -> String) -> bool {
     const MIN_INTERVAL_MS: u64 = 500;
     static ENABLED_FILE: OnceLock<bool> = OnceLock::new();
@@ -545,8 +544,7 @@ pub fn count(counter: Counter, delta: u64) {
     *slot = slot.saturating_add(delta);
 }
 
-/// Name the stage the frame is in; the watchdog prints the last one it saw and the durations of
-/// the last few.
+/// Name the stage the frame is in; the watchdog prints the last one it saw plus durations of the last few.
 pub fn note_stage(name: &'static str) {
     if !enabled() {
         return;
@@ -591,7 +589,8 @@ pub fn beat() {
     HEARTBEAT.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Trace one frame. Slow frames and one summary line per second; otherwise nothing.
+/// Trace one frame: always refreshes `LAST_FRAME`, bumps the heartbeat and counters; logs only
+/// slow frames (threshold `RIV_DIAG_FRAME_MS`) and at most one summary line per second.
 pub fn frame(stats: &FrameStats) {
     if !enabled() {
         return;
@@ -689,7 +688,7 @@ fn dump_hang(stalled_ms: u128) {
     }
 }
 
-/// Bumped by the frame loop so the watchdog can time the current frame from its start.
+/// Record frame-start elapsed-ms (since origin) so the watchdog can time the current frame.
 pub fn note_frame_start() {
     if !enabled() {
         return;
@@ -697,6 +696,7 @@ pub fn note_frame_start() {
     FRAME_STARTED_MS.store(origin().elapsed().as_millis() as u64, Ordering::Relaxed);
 }
 
+/// Watchdog thread: ticks `HANG_TICK`, resets on heartbeat, dumps at `RIV_DIAG_HANG_MS` stall at most once per `HANG_REPEAT`.
 fn spawn_watchdog() {
     let spawned = std::thread::Builder::new()
         .name("diag-watchdog".to_string())
