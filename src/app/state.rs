@@ -1,4 +1,5 @@
-//! State types that the `ImageViewer` struct owns but never drives itself.
+//! State structs, layout/sizing constants, viewport ids and worker-coordinator handles shared
+//! across the app modules; frame-driving logic lives in the sibling modules.
 
 #![allow(unused_imports)]
 
@@ -36,7 +37,8 @@ pub(crate) struct MetadataViewerState {
     /// Summary and dimensions probed under one option mask. A mask change (a Settings toggle)
     /// re-probes instead of showing standards the viewer no longer reads.
     pub(crate) cached: Option<MetadataViewerCache>,
-    /// Frames left to re-center the window while its native window appears.
+    /// Frames left to re-assert the centered geometry and take the keyboard while the native
+    /// window appears (`dialog_window_frame`).
     pub(crate) place_frames: u8,
 }
 
@@ -141,14 +143,17 @@ pub(crate) fn settings_search_results(query: &str) -> Vec<usize> {
     crate::settings_registry::settings_search_results(query)
 }
 
-/// Smallest inner size the settings window takes on a small screen.
+/// Smallest inner size the settings dialog asks for (`with_min_inner_size`); also the floor
+/// `settings_window_size` clamps against (unless the screen itself is smaller).
 pub(crate) const SETTINGS_WINDOW_MIN_SIZE: egui::Vec2 = egui::vec2(560.0, 400.0);
 
 /// Fraction of the monitor work area *height* the settings window occupies. The width
 /// follows the tab bar instead: half of a 3440px monitor was mostly empty space.
 pub(crate) const SETTINGS_WINDOW_HEIGHT_FRACTION: f32 = 0.5;
 
-/// Tab bar metrics, shared by the bar itself and by the window width that has to fit it.
+/// Tab bar metrics: `SETTINGS_TAB_HEIGHT` is the row height, and `SETTINGS_TAB_GAP`,
+/// `SETTINGS_TAB_PADDING` and `SETTINGS_TAB_FONT_SIZE` are reused by
+/// `settings_tab_strip_width` so the reserved width matches the bar.
 pub(crate) const SETTINGS_TAB_HEIGHT: f32 = 30.0;
 
 pub(crate) const SETTINGS_TAB_GAP: f32 = 6.0;
@@ -174,16 +179,14 @@ pub(crate) const STASH_SEARCH_HEIGHT: f32 = 22.0;
 pub(crate) const SETTINGS_ROW_HEIGHT: f32 = 38.0;
 
 /// Every settings row keeps at least this much width for its control.
-///
-/// (`StashWindowGeometry` is the app's one side-window rectangle record: the Settings and Stash
-/// windows both store it, with the display scale its points belong to.)
 pub(crate) const SETTINGS_CONTROLS_MIN_WIDTH: f32 = 220.0;
 
 /// Frames the dialog re-asserts its placed geometry while the native window settles.
 pub(crate) const SETTINGS_WINDOW_PLACE_FRAMES: u8 = 3;
 
-/// Monitor work area (egui points) hosting the viewer. The dialog centers on it and takes
-/// half of it, so the geometry follows the actual screen instead of a hard-coded size.
+/// Monitor work area (egui points) hosting the viewer; side windows and confirmation dialogs
+/// center on it, and Settings' height derives from it. Falls back to the viewport's
+/// `monitor_size`, then 1920x1080.
 pub(crate) fn settings_screen_rect(ctx: &egui::Context) -> egui::Rect {
     let scale = ctx.pixels_per_point();
     let anchor = ctx
@@ -198,8 +201,10 @@ pub(crate) fn settings_screen_rect(ctx: &egui::Context) -> egui::Rect {
     egui::Rect::from_min_size(egui::Pos2::ZERO, size)
 }
 
-/// Dialog size: as wide as the tab bar needs (so the tabs never wrap) and half the screen tall,
-/// instead of half of everything.
+/// Settings dialog size: `settings_tab_strip_width` + both `SETTINGS_CONTENT_MARGIN_X` + 16 px
+/// slack, clamped to 90% of the screen width (tabs wrap when narrow); half the screen tall,
+/// clamped between `SETTINGS_WINDOW_MIN_SIZE` (or the screen) and 90% of its height. A work
+/// area shorter than ~444 px makes the height `clamp` bounds invert (panics).
 pub(crate) fn settings_window_size(ctx: &egui::Context, screen: egui::Rect) -> egui::Vec2 {
     let tab_width = settings_tab_strip_width(ctx);
     // 16px of slack so a rounding difference cannot push the last tab onto a second row.
@@ -242,14 +247,16 @@ pub(crate) fn settings_viewport_id() -> egui::ViewportId {
 /// State for the tabbed Settings modal: every registry setting, presets and the help page.
 pub(crate) struct SettingsModal {
     pub(crate) open: bool,
-    /// Monitor work area (egui points) captured when the dialog opened. The 50%-of-screen
-    /// size and the centering both derive from it, so the live window cannot jump.
+    /// Monitor work area (egui points): cleared on open, resolved on the first draw from the
+    /// remembered rectangle (or the viewer's display), then fixed while open so the window size
+    /// and centering cannot jump.
     pub(crate) screen: Option<egui::Rect>,
-    /// Rectangle and display scale the dialog was last settled at, kept in
-    /// `<config dir>/settings_window.tsv` across closes and restarts. Opening the dialog puts it
-    /// back there — including on the second monitor — instead of centring it on the viewer.
+    /// Outer rectangle and maximized flag the dialog was last settled at, kept in physical pixels
+    /// in `<config dir>/settings_window.tsv` across closes and restarts. Opening the dialog puts
+    /// it back there — including on the second monitor — instead of centring it on the viewer.
     pub(crate) window_geometry: Option<StashWindowGeometry>,
-    /// When the last geometry change seen is written: one write per drag, not one per frame.
+    /// Due time of the debounced geometry write (`STASH_GEOMETRY_SAVE_DELAY` after the last
+    /// change): one write per drag, not one per frame.
     pub(crate) geometry_save_due: Option<Instant>,
     /// Native window handle, used to read the real rectangle from the OS; 0 until it is found.
     pub(crate) native_hwnd: isize,
@@ -276,7 +283,7 @@ pub(crate) struct SettingsModal {
     pub(crate) rename: Option<(String, String)>,
     pub(crate) status: Option<(String, Instant)>,
     pub(crate) status_is_error: bool,
-    /// Preset operation awaiting confirmation in the centered dialog.
+    /// Preset operation awaiting confirmation in the centered overlay (`draw_settings_confirm`).
     pub(crate) pending_confirm: Option<SettingsConfirm>,
     /// Debounces slider drags into one preset file write.
     pub(crate) save_due_at: Option<Instant>,
@@ -304,8 +311,8 @@ pub(crate) struct SettingsRowMenu {
 /// Pending input capture for a settings row. `captured` holds the binding text
 /// ready to apply once the user confirms; `pending` holds a captured chord whose
 /// modifiers are still held down (locked in only once ctrl/shift/alt are released);
-/// `held_modifiers` tracks modifier-combo rows (toggle-mark), which record on
-/// release. `pending_click` counts a live mouse-click sequence in the modal's
+/// `held_modifiers` tracks `RowControl::ModifierText` rows, recorded on release of
+/// every modifier. `pending_click` counts a live mouse-click sequence in the modal's
 /// Mouse Area until the multi-click delay settles single/double/triple.
 /// `prev_macro_mask` edge-detects polled F13–F24 macro keys (bit i = VK_F13+i
 /// currently down); `mouse_area_rect` is the Mouse Area painted last frame.
@@ -356,8 +363,9 @@ pub(crate) struct PendingMouseClick {
 }
 
 impl SettingsCapture {
-    /// Returns to the waiting stage for the Retry button, re-seeding the macro-key
-    /// poll so a key still held from the previous capture does not fire again.
+    /// Returns to the waiting stage for the Retry button: clears captured/pending/held state,
+    /// re-seeds the macro-key poll so a key still held from the previous capture does not fire
+    /// again, and clears `armed_at` so the start grace re-arms on the next poll.
     pub(crate) fn reset_for_retry(&mut self, macro_mask: u32) {
         self.captured = None;
         self.pending = None;
@@ -368,10 +376,8 @@ impl SettingsCapture {
     }
 }
 
-/// Preset actions resolved after the modal is drawn (avoids re-borrowing `self` while the
-/// egui closure is alive).
-/// Destructive preset operation awaiting confirmation. Both variants render in the same
-/// centered monochrome dialog as the settings window.
+/// Destructive preset operation awaiting confirmation. Both variants render as the centered
+/// monochrome overlay inside the Settings window (`draw_settings_confirm`).
 #[derive(Clone, Debug)]
 pub(crate) enum SettingsConfirm {
     Reset(String),
@@ -407,6 +413,8 @@ impl SettingsConfirm {
     }
 }
 
+/// Preset actions resolved after the modal is drawn (avoids re-borrowing `self` while the
+/// egui closure is alive).
 pub(crate) enum SettingsPresetAction {
     Load(String),
     BeginRename(String),
@@ -443,14 +451,16 @@ pub(crate) fn stash_window_min_size() -> egui::Vec2 {
     let columns =
         STASH_MIN_TILE_COLUMNS * STASH_TILE_SIDE + (STASH_MIN_TILE_COLUMNS - 1.0) * STASH_TILE_GAP;
     let rows = STASH_MIN_TILE_ROWS * STASH_TILE_SIDE + (STASH_MIN_TILE_ROWS - 1.0) * STASH_TILE_GAP;
-    // Body margins, the gallery scrollbar slot, and one pixel of window border per side.
+    // Width: columns + body margins + gallery scrollbar slot + 4 px slack.
+    // Height: rows + body margins + chrome + 2 px slack.
     egui::vec2(
         columns + STASH_BODY_MARGIN_X * 2.0 + STASH_SCROLLBAR_ALLOWANCE + 4.0,
         rows + STASH_BODY_MARGIN_Y * 2.0 + STASH_CHROME_HEIGHT + 2.0,
     )
 }
 
-/// Frames the stash window re-asserts its centered geometry while the native window settles.
+/// Frames the stash window re-asserts its placement (remembered rectangle or centered default)
+/// while the native window settles.
 pub(crate) const STASH_WINDOW_PLACE_FRAMES: u8 = 3;
 
 /// Native viewport that hosts the detached delete-confirmation dialog.
@@ -463,10 +473,10 @@ pub(crate) fn rename_dialog_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("rename_window")
 }
 
-/// One dialog card (thumbnail, name, chips, path) plus the gap under it.
+/// One dialog card (thumbnail, name/rename field, chips, parent path) plus the gap under it.
 pub(crate) const DIALOG_CARD_ROW_HEIGHT: f32 = 116.0;
 
-/// Tallest the scrolling card list grows before it scrolls instead.
+/// Cap on the scrolling card list height; taller lists scroll inside this bound.
 pub(crate) const DIALOG_LIST_MAX_HEIGHT: f32 = 420.0;
 
 /// Everything around the card list: heading, summary, hint, divider, buttons and margins.
@@ -500,13 +510,12 @@ pub(crate) fn metadata_viewer_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("metadata_viewer_window")
 }
 
-/// Inner size of the View Metadata window: wide enough for a metadata line, tall enough for
-/// the header, a few cards and the footer without scrolling.
+/// Inner size of the View Metadata window (header, scrollable section cards, footer).
 pub(crate) fn metadata_viewer_window_size() -> egui::Vec2 {
     egui::vec2(760.0, 720.0)
 }
 
-/// Undo/redo dialog size: the same shape as the delete confirmation, over the same files.
+/// Undo/redo dialog size: the same 600 px shape as the delete confirmation.
 pub(crate) fn history_dialog_window_size(item_count: usize) -> egui::Vec2 {
     egui::vec2(600.0, DIALOG_CHROME_HEIGHT + dialog_list_height(item_count))
 }
@@ -518,8 +527,7 @@ pub(crate) enum HistoryDirection {
     Redo,
 }
 
-/// One reversible file mutation. The history behind it lives in RAM only: it is gone with the
-/// process, exactly like the confirmation that guards it.
+/// One reversible file mutation; the undo/redo history lives in RAM only (gone with the process).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HistoryAction {
     /// Files moved to the Recycle Bin; undo restores them from there, redo deletes them again.
@@ -536,7 +544,7 @@ pub(crate) enum HistoryAction {
 }
 
 impl HistoryAction {
-    /// One file count phrase shared by every string the dialog shows.
+    /// One file count phrase for `title` (the summary strings never mention the count).
     fn file_count(&self) -> String {
         let count = self.paths().len();
         format!("{count} {}", if count == 1 { "file" } else { "files" })
@@ -580,7 +588,8 @@ impl HistoryAction {
         }
     }
 
-    /// The files the dialog lists: the target of the action, not its source.
+    /// The paths the dialog lists: for a rename the new (`after`) name, otherwise the affected
+    /// paths.
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
         match self {
             Self::DeleteToRecycle { paths, .. } | Self::DeleteFromStash { paths } => paths.clone(),
@@ -606,7 +615,8 @@ pub(crate) fn stash_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("stash_window")
 }
 
-/// Dialog size: most of the work area, never below the four-tile minimum.
+/// Dialog size: most of the work area, clamped to at least the 4-column x 2-row minimum (or
+/// the screen itself when smaller).
 pub(crate) fn stash_window_size(screen: egui::Rect) -> egui::Vec2 {
     let min_size = stash_window_min_size();
     let width = (screen.width() * 0.72)
@@ -622,18 +632,17 @@ pub(crate) fn stash_window_size(screen: egui::Rect) -> egui::Vec2 {
 /// and the marquee can map a screen rectangle back onto tiles.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StashGalleryLayout {
-    /// The gallery order, shared with the cache it came from: cloning the layout for the
-    /// keyboard handler is then one refcount bump instead of one allocation per file.
+    /// Gallery order shared with the filtered cache: cloning the layout for the keyboard handler
+    /// is one refcount bump instead of one allocation per file.
     pub(crate) paths: std::sync::Arc<Vec<PathBuf>>,
     pub(crate) columns: usize,
     pub(crate) rows_visible: usize,
     pub(crate) tile_rects: Vec<(PathBuf, egui::Rect)>,
 }
 
-/// The filtered gallery order, kept until the stash or the filter changes.
-///
-/// Building it costs one `exists()` per entry plus a sort, and the gallery asks for it every
-/// frame: on a stash of a few hundred files that stat storm was the bulk of the frame time.
+/// The filtered gallery order, cached for `STASH_FILTERED_REFRESH`. Rebuilding stats (`exists()`)
+/// every entry and sorts it; the gallery asks every frame, and on a few hundred files that cost
+/// dominated frame time.
 pub(crate) struct StashFilteredPaths {
     pub(crate) query: String,
     pub(crate) built_at: Instant,
@@ -652,7 +661,7 @@ impl StashSelectionBox {
         egui::Rect::from_two_pos(self.start, self.current)
     }
 
-    /// A press that never moved is a click, not a rubber band.
+    /// A press whose larger axis moves no more than 4 px is a click, not a rubber band.
     pub(crate) fn is_drag(&self) -> bool {
         let rect = self.rect();
         4.0 < rect.width().max(rect.height())
@@ -703,7 +712,8 @@ impl StashAction {
 /// The Stash dialog: a gallery over the marked files, plus one optional details column.
 pub(crate) struct StashState {
     pub(crate) open: bool,
-    /// Monitor work area the window centers on, resolved on open.
+    /// Monitor work area the window centers on: cleared on open, resolved on the first draw
+    /// around the remembered rectangle's display.
     pub(crate) screen: Option<egui::Rect>,
     pub(crate) place_frames: u8,
     pub(crate) search: String,
@@ -715,8 +725,8 @@ pub(crate) struct StashState {
     /// Where a Shift+click range starts; moves with a plain or Ctrl click.
     pub(crate) selection_anchor: Option<PathBuf>,
     pub(crate) selection_box: Option<StashSelectionBox>,
-    /// True when the last release finished a rubber band, so the tile under the pointer must
-    /// not also treat it as a click.
+    /// True when the last release finished a rubber band drag (> 4 px), so the tile under the
+    /// pointer must not also treat it as a click.
     pub(crate) box_swallowed_click: bool,
     /// Right-click menu anchor, in screen coordinates.
     pub(crate) menu_pos: Option<egui::Pos2>,
@@ -727,7 +737,8 @@ pub(crate) struct StashState {
     pub(crate) layout: StashGalleryLayout,
     /// Cached gallery order; `None` forces a rebuild on the next draw.
     pub(crate) filtered: Option<StashFilteredPaths>,
-    /// Set by the keyboard handler: the next draw scrolls the selected tile into view.
+    /// When set, the next gallery draw scrolls the selected tile into view (keyboard moves, open
+    /// and selection refreshes).
     pub(crate) scroll_to_selection: bool,
     pub(crate) details_open: bool,
     /// Peek: selecting a file — one click or an arrow key — opens it in the viewer.
@@ -740,16 +751,19 @@ pub(crate) struct StashState {
     /// Details-column texture, decoded at the size the column paints instead of stretching
     /// the tile thumbnail.
     pub(crate) details_preview: Option<StashDetailsPreview>,
-    /// Details decode waiting for its size to settle: path, side and when it may start.
+    /// Details decode waiting for its size to settle: `(path, side, due_at)`, decoded once
+    /// `due_at` passes.
     pub(crate) details_preview_pending: Option<(PathBuf, u32, Instant)>,
-    /// Rectangle and state the window comes back at, kept in
+    /// Outer rectangle and maximized flag the window comes back at, kept in physical pixels in
     /// `<config dir>/stash_window.tsv` across closes and restarts.
     pub(crate) window_geometry: Option<StashWindowGeometry>,
     /// Native window handle, used to read the real rectangle from the OS; 0 until it is found.
     pub(crate) native_hwnd: isize,
-    /// Rectangle the window was asked to stand on and has not reached yet.
+    /// Rectangle the window was asked to stand on and has not reached yet; frames that find it
+    /// elsewhere put it back instead of recording that position.
     pub(crate) requested_rect: Option<crate::window_geometry::Rect>,
-    /// When the last change seen is written: one write per drag, not one per frame.
+    /// Due time of the debounced geometry write (`STASH_GEOMETRY_SAVE_DELAY` after the last
+    /// change): one write per drag, not one per frame.
     pub(crate) geometry_save_due: Option<Instant>,
 }
 
@@ -905,9 +919,9 @@ pub(crate) struct ExternalSubtitleOption {
 
 /// Sidecar subtitles of the video the track popup lists, kept between frames.
 ///
-/// The folder is scanned when the popup opens or the media changes, on a short helper thread: the
-/// frames an open popup is drawn on never touch the filesystem, and a folder listing cannot stall
-/// the draw thread either.
+/// Scanned on a short helper thread when an open popup appears or media changes; only an open
+/// popup polls the scan, so drawing never touches the filesystem unless the spawn fails (then
+/// `start_scan` scans inline).
 #[derive(Default)]
 pub(crate) struct ExternalSubtitleCache {
     video_path: Option<PathBuf>,
@@ -933,8 +947,9 @@ impl ExternalSubtitleCache {
         video_path: Option<&Path>,
         popup_open: bool,
     ) -> (&[ExternalSubtitleOption], bool) {
-        // A closed popup has nothing waiting on a scan, so it is not repainted for one; reopening
-        // scans the folder again instead of keeping the frame awake at 16 ms until it lands.
+        // A closed popup reports no pending work, so the caller does not keep the frame awake at
+        // 16 ms for the scan; the scan keeps running and reopening picks it up (or starts one if
+        // none is in flight).
         if !popup_open {
             self.popup_was_open = false;
             return (&self.options, false);
@@ -949,7 +964,8 @@ impl ExternalSubtitleCache {
             self.scan = None;
         }
 
-        // A finished scan is taken here, once. One for a video that changed since is dropped.
+        // Take a finished scan once; `media_changed` above already dropped one for the previous
+        // video.
         let mut scanned = false;
         if let Some(scan) = self.scan.take() {
             match scan.try_recv() {
@@ -1068,6 +1084,9 @@ pub(crate) struct MasonryFolderMetadataSnapshot {
     pub(crate) approx_bytes: u64,
 }
 
+/// Bounded LRU cache of per-folder dimension snapshots: `lru_folders` mirrors the keys of
+/// `entries_by_folder` (front = oldest), `total_bytes` sums each snapshot's `approx_bytes`.
+/// `max_bytes == 0` disables storage; `insert_snapshot` replaces an entry, then evicts from the front.
 #[derive(Default)]
 pub(crate) struct MasonryFolderMetadataRamCache {
     pub(crate) entries_by_folder: HashMap<PathBuf, MasonryFolderMetadataSnapshot>,
@@ -1225,25 +1244,20 @@ pub(crate) fn masonry_return_can_reuse_runtime_cache(
         && manga_loader_present
 }
 
-/// Per-image view state for fullscreen mode memory.
-/// Stores zoom, pan, and transformation settings for each image path.
+/// Per-path fullscreen view memory: zoom/pan, arbitrary rotation, quarter-turns and flips.
 #[derive(Clone, Debug)]
 pub(crate) struct FullscreenViewState {
-    /// Zoom level
     pub(crate) zoom: f32,
-    /// Target zoom for animation
+    /// Target zoom for the animation.
     pub(crate) zoom_target: f32,
-    /// Pan offset
     pub(crate) offset: egui::Vec2,
-    /// Current arbitrary fullscreen rotation in degrees.
+    /// Current/target arbitrary fullscreen rotation in degrees.
     pub(crate) precise_rotation_degrees: f32,
-    /// Target arbitrary fullscreen rotation in degrees.
     pub(crate) precise_rotation_target_degrees: f32,
-    /// Number of 90° clockwise rotations applied (0-3)
+    /// 90° clockwise rotation steps, 0-3.
     pub(crate) rotation_steps: u8,
-    /// Horizontal flip applied to the current solo-media view.
+    /// Horizontal/vertical flips applied to the solo-media view.
     pub(crate) flip_horizontal: bool,
-    /// Vertical flip applied to the current solo-media view.
     pub(crate) flip_vertical: bool,
 }
 
@@ -1293,12 +1307,15 @@ pub(crate) struct PendingFolderNavigation {
 ///
 /// Lock-free: the UI thread stores once per frame, the worker reads it off-thread while it picks
 /// the lead seek, so the HQ pipeline lands ahead of where LQ is when its seek finishes.
+/// Position/playing/epoch are Relaxed (a snapshot is best-effort; an epoch change forces a
+/// retry); only `cancelled` pairs a Release store with an Acquire load.
 pub(crate) struct SoloVideoUpgradeSync {
     /// Microseconds of the newest LQ frame; `UNKNOWN_POSITION` = not known yet.
     position_us: AtomicU64,
     playing: AtomicBool,
     /// Bumped by an explicit user seek, so a worker that seeked for the old playhead retries.
     epoch: AtomicU64,
+    /// Set on teardown; the worker checks it at seek checkpoints and returns SOLO_UPGRADE_CANCELLED.
     cancelled: AtomicBool,
 }
 
@@ -1362,32 +1379,45 @@ pub(crate) struct SoloVideoUpgradePrepMeta {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SoloUpgradePhase {
-    /// HQ is prerolled and paused ahead of LQ, waiting for the playhead to arrive.
+    /// HQ is paused and prerolled: ahead of LQ while LQ plays (or on LQ's exact frame while
+    /// paused); once LQ reaches `target_pts` the phase flips to `WarmingLive`.
     WaitingForTrigger,
-    /// HQ is playing behind the still-painted LQ frames, proving motion before the swap.
+    /// HQ is playing behind the still-painted LQ frames; live frames, non-buffering and drift
+    /// within tolerance are proven before the swap.
     WarmingLive,
 }
 
-/// A full-resolution solo video player warmed off screen until it can replace the LQ player in a
-/// single frame: no UI-thread seek, no state change on the swap frame, no visible gap.
+/// A full-resolution solo video player warmed off screen and swapped in as the drawn player in
+/// one frame: the worker did the seek and the prerolled frame is already uploaded to the staged
+/// surface, so `commit_staged_solo_video_upgrade` hands over audio/tracks and moves that surface
+/// onto `Solo` with no visible gap or UI-thread seek.
 pub(crate) struct StagedSoloVideoUpgrade {
     pub(crate) request_id: u64,
     pub(crate) path: PathBuf,
     pub(crate) player: VideoPlayer,
     pub(crate) phase: SoloUpgradePhase,
+    /// Warmed GPU surface (preferred) or CPU texture, with its dimensions; moved onto `Solo` on commit.
     pub(crate) staged_gpu_surface: Option<(crate::wgpu_shaders::GpuVideoSurfaceKind, u32, u32)>,
     pub(crate) staged_cpu_texture: Option<(egui::TextureHandle, u32, u32)>,
+    /// Newest HQ frame pulled for upload; carries the pts used for motion-progress checks.
     pub(crate) last_staged_frame: Option<VideoFrame>,
+    /// Where HQ is parked; when LQ comes within `SOLO_UPGRADE_STARTUP_LEAD_SECS`, HQ starts.
     pub(crate) target_pts: Option<Duration>,
+    /// HQ parked at the loop start; cleared when LQ wraps near 0, or re-prepared if the wait expires.
     pub(crate) wrapped_to_loop_start: bool,
     /// LQ has been seen near the end of the stream, so its next drop to ~0 is a loop wrap.
     pub(crate) saw_lq_near_eof_for_wrap: bool,
+    /// Previous LQ playhead, used to detect a loop wrap before reaching `target_pts`.
     pub(crate) last_lq_pts: Option<Duration>,
+    /// When the player was staged; the loop-start park timeout counts from here.
     pub(crate) staged_at: Instant,
+    /// When HQ went live (`WarmingLive`); motion/timeout/swap checks use its elapsed time.
     pub(crate) play_started_at: Option<Instant>,
+    /// Motion-proof counters while `WarmingLive`: advancing frames, last pts and sample count.
     pub(crate) live_frames_after_play: u32,
     pub(crate) last_live_frame_pts: Option<Duration>,
     pub(crate) last_live_samples: u64,
+    /// Upgrade sync epoch when staged; a change means the user seeked, so LQ must be re-joined.
     pub(crate) last_seen_lq_epoch: u64,
 }
 
@@ -1578,7 +1608,7 @@ pub(crate) enum MediaLoadRequest {
         upgrade_sync: Option<Arc<SoloVideoUpgradeSync>>,
         /// The video loops, so a lead past the end parks HQ at the loop start instead.
         video_loop: bool,
-        /// External subtitle sidecar to preroll with (`playbin` ignores `suburi` after preroll).
+        /// External subtitle sidecar parsed at player creation (pure-Rust subtitle engine; `playbin` is never given `suburi`).
         initial_suburi: Option<PathBuf>,
         /// This is a fresh open: find and attach the best external sidecar when none was given.
         auto_discover_external_subtitle: bool,
@@ -1622,7 +1652,8 @@ pub(crate) struct SoloProbeCoordinator {
     pub(crate) latest_batch: Arc<Mutex<Option<Vec<SoloProbeRequest>>>>,
     pub(crate) wake_tx: crossbeam_channel::Sender<()>,
     pub(crate) result_rx: crossbeam_channel::Receiver<SoloProbeResult>,
-    /// True while the worker still owns a batch or a result is waiting in the channel.
+    /// Set true by `submit_batch`/`append_batch` and cleared by the worker under the same lock
+    /// once no batch is queued. Results already in `result_rx` are covered by `has_pending_work`.
     pub(crate) busy: Arc<AtomicBool>,
 }
 

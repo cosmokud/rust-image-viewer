@@ -1,14 +1,17 @@
 //! Startup image prewarm: overlaps the pre-window dimension probe and the first image
 //! decode with `eframe::run_native`'s window/wgpu initialization.
 //!
-//! `bootstrap` spawns one detached `"startup-image-prewarm"` thread for image launches,
-//! before the window exists. That thread probes the file once, reports the display
-//! dimensions so the window can still be sized before `run_native`, then decodes the first
-//! image at the same texture-side target the viewer would request. `init_viewer` registers
-//! the wake callback and seeds the dimension memo from the probe, and `load_media_internal`
-//! either adopts the prewarm receiver or drops it and starts the ordinary worker load.
+//! `bootstrap` (metadata cache already disabled) spawns one detached
+//! `"startup-image-prewarm"` thread before the window exists. It probes once, reports
+//! display dimensions for sizing the window before `run_native`, then decodes at the
+//! texture-side target computed from `ASSUMED_MAX_TEX_SIDE`. `init_viewer` registers the
+//! wake callback and seeds the RAM dimension memo; `start_image_load_or_adopt_prewarm`
+//! adopts the receiver only when path and target side match exactly, else the ordinary
+//! worker load runs.
 //!
-//! Nothing here writes the metadata cache or touches GPU/GStreamer state.
+//! No GPU/GStreamer state is touched. `seed_dim_memo_from_prewarm`'s `store_probed_dimensions`
+//! enqueue is a no-op with the metadata cache off (bootstrap disables it for startup, keeping
+//! single-file launches independent of `metadata_cache.redb`).
 
 use crate::app::*;
 use crate::image_loader::ProbedImage;
@@ -16,8 +19,8 @@ use crate::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Adapter ceiling assumed while sizing the prewarm decode before wgpu exists. If the real
-/// device reports a smaller `max_texture_side` (or the viewer targets a different side),
-/// the prewarm is dropped and the ordinary worker load runs instead.
+/// `max_texture_side` yields a different texture side than this assumption, `adopt_for_load`
+/// drops the prewarm and the ordinary worker load runs instead.
 pub(crate) const ASSUMED_MAX_TEX_SIDE: u32 = 8192;
 
 const PREWARM_THREAD_NAME: &str = "startup-image-prewarm";
@@ -57,10 +60,10 @@ pub(crate) enum PrewarmAdoption {
 
 static STARTUP_IMAGE_PREWARM: Mutex<Option<StartupImagePrewarm>> = Mutex::new(None);
 
-/// Spawns the startup prewarm thread for `path`, stores its handoff state, and blocks
-/// until the single probe reports display dimensions (so the window can be sized exactly
-/// as the synchronous startup probe did before). `None` means unknown dimensions → the
-/// caller falls back to `800x600`.
+/// Spawns the startup prewarm thread for `path` and blocks until it reports display
+/// dimensions (the window is still sized before `run_native`, as with the old synchronous
+/// probe). Returns `None` on spawn failure, probe-channel disconnect, or unknown dimensions;
+/// the caller falls back to `800x600`. Replaces any previous handoff state.
 pub(crate) fn spawn_startup_image_prewarm(
     path: PathBuf,
     config: &Config,
@@ -98,8 +101,7 @@ pub(crate) fn spawn_startup_image_prewarm(
         return None;
     }
 
-    // Wait for the single probe result. The thread computes the same target side from the
-    // same inputs with the same shared pure helper.
+    // Wait for the single probe; the thread derives the same target side from the same inputs.
     let Ok((display_dims, probe)) = probe_rx.recv() else {
         return None;
     };
@@ -194,10 +196,10 @@ pub(crate) fn register_prewarm_wake_callback(path: &Path, wake: MediaLoadWakeCal
     !prewarm.rx.is_empty()
 }
 
-/// Predicts the scaling filter mode the first visible floating frame of `path` will draw
-/// with, from the probe the startup prewarm already ran and the texture budget the decode
-/// used. `None` when the probe is missing or carries metadata transforms (XMP crop or
-/// tonal/small-angle adjustments) whose geometry is not modelled here.
+/// Predicts the scaling filter mode the first visible floating frame of `path` draws with,
+/// from the prewarm probe and `max_texture_side` (single-mip: `has_mipmaps = false`). `None`
+/// when no matching prewarm probe exists, its dimensions are zero, or it carries XMP
+/// crop/adjustments whose geometry is not modelled here.
 pub(crate) fn predicted_startup_scaling_mode(
     path: &Path,
     config: &Config,
@@ -300,9 +302,10 @@ pub(crate) fn discard() {
     *STARTUP_IMAGE_PREWARM.lock() = None;
 }
 
-/// Seeds the viewer's RAM dimension memo and the metadata-cache probe record from the
-/// startup prewarm probe, so the first image's target texture side is a memo hit instead
-/// of a UI-thread `lod_sync_probe`. Idempotent.
+/// Seeds the RAM dimension memo (and enqueues the metadata-cache probe record via
+/// `store_probed_dimensions`, a no-op while the cache is disabled at startup) from the
+/// prewarm probe, so the first image's target texture side is a memo hit instead of a UI-thread
+/// `lod_sync_probe`. Idempotent.
 pub(crate) fn seed_dim_memo_from_prewarm(viewer: &ImageViewer, path: &Path) -> Option<(u32, u32)> {
     let options_mask = viewer.metadata_options().options_mask();
     let probe = {
@@ -333,8 +336,8 @@ pub(crate) fn seed_dim_memo_from_prewarm(viewer: &ImageViewer, path: &Path) -> O
     Some(dims)
 }
 
-/// Takes the prewarm receiver when it matches this load's exact path and texture side;
-/// otherwise drops the prewarm so the ordinary worker load runs instead.
+/// Takes the prewarm receiver when it matches this load's exact path and texture side and the
+/// prewarm decode did not fail; otherwise drops the prewarm so the ordinary worker load runs.
 pub(crate) fn adopt_for_load(path: &Path, max_texture_side: u32) -> PrewarmAdoption {
     let mut guard = STARTUP_IMAGE_PREWARM.lock();
     let Some(prewarm) = guard.as_ref() else {

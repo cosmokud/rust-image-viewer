@@ -1,4 +1,4 @@
-//! Fast-exit path: discard runtime work, close viewports, tear down.
+//! Viewer park/restore and placement settle, plus the fast-exit shutdown path.
 
 #![allow(unused_imports)]
 
@@ -32,21 +32,18 @@ impl ImageViewer {
         self.should_exit || viewport_close_requested
     }
 
-    /// True while a window that is not the viewer is open.
-    ///
-    /// Settings and Stash are windows of their own, not dialogs owned by the viewer window, so
-    /// closing the viewer leaves them on screen: the app keeps running until the last of them is
-    /// closed too.
+    /// True while Settings or Stash is open. Both are independent top-level windows, so closing
+    /// the viewer parks it instead of exiting; `app_loop` re-checks this every frame and exits
+    /// once the last of them closes. Detached confirmation/metadata dialogs are deliberately not
+    /// counted: closing the viewer exits with them.
     pub(crate) fn viewer_has_independent_window(&self) -> bool {
         self.settings.open || self.stash.open
     }
 
-    /// Gives the screen to those windows: the viewer stops being visible without being hidden,
-    /// and keeps its state (current file, mode, stash, history) for the next time it is shown.
-    ///
-    /// It is parked just outside the desktop rather than hidden, because Windows stops sending
-    /// redraws to a hidden window — and the Settings and Stash viewports are drawn from this
-    /// window's frames, so hiding it froze them.
+    /// Gives the screen to Settings/Stash while keeping the viewer's state (file, mode, stash,
+    /// history). It is parked just outside the virtual desktop, not hidden: Windows stops
+    /// sending redraws to a hidden window, and those viewports are drawn from this window's
+    /// frames, so hiding it froze them.
     pub(crate) fn hide_viewer_window(&mut self, ctx: &egui::Context) {
         self.cancel_floating_zoom_stage_immediately();
         if self.viewer_window_hidden {
@@ -114,12 +111,10 @@ impl ImageViewer {
         self.cancel_transition_cover_wait();
     }
 
-    /// Brings the viewer back after it was closed behind the Settings/Stash windows.
-    ///
-    /// It comes back exactly where and as large as it was left, and the file that reopened it is
-    /// fitted into that window instead of resizing it. Every command is addressed to the root
-    /// viewport: this runs inside the Stash's own frame, and a plain viewport command there would
-    /// move the Stash instead.
+    /// Brings the viewer back after it was closed behind the Settings/Stash windows: same place
+    /// and size it was left at, with the reopening file fitted into that window. Commands are
+    /// addressed to the root viewport: this also runs inside the Stash's own frame, where a
+    /// plain viewport command would move the Stash instead.
     pub(crate) fn show_viewer_window_if_hidden(&mut self, ctx: &egui::Context) {
         if !self.viewer_window_hidden {
             return;
@@ -156,6 +151,8 @@ impl ImageViewer {
         // was parked, so laying a floating rectangle over it produced a floating/fullscreen mix.
         if self.mode().is_fullscreen() {
             self.restore_viewer_size_pending = false;
+            // With a live main hwnd, `request_borderless_fullscreen_rect` owns placement below;
+            // the point position is only the handleless (headless/test) fallback.
             #[cfg(target_os = "windows")]
             let main_hwnd_present = !main_hwnd.is_null();
             #[cfg(target_os = "windows")]
@@ -178,8 +175,7 @@ impl ImageViewer {
             self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Visible(true));
             self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Minimized(false));
             self.request_borderless_fullscreen_rect(ctx);
-            // The opened file has to be laid out again, and if it is the file that was closed,
-            // that layout puts the parked camera back.
+            // Re-layout the opened file; when it is the parked one, that restores its camera.
             self.restore_parked_fullscreen_view_pending =
                 self.mode().is_solo() && self.parked_fullscreen_view.is_some();
             self.pending_media_layout = true;
@@ -244,8 +240,9 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
-    /// Physical outer rectangle for a reopened floating viewer, from the remembered position and
-    /// inner size. Used only when no remembered physical rectangle was available.
+    /// Fallback physical outer rectangle for a reopened floating viewer, from the remembered
+    /// position and inner size; used when `restore_parked_viewer_rect` had no valid parked rect
+    /// or its native move failed.
     #[cfg(target_os = "windows")]
     fn native_reopen_floating_rect(
         &self,
@@ -278,9 +275,9 @@ impl ImageViewer {
         ))
     }
 
-    /// Arms the startup reveal state when the parked window is still DWM-cloaked, so unparking
-    /// never shows the stale parked swapchain frame and the existing timeout safety still reveals
-    /// it if no matching frame arrives.
+    /// Arms the startup reveal state when the parked window is still DWM-cloaked: marks it shown
+    /// (skipping the startup-hide path) so unparking never shows the stale parked swapchain frame,
+    /// and the existing timeout/frame-cap safety still reveals it if no matching frame arrives.
     #[cfg(target_os = "windows")]
     fn arm_parked_reveal_if_cloaked(
         &mut self,
@@ -300,11 +297,10 @@ impl ImageViewer {
         ));
     }
 
-    /// Opens the file forwarded by a second launch when one is waiting.
-    ///
-    /// Called from `App::logic`, not the frame: eframe skips `App::ui` (and therefore
-    /// `draw_frame`) while the root viewport is minimized or occluded, so a receiver polled there
-    /// missed requests until the window was restored by hand.
+    /// Opens the file forwarded by a second launch when one is waiting; returns true when a
+    /// request was consumed. Called from `App::logic`, not the frame: eframe skips `App::ui`
+    /// (and `draw_frame`) while the root viewport is minimized or occluded, so a receiver polled
+    /// there missed requests until the window was restored by hand.
     #[cfg(target_os = "windows")]
     pub(crate) fn poll_single_instance_open_request(&mut self, ctx: &egui::Context) -> bool {
         let Some(path) = self
@@ -324,12 +320,10 @@ impl ImageViewer {
         true
     }
 
-    /// Brings the viewer back to the user for an incoming file request: shows it again when it
-    /// was parked behind Settings/Stash, restores it when minimized, then focuses it.
-    ///
-    /// `ViewportCommand::Focus` is a no-op while the window is minimized, so the restore has to
-    /// be queued first. Without it a file sent by a second launch was loaded into a window that
-    /// stayed minimized.
+    /// Brings the viewer back for an incoming file request: shows it when parked behind
+    /// Settings/Stash, restores it when minimized, then focuses it. `ViewportCommand::Focus` is
+    /// a no-op while minimized (winit's `focus_window` bails when `IsIconic`), so the restore
+    /// must be queued first or a forwarded file loads into a window that stays minimized.
     pub(crate) fn reveal_viewer_for_incoming_file(&mut self, ctx: &egui::Context) {
         self.show_viewer_window_if_hidden(ctx);
         self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::Minimized(false));
@@ -338,12 +332,13 @@ impl ImageViewer {
     }
 
     /// Puts the parked viewer back on the display and rectangle it was closed on, written in
-    /// physical pixels before any point-based command.
+    /// physical pixels before any point-based command. A fullscreen viewer is restored to that
+    /// display's fullscreen rect: measured around the parked window, its floating rect belongs
+    /// to the neighbour display.
     ///
-    /// Returns false when nothing was remembered, so the caller can fall back to those commands.
-    /// A fullscreen viewer is restored to the display's fullscreen rectangle rather than to the
-    /// floating one: measured around the parked window, that rectangle belongs to the neighbour
-    /// display.
+    /// Returns false when no valid parked rect/display/hwnd is available or `set_window_rect`
+    /// fails, so the caller can fall back to point-based commands (restore/layout flags may
+    /// already be set).
     #[cfg(target_os = "windows")]
     fn restore_parked_viewer_rect(
         &mut self,
@@ -372,8 +367,7 @@ impl ImageViewer {
             };
             crate::windows_env::set_fullscreen_guard(true);
             self.restore_viewer_size_pending = false;
-            // The opened file has to be laid out again, and if it is the file that was closed,
-            // that layout puts the parked camera back.
+            // Re-layout the opened file; when it is the parked one, that restores its camera.
             self.restore_parked_fullscreen_view_pending =
                 self.mode().is_solo() && self.parked_fullscreen_view.is_some();
             self.pending_media_layout = true;
@@ -412,12 +406,10 @@ impl ImageViewer {
         true
     }
 
-    /// Keeps a reopened viewer on the rectangle it was just put back at.
-    ///
-    /// The move back from the parked position crosses displays, and the OS answers it with a DPI
-    /// adjustment that rewrites the window rectangle. Without this the window came back at the
-    /// size it had while parked, in the corner of the new display. Once the placement settles the
-    /// media is laid out again against the window it actually has.
+    /// Keeps a reopened viewer on the rectangle it was just put back at for
+    /// `VIEWER_PLACE_FRAMES` frames: the move back crosses displays and the OS's DPI adjustment
+    /// rewrites the rect (without this the window came back at its parked size, in the corner of
+    /// the new display). When the count reaches 0 the media is laid out against the settled window.
     pub(crate) fn assert_viewer_placement(&mut self, ctx: &egui::Context) {
         if self.viewer_place_frames == 0 {
             return;
@@ -463,13 +455,12 @@ impl ImageViewer {
             return;
         }
 
-        // Hide every top-level window this app's UI thread owns (viewer, Stash, Settings,
-        // dialogs, metadata viewer, resize ghost and zoom stage) at the DWM compositor before
-        // anything can uncloak the viewer or the optional config saves can block: eframe still
-        // clears and presents (1-2 frames) before the close command destroys the windows, which
-        // would show solid background frames or an uncloaked viewer on whichever window was
-        // still visible. Any transition ghost is hidden first, and the cloak is left in place
-        // because the exit path owns the cloaks from here.
+        // Cloak/hide every top-level window this UI thread owns (viewer, Stash, Settings,
+        // dialogs, metadata viewer, resize ghost, zoom stage) before anything can uncloak the
+        // viewer or the optional config saves block: eframe still clears and presents 1-2
+        // frames before the close command destroys the windows, which would show solid
+        // background frames or an uncloaked viewer. Ghost first; the cloak is left in place
+        // because the exit path owns it from here.
         #[cfg(target_os = "windows")]
         {
             crate::windows_env::clear_posted_native_window_state();
@@ -493,6 +484,7 @@ impl ImageViewer {
         }
 
         self.discard_runtime_work_for_exit();
+        // Spins until an in-flight cache write finishes (skipped in tests).
         #[cfg(not(test))]
         crate::metadata_cache::request_metadata_cache_shutdown();
     }

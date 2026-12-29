@@ -1,8 +1,10 @@
-//! `eframe::App::logic`, `ui`, and `clear_color`: the per-frame driver.
+//! `eframe::App::logic`, `ui`, and `clear_color`, plus the one-frame driver `draw_frame`.
 //!
-//! Everything here is the ordering of one frame: consume async results, upload
-//! what matters, apply window geometry once, then draw. The subsystems it calls
-//! live in the sibling modules.
+//! `draw_frame` is an ordered pipeline: device-loss/exit gates, async result polls, viewport
+//! geometry sync, input, texture upload, layout, viewport commands and fullscreen toggle,
+//! then modals + chrome + media draw, repaint scheduling, and the final placement/transition
+//! count. Ordering between those blocks is load-bearing (noted at each); the subsystems they
+//! call live in sibling modules.
 
 #![allow(unused_imports)]
 
@@ -61,13 +63,15 @@ impl ImageViewer {
         crate::diag::note_stage("update");
 
         // A lost device cannot be drawn through: the next upload panics inside egui-wgpu's
-        // staging-buffer path (and `panic = "abort"` kills the process with no report).
+        // staging-buffer assertion, and `panic = "abort"` ends the process with only that
+        // assertion in panic.log. Leave through the orderly close path instead.
         if crate::app::device_loss::device_lost() {
             self.handle_gpu_device_loss(ctx);
             return;
         }
 
-        // Reset per-frame repaint tracking and per-frame scroll dt cache
+        // Per-frame state: clear the repaint flag and per-frame caches before anything below
+        // can request a repaint or cache this frame's scroll dt.
         self.needs_repaint = false;
         self.manga_scroll_frame_dt_s = None;
         self.floating_resize_pre_distort_frame = None;
@@ -193,10 +197,12 @@ impl ImageViewer {
         // Where the floating window stands, for the next file's layout to keep it there.
         self.remember_floating_window_position(ctx);
 
-        // PERFORMANCE: Check if window is minimized to reduce resource usage
+        // Same minimized handling as `logic()`: eframe runs only `logic` while the root
+        // window is hidden, but a minimized root that still hosts a visible immediate child
+        // viewport (Settings/Stash) keeps `ui` running too, so pause/cloak cleanup is repeated
+        // here before the early return.
         let is_minimized = ctx.input(|i| i.raw.viewport().minimized.unwrap_or(false));
 
-        // When minimized, skip most processing to save CPU/GPU
         if is_minimized {
             self.cancel_floating_zoom_stage_immediately();
             #[cfg(target_os = "windows")]
@@ -204,7 +210,6 @@ impl ImageViewer {
                 self.resolved_main_hwnd(),
                 self.startup_window_cloaked || self.should_exit,
             );
-            // Pause video playback when minimized to save CPU
             if let Some(ref mut player) = self.video_player {
                 if player.is_playing() {
                     player.pause_async();
@@ -217,7 +222,8 @@ impl ImageViewer {
                 self.tick_masonry_metadata_preload();
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
-            // Don't request repaint when minimized - OS will handle restore
+            // Nothing else schedules repaints while minimized: the OS restores the window
+            // on its own.
             return;
         }
 
@@ -312,28 +318,26 @@ impl ImageViewer {
         // Input can switch media; update bottom overlay state again for this frame's drawing.
         let bottom_overlays_should_show = self.update_bottom_overlays_visibility(ctx);
 
-        // CRITICAL: Update textures BEFORE layout checks.
-        // For videos, the first frame (and dimensions) become available in update_texture.
-        // We must decode frames first so that pending_media_layout and show_window_if_ready
-        // can see the correct dimensions and apply layout before showing the window.
+        // Texture upload must run BEFORE the layout checks and draw: a video's first frame
+        // (and its dimensions) only become available in `update_texture`, and
+        // `apply_image_changed_layout`, `apply_pending_media_layout` and
+        // `show_window_if_ready`/`startup_ready_to_show` all depend on seeing them this frame.
         let texture_animation_active = self.update_texture(ctx);
         crate::diag::note_stage("texture");
         #[cfg(target_os = "windows")]
         self.drive_floating_zoom_stage(ctx);
         let window_is_maximized = self.current_window_is_maximized(ctx);
 
-        // Apply layout changes after image changes.
         self.apply_image_changed_layout(ctx, window_is_maximized);
 
-        // Apply layout changes after image rotation (resize window to match new dimensions)
+        // Rotation swapped the display dimensions: re-apply the active mode's layout below.
         if self.image_rotated {
             self.pending_floating_layout = None;
             self.strip_exit_placeholder_dims = None;
             if self.mode().is_fullscreen() {
-                // Fullscreen: fit vertically to screen, centered.
-                // Don't call apply_fullscreen_layout_for_current_image here because it would
-                // try to restore the saved state (which has old rotation). Instead, just
-                // recalculate zoom for the new rotated dimensions.
+                // Fullscreen: fit vertically, centered. Not
+                // `apply_fullscreen_layout_for_current_image`: that restores the saved
+                // (pre-rotation) state; recompute zoom for the rotated dimensions instead.
                 self.offset = egui::Vec2::ZERO;
                 if let Some((img_w, img_h)) = self.media_display_dimensions() {
                     if img_w > 0 && img_h > 0 {
@@ -364,7 +368,6 @@ impl ImageViewer {
         // Retry layout once we have dimensions so next/prev video switches obey the sizing rules.
         self.apply_pending_media_layout(ctx, window_is_maximized);
 
-        // Process viewport commands
         if self.should_exit {
             Self::send_fast_close_viewport_commands(ctx);
             return;
@@ -596,12 +599,10 @@ impl ImageViewer {
         let pending_resize_active =
             if let Some((size, pos, frames_remaining)) = self.pending_window_resize.take() {
                 if frames_remaining <= 1 {
-                    // Apply the resize now
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
                     false
                 } else {
-                    // Wait another frame
                     self.pending_window_resize = Some((size, pos, frames_remaining - 1));
                     true // Need another frame
                 }
@@ -691,10 +692,9 @@ impl ImageViewer {
             self.request_minimize = false;
         }
 
-        // For images and videos during startup: skip ALL drawing until the first frame is
-        // decoded, its texture is uploaded and layout is applied. This prevents the flash of
-        // an empty window with background/controls before the media appears. Like MPV, we want
-        // the window to appear only when it has the first frame ready.
+        // Startup media (image/video): skip ALL drawing until the first frame is decoded,
+        // textured and laid out, so the window never flashes background/controls before the
+        // media appears (MPV-style).
         let startup_media_hidden = !self.startup_window_shown
             && matches!(
                 self.current_media_type,
@@ -774,7 +774,6 @@ impl ImageViewer {
             self.title_text_dragging = false;
         }
 
-        // Draw image/video and check if draw animations need repaint
         let draw_animation_active = if skip_drawing {
             if skip_cloaked_zoom_travelling && !skip_startup_media_draw {
                 self.paint_solo_media_only(ui);
@@ -785,10 +784,8 @@ impl ImageViewer {
         };
         crate::diag::note_stage("draw");
 
-        // Draw video controls overlay (bottom bar for video playback controls)
         if !skip_drawing && !skip_transition_chrome {
             self.draw_video_controls(ctx);
-            // Also draw manga mode video controls if in manga mode
             self.draw_manga_video_controls(ctx);
         }
 
@@ -1018,7 +1015,6 @@ impl ImageViewer {
             || video_playing;
         self.manga_last_upload_vsync_paced = any_animation_active || manga_upload_catchup_pending;
 
-        // Update idle state and optimize repaint scheduling
         if any_animation_active {
             self.last_activity_time = Instant::now();
             self.is_idle = false;
@@ -1031,14 +1027,14 @@ impl ImageViewer {
 
         self.run_idle_config_sync_if_needed();
 
-        // Smart repaint scheduling for CPU efficiency:
+        // Repaint scheduling, priority-ordered (first matching branch wins):
         // - Active animations: immediate repaint
-        // - Visible manga placeholders / queued uploads: poll near 60fps
-        // - Off-screen/background manga decode only: poll slowly
-        // - Waiting for video dims: poll at 60fps
-        // - Idle with video playing: poll near high-refresh cadence
+        // - Visible manga placeholders / queued uploads: immediate or budget-derived 2-16ms
+        // - Off-screen/background manga decode only: poll at 66ms
+        // - Waiting for video dims: poll at 60fps (16ms)
+        // - Idle with video playing: poll near high-refresh cadence (7ms)
         // - Time-based auto-hide UI: repaint once at its deadline
-        // - Fully idle: push repaint far into the future (event loop will still wake on input)
+        // - Fully idle: push repaint far into the future (event loop still wakes on input)
         crate::diag::note_stage("schedule");
         let mut repaint_reason = "none";
         if self.startup_window_cloaked && self.startup_window_shown {
@@ -1050,14 +1046,15 @@ impl ImageViewer {
             repaint_reason = "animation-immediate";
             ctx.request_repaint();
         } else if transition_cloak_active() {
-            // A transition cloak (chord hop, DPI change, or cloaked mode exit) stays up until
-            // its final frame at the destination paints; an idle static image must not park
-            // here and stay hidden.
+            // A transition cloak (chord hop, DPI change, fullscreen toggle, placement) stays
+            // up until its final frame at the destination paints; an idle static image must
+            // not park here and stay hidden.
             repaint_reason = "transition-cloak";
             ctx.request_repaint_after(Duration::from_millis(8));
         } else if resize_ghost_active() {
-            // Kept for the unified cover helper: any active cover transition already schedules
-            // frames above; this branch keeps frames coming if only the ghost is tracked.
+            // Unreachable today: `resize_ghost_active` requires TRANSITION_CLOAK.active, which
+            // is exactly `transition_cloak_active()` above. Kept as a safety net in case the
+            // ghost is ever tracked without an active cloak.
             repaint_reason = "resize-ghost";
             ctx.request_repaint_after(Duration::from_millis(8));
         } else if let Some(grace_remaining) = floating_zoom_settle_grace {
@@ -1124,7 +1121,9 @@ impl ImageViewer {
             repaint_reason = "solo-preload";
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.video_player.is_some() && !self.mode().is_manga() {
-            // A resident paused solo video player must never skip manga settle/spinner/demand wakes.
+            // `!is_manga()` is load-bearing: a resident paused solo video player must not
+            // shadow the idle-deadline branch below, which owns the manga settle/spinner/
+            // demand wakes.
             if let Some(delay) = cursor_idle_repaint_after {
                 repaint_reason = "cursor-idle";
                 ctx.request_repaint_after(delay);
@@ -1344,8 +1343,9 @@ impl ImageViewer {
             && (mailbox_pending || pending_decoded > 0)
     }
 
-    /// True when manga background probes, TTV tracking, or settled deferred mipmap upgrades need
-    /// monitor-rate polling.
+    /// True when manga background probes, pending TTV tracking, or visible mipmap upgrades need
+    /// the fast (sub-frame-budget) background poll. A playing strip-focused video suppresses the
+    /// mipmap-upgrade term.
     pub(crate) fn manga_should_fast_poll_background(
         &self,
         masonry_metadata_preload_running: bool,
@@ -1416,7 +1416,6 @@ impl ImageViewer {
         // If we're about to enter fullscreen (startup or user toggle), skip applying
         // a floating layout first to avoid a one-frame flash.
         if !self.mode().is_fullscreen() && self.toggle_fullscreen {
-            // Fullscreen entry logic will apply the appropriate layout.
             self.image_changed = false;
             return;
         }
