@@ -1,4 +1,4 @@
-//! INI section identities and the legacy alias table that migrates old keys.
+//! INI section identities and the lookup into the legacy alias table (`INI_ALIASES` in `ini_aliases`).
 
 #![allow(unused_imports)]
 
@@ -24,6 +24,8 @@ pub(crate) enum IniSection {
 }
 
 impl IniSection {
+    /// Case-insensitive header match; legacy aliases (`quality`/`image_quality`/`filters`
+    /// -> `Performance`, `video_state` -> `State`) map onto the canonical sections.
     pub(crate) fn of(name: &str) -> Self {
         let name = name.trim();
         if name.eq_ignore_ascii_case("shortcuts") {
@@ -48,6 +50,8 @@ impl IniSection {
     }
 }
 
+/// Returns the registry key for the first `INI_ALIASES` row matching `section` and `key`.
+/// `key` must already be lowercased by the caller; matching is exact.
 pub(crate) fn alias_target(section: IniSection, key: &str) -> Option<&'static str> {
     INI_ALIASES
         .iter()

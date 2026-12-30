@@ -12,8 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 impl Config {
-    /// Get the configuration directory in AppData/Roaming.
-    /// Creates the directory if it doesn't exist.
+    /// Config directory: `app_dirs::app_config_dir()` on Windows (AppData/Roaming); on Unix
+    /// `$XDG_CONFIG_HOME` else `~/.config`; falls back to the exe dir or `.` when unavailable.
+    /// The directory is created if missing.
     pub(crate) fn config_dir() -> PathBuf {
         let config_dir = if cfg!(target_os = "windows") {
             app_dirs::app_config_dir().unwrap_or_else(|| {
@@ -23,7 +24,7 @@ impl Config {
                     .unwrap_or_else(|| PathBuf::from(".").join(app_dirs::APP_DIR_NAME))
             })
         } else {
-            // On Unix-like systems, use ~/.config
+            // Unix: $XDG_CONFIG_HOME, else ~/.config, else "."; APP_DIR_NAME is appended below.
             let base_dir = std::env::var("XDG_CONFIG_HOME")
                 .ok()
                 .map(PathBuf::from)
@@ -36,31 +37,28 @@ impl Config {
             base_dir.join(app_dirs::APP_DIR_NAME)
         };
 
-        // Create directory if it doesn't exist
         let _ = fs::create_dir_all(&config_dir);
 
         config_dir
     }
 
-    /// Path of `state.ini`: the only file that keeps runtime state (`[State]` plus the active
-    /// preset name) outside of a preset.
+    /// Path of `state.ini`: runtime `[State]` plus the active preset name (never stored in presets).
     pub fn state_path() -> PathBuf {
         Self::config_dir().join(STATE_FILE_NAME)
     }
 
-    /// Path of the active preset file, when one is loaded.
+    /// Path of the active preset file (`presets/<name>.ini`), when one is loaded.
     pub fn active_preset_path(&self) -> Option<PathBuf> {
         self.active_preset
             .as_deref()
             .map(crate::settings_registry::preset_path)
     }
 
-    /// Loads the active preset (`presets/<name>.ini`); the app no longer has a `config.ini`.
+    /// Loads the active preset (`presets/<name>.ini`).
     ///
-    /// Startup order: migrate a leftover legacy `config.ini` into `presets/user.ini` (or
-    /// `presets/legacy*.ini` if `user.ini` already exists), then use the preset remembered in
-    /// `state.ini`, else the first user preset, else create `user.ini` as an exact copy of
-    /// `default.ini`.
+    /// Order: one-shot legacy `config.ini` migration, then the preset remembered in `state.ini`
+    /// if valid and present, else the first non-built-in preset, else `user.ini` created as an
+    /// exact byte copy of `default.ini`.
     pub fn load() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -91,7 +89,8 @@ impl Config {
             // Apply values and legacy migrations before repairing the file so the
             // rewritten preset persists the migrated bindings and new keys.
             let _ = config.apply_preset_content(&content);
-            // Hand-edited files are repaired in place: only offending lines change.
+            // User presets are repaired in place (values clamped, unknown keys disabled,
+            // missing keys appended); built-in presets are not rewritten here.
             if !crate::settings_registry::is_builtin(&active) {
                 let (repaired, _) = crate::settings_registry::rewrite_preset(
                     &content,
@@ -128,7 +127,8 @@ impl Config {
         config
     }
 
-    /// Chooses the preset that backs the live config, creating `user.ini` when none exists.
+    /// Returns the remembered name if valid and its file exists; otherwise the first non-built-in
+    /// preset, creating `user.ini` from `default.ini` when none exists.
     pub(crate) fn resolve_active_preset_in_dir(
         presets_dir: &Path,
         remembered: Option<&str>,
@@ -172,14 +172,16 @@ impl Config {
         }
     }
 
-    /// One-shot migration from the deprecated `config.ini` (and older filenames).
+    /// One-shot migration from the deprecated `config.ini` (and older `rust-image-viewer-config.ini`
+    /// / `setting.ini` names).
     ///
-    /// Checks the AppData config directory first. Only checks the executable directory when both
-    /// `presets/user.ini` and `state.ini` are absent (first launch upgrading from a legacy
-    /// portable/exe-adjacent install), reading it directly without copying to AppData.
+    /// Checks `config_dir` first; only checks `exe_dir` when both `presets/user.ini` and
+    /// `state.ini` are absent (first launch from a legacy portable/exe-adjacent install), reading
+    /// that file in place. Non-default legacy values are rendered into `user.ini` (or the next
+    /// free `legacy*.ini` when `user.ini` already exists).
     ///
-    /// If reading fails, bails out safely without deleting the file. Existing `presets/user.ini`
-    /// and existing `state.ini` values are never clobbered.
+    /// If reading fails, bails out without deleting the file. Existing `user.ini` and existing
+    /// `state.ini` values are never clobbered.
     pub(crate) fn migrate_legacy_config_in_dirs(
         config_dir: &Path,
         presets_dir: &Path,
@@ -283,6 +285,8 @@ impl Config {
         let _ = fs::remove_file(&legacy_path);
     }
 
+    /// Tolerant `state.ini` reader: strips a leading BOM, skips comments/blank/`[section]` lines,
+    /// matches keys case-insensitively; missing or invalid values stay `None`.
     pub(crate) fn read_state_file_from_path(path: &Path) -> StateFile {
         let mut state = StateFile::default();
         let Ok(content) = fs::read_to_string(path) else {
@@ -351,6 +355,8 @@ impl Config {
         show_breadcrumb_bar: bool,
         last_update_check_unix: Option<u64>,
     ) -> std::io::Result<()> {
+        // Non-finite volume writes as 0.0; finite values clamp to 0.0..=1.0.
+        // `read_state_file_from_path` is the reader counterpart.
         let volume = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
         } else {
@@ -403,7 +409,7 @@ impl Config {
         self.save_state();
     }
 
-    /// Repairs the active preset on disk and refreshes `state.ini` (idle-time maintenance).
+    /// Idle-time maintenance alias of `save()`: repairs the active preset on disk and refreshes `state.ini`.
     pub fn sync_disk_file_with_template(&self) {
         self.save();
     }

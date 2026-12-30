@@ -1,4 +1,6 @@
-//! The `SETTINGS` table itself: every setting's key, tab, control, defaults, and help text.
+//! The `SETTINGS` table: each row's key, tab/group, kind (drives `Setting::control`), applies and
+//! unused flags, and help text. Default values are not stored here - they come from
+//! `Config::default()` through `capture`/`default_value` in `api.rs`.
 
 #![allow(unused_imports)]
 
@@ -16,6 +18,14 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+// Invariants (see tests.rs):
+// - `id` == array index (`get`/`set`/`default_value` index by id; ids are hardcoded in
+//   `app_consequence` and `accessors.rs` match arms) - append rows, never renumber.
+// - `key` must be unique case-insensitively (`setting_index_for_key` uses `eq_ignore_ascii_case`).
+// - Row order + `section_of` (text.rs) drive `render_preset`; `assets/presets/default.ini` is
+//   test-locked byte-identical to `render_preset("default", true, capture(&Config::default()))`.
+// - `help` has no leading/trailing/double spaces and ends in `.` or `?`; Shortcuts rows must not
+//   use group `"Marking"`.
 // @@BEGIN-GENERATED@@
 pub const SETTINGS: &[Setting] = &[
     Setting {

@@ -1,4 +1,4 @@
-//! The action enum and its name table.
+//! The `Action` enum and the `from_str` name tables for actions and config enums.
 
 #![allow(unused_imports)]
 
@@ -35,8 +35,8 @@ impl TextureFilter {
 }
 
 impl ShortcutModifier {
-    /// Parses a modifier combination: `ctrl`, `shift`, `alt`, or `+`-joined
-    /// combinations such as `ctrl+shift`. Anything else is rejected.
+    /// Parses `ctrl`/`control`, `shift`, `alt` and `+`-joined combinations in any order
+    /// (e.g. `ctrl+shift`). Unknown tokens or an empty set return `None`.
     pub fn from_str(s: &str) -> Option<Self> {
         let lowered = s.trim().to_lowercase();
         let mut modifier = Self {
@@ -59,7 +59,7 @@ impl ShortcutModifier {
     }
 }
 
-/// All configurable actions in the viewer
+/// Every rebindable action; `from_str` holds the legacy `[Shortcuts]` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     ToggleFullscreen,
@@ -149,6 +149,8 @@ pub enum Action {
 }
 
 impl Action {
+    /// Legacy `[Shortcuts]` key -> action (case-insensitive, untrimmed). Accepts deprecated
+    /// `gallery_*` aliases and the `masony_*` typo for masonry actions.
     pub fn from_str(s: &str) -> Option<Action> {
         match s.to_lowercase().as_str() {
             "toggle_fullscreen" | "fullscreen" => Some(Action::ToggleFullscreen),

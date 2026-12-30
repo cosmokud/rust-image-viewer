@@ -1,4 +1,5 @@
-//! Generic read/write of a setting value against a `Config` (`value_of`, `set_*`).
+//! Generic id -> `Config` field accessors (`value_of`, `set_*`). Arm ids are positional indices
+//! into `table::SETTINGS` (`setting.id == index`), so arms must stay in sync with the table.
 
 #![allow(unused_imports)]
 
@@ -17,6 +18,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub(crate) fn value_of(config: &Config, id: usize) -> SettingValue {
+    // Text payloads are raw INI spellings (enum word, `r, g, b`, binding CSV).
+    // `muted_by_default` (51) is always Text; `default_volume` (52) only while remembering.
     match id {
         0 => SettingValue::Num(config.controls_hide_delay as f64),
         1 => SettingValue::Num(config.bottom_overlay_hide_delay as f64),
@@ -295,6 +298,9 @@ pub(crate) fn set_bool(config: &mut Config, id: usize, value: bool) {
 }
 
 pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
+    // `slider_only` rows can arrive above `SettingKind::max`; explicit floors/clamps below
+    // (cache >= 32 MB, interval >= 1 h, MP >= 1, opacity 0..=100) guard downstream readers.
+    // `as` casts truncate then saturate (1e30 -> u64::MAX), never wrap.
     match id {
         0 => config.controls_hide_delay = value as f32,
         1 => config.bottom_overlay_hide_delay = value as f32,
@@ -357,6 +363,8 @@ pub(crate) fn set_num_field(config: &mut Config, id: usize, value: f64) {
 }
 
 pub(crate) fn set_text(config: &mut Config, setting: &Setting, text: &str) -> Result<(), String> {
+    // BindingList resolves by `setting.action` before the id match: comma-separated tokens,
+    // duplicates dropped in order, "" = explicitly unbound, one bad token errors before write.
     if let SettingKind::BindingList = setting.kind {
         let action = setting
             .action

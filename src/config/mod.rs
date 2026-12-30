@@ -1,9 +1,10 @@
 //! Module map for the split of `config.rs`.
 //!
-//! One `Config` struct ([`config_struct`]) is the app's whole persisted state.
-//! The INI reader ([`parse_ini`]) maps every accepted key through the alias
-//! table ([`ini_aliases`]), so the on-disk format and the Rust fields can be
-//! renamed independently.
+//! `Config` ([`config_struct`]) holds every persisted setting plus runtime state. Preset files
+//! load through `settings_registry` (`Config::apply_preset_content` in [`defaults`]);
+//! [`parse_ini`] is the legacy `config.ini` reader used in production only by the one-shot
+//! migration in [`io`]: alias spellings go through [`ini_aliases`], keys absent from the table
+//! use inline legacy handlers, so on-disk names and Rust fields can differ.
 //!
 //! | Concern | Where |
 //! | --- | --- |

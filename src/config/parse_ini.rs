@@ -1,4 +1,5 @@
-//! `parse_ini`: the INI reader that maps keys through the alias table.
+//! `parse_ini`: legacy `config.ini` reader. Alias rows resolve through `INI_ALIASES` into the
+//! registry parse/clamp path; keys absent from the table use the inline legacy handlers below.
 
 #![allow(unused_imports)]
 
@@ -12,7 +13,8 @@ use std::fs;
 use std::path::PathBuf;
 
 impl Config {
-    /// Parse INI content into Config
+    /// Parses legacy `config.ini` text into a `Config`, filling actions missing from `[Shortcuts]`
+    /// with defaults and running the legacy binding migrations.
     pub(crate) fn parse_ini(content: &str) -> Self {
         let mut config = Self::default_without_bindings();
         let mut applied_registry_keys: Vec<&'static str> = Vec::new();
@@ -143,8 +145,9 @@ impl Config {
                 }
                 IniSection::Settings | IniSection::Video | IniSection::Performance => {
                     match key.as_str() {
-                        // Enum keys keep their legacy `from_str` tolerance (`bilinear`, `auto`,
-                        // `default`, ...), which the registry's enum membership check rejects.
+                        // Enum keys absent from `INI_ALIASES` fall through to these legacy
+                        // `from_str` handlers; they are the same tolerant parsers the registry
+                        // calls, so aliases like `bilinear`, `auto`, and `default` work here too.
                         "startup_window_mode" | "startup_mode" | "window_mode" => {
                             if let Some(mode) = StartupWindowMode::from_str(value) {
                                 config.startup_window_mode = mode;
@@ -196,8 +199,9 @@ impl Config {
                                 config.texture_filter_video = f;
                             }
                         }
-                        // Retired keys, and the per-channel background/border colours that
-                        // `background_rgb`/`marked_file_border_rgb` own on the registry side.
+                        // Retired keys are ignored. Legacy per-channel background/border keys
+                        // write one channel of `background_rgb` / `marked_file_border_rgb`; the
+                        // registry only knows the whole `r, g, b` triplet key.
                         "upscale_filter"
                         | "manga_hover_autoplay_resume_delay_ms"
                         | "masonry_hover_autoplay_resume_delay_ms"
@@ -255,7 +259,8 @@ impl Config {
                         _ => {}
                     }
                 }
-                // Every [Image] key is a registry key, handled above through the alias table.
+                // Every `[Image]` key in the legacy template is a metadata_* registry key
+                // handled above; unknown keys in this section are ignored.
                 IniSection::Image => {}
                 IniSection::State => match key.as_str() {
                     "muted_state" | "muted" => {
@@ -284,9 +289,9 @@ impl Config {
             settings_registry::enforce_cross_guards(&mut config, key);
         }
 
-        // Resolve masonry_* vs deprecated gallery_* shortcuts: canonical masonry_* wins if
-        // customized; if masonry_* stayed default (or absent) and gallery_* was customized,
-        // gallery_* applies.
+        // Masonry vs deprecated `gallery_*` shortcuts: a customized `masonry_*` wins; if
+        // `masonry_*` is absent or set-equal to the shipped default while `gallery_*` differs,
+        // `gallery_*` applies. An order-only difference in `masonry_*` still picks `masonry_*`.
         let default_config = Config::default();
         if let Some(mark) = match (masonry_mark_explicit, gallery_mark_alias) {
             (Some(m), Some(g)) => {

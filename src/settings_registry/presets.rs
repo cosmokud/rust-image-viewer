@@ -58,6 +58,10 @@ fn canonical_section_header(name: &str) -> Option<&'static str> {
         .find(|section| section.eq_ignore_ascii_case(name.trim()))
 }
 
+/// Renders the preset INI in `SETTINGS` order: sections with supplied values only, blank line
+/// between consecutive `group` runs. Output for `("default", true, capture(&Config::default()))`
+/// is test-locked byte-for-byte to `assets/presets/default.ini`; update that asset with any
+/// emitted-string/format change.
 pub fn render_preset(name: &str, builtin: bool, values: &[(usize, SettingValue)]) -> String {
     let kind = if builtin {
         "builtin (read-only)"
@@ -107,7 +111,10 @@ pub fn render_preset(name: &str, builtin: bool, values: &[(usize, SettingValue)]
     out
 }
 
-/// One raw INI token -> typed value. The error text is what `parse_preset` warns with.
+/// One raw INI token -> typed value; errors are the warning text `parse_preset` reports.
+/// Bounds are not enforced here (clamped later in `set_value`/`int_setting_value`);
+/// `default_volume` is Enum-shaped but accepts `remember` or a number clamped to 0.0-1.0 and
+/// rounded to 2 decimals.
 pub fn parse_value(setting: &Setting, raw: &str) -> Result<SettingValue, String> {
     if setting.key == "default_volume" {
         if raw.eq_ignore_ascii_case("remember") {
@@ -136,7 +143,8 @@ pub fn parse_value(setting: &Setting, raw: &str) -> Result<SettingValue, String>
     }
 }
 
-/// Parse result plus the setting ids the file actually mentioned (comments ignored).
+/// Parse result plus the ids whose canonical or `gallery_*` alias key appeared (comments
+/// ignored; an unparsable value still counts). `has_key` resolves canonical keys only.
 pub(crate) struct ParsedPreset {
     pub values: Vec<(usize, SettingValue)>,
     pub warnings: Vec<String>,
@@ -152,8 +160,9 @@ impl ParsedPreset {
     }
 }
 
-/// Accepts `key = value` lines anywhere, `;`/`#` comments and `[Section]` headers; unknown or
-/// unparsable keys come back as warnings so a partially broken preset still loads.
+/// Accepts `key = value` lines anywhere, `;`/`#` comments and `[Section]` headers (headers are
+/// only skipped, not scoped); lines without `=` are ignored silently. Unknown keys and
+/// unparsable values come back as warnings so a partially broken preset still loads.
 pub(crate) fn parse_preset_detailed(content: &str) -> ParsedPreset {
     let content = content.trim_start_matches('\u{feff}');
     // Track `(id, value, is_alias)` so an explicit canonical key always beats a deprecated alias.
@@ -177,6 +186,7 @@ pub(crate) fn parse_preset_detailed(content: &str) -> ParsedPreset {
             warnings.push(format!("unknown key `{key}` ignored"));
             continue;
         };
+        // Record presence before parsing: `has_key` reports the key even if its value is invalid.
         present[id] = true;
         let value = match parse_value(&SETTINGS[id], raw) {
             Ok(value) => value,
@@ -189,6 +199,7 @@ pub(crate) fn parse_preset_detailed(content: &str) -> ParsedPreset {
             .iter_mut()
             .find(|(existing_id, _, _)| *existing_id == id)
         {
+            // Semantic default check (fresh config, cross guards off) so spacing/case variants count.
             let is_default_for_id = |val: &SettingValue| {
                 let mut probe = Config::default();
                 if set_without_cross_guards(&mut probe, id, val).is_err() {
@@ -197,15 +208,13 @@ pub(crate) fn parse_preset_detailed(content: &str) -> ParsedPreset {
                 default_value(id).is_some_and(|def| get(&probe, id) == *def)
             };
             if existing.2 && !is_alias {
-                // Earlier entry was a deprecated alias; explicit canonical key wins unless the
-                // canonical key is still default while the deprecated alias was customized.
+                // Alias seen first: canonical replaces it unless canonical is default and alias custom.
                 if !is_default_for_id(&value) || is_default_for_id(&existing.1) {
                     existing.1 = value;
                 }
                 existing.2 = false;
             } else if !existing.2 && is_alias {
-                // Earlier entry was explicit canonical key; deprecated alias only wins if the
-                // canonical key is still default while the alias was customized.
+                // Canonical seen first: alias only replaces a default canonical with a custom value.
                 if is_default_for_id(&existing.1) && !is_default_for_id(&value) {
                     existing.1 = value;
                 }
@@ -228,8 +237,7 @@ pub(crate) fn parse_preset_detailed(content: &str) -> ParsedPreset {
     }
 }
 
-/// Accepts `key = value` lines anywhere, `;`/`#` comments and `[Section]` headers; unknown or
-/// unparsable keys come back as warnings so a partially broken preset still loads.
+/// Thin wrapper returning `(values, warnings)`; use `parse_preset_detailed` for `has_key`.
 pub fn parse_preset(content: &str) -> (Vec<(usize, SettingValue)>, Vec<String>) {
     let parsed = parse_preset_detailed(content);
     (parsed.values, parsed.warnings)
@@ -245,11 +253,13 @@ pub(crate) fn split_line_ending(line: &str) -> (&str, &str) {
     }
 }
 
-/// Rewrites only what is wrong: a known key whose text differs from the canonical value gets that
-/// value back (this is what clamps `zoom_step = 999`), unknown or duplicate keys are commented out
-/// with the reason instead of deleted, and keys missing from the file are inserted under their
-/// existing section (or appended if the section is absent). Comments, blank lines and ordering
-/// are kept byte-for-byte.
+/// Surgery for an existing preset file: keeps existing comments, blank lines, line endings and
+/// ordering, but strips a leading BOM (inserted lines always use `\n`). Known keys whose trimmed
+/// value differs get the `values` text back (`zoom_step = 999` -> `2`); deprecated `gallery_*`
+/// aliases are renamed to `masonry_*`, or disabled when the canonical key is also present;
+/// unknown keys, duplicates and non-`key = value` lines are commented out with a warning.
+/// Missing keys from `values` are inserted after the last non-blank line of their canonical
+/// section, or in a new section appended at EOF.
 pub fn rewrite_preset(content: &str, values: &[(usize, SettingValue)]) -> (String, Vec<String>) {
     let content = content.trim_start_matches('\u{feff}');
     let mut wanted: Vec<Option<String>> = SETTINGS.iter().map(|_| None).collect();
@@ -282,6 +292,8 @@ pub fn rewrite_preset(content: &str, values: &[(usize, SettingValue)]) -> (Strin
     let mut warnings = Vec::new();
     let mut lines_out: Vec<String> = Vec::new();
     let mut current_section: Option<&'static str> = None;
+    // Insert index after the last non-blank line of each canonical section; a repeated header
+    // updates the same slot so missing keys land in the section's final occurrence.
     let mut section_insert_pos: Vec<(&'static str, usize)> = Vec::new();
 
     let update_section_pos =
@@ -485,12 +497,13 @@ pub fn default_preset_path() -> PathBuf {
     preset_path("default")
 }
 
-/// Built-ins are immutable by regeneration: any edit or deletion on disk is overwritten
-/// with the embedded template.
+/// Restores every built-in file from its embedded template (disk edits/deletions are undone).
 pub fn ensure_builtin_presets() -> io::Result<()> {
     ensure_builtin_presets_in(&presets_dir())
 }
 
+/// Writes each template only when the file is missing, unreadable, or differs byte-for-byte, so
+/// unchanged built-ins keep their mtime.
 pub(crate) fn ensure_builtin_presets_in(dir: &std::path::Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     for (name, template) in BUILTIN_PRESETS {
@@ -554,9 +567,9 @@ pub(crate) fn list_presets_in(dir: &std::path::Path) -> Vec<PresetEntry> {
     entries
 }
 
-/// Writes a preset through the surgical rewriter: a preset that already exists on disk keeps its
-/// comments and ordering, only the value text of known keys is normalized. Missing files get the
-/// full template render.
+/// Sanitizes `name`, rejects built-ins, then writes the preset: an existing readable UTF-8 file
+/// goes through `rewrite_preset` (comments/order kept, bad/unknown lines disabled, missing keys
+/// added); a missing or non-UTF-8/unreadable file gets a full `render_preset`.
 pub fn save_preset(name: &str, values: &[(usize, SettingValue)]) -> io::Result<PathBuf> {
     let name = sanitize_preset_name(name)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -575,7 +588,8 @@ pub fn save_preset(name: &str, values: &[(usize, SettingValue)]) -> io::Result<P
     Ok(path)
 }
 
-/// Resets an existing user preset to the hardcoded defaults (`default.ini` values).
+/// Sanitizes `name`, rejects built-ins, and overwrites (or creates) the preset with a full
+/// `render_preset` of `Config::default()`; existing comments/ordering are discarded.
 pub fn reset_preset(name: &str) -> io::Result<PathBuf> {
     let name = sanitize_preset_name(name)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -591,8 +605,8 @@ pub fn reset_preset(name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Creates `user.ini` with the exact bytes of `default.ini` when no user preset exists yet.
-/// Returns the name of the preset that should become active.
+/// Ensures built-ins exist, then returns the first non-built-in preset in `list_presets_in`
+/// order, or creates `user.ini` with the exact bytes of `default.ini` and returns `"user"`.
 pub fn ensure_user_preset() -> io::Result<String> {
     ensure_user_preset_in(&presets_dir())
 }
@@ -692,6 +706,8 @@ pub struct PresetEntry {
     pub path: PathBuf,
 }
 
-/// Built-in presets, embedded so they cannot drift from the code defaults.
+/// Embedded built-ins; index 0 must stay `("default", ...)` because `ensure_user_preset_in`
+/// falls back to these bytes. `default` is test-locked byte-for-byte to `render_preset` of
+/// `Config::default()`, so drift from code defaults fails the test suite.
 pub(crate) const BUILTIN_PRESETS: [(&str, &str); 1] =
     [("default", include_str!("../../assets/presets/default.ini"))];

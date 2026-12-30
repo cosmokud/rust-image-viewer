@@ -1,4 +1,4 @@
-//! The public registry API used by the settings UI and by `Config`.
+//! Public registry API consumed by the Settings UI, `Config` load/save and preset IO.
 
 #![allow(unused_imports)]
 
@@ -23,8 +23,7 @@ pub fn setting_index_for_key(key: &str) -> Option<usize> {
         .map(|setting| setting.id)
 }
 
-/// The row this setting is a sub-toggle of, if any. The Settings dialog indents it under its
-/// parent and disables it while the parent is off.
+/// Sub-toggle parent row, if any: the dialog indents under it and disables while it is off.
 pub fn setting_parent(key: &str) -> Option<&'static str> {
     match key {
         "metadata_xmp_orientation" | "metadata_xmp_adjustments" => Some("metadata_xmp"),
@@ -39,7 +38,7 @@ pub fn get(config: &Config, id: usize) -> SettingValue {
     }
 }
 
-/// Numeric view for sliders: bools become 1/0, text (enum/rgb/binding) renders as 0.
+/// Numeric view for sliders: bools become 1/0; text (enum/rgb/binding/`remember`) is 0.
 pub fn get_num(config: &Config, id: usize) -> f64 {
     match get(config, id) {
         SettingValue::Bool(value) => {
@@ -63,8 +62,8 @@ fn set_inner(
     let Some(setting) = SETTINGS.get(id) else {
         return Err(format!("unknown setting id {id}"));
     };
-    // Slider drags produce full f64 precision (`29.915012`); snap to the precision the UI
-    // displays so the preset file and the numeric box never show noise digits.
+    // Slider drags emit full f64 precision (`29.915012`); snap to UI decimals so preset files
+    // and the numeric box stay clean. `default_volume` is an Enum kind carrying a number.
     let quantized;
     let value = match (&setting.kind, value) {
         (SettingKind::Int { .. }, SettingValue::Num(raw)) => {
@@ -106,8 +105,8 @@ pub fn set_num(config: &mut Config, id: usize, value: f64) -> Result<(), String>
     set(config, id, &SettingValue::Num(value))
 }
 
-/// The value `default.ini` ships for one key: the file is rendered from `Config::default()`,
-/// so a per-key reset lands on exactly the text the built-in preset carries.
+/// The value `default.ini` ships for one key, rendered from `Config::default()`, so a per-key
+/// reset lands on the built-in preset text. `DEFAULTS` is positional (`capture` walks id order).
 pub fn default_value(id: usize) -> Option<&'static SettingValue> {
     static DEFAULTS: OnceLock<Vec<SettingValue>> = OnceLock::new();
     DEFAULTS
@@ -127,10 +126,9 @@ pub fn capture(config: &Config) -> Vec<(usize, SettingValue)> {
         .collect()
 }
 
-/// Applies what parsed, and returns one warning per rejected key instead of failing the load.
-/// Cross-setting guards run only after the full batch is applied so paired keys (such as
-/// `masonry_items_per_row` and `masonry_items_per_row_max`) cannot clamp each other in id order.
-/// Binding migrations live in `Config::apply_preset_content`, after all parsed values land.
+/// Applies what parsed, one warning per rejected key instead of failing the load. Cross-setting
+/// guards run only after the whole batch lands so paired keys (`masonry_items_per_row`/`_max`)
+/// cannot clamp each other in id order; binding migrations run later in `apply_preset_content`.
 pub fn apply_values(config: &mut Config, values: &[(usize, SettingValue)]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut applied_keys = Vec::with_capacity(values.len());
@@ -150,8 +148,7 @@ pub fn apply_values(config: &mut Config, values: &[(usize, SettingValue)]) -> Ve
     warnings
 }
 
-/// Registry-declared side effect of writing `id`: `main` matches this once instead of
-/// knowing which keys have app-side setters.
+/// Registry-declared side effect of writing `id`; `apply_app_consequences` is the only matcher.
 pub fn app_consequence(id: usize) -> Option<AppConsequence> {
     match id {
         38 => Some(AppConsequence::FullscreenMode),
@@ -165,13 +162,14 @@ pub fn app_consequence(id: usize) -> Option<AppConsequence> {
         138 => Some(AppConsequence::TextureCacheBudget),
         140 => Some(AppConsequence::Theme),
         144 => Some(AppConsequence::SubtitleFont),
+        // Relies on the eight metadata toggle rows staying contiguous at ids 156..=163 in SETTINGS.
         156..=163 => Some(AppConsequence::InvalidateMetadata),
         _ => None,
     }
 }
 
-/// Search over registry data: case-folded substring over key/label/group/help and enum options;
-/// an empty query matches nothing so the dialog keeps its normal tabs.
+/// Search over registry data: case-folded substring over key/label/group/help and enum raw and
+/// displayed option text; an empty query matches nothing so the dialog keeps its normal tabs.
 pub fn settings_matches(query: &str, setting: &Setting) -> bool {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -203,8 +201,7 @@ pub fn settings_search_results(query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `decimals == 0` renders integer text; otherwise trailing zeros/dot are trimmed so a
-/// value never reads like `2.0000001`.
+/// `decimals == 0` renders integer text; otherwise trailing zeros/dot are trimmed (`2.00` -> `2`).
 pub fn format_value(value: f64, decimals: usize) -> String {
     if decimals == 0 {
         return format!("{}", value.round() as i64);

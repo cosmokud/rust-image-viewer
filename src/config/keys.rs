@@ -1,4 +1,4 @@
-//! `egui::Key` parsing.
+//! Key vocabulary: `egui::Key` parsing, distinct physical numpad keys, and `ShortcutKey`.
 
 #![allow(unused_imports)]
 
@@ -135,7 +135,7 @@ impl NumpadKey {
         }
     }
 
-    /// The egui key the numpad key produces with NumLock on.
+    /// The egui key the numpad key produces with NumLock on; `Multiply` has none (`None`).
     pub fn main_egui_key(self) -> Option<egui::Key> {
         Some(match self {
             Self::Num0 => egui::Key::Num0,
@@ -159,7 +159,8 @@ impl NumpadKey {
         })
     }
 
-    /// The egui key the numpad key produces with NumLock off (navigation mode).
+    /// The egui key with NumLock off (navigation mode); keys without a navigation meaning fall
+    /// back to `main_egui_key`.
     pub fn numlock_off_egui_key(self) -> Option<egui::Key> {
         Some(match self {
             Self::Num0 => egui::Key::Insert,
@@ -183,7 +184,8 @@ impl NumpadKey {
     }
 }
 
-/// Parse a numpad key token (e.g. `numpad1`, `numpad_enter`, `ctrl` stripped by caller).
+/// Parses a numpad token (`numpad1`, `numpad_enter`, `kpenter`, ...). Case and separators
+/// (`_`, `-`, space) are ignored; modifier prefixes are stripped by the caller.
 pub(crate) fn parse_numpad_key(s: &str) -> Option<NumpadKey> {
     let compact: String = s
         .trim()
@@ -235,6 +237,7 @@ impl ShortcutKey {
         Self::Numpad(key)
     }
 
+    /// Tries a numpad token first, then a main-keyboard key (`parse_key`).
     pub fn parse(s: &str) -> Option<Self> {
         parse_numpad_key(s)
             .map(Self::numpad)
@@ -242,7 +245,7 @@ impl ShortcutKey {
     }
 }
 
-/// Parse a single key from string
+/// Case-insensitive main-keyboard key parser; does not trim or parse modifiers (callers do).
 pub(crate) fn parse_key(s: &str) -> Option<egui::Key> {
     match s.to_lowercase().as_str() {
         // Letters
@@ -326,7 +329,7 @@ pub(crate) fn parse_key(s: &str) -> Option<egui::Key> {
         "end" => Some(egui::Key::End),
         "pageup" | "page_up" => Some(egui::Key::PageUp),
         "pagedown" | "page_down" => Some(egui::Key::PageDown),
-        // Punctuation
+        // Punctuation (`plus` is an accepted legacy alias for `Equals`)
         "minus" | "-" => Some(egui::Key::Minus),
         "plus" | "=" | "equals" => Some(egui::Key::Equals),
         _ => None,

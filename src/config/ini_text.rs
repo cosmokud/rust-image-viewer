@@ -1,4 +1,4 @@
-//! Value parsers and formatters used when reading/writing INI text.
+//! Value parsers and formatters shared by the registry, legacy INI reader, and state writer.
 
 #![allow(unused_imports)]
 
@@ -11,6 +11,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+/// Strips a leading UTF-8 BOM and, when the first line is a bare `[major.minor.patch]` legacy
+/// config-version tag (not a real INI section), that line plus following newlines. Returns
+/// `(content, stripped_version_tag)`.
 pub(crate) fn strip_legacy_config_version_tag(content: &str) -> (Cow<'_, str>, bool) {
     let content = content.trim_start_matches('\u{feff}');
     let Some(first_line) = content.lines().next() else {
@@ -26,6 +29,7 @@ pub(crate) fn strip_legacy_config_version_tag(content: &str) -> (Cow<'_, str>, b
     (Cow::Owned(remaining.to_string()), true)
 }
 
+/// True when the trimmed line is exactly `[x.y.z]` with three numeric parts.
 pub(crate) fn is_config_version_tag_line(line: &str) -> bool {
     let trimmed = line.trim();
     if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
@@ -47,6 +51,8 @@ pub(crate) fn is_semver_triplet(version: &str) -> bool {
     }
 }
 
+/// `Display` text, appending `.0` when there is no `.` or exponent (`0` -> `0.0`, `1` -> `1.0`)
+/// so the state-file volume always stays float-shaped.
 pub(crate) fn format_with_optional_trailing_zero_f64(value: f64) -> String {
     let mut value_str = format!("{}", value);
     if !value_str.contains('.') && !value_str.contains('e') && !value_str.contains('E') {
@@ -55,6 +61,7 @@ pub(crate) fn format_with_optional_trailing_zero_f64(value: f64) -> String {
     value_str
 }
 
+/// Case-insensitive `1/true/yes/y/on` or `0/false/no/n/off`; anything else is `None`.
 pub(crate) fn parse_bool(value: &str) -> Option<bool> {
     match value.trim().to_lowercase().as_str() {
         "1" | "true" | "yes" | "y" | "on" => Some(true),
@@ -63,6 +70,8 @@ pub(crate) fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// `none`/`off`/`disabled` (case-insensitive) -> `Some(None)`; a valid binding ->
+/// `Some(Some(_))`; an invalid token -> `None`, telling callers to keep the previous value.
 pub(crate) fn parse_optional_binding(value: &str) -> Option<Option<InputBinding>> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("none")
@@ -75,6 +84,8 @@ pub(crate) fn parse_optional_binding(value: &str) -> Option<Option<InputBinding>
     parse_input_binding(value).map(Some)
 }
 
+/// `none`/`off`/`disabled` -> `Some(None)`; otherwise parses a `ShortcutKey` (numpad first).
+/// Invalid tokens -> `None` so the caller keeps the previous value.
 pub(crate) fn parse_optional_mark_key(value: &str) -> Option<Option<ShortcutKey>> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("none")
@@ -87,6 +98,8 @@ pub(crate) fn parse_optional_mark_key(value: &str) -> Option<Option<ShortcutKey>
     ShortcutKey::parse(value).map(Some)
 }
 
+/// `none`/`off`/`disabled` -> `Some(None)`; otherwise parses a non-empty `ShortcutModifier`.
+/// Invalid tokens -> `None` so the caller keeps the previous value.
 pub(crate) fn parse_optional_shortcut_modifier(value: &str) -> Option<Option<ShortcutModifier>> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("none")
@@ -99,6 +112,8 @@ pub(crate) fn parse_optional_shortcut_modifier(value: &str) -> Option<Option<Sho
     ShortcutModifier::from_str(value).map(Some)
 }
 
+/// `r, g, b` with three `u8` (0-255) parts. Empty comma-separated segments are ignored
+/// (so trailing commas are tolerated); anything other than exactly three parts fails.
 pub(crate) fn parse_rgb_triplet(value: &str) -> Option<[u8; 3]> {
     let parts: Vec<&str> = value
         .split(',')
