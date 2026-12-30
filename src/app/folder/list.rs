@@ -1,4 +1,5 @@
-//! The media list itself: replace, normalise, append, scan.
+//! Media-list mutation + folder-travel helpers: folder-entry normalisation, cache-pruned replace,
+//! strip append fast path, async scan start, travel-position save/restore.
 
 #![allow(unused_imports)]
 
@@ -10,6 +11,8 @@ impl ImageViewer {
         &self,
         files: Vec<PathBuf>,
     ) -> Vec<PathBuf> {
+        // Folder rows ([..], subfolders, shortcuts) exist only in strip modes
+        // (folder_navigation_ui_enabled() == is_strip()); solo lists drop them.
         if self.folder_navigation_ui_enabled() {
             files
         } else {
@@ -23,6 +26,8 @@ impl ImageViewer {
     pub(crate) fn set_image_list(&mut self, files: Vec<PathBuf>) {
         let files = self.normalize_image_list_for_folder_navigation(files);
 
+        // Prune path-keyed caches to existing paths and drop the stamp TTL cache before the swap;
+        // set_image_list_raw clears signature-keyed caches (solo textures/dim memo, manga marks).
         self.folder_placeholder_thumbnail_cache
             .retain(|directory, _| directory.exists());
         self.folder_placeholder_preview_scan_pending
@@ -41,6 +46,9 @@ impl ImageViewer {
         &mut self,
         scanned_files: &[PathBuf],
     ) -> bool {
+        // ExternalRefresh fast path: false when the old list cannot be preserved (solo, empty
+        // list, empty scan, or any current entry missing -> caller uses set_image_list); true
+        // when unchanged or appended via set_image_list_raw + layout invalidation (no cache prune).
         if self.mode().is_solo() || self.image_list.is_empty() {
             return false;
         }
@@ -82,6 +90,8 @@ impl ImageViewer {
         path: &Path,
         kind: PendingMediaDirectoryScanKind,
     ) -> bool {
+        // Single in-flight scan slot: request_media_scan_for_path scans the path's parent (None
+        // if parentless) and target/kind/start are stamped for poll_pending_media_directory_scan.
         let Some(rx) = self.media_directory_index.request_media_scan_for_path(path) else {
             return false;
         };
@@ -98,6 +108,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn store_folder_travel_position_for_current_folder(&self) {
+        // travel_layout() is Some only in Strip modes (Gallery shares the Masonry key).
         let Some(layout_mode) = self.mode().travel_layout() else {
             return;
         };
@@ -122,6 +133,8 @@ impl ImageViewer {
         &mut self,
         directory: &Path,
     ) -> bool {
+        // Never select an up-entry: prefer saved path, then clamped saved index, then first real
+        // media entry; without one, leave the caller's scroll reset in place (false).
         let Some(layout_mode) = self.mode().travel_layout() else {
             return false;
         };
@@ -166,6 +179,7 @@ impl ImageViewer {
         self.set_current_index_clamped(resolved_index);
 
         match layout_mode {
+            // Long Strip scroll is derived from the resolved index, not the saved scroll_offset.
             FolderTravelLayoutMode::LongStrip => {
                 let max_scroll = (self.manga_total_height() - self.screen_size.y).max(0.0);
                 let scroll_to = self
@@ -175,6 +189,8 @@ impl ImageViewer {
                 self.manga_scroll_target = scroll_to;
                 self.manga_scroll_velocity = 0.0;
             }
+            // Saved offset (finite/>= 0, clamped); deferred via pending_masonry_folder_travel_restore
+            // while metadata preload is active and masonry heights are still unknown.
             FolderTravelLayoutMode::Masonry => {
                 let max_scroll = (self.manga_total_height() - self.screen_size.y).max(0.0);
                 let restored_offset = if position.scroll_offset.is_finite() {
@@ -198,6 +214,7 @@ impl ImageViewer {
         true
     }
 
+    // FOLDER_UP_ENTRY_NAME ("[]...]") plus legacy "[...]"; folder_entry_display_name renders both as "[..]".
     pub(crate) fn is_up_navigation_entry_name(name: &str) -> bool {
         name == FOLDER_UP_ENTRY_NAME || name == "[...]"
     }

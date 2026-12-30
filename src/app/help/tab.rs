@@ -1,4 +1,5 @@
-//! The Help tab body.
+//! Help tab body: hardcoded Quick Gestures + General/Long Strip/Masonry action docs, Menu &
+//! Workflow features, then rows for every action bound in the active preset config.
 
 #![allow(unused_imports)]
 
@@ -18,6 +19,8 @@ impl ImageViewer {
     }
 
     pub(crate) fn action_title_for_help(action: Action) -> String {
+        // Derive display title from Action's Debug name: space before each uppercase after the
+        // first (e.g. `PanUp2` -> "Pan Up2"); consecutive capitals each get a space too.
         let raw = format!("{:?}", action);
         let mut title = String::with_capacity(raw.len() + 8);
 
@@ -32,6 +35,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn draw_shortcuts_help_config_rows(&self, ui: &mut egui::Ui) {
+        // Only actions present in config.action_bindings (not every Action variant), sorted by Debug name.
         let mut actions: Vec<Action> = self.config.action_bindings.keys().copied().collect();
         actions.sort_by_key(|action| format!("{:?}", action));
 
@@ -47,7 +51,8 @@ impl ImageViewer {
         }
     }
 
-    /// Settings > Help page: quick gestures plus every configurable action binding.
+    /// Settings > Help tab: Quick Gestures, hardcoded General/Long Strip/Masonry action rows,
+    /// Menu & Workflow rows, then rows for every action bound in the active preset config.
     pub(crate) fn draw_help_tab(&mut self, ui: &mut egui::Ui) {
         let general_rows: &[(Action, &'static str, &'static str)] = &[
             (
@@ -475,7 +480,9 @@ impl ImageViewer {
         self.draw_shortcuts_help_config_rows(ui);
     }
 
-    /// Numeric mirror of every registry entry for the modal's sliders and toggles.
+    /// Numeric mirror `values[setting.id]` of every registry entry for the settings modal's
+    /// sliders/toggles. Relies on `SETTINGS` ids being dense 0..len in table order (generated
+    /// table; settings_text_value also indexes SETTINGS[id]).
     pub(crate) fn settings_values_from_config(
         config: &Config,
     ) -> [f64; crate::settings_registry::SETTINGS.len()] {

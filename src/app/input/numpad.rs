@@ -1,10 +1,12 @@
 //! Physical numpad key state.
 //!
-//! egui maps winit's numpad keys onto the same `egui::Key` as their
-//! main-keyboard counterparts (`NumpadEnter` -> `Enter`, `Numpad1` -> `Num1`),
-//! so shortcut matching cannot tell them apart from `InputState` alone. The
-//! Windows keyboard hook records the physical numpad keys per frame; this
-//! snapshot is what the shortcut layer queries alongside egui's key state.
+//! egui maps winit's numpad keys onto the same `egui::Key` as their main-keyboard
+//! counterparts (`NumpadEnter` -> `Enter`, `Numpad1` -> `Num1`; NumLock off:
+//! `Numpad1` -> `End`), so shortcut matching cannot tell them apart from
+//! `InputState` alone. The Windows low-level keyboard hook records scan codes into
+//! atomic masks; `take_system_numpad_state` snapshots edges + held mask per frame
+//! (while an app window has foreground) and the shortcut layer queries it alongside
+//! egui's key state.
 
 #![allow(unused_imports)]
 
@@ -37,6 +39,8 @@ impl NumpadInputState {
     }
 }
 
+/// Snapshot and clear this frame's numpad edges from the Windows hook; always
+/// `NumpadInputState::default()` off Windows, so numpad bindings never fire there.
 pub(crate) fn take_system_numpad_state() -> NumpadInputState {
     #[cfg(target_os = "windows")]
     {

@@ -1,4 +1,4 @@
-//! Binding evaluation for actions.
+//! Binding evaluation, held mouse-button state for drags, and video-priority shortcuts.
 
 #![allow(unused_imports)]
 
@@ -54,9 +54,11 @@ impl ImageViewer {
             .any(|binding| self.binding_down(binding, input, ctrl, shift, alt))
     }
 
-    /// Egui only reports built-in pointer actions while egui holds the pointer: a
-    /// `PointerGone` (cursor left the window) clears `hover_pos()` for the rest of the
-    /// drag. These two helpers keep the physical button state authoritative instead.
+    /// Held test that survives a drag outrunning the cursor: `PointerGone` clears
+    /// egui's `hover_pos()`/`interact_pos()` while the button stays down, so
+    /// `MouseLeft`/`MouseMiddle`/`Mouse4`/`Mouse5` read OS state
+    /// (`global_mouse_button_down`, always false off Windows); other bindings use
+    /// `binding_down` with `input.modifiers`. False during input capture.
     pub(crate) fn binding_held(&self, binding: &InputBinding, input: &egui::InputState) -> bool {
         if self.input_capture_active() {
             return false;
@@ -76,6 +78,7 @@ impl ImageViewer {
         }
     }
 
+    /// Any configured binding of `action` is held this frame (see `binding_held`).
     pub(crate) fn action_binding_held(&self, action: Action, input: &egui::InputState) -> bool {
         self.config
             .get_bindings(action)
@@ -83,7 +86,8 @@ impl ImageViewer {
             .any(|binding| self.binding_held(binding, input))
     }
 
-    /// The mouse button a pan/drag action is bound to, if any.
+    /// First plain mouse-button binding of `action` (`MouseLeft`/`MouseMiddle`/
+    /// `Mouse4`/`Mouse5`) as a `PointerButton`; `None` for other/absent bindings.
     pub(crate) fn pan_button_for_action(&self, action: Action) -> Option<egui::PointerButton> {
         self.config
             .get_bindings(action)
@@ -97,8 +101,9 @@ impl ImageViewer {
             })
     }
 
-    /// Is the button that owns the current drag still down? Falls back to egui's own
-    /// pointer state where no OS-level button query is available.
+    /// Is the button that owns the current drag still down? `None` (keyboard pan)
+    /// returns true, any unlisted button false; otherwise ORs OS physical state with
+    /// egui's `button_down` (the OS query is always false off Windows).
     pub(crate) fn pan_drag_button_held(&self, ctx: &egui::Context) -> bool {
         let (button, global) = match self.pan_drag_button {
             Some(egui::PointerButton::Primary) => (egui::PointerButton::Primary, GLOBAL_MOUSE_LEFT),
@@ -112,6 +117,7 @@ impl ImageViewer {
         global_mouse_button_down(global) || ctx.input(|i| i.pointer.button_down(button))
     }
 
+    /// Mouse-only held test for `action` using `input.modifiers`; false during capture.
     pub(crate) fn action_mouse_binding_down(
         &self,
         action: Action,
@@ -126,6 +132,7 @@ impl ImageViewer {
             .any(|binding| Self::mouse_binding_down(binding, input))
     }
 
+    /// Mouse-only trigger test for `action` using `input.modifiers`; false during capture.
     pub(crate) fn action_mouse_binding_triggered(
         &self,
         action: Action,
@@ -140,11 +147,12 @@ impl ImageViewer {
             .any(|binding| Self::mouse_binding_triggered(binding, input))
     }
 
-    /// True while any *keyboard* binding for this layout's scroll actions (pan/page
-    /// keys) is physically held. Mouse bindings for the same actions deliberately do
-    /// not count: mouse-driven scrolling and hover start animation prep instantly,
-    /// while held keyboard scroll keys keep churning the focused tile and prep waits
-    /// for the release. Animations only — video prep keeps the navigation guard.
+    /// True in strip/manga mode while any keyboard binding (incl. numpad) of the
+    /// layout's pan/page actions is physically held — grid/masonry checks
+    /// `MasonryPan*`, strip checks `MangaPan*` + `Manga*Image`/`Manga*ImageFit`.
+    /// Mouse bindings never count: mouse input preps instantly, while held keyboard
+    /// keys keep churning the focused tile so animation prep and video load/resume/
+    /// play wait for the release (manga/anim.rs, manga/video_visibility.rs).
     pub(crate) fn manga_keyboard_navigation_held(&self, ctx: &egui::Context) -> bool {
         if !self.mode().is_manga() {
             return false;
@@ -206,10 +214,11 @@ impl ImageViewer {
                 .is_some_and(|player| player.is_playing())
     }
 
-    /// Animated GIF/WebP/APNG currently in Solo: decoded with more than one frame,
-    /// or still streaming its first frame in (only frame 1 resident so far).
-    /// `anim_stream_rx`/`anim_stream_done` are format-agnostic — they are only set
-    /// for the gif/webp/apng streamers picked by `animation_stream_kind`.
+    /// Animated GIF/WebP/APNG in Solo (`MediaType::Image`): decoded with > 1 frame
+    /// (`is_animated`), or still streaming (frame 1 resident; `anim_stream_rx` set or
+    /// `anim_stream_done` false — defaults true, cleared only while streaming). Those
+    /// fields are format-agnostic: only set for the gif/webp/apng streamers picked by
+    /// `animation_stream_kind`.
     pub(crate) fn solo_animated_image_active(&self) -> bool {
         self.mode().is_solo()
             && matches!(self.current_media_type, Some(MediaType::Image))
@@ -218,6 +227,10 @@ impl ImageViewer {
                 || !self.anim_stream_done)
     }
 
+    /// Solo video/animated-image priority bindings, checked before mark-file and
+    /// per-action bindings: prev/next fire only while media is playing, play/pause
+    /// whenever a solo video or animated image is active. Priority: prev, next,
+    /// play/pause; returns true if one fired.
     pub(crate) fn try_handle_video_priority_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         if self.mode().is_manga()
             || (!self.video_navigation_mode_active() && !self.solo_animated_image_active())
@@ -253,8 +266,8 @@ impl ImageViewer {
                     .is_some_and(|binding| {
                         self.binding_triggered(binding, input, ctrl, shift, alt)
                     });
-            // The priority play/pause binding (Space by default) pauses solo animated
-            // images too, ahead of file-marking — not just solo videos.
+            // Play/pause is not gated on `media_playing`: Space pauses/resumes solo
+            // animated images too, ahead of file-marking — not only solo videos.
             let pause_pressed = (video_playback_active || animated_image_active)
                 && self
                     .config
@@ -283,6 +296,10 @@ impl ImageViewer {
         false
     }
 
+    /// Signed radial-autoscroll speed (config px/sec) for one axis: 0 inside the dead
+    /// zone; otherwise `t` (distance past the dead zone over `max_axis_distance -
+    /// dead_zone`, clamped 0..=1) ^ `manga_autoscroll_curve_power` (0.5..=6) lerps
+    /// min..max speed (max forced >= min), scaled by `axis_multiplier.max(0.05)`.
     pub(crate) fn manga_autoscroll_axis_speed(
         &self,
         delta: f32,
@@ -317,6 +334,8 @@ impl ImageViewer {
         speed.copysign(delta)
     }
 
+    /// Drop the solo video player, clear its frame PTS and staged HQ upgrade (and
+    /// pending deferred load), and hide the video controls.
     pub(crate) fn stop_fullscreen_video_playback(&mut self) {
         if let Some(player) = self.video_player.take() {
             drop(player);

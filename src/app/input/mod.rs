@@ -1,4 +1,5 @@
-//! Input handling, bindings and action dispatch.
+//! Input plumbing: `actions` (dispatch), `bindings` (binding tests/held state),
+//! `input` (title-bar/breadcrumb chrome), `numpad` (physical numpad), `shortcuts`.
 
 #![allow(unused_imports)]
 

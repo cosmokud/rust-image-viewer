@@ -1,4 +1,5 @@
-//! Folder placeholder cards, entry traversal and drive roots.
+//! Folder entry traversal (up-entry, folders, shortcuts), address-bar opens, placeholder cards +
+//! preview scans, and breadcrumb segments.
 
 #![allow(unused_imports)]
 
@@ -56,8 +57,9 @@ impl ImageViewer {
         true
     }
 
-    /// Open whatever the address field was given. A directory loads in the current mode;
-    /// a file opens alone in solo fullscreen with its folder loaded for the strip modes.
+    /// Open address-field text (trimmed, one outer `"` pair stripped; empty no-op). Directory ->
+    /// navigate in current mode; missing -> `error_message`; file -> sync-load its parent list,
+    /// then open solo fullscreen (strip modes via strip-return, floating solo by toggling fullscreen).
     pub(crate) fn open_breadcrumb_address_path(&mut self, raw: &str) {
         let mut text = raw.trim().to_string();
         if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
@@ -159,8 +161,9 @@ impl ImageViewer {
             return Vec::new();
         };
 
-        // Folder cards are non-critical UI. Stop as soon as enough preview
-        // candidates are found so a large child folder cannot monopolize disk I/O.
+        // Folder cards are non-critical UI: scan at most MAX_SCANNED_ENTRIES entries and stop at
+        // `max_count` (capped at 4 = 2x2 card grid), so a huge child folder cannot monopolize IO.
+        // entry.file_type() is non-following: symlinked files are skipped.
         const MAX_SCANNED_ENTRIES: usize = 2048;
         let mut media_paths: Vec<PathBuf> = Vec::with_capacity(max_count);
         for entry in entries.flatten().take(MAX_SCANNED_ENTRIES) {
@@ -203,6 +206,8 @@ impl ImageViewer {
             return false;
         }
 
+        // Newer requests get a more negative priority; the worker batch sorts ascending, so newer
+        // (visible) cards are served first. saturating_add keeps the negation from overflowing.
         let directory = target_directory.clone();
         self.folder_placeholder_preview_request_priority_seed = self
             .folder_placeholder_preview_request_priority_seed
@@ -235,6 +240,7 @@ impl ImageViewer {
         entry_path: &Path,
         max_count: usize,
     ) -> (Vec<PathBuf>, bool) {
+        // Card draws a 2x2 preview grid: cap at 4 slots.
         let max_count = max_count.min(4);
         if max_count == 0 {
             return (Vec::new(), false);
@@ -249,6 +255,8 @@ impl ImageViewer {
             .get(target_directory.as_path())
             .cloned();
         if let Some(cached) = cached_selection {
+            // Stale cached paths stay visible while a rescan is queued/in flight or heavy
+            // navigation work defers queueing (loading=true; hourglass only when paths are empty).
             if cached.loading {
                 return (cached.media_paths, true);
             }
@@ -380,7 +388,6 @@ impl ImageViewer {
             if preview_list_loading {
                 paint_static_hourglass_placeholder(painter, body, 5.0);
             } else {
-                // Preserve previous behavior when no media thumbnail candidates exist.
                 Self::paint_folder_entry_icon(painter, body, is_up_entry);
             }
         } else {
@@ -502,6 +509,8 @@ impl ImageViewer {
             path.parent().unwrap_or(path).to_path_buf()
         };
 
+        // ancestors() yields leaf->root; reverse to root->leaf. Roots have no file_name, so their
+        // label falls back to the full display path (e.g. a Windows drive root).
         let mut chain: Vec<PathBuf> = directory.ancestors().map(Path::to_path_buf).collect();
         chain.reverse();
 

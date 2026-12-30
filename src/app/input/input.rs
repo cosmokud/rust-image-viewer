@@ -6,20 +6,21 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Draw the control bar
+    /// Draw the top chrome: title bar (title/metadata, window buttons, menu, update
+    /// chip) and, when enabled, the breadcrumb bar.
     pub(crate) fn draw_controls(&mut self, ctx: &egui::Context) {
         let screen_rect = ctx.content_rect();
         let title_bar_menu_was_active = self.title_bar_menu_active;
         self.track_title_bar_selection(ctx);
 
-        // Default to false each frame; updated below when the bar is visible.
+        // Reset per-frame hover/menu flags; the chrome blocks below set them only while drawn.
         self.mouse_over_window_buttons = false;
         self.mouse_over_title_text = false;
         self.mouse_over_title_bar_drag_handle = false;
         self.title_bar_menu_active = false;
 
-        // Keep title-text drag-selection state sticky until the primary button is released.
-        // This prevents the main view from stealing the drag if the pointer leaves the title bar.
+        // Keep title-text drag-select state sticky until the primary button is released so
+        // the main view cannot steal the drag when the pointer leaves the title bar.
         if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
             self.title_text_dragging = false;
         }
@@ -29,7 +30,6 @@ impl ImageViewer {
             self.controls_show_time = Instant::now();
         }
 
-        // Check if mouse is near top
         let mouse_pos = ctx.input(|i| i.pointer.hover_pos());
         if let Some(pos) = mouse_pos {
             if pos.y < self.top_controls_hotzone_height() {
@@ -38,11 +38,11 @@ impl ImageViewer {
             }
         }
 
-        // Auto-hide controls after configured delay
         if self.controls_show_time.elapsed().as_secs_f32() > self.config.controls_hide_delay {
             if let Some(pos) = mouse_pos {
                 if pos.y >= self.top_controls_hotzone_height() {
-                    // Don't hide while selecting title text or editing the path.
+                    // Keep shown while selecting title text, editing the path, or the frame
+                    // after the title-bar menu was active.
                     if !self.title_text_dragging
                         && !title_bar_menu_was_active
                         && !self.breadcrumb_edit_active
@@ -74,7 +74,6 @@ impl ImageViewer {
         let mut breadcrumb_edit_commit: Option<String> = None;
         let mut breadcrumb_edit_cancel_requested = false;
 
-        // Draw control bar
         let bar_height = Self::TITLE_BAR_HEIGHT;
         let bar_rect = egui::Rect::from_min_size(
             screen_rect.min,
@@ -102,14 +101,12 @@ impl ImageViewer {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
                     ui.set_min_height(bar_height);
 
-                    // Reserve a fixed right-side region for window buttons so they never get pushed out.
-                    // Left side will collapse its detailed description into "..." when space is tight.
-                    // In floating mode, keep a small invisible gap on the top/right edges of the
-                    // button cluster so top-edge drag and top-right resize remain reachable.
-                    // In fullscreen, disable the gap so top-edge clicks still hit window buttons.
+                    // Fixed right-side cluster: 4 window buttons, update chip, padding and
+                    // slack, so the left title/metadata layout (`title_bar_left_layout`) never
+                    // pushes them out. A narrow bar shrinks the file name (ellipsis) until it
+                    // loses TITLE_BAR_MIN_FILENAME_WIDTH, then drops the name, then metadata
+                    // lowest-priority-first.
                     let button_size = Self::TITLE_BAR_BUTTON_SIZE;
-                    // The update chip sits to the left of the command buttons, so the
-                    // reserved cluster grows with it instead of pushing it off the bar.
                     let update_chip_w = self.update_chip_width(ctx);
                     let update_chip_gap = if update_chip_w > 0.0 {
                         ui.spacing().item_spacing.x
@@ -122,6 +119,8 @@ impl ImageViewer {
                         + update_chip_w
                         + update_chip_gap
                         + 6.0;
+                    // Floating mode insets the cluster top/right via `button_edge_gap` so edge
+                    // drag and top-right resize stay reachable; fullscreen keeps it 0.
                     let button_edge_gap = if self.mode().is_fullscreen() {
                         0.0
                     } else {
@@ -135,18 +134,17 @@ impl ImageViewer {
                         egui::pos2(bar_rect.max.x - button_edge_gap, bar_rect.max.y),
                     );
 
-                    // If the pointer is over the window buttons region, suppress window dragging
-                    // and resize. The zone covers the whole button cluster, no wider.
+                    // `title_bar_buttons_pointer_zone` (buttons + chip + trailing gap + 1px,
+                    // full bar height) blocks window drag and resize.
                     if let Some(pos) = mouse_pos {
                         self.mouse_over_window_buttons = self
                             .title_bar_buttons_pointer_zone(ctx, screen_rect)
                             .contains(pos);
                     }
-                    // Grabbing strip: the whole chrome bar, both sides of the cluster, as long
-                    // as no window button is under the pointer. The bar is a drag handle in
-                    // floating mode, including the empty stretch between the file details and
-                    // the buttons. Title text keeps its own pixels: a press on it sets
-                    // `mouse_over_title_text`, which the drag branch refuses.
+                    // Grabbing strip: the bar rect (floating mode only) minus the button zone,
+                    // so the empty stretch right of the title/metadata drags the window. This
+                    // flag does not exclude label pixels; drag_can_start separately refuses
+                    // when `mouse_over_title_text` is set (labels and the folder toggle set it).
                     self.mouse_over_title_bar_drag_handle = !self.mode().is_fullscreen()
                         && mouse_pos.is_some_and(|pos| {
                             self.title_bar_drag_handle_rect(screen_rect).contains(pos)
@@ -157,16 +155,15 @@ impl ImageViewer {
                         egui::pos2(buttons_rect.min.x, bar_rect.max.y),
                     );
 
-                    // Left side: filename + details (or "...")
+                    // Left side: filename + metadata, laid out by title_bar_left_layout.
                     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
 
-                            // Track whether the pointer is interacting with title text so we can
-                            // suppress drag/pan/double-click gestures while selecting/copying.
+                            // `over_title_text` (labels + folder toggle) suppresses view
+                            // drag/pan/double-click while selecting/copying; `over_title_bar_text`
+                            // is labels only, since the toggle is a button and keeps its cursor.
                             let mut over_title_text = false;
-                            // Labels only: the folder toggle shares `over_title_text` but is a
-                            // button, and must keep its own cursor.
                             let mut over_title_bar_text = false;
                             let mut started_title_text_drag = false;
 
@@ -227,10 +224,10 @@ impl ImageViewer {
 
                             let current_path = self.image_list.get(self.current_index).cloned();
 
-                            // Metadata drawn to the right of the file name, in drawing order.
-                            // `priority` is what survives when the bar is too narrow for all of
-                            // it: the facts (resolution, file size) outlive the file name, and
-                            // the file name outlives only the lowest-priority segments.
+                            // Metadata drawn right of the file name, in drawing order. Higher
+                            // `priority` survives longer when the bar is narrow: file size >
+                            // resolution > position > zoom > video. The file name is dropped
+                            // before any detail once it cannot keep TITLE_BAR_MIN_FILENAME_WIDTH.
                             const DETAIL_PRIORITY_FILE_SIZE: u8 = 5;
                             const DETAIL_PRIORITY_RESOLUTION: u8 = 4;
                             const DETAIL_PRIORITY_POSITION: u8 = 3;
@@ -291,8 +288,8 @@ impl ImageViewer {
                             }
 
                             let body_font = egui::TextStyle::Body.resolve(ui.style());
-                            // Every piece of text this bar draws, in drawing order, so a drag can
-                            // be turned back into the text it covered.
+                            // Every text segment this bar draws, in drawing order: the source
+                            // for drag/hit-test selection (see `track_title_bar_selection`).
                             let mut title_bar_segments: Vec<ChromeTextSegment> =
                                 Vec::with_capacity(8);
                             let detail_widths: Vec<f32> = detail_entries
@@ -318,8 +315,8 @@ impl ImageViewer {
                                 ui.spacing().item_spacing.x,
                             );
 
-                            // The press that opens the copy menu makes egui drop the highlight;
-                            // put it back under the text while that menu is up.
+                            // Paint our own selection highlight under the labels (the bar owns
+                            // selection; egui's label highlight is dropped by the next press).
                             self.paint_title_bar_selection(ui);
 
                             if let (Some(filename_budget), Some(path)) =
@@ -446,7 +443,7 @@ impl ImageViewer {
                                 }
                             }
 
-                            // egui no longer selects this text, so the I-beam is ours too.
+                            // Labels are non-selectable, so set the I-beam cursor ourselves.
                             if over_title_bar_text {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
                             }
@@ -629,12 +626,11 @@ impl ImageViewer {
                                 egui::Popup::toggle_id(ui.ctx(), app_menu_popup_id);
                             }
 
-                            // The pop-up hangs below the title bar: cap it to the room left
-                            // below the button, less a visible seekbar strip when one is up
-                            // (frame margin and a bottom margin included), so a short window
-                            // scrolls instead of clipping its rows or sliding under the bar,
-                            // and a tall one never scrolls for no reason. `egui::Popup` aligns
-                            // against the whole window, so this cap is the only lever it has.
+                            // Pop-up hangs below the title bar: cap its scroll height to the room
+                            // below the button minus a visible seekbar strip, the popup frame's
+                            // vertical margins and an 8px bottom margin, so a short window
+                            // scrolls instead of clipping under the bar and a tall one never
+                            // scrolls. `egui::Popup` aligns to the window, so this cap is the lever.
                             let menu_margin = ui.spacing().menu_margin.sum().y;
                             let menu_max_height = (ui.ctx().content_rect().max.y
                                 - self.bottom_seekbar_occupancy()
@@ -649,8 +645,8 @@ impl ImageViewer {
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show(|ui| {
                                     title_bar_menu_active = true;
-                                    // Rows paint from `available_width`; sizing to the widest
-                                    // label keeps the pop-up snug like the pointer menu.
+                                    // Fix the width to the widest row label + padding (clamped
+                                    // 128-360) so the pop-up stays snug like the pointer menu.
                                     ui.set_width(self.title_bar_menu_content_width(ui.ctx()));
 
                                     let target_index = self.current_fab_single_action_index();
@@ -986,6 +982,8 @@ impl ImageViewer {
                                 let escape_pressed =
                                     ui.input(|input| input.key_pressed(egui::Key::Escape));
 
+                                // singleline surrenders focus on Enter, so commit on Enter
+                                // while focused or lost_focus; Escape (or blur) cancels.
                                 if escape_pressed && field_response.has_focus() {
                                     breadcrumb_edit_cancel_requested = true;
                                 } else if enter_pressed
@@ -1073,8 +1071,8 @@ impl ImageViewer {
                                 let arrow_anchor_min_width = (popup_frame_margin_x + 1.0).max(18.0);
                                 let arrow_response = ui.add(
                                     egui::Button::new("")
-                                        // popup_below_widget derives popup width from the anchor width.
-                                        // Keep this wider than popup frame margins to avoid negative widths.
+                                        // Empty anchor: min width keeps the chevron a click
+                                        // target (>= 18px and > popup frame horizontal margin).
                                         .min_size(egui::vec2(arrow_anchor_min_width, 18.0))
                                         .frame(false),
                                 );
@@ -1209,6 +1207,7 @@ impl ImageViewer {
                 });
         }
 
+        // Breadcrumb hover blocks view drag/pan; an open popup keeps chrome alive like the menu.
         if breadcrumb_ui_hovered {
             self.mouse_over_title_text = true;
         }

@@ -1,4 +1,4 @@
-//! Action dispatch and the pan/zoom action helpers.
+//! Action dispatch (`run_action`) and solo pan/zoom step helpers.
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,10 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Pan distance (points) per wheel step: vertical is the configured
+    /// `ctrl_scroll_*_pan_speed_px_per_step` (floored 0.1, `viewport_span` unused);
+    /// horizontal is 8% of `viewport_span.max(1.0)` times
+    /// `(shift_scroll_* / 20).max(0.05)`, floored 0.1. Sign picks the `up`/`down` entry.
     pub(crate) fn modifier_wheel_pan_step(
         &self,
         wheel_steps: f32,
@@ -25,8 +29,7 @@ impl ImageViewer {
         };
 
         if horizontal {
-            // Normalize horizontal wheel-pan by viewport width so it feels consistent across
-            // different resolutions and independent of image dimensions.
+            // 8% of the viewport width per step, scaled relative to the 20px baseline config.
             let baseline_config = 20.0f32;
             let scale = (configured / baseline_config).max(0.05);
             (viewport_span.max(1.0) * 0.08 * scale).max(0.1)
@@ -35,6 +38,9 @@ impl ImageViewer {
         }
     }
 
+    /// Apply a solo `PanUp`/`PanDown`/`PanLeft`/`PanRight` step at
+    /// `modifier_wheel_pan_step`'s distance; clears `zoom_velocity`, and in fullscreen
+    /// remembers the view state. Other actions are ignored.
     pub(crate) fn apply_solo_pan_step(&mut self, action: Action) {
         match action {
             Action::PanUp => {
@@ -81,6 +87,10 @@ impl ImageViewer {
         }
     }
 
+    /// Central action dispatch. Callers filter actions by mode, so most arms do not
+    /// re-check; explicit guards: `GotoFile` (solo), Manga/Masonry zoom (strip),
+    /// precise rotations (solo + media type). Unlisted actions hit `_ => {}`;
+    /// `ResetZoom` is only a fallback (draw paths evaluate the configured bindings).
     pub(crate) fn run_action(&mut self, action: Action) {
         match action {
             Action::Exit => self.request_app_exit(),
@@ -100,7 +110,8 @@ impl ImageViewer {
                     self.texture = None;
                     self.image_rotated = true;
                     self.zoom_velocity = 0.0;
-                    // Track rotation in fullscreen state
+                    // Keep current_rotation_steps (and the fullscreen view cache
+                    // when fullscreen) in step.
                     self.update_fullscreen_rotation(true);
                 }
             }
@@ -110,7 +121,8 @@ impl ImageViewer {
                     self.texture = None;
                     self.image_rotated = true;
                     self.zoom_velocity = 0.0;
-                    // Track rotation in fullscreen state
+                    // Keep current_rotation_steps (and the fullscreen view cache
+                    // when fullscreen) in step.
                     self.update_fullscreen_rotation(false);
                 }
             }
@@ -127,9 +139,9 @@ impl ImageViewer {
             Action::FlipVertically => self.toggle_media_flip(false, true),
             Action::FlipHorizontally => self.toggle_media_flip(true, false),
             Action::ResetZoom => {
-                // Kept as a fallback for direct callers; solo/floating and strip draw
-                // paths handle the configured reset bindings themselves (reset_view /
-                // manga reset) so double-click resets match the configured action.
+                // Fallback for direct callers (e.g. zoom-stage mouse dispatch): solo
+                // and strip draw paths handle the configured reset bindings themselves
+                // (ResetZoom / MangaResetZoom / MasonryResetZoom), double-click included.
                 self.offset = egui::Vec2::ZERO;
                 self.zoom_target = 1.0;
                 self.zoom_velocity = 0.0;

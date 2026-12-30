@@ -4927,6 +4927,12 @@ unsafe fn cover_window_with_client_area(hwnd: HWND, lparam: LPARAM) {
 /// (`WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`), Win+arrow chords, covered `WM_SYSCOMMAND`
 /// maximize/restore, `WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_PLACE_RECT`/
 /// `WM_NATIVE_WINDOW_STATE`/`WM_GHOST_DOWN`, and the post-`WM_MOUSELEAVE` pointer re-sync.
+// SAFETY: installed on the main viewer with `SetWindowLongPtrW(GWLP_WNDPROC)` and invoked by
+// Windows on the UI thread; `hwnd`/`msg`/`wparam`/`lparam` are the callback's own arguments and
+// are forwarded unchanged to the previous proc except where a path deliberately bypasses it.
+// `PREVIOUS_WNDPROC` holds the real proc pointer read by `install_scale_change_guard`, so the
+// `transmute` back to `WNDPROC` is ABI-exact. Message pointers (`STYLESTRUCT`, `WINDOWPOS`,
+// `RECT`) are dereferenced only for the message that carries them and only for the call.
 unsafe extern "system" fn scale_change_wndproc(
     hwnd: HWND,
     msg: UINT,
@@ -4990,6 +4996,8 @@ unsafe extern "system" fn scale_change_wndproc(
         }
         // Validate the update region so Windows stops re-posting `WM_PAINT`; the DX12 flip-model
         // swapchain keeps its presented surface independently of the invalid region.
+        // SAFETY: `hwnd` is the message's live window; a null `RECT*` validates the whole window
+        // without dereferencing a pointer.
         unsafe { ValidateRect(hwnd, std::ptr::null()) };
         return 0;
     }
@@ -5054,6 +5062,7 @@ unsafe extern "system" fn scale_change_wndproc(
         _ => {}
     }
 
+    // The zoom stage owns the wheel while capturing and aborts on focus loss mid-session.
     if msg == WM_MOUSEWHEEL && crate::windows_zoom_stage::try_consume_main_wheel(wparam, lparam) {
         return 0;
     }
@@ -5326,11 +5335,11 @@ unsafe extern "system" fn scale_change_wndproc(
             let width = (lparam & 0xFFFF) as i32;
             let height = ((lparam >> 16) & 0xFFFF) as i32;
             if size_change_crosses_a_display(hwnd, width, height) {
-                // The window has nothing drawn yet for the size it just took: with no background
-                // brush the compositor shows the desktop there until the next frame is swapped.
-                // Filled here, inside the placement that resized it, so that moment never reaches
-                // the screen. A resize that stays inside the window's own area keeps its content,
-                // and painting it would only blink.
+                // Growing into or shrinking off a display leaves an area with nothing drawn in
+                // it: with no background brush the compositor shows the desktop there until the
+                // next frame is swapped. Filled here, inside the placement that resized it, so
+                // that moment never reaches the screen. A resize inside the window's own area
+                // keeps its content, and painting it would only blink.
                 paint_window_background_now(hwnd);
             }
         }
@@ -5347,6 +5356,8 @@ unsafe extern "system" fn scale_change_wndproc(
     // are left completely to the shell (they do not flash); Win+Up is refused as a chord.
     if msg == WM_SYSCOMMAND {
         let zoomed = is_window_maximized(hwnd);
+        // SAFETY: `IsIconic` is a handle-only query; `hwnd` is the message's window and a dead
+        // handle returns 0 (not iconic).
         let iconic = unsafe { winapi::um::winuser::IsIconic(hwnd) } != 0;
         let action = classify_syscommand(
             wparam,
@@ -5401,15 +5412,12 @@ unsafe extern "system" fn scale_change_wndproc(
     }
 
     if msg == WM_SETTINGCHANGE {
-        // The system's visual settings changed. winit answers this by calling `try_theme` with
-        // its stored per-window preference — which is always `None`, because `WindowState::new`
-        // is the only place that field is ever written and `Window::set_theme` does not record
-        // anything — so the window is silently re-themed to the **OS** theme, not to the theme
-        // the app is showing. That is the whole bug: an app on `light` with Windows on `dark`
-        // had its caption bar repainted black, and nothing told egui. The flag makes the app
-        // loop drop every window's frame-theme record so the next sync writes the app's theme
-        // back. No polling and no forced repaint: this fires only when Windows says something
-        // changed.
+        // winit answers `WM_SETTINGCHANGE` by calling `try_theme` with its stored per-window
+        // preference, which is always `None` (`WindowState::new` is the only writer of
+        // `preferred_theme`; `Window::set_theme` does not record it), so the window is re-themed
+        // to the OS theme behind the app's back — on a light app with Windows dark, the caption
+        // bar went black with nothing telling egui. Flagging the frame-theme record dirty makes
+        // the app loop resync its own theme on the next frame; event-driven, no polling.
         note_frame_theme_may_have_changed();
         return CallWindowProcW(previous, hwnd, msg, wparam, lparam);
     }
@@ -5524,18 +5532,24 @@ unsafe extern "system" fn scale_change_wndproc(
     result
 }
 
+/// `DefWindowProcW` for messages that must bypass the subclassed winit proc.
+// SAFETY: forwards the message's own `hwnd`/`wparam`/`lparam` untouched to `DefWindowProcW`;
+// no pointers are dereferenced here, and a stale handle just returns 0.
 unsafe fn def_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use winapi::um::winuser::DefWindowProcW;
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Rewrites only the maximize fields of a `WM_GETMINMAXINFO` answer.
+/// Rewrites only the maximize fields of a `WM_GETMINMAXINFO` answer; a no-op while
+/// `FULLSCREEN_TARGET` is set or `lparam == 0`.
 ///
 /// The default answer for an undecorated window inflates `rcWork` by `SM_CXSIZEFRAME +
 /// SM_CXPADDEDBORDER` and reuses geometry computed for a previous display, so the maximized
 /// window overshoots the work area edges. Writing the display's own rectangles over it makes
 /// maximize cover `rcWork` exactly. The track sizes stay as the previous proc computed them.
+// SAFETY: `lparam` must be the live `MINMAXINFO*` of a `WM_GETMINMAXINFO` message on the UI
+// thread (0 returns early); the struct is only written for the duration of this call.
 unsafe fn override_maximize_target(hwnd: HWND, lparam: LPARAM) {
     use winapi::um::winuser::MINMAXINFO;
 
@@ -5575,11 +5589,13 @@ unsafe fn override_maximize_target(hwnd: HWND, lparam: LPARAM) {
 
 // ── Win+arrow suppression ──────────────────────────────────────────────────────
 
-/// The low-level keyboard hook, kept alive by the thread that pumps its messages.
+/// `SetWindowsHookExW(WH_KEYBOARD_LL)` handle installed on the UI thread; never unhooked
+/// (process exit removes it). The hook proc only runs while that thread pumps messages.
 static SWALLOW_HOOK: AtomicIsize = AtomicIsize::new(0);
 
-/// Physical numpad key state. egui merges numpad keys into their main-keyboard
-/// counterparts, so the shortcut layer reads this mask to keep them separate.
+/// Physical numpad key state, one bit per `NumpadKey`: `DOWN` is the live mask, `PRESSED`/
+/// `RELEASED` accumulate edges for `take_numpad_input_state`. egui merges numpad keys into their
+/// main-keyboard counterparts, so the shortcut layer reads these to tell them apart.
 static NUMPAD_DOWN: AtomicU32 = AtomicU32::new(0);
 static NUMPAD_PRESSED: AtomicU32 = AtomicU32::new(0);
 static NUMPAD_RELEASED: AtomicU32 = AtomicU32::new(0);
@@ -5675,7 +5691,8 @@ impl Drop for RestoreWriteGuard {
 /// Whether the window was maximised when the current chord began.
 static ANCHOR_ZOOMED: AtomicBool = AtomicBool::new(false);
 
-/// Index in `SWALLOWED_DOWN` for the arrows whose Win chord is suppressed.
+/// One flag per swallowed arrow, indexed by `swallow_slot` (0 Left, 1 Right, 2 Up): true once
+/// the press was swallowed, so the matching release is swallowed too.
 static SWALLOWED_DOWN: [AtomicBool; 3] = [
     AtomicBool::new(false),
     AtomicBool::new(false),
@@ -5714,6 +5731,8 @@ fn seed_modifiers() {
     use winapi::um::winuser::{GetAsyncKeyState, VK_LWIN, VK_RWIN, VK_SHIFT};
 
     let mut bits = 0;
+    // SAFETY: three argument-only global key-state queries (no handles or pointers); bit 15
+    // (`0x8000`) is each key's physical down state.
     unsafe {
         if (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0 {
             bits |= MOD_WIN_LEFT;
@@ -5752,6 +5771,8 @@ fn focused_app_window() -> Option<HWND> {
     use winapi::um::processthreadsapi::GetCurrentProcessId;
     use winapi::um::winuser::{GetForegroundWindow, GetWindowThreadProcessId};
 
+    // SAFETY: `GetForegroundWindow` is an argument-free query; `pid` is a live local written by
+    // `GetWindowThreadProcessId` (which also accepts a stale handle, leaving `pid` 0).
     unsafe {
         let foreground = GetForegroundWindow();
         if foreground.is_null() {
@@ -5765,11 +5786,10 @@ fn focused_app_window() -> Option<HWND> {
 
 /// Takes the compositor's frame off a borderless window.
 ///
-/// Windows 11 still gives the window its own frame while the caption styles winit needs for
-/// maximize are present: a 1 px border in the system colour is drawn over the outermost pixel of
-/// the picture on every side, and the corners are rounded so the desktop shows through them. The
-/// app draws its own chrome, so both are turned off. The attributes exist from Windows 11 on;
-/// older systems reject them, leaving the window as it was.
+/// Windows 11 still draws a 1 px system-colour border over the outermost pixel and rounds the
+/// corners while the caption styles winit needs for maximize are set; the app draws its own
+/// chrome, so both are turned off. Older Windows rejects the attributes, leaving the window as
+/// it was.
 pub fn remove_dwm_window_frame(hwnd: HWND) {
     use winapi::um::dwmapi::DwmSetWindowAttribute;
 
@@ -5785,6 +5805,8 @@ pub fn remove_dwm_window_frame(hwnd: HWND) {
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     let attribute_size = std::mem::size_of::<u32>() as u32;
 
+    // SAFETY: `hwnd` was null-checked above; each value is a live stack `u32` whose size matches
+    // `attribute_size`, and unsupported attributes just return an error (ignored).
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -5813,6 +5835,8 @@ pub fn disable_window_transitions(hwnd: HWND) {
     // DWMWA_TRANSITIONS_FORCEDISABLED, which the winapi crate does not name.
     const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
     let disabled: BOOL = 1;
+    // SAFETY: `hwnd` was null-checked above; `disabled` is a live stack `BOOL` of exactly the
+    // size passed. Failure (older DWM) is only traced.
     let result = unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -5829,8 +5853,11 @@ pub fn disable_window_transitions(hwnd: HWND) {
 /// Win+Down (minimize) and Win+Shift+Left/Right (carry to the neighbour display) are left alone:
 /// the chord is passed to the next hook and the shell handles it as before. The press is consumed
 /// before the shell sees it, so the window is no longer snapped, maximized or moved by these
-/// chords. The release is consumed too, but only when the press was: a lone release belongs to a
-/// chord the app never took.
+/// chords. The release is consumed when the press was swallowed, or while the same chord is
+/// still held in a focused app window (the press may predate the focus).
+// SAFETY: `WH_KEYBOARD_LL` hook proc run by Windows on the installing (UI) thread for every
+// thread's input; `lparam` is a live `KBDLLHOOKSTRUCT*` only when `code >= 0` (checked below) and
+// is read without outliving the call. Every non-swallowed path chains to `CallNextHookEx`.
 unsafe extern "system" fn win_arrow_swallow_hook(
     code: i32,
     wparam: WPARAM,
@@ -5888,12 +5915,11 @@ unsafe extern "system" fn win_arrow_swallow_hook(
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Installs the keyboard hook once, on the thread that owns the window and its message pump.
+/// Installs the keyboard hook once, on the UI thread that owns the window and its message pump.
 ///
-/// A low-level hook is only called while the thread that set it pumps messages, and that pump is
-/// the UI thread's (winit's loop). A thread of this process's own was tried first and Windows
-/// delivered nothing to it although it pumped as well; the UI thread is the one the hook is
-/// specified for and the one that works.
+/// A `WH_KEYBOARD_LL` proc is only called while the thread that installed it pumps messages;
+/// winit's loop runs only on the UI thread. `STARTED` is marked before the call, so a failed
+/// install is permanent and never retried.
 pub fn install_win_arrow_swallow() {
     use winapi::um::winuser::{SetWindowsHookExW, WH_KEYBOARD_LL};
 
@@ -5902,6 +5928,9 @@ pub fn install_win_arrow_swallow() {
     if STARTED.set(()).is_err() {
         return;
     }
+    // SAFETY: `WH_KEYBOARD_LL` needs a null module handle and thread id 0 hooks all threads; the
+    // proc lives in this module. The returned handle is stored for the process lifetime and never
+    // unhooked (process exit removes it).
     unsafe {
         let hook = SetWindowsHookExW(
             WH_KEYBOARD_LL,
@@ -5930,6 +5959,9 @@ pub fn install_win_arrow_swallow() {
 ///
 /// The chord's own carry (Win+Shift) is not a snap, minimising for Win+Down is left alone, and
 /// the restore this app writes is exempt so it can undo whatever did get through.
+// SAFETY: `lparam` is the `WINDOWPOS*` of the live `WM_WINDOWPOSCHANGING` message being handled
+// (0 returns early) and is only read synchronously on the UI thread; `hwnd` is that message's
+// window.
 unsafe fn refuse_snap_placement(hwnd: HWND, lparam: LPARAM) -> bool {
     use winapi::um::winuser::{IsIconic, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
 
@@ -5955,11 +5987,9 @@ unsafe fn refuse_snap_placement(hwnd: HWND, lparam: LPARAM) -> bool {
     true
 }
 
-/// Removes `WS_THICKFRAME` from a window style and reports whether it was present.
-///
-/// `winit` rewrites the whole `GWL_STYLE` from its own flags on `set_visible`, minimize/restore
-/// and DPI changes, putting the sizing border back on a borderless window; filtering
-/// `WM_STYLECHANGING` through this keeps it off permanently.
+/// Removes `WS_THICKFRAME` (the sizing border Aero Snap needs) from a style and reports whether
+/// it was present; the `WM_STYLECHANGING` filter in `scale_change_wndproc` calls this whenever
+/// winit rewrites `GWL_STYLE` from its own flags.
 #[inline]
 fn strip_thick_frame_from_style(style: u32) -> (u32, bool) {
     use winapi::um::winuser::WS_THICKFRAME;
@@ -5970,9 +6000,9 @@ fn strip_thick_frame_from_style(style: u32) -> (u32, bool) {
 /// Takes the sizing border off: Aero Snap divides the screen with it, and the snap's resize is what
 /// the window is seen doing before it is put back.
 ///
-/// The frame recalculation this forces throws away the window's composited content, so it is only
-/// ever done as part of a placement — never on its own, and never after a resize that the window
-/// is already showing.
+/// The `SWP_FRAMECHANGED` recalculation discards composited content, so it only runs behind a
+/// placement's opaque cover (`place_posted_rect`), at install, or as the rare chord/drag safety
+/// net (`refuse_snap_placement`, `start_native_window_drag`) — never after a resize.
 pub fn strip_thick_frame(hwnd: HWND) {
     use winapi::um::winuser::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
@@ -5982,6 +6012,9 @@ pub fn strip_thick_frame(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    // SAFETY: `hwnd` was null-checked above; the style get/set calls take a handle plus an
+    // integer index/value, `SetWindowPos` gets integer coordinates/flags and a null
+    // `hwndInsertAfter`, and a stale handle fails harmless.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         if style & WS_THICKFRAME as isize == 0 {
@@ -6006,16 +6039,18 @@ pub fn strip_thick_frame(hwnd: HWND) {
     }
 }
 
-/// Per window, the rectangle it last had with no Windows key held: the one a chord is undone to.
+/// Per window, the last no-Windows-key rect `(left, top, width, height)` a chord is undone to.
 static SETTLED_RECTS: std::sync::Mutex<
     Option<std::collections::HashMap<isize, (i32, i32, i32, i32)>>,
 > = std::sync::Mutex::new(None);
 
-/// Records the rectangle a window rests on while no chord is being pressed.
+/// Records the rectangle a window rests on while no chord is being pressed; iconic windows are
+/// skipped (their rect is the shell's -32000 parking spot).
 pub fn record_settled_rect(hwnd: HWND) {
     let Some(rect) = window_rect(hwnd) else {
         return;
     };
+    // SAFETY: `IsIconic` is a handle-only query; a null/dead handle returns 0.
     if unsafe { winapi::um::winuser::IsIconic(hwnd) } != 0 {
         return;
     }
@@ -6063,6 +6098,9 @@ fn rect_display(rect: RECT) -> Option<crate::window_geometry::Rect> {
 /// the settled rectangle is written back as soon as the shell changes it — in the same message
 /// pass, before the window can be painted there. `Win`+`Down` is left minimised, and
 /// `Win`+`Shift`+`Left`/`Right` adopts the rectangle it lands on: that move is the chord's point.
+// SAFETY: `hwnd` must be a live window handle on the UI thread (wndproc callers pass the
+// message's window); it only reaches `IsIconic`, `window_rect` and `set_window_rect`, which fail
+// safe on a stale handle.
 unsafe fn settle_window_rect(hwnd: HWND) {
     use winapi::um::winuser::IsIconic;
 
@@ -6112,6 +6150,9 @@ unsafe fn settle_window_rect(hwnd: HWND) {
 
 /// Puts a window back on the rectangle its chord started from, in the same message pass as the
 /// move that took it away, so the moved rectangle is never painted.
+// SAFETY: `hwnd` must be a live window handle on the UI thread (wndproc callers pass the
+// message's window); every helper it calls is handle-safe and writes are guarded by
+// `RESTORE_WRITE`.
 unsafe fn hold_chord_rect(hwnd: HWND) {
     if in_dpi_change()
         || RESTORE_WRITE.load(Ordering::SeqCst)
@@ -6181,6 +6222,7 @@ pub fn claim_taskbar_identity() {
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
     let id = HSTRING::from(APP_USER_MODEL_ID);
+    // SAFETY: `id` is a live `HSTRING` for the duration of the call; the API only reads it.
     match unsafe { SetCurrentProcessExplicitAppUserModelID(&id) } {
         Ok(()) => {
             crate::diag::trace("icon", "claimed the taskbar identity");
@@ -6194,12 +6236,12 @@ pub fn claim_taskbar_identity() {
 /// Puts the executable's own icon resource on the window, at the sizes the shell asks for, and
 /// on its window class.
 ///
-/// `eframe` hands winit a single RGBA bitmap, and winit turns that one image into the small and
-/// the large handle alike: Windows then rescales it for the titlebar, Alt+Tab and the taskbar
-/// thumbnail. Loading the 16/20/24/32… frames `build.rs` embedded instead gives every surface a
-/// frame drawn at its own size. The class icons cover the app's other windows (Settings, Stash,
-/// the dialogs), which never send a `WM_SETICON` of their own. Re-applied on a display scale
-/// change, where the shell asks for larger icons.
+/// eframe's `AppTitleIconSetter` sets `ICON_BIG`/`ICON_SMALL` once on the active window from
+/// `build_app_icon()`'s single 256 px RGBA image scaled to system-DPI `GetSystemMetrics` — a
+/// high-DPI display gets an upscaled frame, other windows none, DPI changes are not followed.
+/// `build.rs` embeds `assets/icon.ico` (resource id 1, 16..256 px frames); loading a frame at
+/// `GetSystemMetricsForDpi(GetDpiForWindow(hwnd))` sizes gives each surface its own; class icons
+/// (`GCLP_HICON`/`GCLP_HICONSM`) cover other windows, and `WM_DPICHANGED` re-applies it all.
 pub fn install_app_icons(hwnd: HWND) {
     use winapi::um::libloaderapi::GetModuleHandleW;
     use winapi::um::winnt::LPCWSTR;
@@ -6216,6 +6258,10 @@ pub fn install_app_icons(hwnd: HWND) {
         return;
     }
 
+    // SAFETY: `hwnd` was null-checked above; `GetModuleHandleW(null)` queries this module,
+    // `MAKEINTRESOURCEW` is an integer resource id (not a dereferenced pointer), `GetDpiForWindow`/
+    // `GetSystemMetricsForDpi` take only a handle/index, and `LoadImageW`/`SendMessageW`/
+    // `SetClassLongPtrW` take a live handle plus integer icon handles; null loads are skipped.
     unsafe {
         let module = GetModuleHandleW(std::ptr::null());
         if module.is_null() {
@@ -6265,13 +6311,18 @@ pub fn install_app_icons(hwnd: HWND) {
     }
 }
 
-/// Hooks the window procedure once, so a display scale change cannot resize the window.
+/// Subclasses the viewer window proc (the scale guard) and installs icons, the frameless DWM
+/// frame, border/snap stripping, the chord and fullscreen watchers, and the keyboard hook.
 pub fn install_scale_change_guard(hwnd: HWND) {
     use winapi::um::winuser::{GetWindowLongPtrW, SetWindowLongPtrW, GWLP_WNDPROC};
 
     if hwnd.is_null() {
         return;
     }
+    // SAFETY: `hwnd` was null-checked above; `GetWindowLongPtrW(GWLP_WNDPROC)` returns the
+    // current proc pointer (0 on a dead handle, which returns early), and `SetWindowLongPtrW`
+    // installs this module's `scale_change_wndproc`, whose `extern "system"` ABI matches
+    // `WNDPROC`.
     unsafe {
         let hook = scale_change_wndproc as *const () as usize as isize;
         let previous = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
@@ -6303,6 +6354,8 @@ pub fn remove_scale_change_guard(hwnd: HWND) {
     if MAIN_VIEWER_HWND.load(Ordering::SeqCst) == hwnd as isize {
         MAIN_VIEWER_HWND.store(0, Ordering::SeqCst);
     }
+    // SAFETY: `previous` is the non-zero proc pointer read from this window by
+    // `install_scale_change_guard` (0 returns above) and is restored onto `hwnd` only.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previous);
     }

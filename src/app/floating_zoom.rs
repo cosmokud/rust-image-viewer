@@ -1,8 +1,7 @@
-//! Floating-mode center-anchored two-stage scroll zoom math and 32.32 fixed-point bilinear CPU resampler.
+//! Floating-mode two-stage scroll zoom (center-anchored Stage 1, cursor-anchored Stage 2) + 32.32 fixed-point bilinear CPU resampler.
 
-/// Number of 60Hz frames `egui`'s `smooth_scroll_delta` remains non-zero for one Windows 3-line
-/// mouse wheel notch (`3 * 40.0 = 120.0pt` decaying via `exponential_smooth_factor(0.90, 0.1, dt)`
-/// until `< 1.0pt` -> 13 frames).
+/// Count of 60Hz frames that `egui`'s `smooth_scroll_delta` stays non-zero for one Windows 3-line wheel notch:
+/// `3 * 40.0 = 120.0pt` decays via `exponential_smooth_factor(0.90, 0.1, dt)` to `< 1.0pt` in 13 frames.
 pub(crate) const FULLSCREEN_EQUIV_FRAMES_PER_NOTCH: f32 = 13.0;
 /// Default per-notch multiplier matching fullscreen mode at `config.zoom_step = 1.02` (`1.02^13 ≈ 1.2936`).
 pub(crate) const DEFAULT_FLOATING_ZOOM_PER_NOTCH: f32 = 1.293_606_6;
@@ -12,9 +11,8 @@ pub(crate) const MAX_FLOATING_ZOOM_PER_NOTCH: f32 = 2.5;
 pub(crate) const FLOATING_ZOOM_SETTLED_PX: f32 = 0.5;
 /// Velocity settle threshold in physical pixels per second so the spring never snaps while gliding.
 pub(crate) const FLOATING_ZOOM_SETTLED_VEL_PX_PER_SEC: f32 = 2.0;
-/// Brief quiet grace after the spring reaches rest before cloaked-to-live settle/reveal,
-/// keeping rapid scroll bursts continuously inside `Travelling` without cloak/uncloak stalls.
-/// Any click, drag, key press, or genuine focus loss bypasses this grace immediately (0ms).
+/// Quiet grace after the spring reaches rest before `Travelling` -> `Settling`/reveal, keeping rapid
+/// scroll bursts in `Travelling` without cloak/uncloak stalls; clicks/drags/keys/focus loss bypass it (0ms).
 pub(crate) const FLOATING_ZOOM_SETTLE_GRACE: std::time::Duration =
     std::time::Duration::from_millis(60);
 /// Soft fallback timeout for `Settling` (requires at least 1 painted non-`Travelling` frame).
@@ -26,9 +24,8 @@ pub(crate) const FLOATING_ZOOM_SETTLE_HARD_TIMEOUT: std::time::Duration =
 /// Number of matched uncloaked frames presented behind opaque `zoom_hwnd` before hiding it.
 /// With `SurfaceConfig::LOW_LATENCY`, presenting frame 2 guarantees frame 1's GPU work retired.
 pub(crate) const FLOATING_ZOOM_UNCLOAKED_REVEAL_FRAMES: u8 = 2;
-/// Natural angular frequency (rad/s) for the critically damped (`zeta = 1.0`) log-space spring:
-/// smooth velocity ramp on frame 1 (< 10% at 60Hz), ~180-250ms glide matching fullscreen smooth
-/// scroll responsiveness, zero overshoot, zero bounce.
+/// Critically damped (`zeta = 1.0`) log-space spring angular frequency (rad/s): smooth frame-1
+/// velocity ramp (< 10% at 60Hz), ~180-250ms glide matching fullscreen scroll, zero overshoot/bounce.
 pub(crate) const FLOATING_ZOOM_SPRING_OMEGA: f32 = 30.0;
 /// Stage 2 pan-return zone width as a fraction of window width (`25%` overhang above `cap_w`).
 pub(crate) const FLOATING_ZOOM_HOME_RETURN_ZONE_FRAC: f32 = 0.25;
@@ -42,8 +39,8 @@ pub(crate) const FLOATING_ZOOM_CEILING_PX: f32 = 1.0e9;
 /// 32.32 fixed-point unit (`2^32`).
 const SAMPLE_ONE: f64 = 4_294_967_296.0;
 
-/// Derives per-notch zoom multiplier from `config.zoom_step`, synced with fullscreen mode's
-/// `smooth_scroll_delta` accumulation (`config.zoom_step ^ 13` per Windows 3-line notch at 60Hz).
+/// Fullscreen-equivalent per-notch multiplier: `config.zoom_step ^ 13` (60Hz `smooth_scroll_delta`
+/// accumulation), clamped to `[1.05, MAX_FLOATING_ZOOM_PER_NOTCH]`; non-finite/`<= 1.0` -> default.
 pub(crate) fn effective_per_notch_factor(config_zoom_step: f32) -> f32 {
     if !config_zoom_step.is_finite() || config_zoom_step <= 1.0 {
         return DEFAULT_FLOATING_ZOOM_PER_NOTCH;
@@ -54,7 +51,7 @@ pub(crate) fn effective_per_notch_factor(config_zoom_step: f32) -> f32 {
         .clamp(1.05, MAX_FLOATING_ZOOM_PER_NOTCH)
 }
 
-/// Exact fractional notch factor: whole notches use `powi`, fractional remainder uses `powf`.
+/// Whole notches via `powi`, fractional remainder via `powf`.
 #[inline]
 pub(crate) fn notch_step_factor(per_notch: f32, notches: f32) -> f32 {
     let whole = notches.trunc();
@@ -97,7 +94,6 @@ impl PhysicalRect {
     }
 }
 
-/// Inputs required to seed a new `FloatingZoomState` from live window + media state.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FloatingZoomInit {
     pub(crate) window_rect: PhysicalRect,
@@ -112,7 +108,6 @@ pub(crate) struct FloatingZoomInit {
     pub(crate) inside_window_locked: bool,
 }
 
-/// Output of one evaluated frame of `FloatingZoomState`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FloatingZoomFrame {
     pub(crate) window_rect: PhysicalRect,
@@ -122,10 +117,11 @@ pub(crate) struct FloatingZoomFrame {
     pub(crate) settled: bool,
 }
 
-/// Center-anchored two-stage floating scroll-zoom state machine.
-///
-/// Invariant: `centre` is captured once on gesture start and never re-read from rounded rects.
-/// Invariant: outward tie-break quantization covers every pixel center -> 0px black bars, 0px wobble.
+/// Two-stage floating scroll-zoom state machine. Units: sizes physical px; screen coords for `centre`/
+/// `monitor_rect`/`anchor`/`last_window_rect`; `pan` window-local physical px; `vel_log` log-width/sec.
+/// Stage 1 (`drawn_w <= cap_w + 0.01`): window follows image, `pan` forced `(0, 0)`; Stage 2: window capped
+/// at `cap_w` (min `min_side_px`), image zooms/pans inside with free `pan`. Invariant: `centre` captured once;
+/// outward tie-break quantization covers every pixel center -> 0px black bars, 0px wobble.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FloatingZoomState {
     pub(crate) media_w: f32,
@@ -177,7 +173,7 @@ impl FloatingZoomState {
         };
 
         let drawn_w = (init.media_w * init.current_zoom * ppp).max(1.0);
-        // Aspect-locked floor so both window dimensions stay >= min_inner_size (0px black bars).
+        // Aspect-locked floor keeps both window dims >= min_inner_size; clamped to cap_w/drawn_w so entry never jumps.
         let min_side_px = (MIN_FLOATING_ZOOM_SIDE_PT * ppp).ceil().max(1.0);
         let min_aspect_w = min_side_px.max(min_side_px / aspect);
         let floor_w = min_aspect_w.min(cap_w).min(drawn_w).max(1.0);
@@ -218,8 +214,8 @@ impl FloatingZoomState {
         })
     }
 
-    /// Accumulates signed fractional wheel notches onto `toward_w` (never onto `drawn_w`)
-    /// and latches the physical screen cursor `anchor` for Stage 2 cursor-anchored zoom.
+    /// Accumulates signed fractional wheel notches onto `toward_w` (never `drawn_w`) and latches
+    /// a `Some` physical screen cursor as `anchor` (Stage 2 cursor-anchored zoom; `None` keeps prior).
     pub(crate) fn add_notches_at(&mut self, notches: f32, anchor: Option<(i32, i32)>) {
         if !notches.is_finite() || notches == 0.0 {
             return;
@@ -230,7 +226,7 @@ impl FloatingZoomState {
         let factor = notch_step_factor(self.per_notch, notches);
         let next = (self.toward_w * factor).clamp(self.floor_w, self.ceiling_w);
 
-        // Unlock inside-window lock once user zooms back to or below the locked window size.
+        // Zoom-out to/below the locked window size clears inside-window lock; cap_w = fit_monitor_w.max(cap_w).
         if self.inside_window_locked && notches < 0.0 && next <= self.cap_w + 0.01 {
             self.inside_window_locked = false;
             self.cap_w = self.fit_monitor_w.max(self.cap_w);
@@ -249,9 +245,8 @@ impl FloatingZoomState {
             && (self.vel_log.abs() * self.drawn_w) < FLOATING_ZOOM_SETTLED_VEL_PX_PER_SEC
     }
 
-    /// Advances the exact analytical critically damped log-space spring by `dt_secs`
-    /// (`zeta = 1.0`, zero overshoot, `C^1` continuous velocity, framerate-independent)
-    /// and evaluates the quantized window + sub-pixel picture rect.
+    /// Advances the exact analytic critically damped (`zeta = 1.0`) log-space spring by `dt_secs`
+    /// (zero overshoot, `C^1` velocity; framerate-independent up to `FLOATING_ZOOM_MAX_DT`) and evaluates the frame.
     pub(crate) fn step(&mut self, dt_secs: f32) -> FloatingZoomFrame {
         let prev_drawn_w = self.drawn_w;
         if self.is_settled() {
@@ -271,6 +266,7 @@ impl FloatingZoomState {
                 let unclamped_w = (target + new_x_err).exp();
                 let clamped_w = unclamped_w.clamp(self.floor_w, self.ceiling_w);
                 self.drawn_w = clamped_w;
+                // Clamp engaged: drop residual spring velocity so it cannot wind up against the bound.
                 self.vel_log = if (clamped_w - unclamped_w).abs() > 1e-3 {
                     0.0
                 } else {
@@ -286,13 +282,12 @@ impl FloatingZoomState {
         self.evaluate_frame(prev_drawn_w)
     }
 
-    /// Evaluates current state without advancing spring (used for frame-0 cover on zoom-out entry).
+    /// Evaluates current state without advancing the spring (zoom-out entry frame 0 and quiet-grace settle target).
     pub(crate) fn current_frame(&mut self) -> FloatingZoomFrame {
         self.evaluate_frame(self.drawn_w)
     }
 
-    /// Freezes spring at the exact currently-drawn size when interrupted by user input
-    /// so the window never jumps away from the user's cursor.
+    /// Freezes the spring at the currently-drawn size on user interrupt (no jump away from cursor) and evaluates the frame.
     pub(crate) fn freeze_for_interrupt(&mut self) -> FloatingZoomFrame {
         self.toward_w = self.drawn_w;
         self.vel_log = 0.0;
@@ -309,6 +304,7 @@ impl FloatingZoomState {
 
         let win_w = placed.width().max(1) as f32;
         let win_h = placed.height().max(1) as f32;
+        // 0.01px epsilon keeps float noise from flipping stage classification (same epsilon in lock unlock).
         let is_stage2 = self.drawn_w > self.cap_w + 0.01;
 
         let picture_rect = if !is_stage2 {
@@ -323,7 +319,7 @@ impl FloatingZoomState {
                 cover_h,
             )
         } else {
-            // Smooth Stage 1 -> Stage 2 crossing: scale only the overhang past `cap_w` around the cursor.
+            // Scale prev_drawn_w -> drawn_w about the clamped screen cursor (base clamps to cap_w on Stage 1 -> 2 crossing).
             let base_w = if prev_drawn_w <= self.cap_w + 0.01 {
                 self.cap_w
             } else {
@@ -352,6 +348,7 @@ impl FloatingZoomState {
                 (self.pan.0 * ratio, self.pan.1 * ratio)
             } else if let Some((ax, ay)) = self.anchor {
                 let (box_cx, box_cy) = placed.centre_f32();
+                // Clamp the latched screen cursor into the quantized window so pan stays cursor-anchored at edges.
                 let px = (ax as f32).clamp(placed.left as f32, placed.right as f32);
                 let py = (ay as f32).clamp(placed.top as f32, placed.bottom as f32);
                 let exact_img_cx = box_cx + self.pan.0;
@@ -381,7 +378,7 @@ impl FloatingZoomState {
         }
     }
 
-    /// Converts settled state back to exact `(eframe_zoom, eframe_offset_pt)` for 0px handoff pop.
+    /// Exact `(eframe_zoom, eframe_offset_pt)` for 0px handoff pop; Stage 1 uses quantized `last_window_rect`, Stage 2 `drawn_w` + `pan / ppp`.
     pub(crate) fn to_eframe_state(self, pixels_per_point: f32) -> (f32, (f32, f32)) {
         let ppp = pixels_per_point.max(0.01);
         let is_stage2 = self.drawn_w > self.cap_w + 0.01;
@@ -474,16 +471,16 @@ pub(crate) struct PendingZoomStageClick {
     pub(crate) modifiers: ZoomStageModifiers,
 }
 
-/// Recorded unmodified primary click that completed on `zoom_hwnd`, used to detect
-/// split double-clicks where click 1 hits `zoom_hwnd` and click 2 hits `main_hwnd`.
+/// Unmodified primary click completed on `zoom_hwnd` (completion time + physical screen point), used
+/// to promote a second `zoom_hwnd` press or a split `main_hwnd` press to a double-click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LastZoomStagePrimaryClick {
     pub(crate) at: std::time::Instant,
     pub(crate) screen_pt: (i32, i32),
 }
 
-/// Accumulated mouse interactions captured on `zoom_hwnd` while a floating zoom session
-/// is settling/revealing `main_hwnd`, so zero clicks/drags/double-clicks/right-clicks are lost.
+/// Mouse interactions captured on `zoom_hwnd` across the whole session (`Travelling`/`Settling`/reveal),
+/// handed off on reveal so zero clicks/drags/double-clicks/right-clicks are lost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingZoomStageInputs {
     pub(crate) primary_down: Option<PendingZoomStageClick>,
@@ -491,6 +488,7 @@ pub(crate) struct PendingZoomStageInputs {
     pub(crate) primary_double_click: Option<PendingZoomStageClick>,
     pub(crate) secondary_down: Option<PendingZoomStageClick>,
     pub(crate) secondary_click: Option<PendingZoomStageClick>,
+    /// `middle_down.1` = still_down (set false by `MiddleUp`).
     pub(crate) middle_down: Option<(PendingZoomStageClick, bool)>,
     pub(crate) extra1_down: Option<PendingZoomStageClick>,
     pub(crate) extra2_down: Option<PendingZoomStageClick>,
@@ -548,9 +546,8 @@ impl PendingZoomStageInputs {
                 screen_pt,
                 modifiers,
             } => {
-                // Promote a second unmodified primary click on `zoom_hwnd` within double-click
-                // time and tolerance directly to `primary_double_click`, even when slight hand
-                // tremor exceeded Windows' tiny 4px `SM_CXDOUBLECLK` box and prevented `WM_LBUTTONDBLCLK`.
+                // Promote a second unmodified primary press on `zoom_hwnd` within double-click time/
+                // tolerance to `primary_double_click`, covering tremor outside `SM_CXDOUBLECLK` / missing `WM_LBUTTONDBLCLK`.
                 if !modifiers.any()
                     && is_split_double_click(
                         self.primary_click_completed,
@@ -679,7 +676,6 @@ impl PendingZoomStageInputs {
     }
 }
 
-/// Native primary button event on `main_hwnd`, fed into `FloatingPrimaryDoubleClickState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FloatingPrimaryEvent {
     Down {
@@ -694,12 +690,10 @@ pub(crate) enum FloatingPrimaryEvent {
     OtherButtonDown,
 }
 
-/// Unified primary double-click tracker across `zoom_hwnd` and `main_hwnd`.
-///
-/// Tracks raw physical screen coordinates and client-space UI-blocking checks directly from
-/// Win32 button events so floating-mode double-click works 100% reliably even when the cursor
-/// never moves a single pixel after zoom, while preventing duplicate firing when `egui` also
-/// emits `button_double_clicked(Primary)` on the matching second-click release.
+/// Unified primary double-click tracker across `zoom_hwnd` and `main_hwnd`, working from raw Win32
+/// physical screen coords + client-space UI-block checks so stationary double-clicks after zoom fire
+/// reliably; suppresses the matching `egui` `button_double_clicked(Primary)` release once when the
+/// press was already handled natively.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FloatingPrimaryDoubleClickState {
     pub(crate) pending_down: Option<(i32, i32)>,
@@ -820,8 +814,8 @@ impl FloatingPrimaryDoubleClickState {
     }
 }
 
-/// True when a primary press on `main_hwnd` completes a split double-click whose first
-/// click landed on `zoom_hwnd` within `max_interval` and `double_click_tol`.
+/// True when a primary press completes a double-click: the previous completed click is within
+/// `max_interval` and `double_click_tol` (shared by `zoom_hwnd` promotion and `main_hwnd` split clicks).
 pub(crate) fn is_split_double_click(
     last_click: Option<LastZoomStagePrimaryClick>,
     now: std::time::Instant,
@@ -841,8 +835,7 @@ pub(crate) fn is_split_double_click(
         )
 }
 
-/// Resolves a split secondary click (`WM_RBUTTONDOWN` on `zoom_hwnd`, release on `main_hwnd`):
-/// returns `Some` with the release coordinates if the pointer stayed within `click_tol`.
+/// Resolves split secondary click (`WM_RBUTTONDOWN` on `zoom_hwnd`, release on `main_hwnd`); `Some` if within `click_tol`.
 pub(crate) fn resolve_split_secondary_click(
     pending: Option<PendingZoomStageClick>,
     release_pt: (i32, i32),
@@ -859,8 +852,7 @@ pub(crate) fn resolve_split_secondary_click(
     }
 }
 
-/// True when `handle_input` mutated `(zoom_target, offset)` after a keyboard interrupt synced
-/// the floating zoom stage, meaning the stage must immediately reveal without overwriting them.
+/// True when `handle_input` mutated `(zoom_target, offset)` after a keyboard interrupt synced the stage (reveal without overwriting).
 pub(crate) fn key_interrupt_mutated_view(
     synced_zoom_target: f32,
     synced_offset: (f32, f32),
@@ -884,8 +876,8 @@ pub(crate) enum FloatingZoomDragTakeover {
     PanImage { start_cursor_phys: (f32, f32) },
 }
 
-/// Resolves whether a captured `PendingPrimaryDrag` should engage Phase 1 window move,
-/// Phase 2 image pan, or nothing (e.g., if LMB was already released before reveal).
+/// Resolves a captured `PendingPrimaryDrag` to Phase 1 window move, Phase 2 image pan, or `None`
+/// (fullscreen, button released, primary pan unbound, or no pending drag).
 pub(crate) fn resolve_floating_zoom_drag_takeover(
     pending: Option<PendingPrimaryDrag>,
     primary_still_down: bool,
@@ -909,8 +901,7 @@ pub(crate) fn resolve_floating_zoom_drag_takeover(
     }
 }
 
-/// Applies one physical-pixel cursor delta to floating-mode image pan offset (in logical points),
-/// allowing free panning across any DPI scale.
+/// Applies a physical-pixel cursor delta to floating-mode image pan offset (logical pt), allowing free pan across DPI scales.
 pub(crate) fn apply_floating_pan_step_phys(
     current_offset_pt: (f32, f32),
     prev_cursor_phys: (f32, f32),
@@ -923,11 +914,10 @@ pub(crate) fn apply_floating_pan_step_phys(
     (current_offset_pt.0 + dx, current_offset_pt.1 + dy)
 }
 
-/// Monotonic ease factor in `[0, 1]` that returns Stage 2 pan to `(0, 0)` over the final
-/// `25%` of window width of overhang when zooming out toward `cap_w`.
-///
-/// Uses `t^2` (`<= t` on `[0, 1]`) so pan always shrinks at least as fast as overhang (zero
-/// edge black bars even at extreme corners) with zero-velocity arrival at `t = 0`.
+/// Monotonic ease factor in `[0, 1]` for Stage 2 pan return: pan follows `pan_0 * home_share(overhang, win_w)`
+/// over the final 25% of window width of overhang above `cap_w` (`1.0` outside the zone). `t^2` (`<= t`)
+/// shrinks pan at least as fast as overhang (no edge black bars at extreme corners) and arrives at
+/// `(0, 0)` with zero velocity at `t = 0`.
 pub(crate) fn home_share(overhang: f32, window: f32) -> f32 {
     let zone = window * FLOATING_ZOOM_HOME_RETURN_ZONE_FRAC;
     if zone <= 0.0 || overhang >= zone {
@@ -954,8 +944,8 @@ pub(crate) fn floating_image_exceeds_window_size(
     if exceeds_x && exceeds_y {
         return true;
     }
-    // Single-axis overhang: Stage 1 cover-fit matches the other axis to the window edge and
-    // leaves <= 2 physical px of aspect-quantization slack when shrunk to fit the overhanging axis.
+    // Single-axis overhang counts as Stage 1 quantization slack (false) only if the other axis is at
+    // the window edge (<= 1.5px) and `min(overhang, containment gap) <= 2` physical px.
     let dw = display_size_pt.0 * ppp;
     let dh = display_size_pt.1 * ppp;
     let ww = window_size_pt.0 * ppp;
@@ -1027,14 +1017,13 @@ pub(crate) fn quantize_and_clamp_window(
     PhysicalRect::new(left, top, right, bottom)
 }
 
-/// True when a floating zoom session genuinely lost window focus mid-gesture.
-/// Hover-scrolling an unfocused floating window (`started_focused == false`) must NOT abort.
+/// True only for focused -> unfocused sessions; hover-scrolling an unfocused window (`started_focused == false`) must NOT abort.
 pub(crate) fn should_abort_for_focus_loss(started_focused: bool, currently_focused: bool) -> bool {
     started_focused && !currently_focused
 }
 
-/// True when `Travelling` should transition to `Settling`.
-/// Any click, drag, key press, or genuine focus loss bypasses the quiet settle grace immediately (0ms).
+/// True when `Travelling` should enter `Settling`: `soft_interrupt` (click/drag/key/focus loss) bypasses
+/// the quiet grace immediately (0ms); otherwise needs no pending wheel and `settled_since` >= grace.
 pub(crate) fn should_enter_settling_from_travelling(
     settled_since: Option<std::time::Instant>,
     now: std::time::Instant,
@@ -1051,9 +1040,8 @@ pub(crate) fn should_enter_settling_from_travelling(
         .is_some_and(|since| now.saturating_duration_since(since) >= FLOATING_ZOOM_SETTLE_GRACE)
 }
 
-/// Exact 1x DWM VSync pacing decision before committing a `Travelling` layered frame.
-/// Uses `DwmGetCompositionTimingInfo().cRefresh` when available; falls back safely to measuring
-/// external `SwapBuffers` elapsed time since `last_update_exit` when DWM timing is unavailable.
+/// True when a `Travelling` layered commit must call `DwmFlush()` first: same `cRefresh` as the last
+/// commit, or DWM timing unavailable and `now - last_update_exit < 2ms` (non-VSynced `SwapBuffers`).
 pub(crate) fn needs_dwm_flush_before_commit(
     current_c_refresh: Option<u64>,
     last_committed_c_refresh: Option<u64>,
@@ -1080,8 +1068,7 @@ pub(crate) enum FloatingZoomSettleAction {
     Reveal { needs_dwm_flush: bool },
 }
 
-/// True when `Settling` must call `DwmFlush()` before hiding `zoom_hwnd` so DWM is guaranteed
-/// to have composited the first uncloaked `main_hwnd` frame.
+/// True when `Settling` must `DwmFlush()` before hiding `zoom_hwnd` (first uncloaked `main_hwnd` frame not yet composited).
 pub(crate) fn settling_reveal_needs_dwm_flush(
     current_c_refresh: Option<u64>,
     first_uncloaked_c_refresh: Option<u64>,
@@ -1093,6 +1080,8 @@ pub(crate) fn settling_reveal_needs_dwm_flush(
 }
 
 /// Pure state-machine step for two-phase `Settling` reveal behind opaque `zoom_hwnd`.
+/// Priority: 500ms hard ceiling -> uncloaked wait/reveal -> `UncloakUnderStage` -> 150ms soft fallback
+/// (requires >=1 painted frame) -> `WaitCloaked`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_floating_zoom_settle(
     client_matches: bool,
@@ -1140,8 +1129,7 @@ pub(crate) fn evaluate_floating_zoom_settle(
     FloatingZoomSettleAction::WaitCloaked
 }
 
-/// True when wheel ticks arrived during `Settling` reveal and we should re-cloak `main_hwnd`
-/// and resume `Travelling` without hiding `zoom_hwnd`.
+/// True when wheel ticks arrived in `Settling` reveal (no mouse/soft interrupt, capture allowed): re-cloak `main_hwnd`, resume `Travelling` without hiding `zoom_hwnd`.
 pub(crate) fn should_reenter_travelling_before_hide(
     had_mouse_inputs: bool,
     soft_interrupt: bool,
@@ -1151,9 +1139,8 @@ pub(crate) fn should_reenter_travelling_before_hide(
     !had_mouse_inputs && !soft_interrupt && capture_allowed && pending_wheel_delta != 0
 }
 
-/// True when a keyboard-interrupted zoom session has painted at least two non-`Travelling`
-/// frames on `main_hwnd` (so Frame 1's GPU work has retired on Frame 2's swapchain acquire)
-/// and may safely uncloak and hide `zoom_hwnd`.
+/// True when a keyboard-interrupted session has painted >= 2 non-`Travelling` (`Settling`) frames on
+/// `main_hwnd` (Frame 2's swapchain acquire retires Frame 1's GPU work), so reveal is safe.
 pub(crate) fn key_interrupt_ready_to_reveal(painted_frames: u8) -> bool {
     painted_frames >= 2
 }
@@ -1162,9 +1149,8 @@ pub(crate) fn key_interrupt_ready_to_reveal(painted_frames: u8) -> bool {
 /// RAW is ~17 MB and stays cache-resident while the CPU resampler walks it per frame.
 pub(crate) const FLOATING_ZOOM_PROXY_MAX_LONG_SIDE: u32 = 2560;
 
-/// Proxy target long side for a travel destination: twice the window size (so the
-/// proxy still covers a 2x zoom-in), capped at [`FLOATING_ZOOM_PROXY_MAX_LONG_SIDE`].
-/// `None` when the source already fits the target, so the full source is used.
+/// Proxy dims for `target_w/h`: long side = 2x the longer target side (the cap when target is 0),
+/// clamped to [`FLOATING_ZOOM_PROXY_MAX_LONG_SIDE`]; `None` if a source dim is 0 or the source fits.
 pub(crate) fn floating_zoom_proxy_dimensions(
     src_w: u32,
     src_h: u32,
@@ -1190,7 +1176,7 @@ pub(crate) fn floating_zoom_proxy_dimensions(
     (w < src_w || h < src_h).then_some((w, h))
 }
 
-/// L3-resident downscaled copy of the floating-zoom source, built once per gesture.
+/// L3-resident downscaled source copy; rebuilt whenever `matches_buffer` fails (buffer swap/navigation/animation).
 #[derive(Clone, Debug)]
 pub(crate) struct FloatingZoomSourceProxy {
     pub(crate) pixels: Vec<u8>,
@@ -1204,8 +1190,7 @@ pub(crate) struct FloatingZoomSourceProxy {
 }
 
 impl FloatingZoomSourceProxy {
-    /// Builds the proxy with the SIMD resizer (bilinear) so the one-off cost stays off
-    /// the per-frame path; `None` when no proxy is needed or the resize fails.
+    /// Builds via SIMD `fast_image_resize` (`Triangle` -> Bilinear) off the frame path; `None` if unneeded/fails/length mismatch.
     pub(crate) fn build(
         src_rgba: &[u8],
         src_w: u32,
@@ -1235,20 +1220,19 @@ impl FloatingZoomSourceProxy {
         })
     }
 
-    /// True when this proxy was built from exactly this source frame.
+    /// True when dimensions match the source frame (`src_ptr` NOT checked; see `matches_buffer`).
     pub(crate) fn matches_source(&self, src_w: u32, src_h: u32) -> bool {
         self.src_width == src_w && self.src_height == src_h
     }
 
-    /// True when this proxy was built from exactly this pixel buffer.
+    /// True when built from this exact pixel buffer (`src_ptr` + dimensions).
     pub(crate) fn matches_buffer(&self, src_rgba: &[u8], src_w: u32, src_h: u32) -> bool {
         self.src_ptr == src_rgba.as_ptr() as usize && self.matches_source(src_w, src_h)
     }
 }
 
-/// Identity of the last DIB contents committed to the layered stage window. When the
-/// next frame's key matches, only the window moved (pure pan): the DIB can be
-/// repositioned without re-running the CPU resampler.
+/// Identity of the last successfully committed layered-stage DIB (source + picture rect + flips + bg + size).
+/// Equal key next frame = pure window move: reposition without re-running the CPU resampler.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FloatingZoomPanKey {
     pub(crate) win_w: u32,
@@ -1262,9 +1246,8 @@ pub(crate) struct FloatingZoomPanKey {
     pub(crate) bg_rgb: [u8; 3],
 }
 
-/// True when the drawn picture fits the proxy resolution pixel-for-pixel, so the
-/// proxy can serve the frame; past that the zoom target exceeds the proxy and the
-/// full source must be resampled instead.
+/// True when the drawn picture fits the proxy resolution (`picture_w/h` finite and >= 1 and
+/// <= `proxy_w/h`), so the proxy can serve the frame; beyond that resample the full source.
 pub(crate) fn floating_zoom_should_use_proxy(
     picture_w: f32,
     picture_h: f32,
@@ -1279,12 +1262,11 @@ pub(crate) fn floating_zoom_should_use_proxy(
         && picture_h <= proxy_h as f32
 }
 
-/// Multithreaded 32.32 fixed-point bilinear resampler: straight RGBA8 -> opaque premultiplied BGRA8.
-///
-/// Output alpha is always 255 (composited over `bg_rgb`) so layered hit-testing covers every pixel
-/// and transparent images match `eframe`'s opaque background identically.
-/// Writes `(0..dst_w, 0..dst_h)` into a buffer whose row stride is `dst_stride_pixels >= dst_w`,
-/// allowing capacity-reused DIB sections without per-frame kernel reallocation.
+/// Multithreaded 32.32 fixed-point bilinear resampler: straight RGBA8 -> opaque BGRA8 composited
+/// over `bg_rgb` (alpha 255; opaque for layered hit-testing, matching eframe's opaque background).
+/// `exact = (left, top, width, height)` in dst physical px; outside pixel centers get `bg_rgb`.
+/// Writes `(0..dst_w, 0..dst_h)`, stride `dst_stride_pixels >= dst_w` (padding untouched).
+/// No-op on invalid dims/stride/exact/short buffers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resample_rgba_to_bgra(
     src_rgba: &[u8],
@@ -1343,10 +1325,7 @@ pub(crate) fn resample_rgba_to_bgra(
         bg_g: bg_rgb[1] as u32,
         bg_b: bg_rgb[2] as u32,
         bg_pixel: [bg_rgb[2], bg_rgb[1], bg_rgb[0], 255],
-        // Destination pixel index ranges whose pixel center `(dst + 0.5)` lies inside
-        // `[exact.0, exact.0 + exact.2) x [exact.1, exact.1 + exact.3)`.
-        // Pixels outside this rect are filled with opaque `bg_rgb` (no edge smearing on free Stage 2 pan),
-        // while Stage 1 cover-fit rects always cover `[0, dst_w) x [0, dst_h)` with 0px background bars.
+        // Destination index ranges whose pixel centers `(dst + 0.5)` fall inside `exact` (outside -> opaque `bg_rgb`).
         x_min: (exact.0 as f64 - 0.5).ceil().clamp(0.0, dst_w as f64) as usize,
         x_max: ((exact.0 as f64 + exact.2 as f64 - 0.5)
             .ceil()
@@ -1412,9 +1391,8 @@ fn resample_rgba_to_bgra_band(
     band_buf: &mut [u8],
 ) {
     let dst_visible_bytes = params.dst_w * 4;
-    // Column map (source left tap + horizontal weight per dst x) is row-invariant:
-    // computing it once per band removes the per-pixel clamp/flip/shift work from
-    // the row loop. Same incremental fixed-point walk the row loop used before.
+    // Column map (source left tap + horizontal 8-bit weight per dst x) is row-invariant: compute
+    // once per band so the row loop skips per-pixel clamp/flip/shift fixed-point math.
     let col_count = params.x_max.saturating_sub(params.x_min);
     let mut col_map: Vec<(u32, u32)> = Vec::with_capacity(col_count);
     {
@@ -1463,8 +1441,7 @@ fn resample_rgba_to_bgra_band(
             &params.src_rgba[top_row * params.src_row_bytes..(top_row + 1) * params.src_row_bytes];
         let bottom = &params.src_rgba
             [bottom_row * params.src_row_bytes..(bottom_row + 1) * params.src_row_bytes];
-        // Pixel-slice views: one bounds-checked array load per tap instead of four
-        // per-channel byte loads (identical fixed-point math below).
+        // Pixel-slice views (as_chunks<4>): one bounds-checked array load per tap instead of four byte loads.
         let top_px = top.as_chunks::<4>().0;
         let bottom_px = bottom.as_chunks::<4>().0;
         let top_w = 256 - wy;
@@ -1503,8 +1480,7 @@ fn resample_rgba_to_bgra_band(
                 + (br[2] as u32) * br_w
                 + 32_768)
                 >> 16) as u8;
-            // Opaque tap sets (the photo norm) yield a==255 exactly: weights sum to
-            // 65536, so the alpha blend is skipped instead of computed per pixel.
+            // All-opaque taps (photo norm) yield a==255 exactly (weights sum to 65536): skip alpha blend.
             let a = if tl[3] == 255 && tr[3] == 255 && bl[3] == 255 && br[3] == 255 {
                 255
             } else {
@@ -1817,7 +1793,7 @@ mod tests {
         assert_eq!(frame.window_rect.width(), 600);
         assert!(state.inside_window_locked);
 
-        // Zoom back out past 600 -> detent at 600 and unlocks.
+        // Zoom out far below cap -> target hits floor and inside-window lock clears (cap_w restored to 1440).
         state.add_notches(-10.0);
         assert!(!state.inside_window_locked);
         assert!((state.cap_w - 1440.0).abs() < 1e-2);
@@ -1884,14 +1860,11 @@ mod tests {
             false,
             false,
         );
-        // (0,0) = opaque red -> BGRA [0, 0, 255, 255]
+        // Expected BGRA: (0,0) red [0,0,255,255]; (1,0) 50% green over bg(20,40,60), a=255; (0,1) blue [255,0,0,255]; (1,1) bg [60,40,20,255].
         assert_eq!(&dst[0..4], &[0, 0, 255, 255]);
-        // (1,0) = 50% green over bg(20,40,60) -> alpha=255
         assert_eq!(dst[7], 255);
         assert!(dst[5] > 140 && dst[5] < 155, "blended g={}", dst[5]);
-        // (0,1) = opaque blue -> BGRA [255, 0, 0, 255]
         assert_eq!(&dst[8..12], &[255, 0, 0, 255]);
-        // (1,1) = transparent -> exact bg in BGRA [60, 40, 20, 255]
         assert_eq!(&dst[12..16], &[60, 40, 20, 255]);
 
         // Horizontal + vertical flip swaps (0,0) and (1,1).
@@ -2143,7 +2116,7 @@ mod tests {
         let expected_u = local_cx / 1440.0;
         let expected_v = local_cy / 1080.0;
 
-        // Multi-step exponential chase zoom-in into Stage 2: image point under cursor stays invariant.
+        // Multi-step spring chase zoom-in into Stage 2: image point under cursor stays invariant.
         state.add_notches_at(6.0, Some(cursor));
         let mut frame = state.current_frame();
         for _ in 0..120 {
@@ -2211,7 +2184,7 @@ mod tests {
         assert!((f0.picture_rect.1 - frame.picture_rect.1).abs() < 1e-2);
         assert!((f0.picture_rect.2 - frame.picture_rect.2).abs() < 1e-2);
 
-        // Zoom all the way back to cap -> pan eases smoothly to (0.0, 0.0) with zero black bars.
+        // Zoom out through cap to floor -> pan eases smoothly to (0.0, 0.0) with zero black bars.
         resumed.add_notches_at(-20.0, Some(cursor));
         let mut prev_pan_len = (resumed.pan.0.hypot(resumed.pan.1)) + 1.0;
         for _ in 0..160 {
@@ -2561,8 +2534,8 @@ mod tests {
         assert!(inputs.primary_down.is_none());
         assert!(inputs.primary_click_completed.is_none());
 
-        // Second unmodified PrimaryDown within human tremor radius (8px, beyond Windows' 4px SM_CXDOUBLECLK)
-        // and human cadence (420ms) also promotes directly to `primary_double_click`.
+        // Second unmodified PrimaryDown 380ms after click 1 completed (420ms after click 1 down),
+        // dx=5/dy=4 px from click 1's up point -> within tolerance, promotes to `primary_double_click`.
         let mut tremor_inputs = PendingZoomStageInputs::default();
         tremor_inputs.record_event(
             ZoomStageMouseEvent::PrimaryDown {
@@ -2634,7 +2607,7 @@ mod tests {
         let first_click = inputs.primary_click_completed;
         assert!(first_click.is_some());
 
-        // Normal human cadence (440ms) and 8px tremor -> triggers split double-click.
+        // Human cadence (440ms) and (8, 6)px tremor from click-1 up point -> within time/tolerance.
         assert!(is_split_double_click(
             first_click,
             t0 + std::time::Duration::from_millis(440),
@@ -2925,8 +2898,7 @@ mod tests {
             .unwrap()
         };
 
-        // 1. Single-notch zoom-in: smooth velocity ramp on frame 1 (< 10%, not 32% punch)
-        //    and strictly monotonic with zero overshoot/bounce.
+        // 1. Single-notch zoom-in: frame-1 ramp < 10% of notch at 60Hz; strictly monotonic, zero overshoot/bounce.
         let mut s60 = make_state();
         let start_w = s60.drawn_w;
         s60.add_notches(1.0);
@@ -2985,8 +2957,7 @@ mod tests {
         let mut a144 = make_state();
         a60.add_notches(3.0);
         a144.add_notches(3.0);
-        // Advance both by 100ms (6 steps at 60Hz, 14.4 -> check at 5/12s = 25 steps @ 60Hz vs 60 steps @ 144Hz,
-        // and at 1/12s = 5 steps @ 60Hz vs 12 steps @ 144Hz).
+        // Compare at t=83.3ms (5 steps @60Hz vs 12 @144Hz) and t=250ms (15 vs 36 steps).
         for _ in 0..5 {
             let _ = a60.step(1.0 / 60.0);
         }
@@ -3040,8 +3011,7 @@ mod tests {
         assert!(s60.toward_w < s60.cap_w);
         assert!(s144.toward_w < s144.cap_w);
 
-        // Compare mid-return at t = 1/30s = 33.33ms (2 steps @ 60Hz vs 5 steps @ 144Hz -> use 5/120s = 41.67ms:
-        // 5 steps @ 120Hz vs 6 steps @ 144Hz, or 1/24s = 41.67ms).
+        // Mid-return check at t=41.67ms: 5 steps of 1/120s (variable `s60`) vs 6 steps of 1/144s.
         for _ in 0..5 {
             let _ = s60.step(1.0 / 120.0);
         }
@@ -3075,9 +3045,7 @@ mod tests {
         let dbl_tol = (12, 12);
         let base_t = std::time::Instant::now();
 
-        // Simulate settling after Stage 1 shrink, Stage 1 grow, Stage 1->2, and Stage 2:
-        // In all four cases, the user performs a double-click at a completely stationary
-        // physical screen point (zero mouse movement between reveal, click 1, and click 2).
+        // All four settle scenarios: stationary point (zero cursor movement across reveal, click 1 and click 2).
         let scenarios = [
             ("stage1_shrink", -2.0, (960, 540), (200, 150)),
             ("stage1_grow", 2.0, (960, 540), (500, 380)),
@@ -3494,7 +3462,7 @@ mod tests {
                 src.push(if (x + y) % 5 == 0 { 180 } else { 255 });
             }
         }
-        // Large enough dst_h to guarantee multi-band rayon execution (`>= 32 * threads`).
+        // dst_h=384 keeps rows/32 >= 12, so rayon runs multi-band whenever available_parallelism >= 2.
         let dst_w = 320u32;
         let dst_h = 384u32;
         let dst_stride = 512usize;
@@ -3734,7 +3702,7 @@ mod tests {
     #[test]
     fn settle_gates_uncloak_on_renderable_media_and_client_match() {
         let short = std::time::Duration::from_millis(10);
-        // Client matches, but LOD cache hit hasn't uploaded GPU texture yet -> stay cloaked.
+        // Client matches, but renderable media texture is not ready yet -> stay cloaked.
         assert_eq!(
             evaluate_floating_zoom_settle(true, false, 1, false, 0, None, Some(10), short),
             FloatingZoomSettleAction::WaitCloaked
@@ -3835,9 +3803,8 @@ mod tests {
         assert!(key_interrupt_ready_to_reveal(3));
     }
 
-    /// Floating-zoom CPU resample cost at 1080p/1440p/4K over a synthetic
-    /// 7968x5320 (162 MiB) source: full source vs the L3-resident proxy the travel
-    /// loop now reads (pure-pan frames skip the resample entirely via DIB reuse).
+    /// Floating-zoom CPU resample cost at 1080p/1440p/4K over a synthetic 7968x5320 (162 MiB) source:
+    /// full source vs L3-resident travel proxy (pure-pan frames skip resampling via DIB reuse).
     ///
     /// Run with: `cargo test --release bench_floating_zoom_resample -- --ignored --nocapture`
     #[test]
@@ -3858,7 +3825,7 @@ mod tests {
             ("1440p", 2560, 1440),
             ("4K", 3840, 2160),
         ] {
-            // Cover-fit picture rect (what the travel state produces at fit size).
+            // Centered cover-fit picture rect for dst (Stage 1 fit-size geometry).
             let scale = (dst_w as f32 / src_w as f32).max(dst_h as f32 / src_h as f32);
             let pic_w = src_w as f32 * scale;
             let pic_h = src_h as f32 * scale;

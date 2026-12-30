@@ -1,4 +1,4 @@
-//! Shortcut help tab.
+//! Shortcut help tab: label/row formatting (`labels`) and the Help tab body (`tab`).
 
 #![allow(unused_imports)]
 

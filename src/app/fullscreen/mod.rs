@@ -1,4 +1,5 @@
-//!
+//! Fullscreen helpers: Long Strip reset, orientation/rotation/flip state, per-image view-state
+//! memory, floating/fullscreen transition snapshots and Long Strip entry-fit zoom.
 
 #![allow(unused_imports)]
 

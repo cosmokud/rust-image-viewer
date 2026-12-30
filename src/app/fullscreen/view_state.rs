@@ -1,4 +1,5 @@
-//!
+//! Fullscreen view-state memory: per-path solo camera save/clear, floating->fullscreen carry,
+//! floating-window transition snapshot with DPI rescale, and Long Strip entry-fit zoom.
 
 #![allow(unused_imports)]
 
@@ -7,6 +8,8 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn remember_current_fullscreen_view_state(&mut self) {
+        // Solo fullscreen only (strip/grid own their camera); sets the flag then saves (which
+        // itself no-ops for a placeholder/pending load with no settled camera).
         if !self.mode().is_fullscreen() || self.mode().is_manga() {
             return;
         }
@@ -26,6 +29,8 @@ impl ImageViewer {
     }
 
     pub(crate) fn clear_fullscreen_view_states_for_exit_if_needed(&mut self) {
+        // Fullscreen exit: drop every per-path memory unless the config keeps it in RAM; always
+        // reset the current-view flag.
         if !self.config.fullscreen_remember_view_state_in_ram {
             self.fullscreen_view_states.clear();
         }
@@ -37,6 +42,8 @@ impl ImageViewer {
         entering_fullscreen: bool,
         entering_titlebar_strip: bool,
     ) {
+        // Carry floating zoom/pan into fullscreen only from floating solo, not titlebar-strip
+        // re-entry, and only with fullscreen_reset_fit_on_mode_switch == false; else clear stale.
         if entering_fullscreen
             && !self.mode().is_fullscreen()
             && self.mode().is_solo()
@@ -53,11 +60,11 @@ impl ImageViewer {
         }
     }
 
-    /// Captures the `#1` floating window state just before entering fullscreen.
-    ///
-    /// Runs after any active floating zoom stage has been cancelled/landed so `main_hwnd` holds
-    /// the live settled rectangle. Non-floating entries (and titlebar-strip reentry) clear the
-    /// snapshot instead of carrying a stale one.
+    /// Capture the `#1` floating window state just before entering fullscreen from floating solo.
+    /// Caller runs after `cancel_floating_zoom_stage_immediately()` so the live `main_hwnd` rect
+    /// is settled. Clears the snapshot for non-floating entries, titlebar-strip re-entry, startup
+    /// (window not shown), hidden/parked window, missing outer rect, or invalid ppp; `inner_size`
+    /// falls back viewport inner_rect -> content_rect (> 0) -> outer rect / ppp.
     pub(crate) fn capture_floating_transition_snapshot(
         &mut self,
         ctx: &egui::Context,
@@ -109,6 +116,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn apply_pending_floating_fullscreen_view_state(&mut self) -> bool {
+        // One-shot carry-in: restore floating zoom/pan, zero zoom velocity, reset precise rotation, mark view memory.
         let Some(state) = self.pending_floating_fullscreen_view_state.take() else {
             return false;
         };
@@ -123,6 +131,8 @@ impl ImageViewer {
     }
 
     pub(crate) fn long_strip_fit_zoom_for_media_height(&self, img_h: f32) -> Option<f32> {
+        // Long Strip entry fit: img_h > screen_h -> 1.0 (base fit already scales it to screen
+        // height); shorter media scales up by screen_h/img_h; clamp_zoom bounds the result.
         if img_h <= 0.0 {
             return None;
         }
@@ -147,7 +157,8 @@ impl FloatingTransitionSnapshot {
         )
     }
 
-    /// Logical value scale preserving physical sizes when the DPI changed in fullscreen.
+    /// Logical scale (`self.ppp / current_ppp`) preserving physical sizes when DPI changed in
+    /// fullscreen; 1.0 if either ppp is non-finite or <= 0.01.
     pub(crate) fn dpi_scale(&self, current_ppp: f32) -> f32 {
         if self.ppp.is_finite() && self.ppp > 0.01 && current_ppp.is_finite() && current_ppp > 0.01
         {

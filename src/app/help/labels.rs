@@ -1,4 +1,4 @@
-//! Key/action help labels.
+//! Help-tab label formatting: InputBinding -> display string, action binding lists, and shortcut help rows.
 
 #![allow(unused_imports)]
 
@@ -140,14 +140,14 @@ impl ImageViewer {
         detail: &str,
     ) {
         let palette = ui_palette_for_ui(ui);
-        // Inside `ui.horizontal` labels never wrap on their own, and a long binding CSV used to
-        // stretch the whole dialog. Bound both columns explicitly and wrap the text.
+        // Inside `ui.horizontal_top` labels never wrap on their own, and a long binding CSV used
+        // to stretch the whole dialog. Bound both columns explicitly and wrap the text.
         let total_width = ui.available_width();
         let trigger_width = 248.0_f32.min((total_width * 0.42).max(120.0));
         let text_width = (total_width - trigger_width - 16.0).max(160.0);
         ui.horizontal_top(|ui| {
-            // Filled chip, no stroke, and real padding: the old 1px stroke frame both aliased and
-            // left the binding text almost touching its border.
+            // Filled chip, no stroke, 11px horizontal inner margin: the old 1px stroke frame
+            // aliased and left text almost touching the border. Widths below subtract 2*11 to match.
             egui::Frame::NONE
                 .fill(palette.surface)
                 .corner_radius(8.0)
