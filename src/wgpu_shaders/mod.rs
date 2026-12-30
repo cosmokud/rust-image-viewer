@@ -27,14 +27,14 @@ pub enum GpuVideoSurfaceKind {
     D3d,
 }
 
-/// Registers both the NV12 and zero-copy D3D video pipelines in `callback_resources`.
+/// Registers both video pipelines eagerly (used by `--probe-gpu-play`; app paths init lazily).
 pub fn register_video_shader_resources(render_state: &egui_wgpu::RenderState) {
     nv12_video::register_nv12_video_resources(render_state);
     d3d_video::register_d3d_video_resources(render_state);
 }
 
-/// Uploads or imports `frame` into the matching GPU video surface for `key`, clearing any stale
-/// surface of the opposite shader kind so `Solo` / `Manga(idx)` / `Stash` stay mutually exclusive.
+/// Uploads/imports `frame` for `key`, evicting the other shader kind at that key so each
+/// key holds one kind; failed uploads and CPU `Rgba` frames drop both kinds and return `None`.
 pub fn upload_gpu_video_frame(
     render_state: &egui_wgpu::RenderState,
     key: VideoSurfaceKey,
@@ -66,7 +66,7 @@ pub fn upload_gpu_video_frame(
     }
 }
 
-/// Paints whichever GPU video shader surface (`D3d` or `Nv12`) is active for `key`.
+/// Paints the `kind` surface at `key`; `false` => the caller falls back to egui quads.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_gpu_video_surface(
     ctx: &egui::Context,
@@ -115,8 +115,8 @@ pub fn remove_gpu_video_surface(render_state: &egui_wgpu::RenderState, key: Vide
     d3d_video::remove_d3d_surface(render_state, key);
 }
 
-/// Moves a cached GPU video surface of `kind` from `from` to `to` without CPU readback or
-/// texture/handle reallocation, clearing the opposite kind at `to`.
+/// Moves the `kind` surface `from` -> `to` without readback or reallocation (replaces `to`,
+/// clears the other kind there). `from == to` -> `true` no-op; absent `from` -> `false`.
 pub fn move_gpu_video_surface(
     render_state: &egui_wgpu::RenderState,
     kind: GpuVideoSurfaceKind,
@@ -141,7 +141,7 @@ pub fn move_gpu_video_surface(
     }
 }
 
-/// Drops all manga inline GPU video surfaces (both NV12 and D3D), preserving solo and stash.
+/// Drops every `Manga(_)` surface (both kinds); all non-manga keys survive.
 pub fn clear_manga_gpu_video_surfaces(render_state: &egui_wgpu::RenderState) {
     nv12_video::clear_manga_nv12_surfaces(render_state);
     d3d_video::clear_manga_d3d_surfaces(render_state);

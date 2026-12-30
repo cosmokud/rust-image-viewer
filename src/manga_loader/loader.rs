@@ -34,23 +34,20 @@ use std::time::{Duration, Instant};
 
 /// High-performance manga image loader with parallel decoding.
 pub struct MangaLoader {
-    /// Screen-prioritized decode queue shared with the coordinator thread.
+    /// Screen-prioritized decode queue shared with the coordinator.
     ///
-    /// The UI thread owns the order: it re-keys entries as the viewport moves (visible first,
-    /// speculative by distance) and drops the ones that are too far away to matter. The
-    /// coordinator pops the lowest priority first, so what it starts is always the freshest
-    /// view of what the screen needs.
+    /// The UI re-keys entries as the viewport moves (visible first, speculative by distance) and
+    /// drops far ones; the coordinator pops lowest priority first, so it starts the freshest screen work.
     pub(crate) scheduler: Arc<WorkQueue<usize, LoadRequest>>,
-    /// Channel to receive decoded images from worker threads
+    /// Bounded channel of decoded payloads from workers (capacity `MAX_PENDING_UPLOADS`).
     pub(crate) result_rx: Receiver<DecodedImage>,
-    /// Indices currently being loaded for the active generation.
-    /// Maps index -> generation to prevent stale completions from clearing newer in-flight work.
+    /// Indices with an in-flight request for the active generation (queued in `scheduler` or running;
+    /// `scheduler.contains` distinguishes). Index -> generation so stale completions cannot clear newer work.
     pub(crate) loading_indices: Arc<RwLock<HashMap<usize, usize>>>,
-    /// Highest loaded texture side per index for the active generation.
-    /// Used for LOD-aware skip logic to avoid redundant reload churn.
+    /// Highest loaded texture side per index for the active generation (LOD-aware skip logic).
     pub(crate) loaded_levels: Arc<RwLock<HashMap<usize, u32>>>,
-    /// Retry state for indices whose decode failed or produced no usable pixels.
-    /// Failed items are retried with backoff, and only aggressively retried when visible.
+    /// Retry state for indices whose decode failed or produced no usable pixels: backoff retries
+    /// while below the ceiling, visible retries promoted via `PRIORITY_URGENT_RETRY`.
     pub(crate) retry_state: Arc<RwLock<HashMap<usize, RetryState>>>,
     /// Indices whose last video probe could not run because the gate was busy. Separate from
     /// `retry_state`: a probe miss paces the next attempt and never exhausts the decode budget.
@@ -58,8 +55,8 @@ pub struct MangaLoader {
     /// Videos whose spent thumbnail budget re-opens on a widening schedule. Images never appear
     /// here: their ceiling is final until the file itself changes.
     pub(crate) video_revive: HashMap<usize, VideoReviveState>,
-    /// Cached original dimensions and media type (from file headers) for stable layout
-    /// Maps index -> (width, height, media_type)
+    /// Cached source dimensions + media type for stable layout; seeded by metadata/header probes
+    /// and updated from real decoded payloads and video playback. Maps index -> (w, h, media_type).
     pub dimension_cache: HashMap<usize, (u32, u32, MangaMediaType)>,
     /// Indices whose `dimension_cache` entry is a synthetic fallback (not a real probe/decode).
     /// Fallback entries must never be locked as authoritative or saved to folder snapshots.
@@ -71,15 +68,15 @@ pub struct MangaLoader {
     pub(crate) dim_background_request_tx: Sender<DimRequest>,
     /// Async dimension-probe result channel (worker -> main thread).
     pub(crate) dim_result_rx: Receiver<DimResult>,
-    /// Indices currently queued for async dimension probing (main thread only).
+    /// Indices with an outstanding async dimension request (main thread only).
     pub(crate) dim_pending: HashSet<usize>,
     /// Flag to signal shutdown to worker threads
     pub(crate) shutdown: Arc<AtomicBool>,
     /// Current scroll direction: positive = scrolling down, negative = scrolling up
     pub(crate) scroll_direction: i32,
-    /// Last known visible index for priority calculation
+    /// Last anchor seen by `prefetch`/`sync_visible_index`; diffs drive `scroll_direction` and preload bias.
     pub(crate) last_visible_index: usize,
-    /// Generation counter to invalidate stale requests on image list change
+    /// Generation counter invalidating stale requests (`clear`/`cancel_all`/metadata change).
     pub(crate) generation: Arc<AtomicUsize>,
     /// Current generation for filtering results
     pub(crate) current_generation: usize,
@@ -90,11 +87,11 @@ pub struct MangaLoader {
     pub(crate) current_dim_generation: usize,
     /// Statistics for debugging
     pub stats: LoaderStats,
-    /// Estimated number of visible items on screen (for adaptive preloading)
+    /// Cache-bounded visible count driving preload counts (`demand()` clamps raw visible count).
     pub(crate) visible_page_count: usize,
     /// Long-strip-only viewport coverage equivalent (e.g. 1.5 visible pages).
     pub(crate) strip_visible_item_equivalent: Option<f32>,
-    /// Last demand's cache capacity, kept for the retain floor.
+    /// Last demand's cache capacity; write-only today (no reader: texture eviction is byte-based).
     pub(crate) cache_capacity_last: usize,
     /// Layout and raw on-screen count from the last demand; prime windows are derived from them.
     pub(crate) last_layout: MangaLayoutMode,
@@ -139,6 +136,8 @@ impl LoaderChannels {
     pub(crate) fn bounded() -> Self {
         // Bounded channels prevent unbounded memory growth under scroll bursts. The decode
         // queue itself is a `WorkQueue`: bounded by the screen's keep window, not by a channel.
+        // Sizes: result = MAX_PENDING_UPLOADS; dim request/background/result = 64 (couples to
+        // `DIM_RESULT_SEND_MAX_ATTEMPTS`).
         let (result_tx, result_rx) =
             crossbeam_channel::bounded::<DecodedImage>(MAX_PENDING_UPLOADS);
         let (dim_request_tx, dim_request_rx) = crossbeam_channel::bounded::<DimRequest>(64);

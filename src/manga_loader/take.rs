@@ -33,8 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Drain queued work products: decoded images and dimension results, both bounded.
-    /// The only way the caller asks for work products; counts come from `backlog`.
+    /// Drain bounded decoded images + dimension results (the only work-product entry point).
     pub fn take(&mut self, max_decoded: usize, max_dimension_results: usize) -> Taken {
         let (decoded, decoded_dimension_updates) = self.take_decoded(max_decoded);
         let mut dimension_updates = self.apply_dimension_results(max_dimension_results);
@@ -48,8 +47,8 @@ impl MangaLoader {
         }
     }
 
-    /// Decoded images ready for GPU upload, bounded by `max_items` (0 takes none).
-    /// Also returns indices whose cached source dimensions changed.
+    /// Decoded images ready for GPU upload, bounded by `max_items` (0 takes none; clamped to
+    /// `MAX_PENDING_UPLOADS`). Also returns indices whose cached source dimensions changed.
     pub(crate) fn take_decoded(&mut self, max_items: usize) -> (Vec<DecodedImage>, Vec<usize>) {
         let max_items = max_items.min(MAX_PENDING_UPLOADS);
         let mut results = Vec::with_capacity(max_items);
@@ -62,10 +61,10 @@ impl MangaLoader {
                     if decoded.generation != 0 && decoded.generation != self.current_generation {
                         continue;
                     }
-                    // Cache dimensions and media type for stable layout. Only real decoded
-                    // payloads with pixels may update `dimension_cache`: deferred/failed video
-                    // payloads carry `cheap_video_dimensions` (which can be fake 16:9 fallback)
-                    // and must never poison `dimension_cache` or get locked as authoritative.
+                    // Only real payloads with pixels (`!deferred && !is_empty`) may update
+                    // `dimension_cache`: deferred/failed video payloads carry `cheap_video_dimensions`
+                    // (possibly the fake 16:9 fallback) and must never poison layout or be locked
+                    // as authoritative.
                     let has_real_pixels = !decoded.deferred && !decoded.is_empty();
                     let new_dims = has_real_pixels
                         .then(|| {
@@ -130,15 +129,16 @@ impl MangaLoader {
         (results, dimension_updates)
     }
 
-    /// Start async dimension caching for all images in the list.
-    /// This returns immediately and caches dimensions in the background.
-    /// The first few visible images are prioritized.
+    /// Seed `dimension_cache` for `image_list` (clears it + fallback flags) and return the cached
+    /// count for `< image_list.len()`. One batched metadata lookup for supported files, then
+    /// rayon-probes up to `INITIAL_CACHE_COUNT` (30) missing non-WebP files synchronously; WebP/later
+    /// entries are probed on demand by `demand()`'s dimension queue or filled from decode results.
     pub fn prime_dimension_cache(&mut self, image_list: &[PathBuf]) -> usize {
-        // For fast startup, only cache the first batch of visible media synchronously.
-        // The rest will be cached on-demand or when media is loaded.
+        // Only the first 30 non-WebP supported entries (list order, not visibility) are probed
+        // synchronously; the rest stay on-demand.
         const INITIAL_CACHE_COUNT: usize = 30;
 
-        // Clear existing cache
+        // Clear existing cache and fallback flags
         self.dimension_cache.clear();
         self.fallback_dimension_indices.clear();
 
@@ -181,9 +181,9 @@ impl MangaLoader {
             }
         }
 
-        // Cache first batch synchronously for immediate layout. WebP stays async:
-        // animated WebP folders can contain many costly headers, and folder travel
-        // must paint the destination before masonry warm-up does heavier work.
+        // Cache first batch synchronously for immediate layout. WebP is excluded: animated WebP
+        // folders can contain many costly headers, and folder travel must paint the destination
+        // before masonry warm-up does heavier work.
         let initial_probe_items: Vec<(usize, PathBuf)> = image_list
             .iter()
             .enumerate()
@@ -202,14 +202,12 @@ impl MangaLoader {
                 let is_image = is_supported_image(path);
 
                 if is_video {
-                    // For videos, probe dimensions
                     let dims = Self::probe_video_dimensions(*idx, path);
                     (*idx, dims.map(|(w, h)| (w, h, MangaMediaType::Video)))
                 } else if is_image {
-                    // For images, get from file header
                     let dims = Self::probe_image_dimensions_cached(path, &self.metadata_options);
-                    // We can't easily determine if an image is animated without loading it
-                    // Default to static, will be updated when actually loaded
+                    // Header probes cannot detect animation; default StaticImage, replaced when a
+                    // decoded payload reports AnimatedImage.
                     (*idx, dims.map(|(w, h)| (w, h, MangaMediaType::StaticImage)))
                 } else {
                     (*idx, None)
@@ -226,8 +224,8 @@ impl MangaLoader {
             }
         }
 
-        // The rest will be cached on-demand when media is loaded
-        // or when manga_get_image_display_height is called
+        // Remaining entries are probed on demand by demand()'s dimension window or filled from
+        // decode results.
         self.cached_dimensions_count(image_list.len())
     }
 }

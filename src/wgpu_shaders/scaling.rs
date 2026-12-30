@@ -1,4 +1,5 @@
-//! High-quality GPU image scaling shader and `egui-wgpu` `PaintCallback` implementation.
+//! GPU image scaling: WGSL tier routing (fast / Lanczos3 / Lanczos2), clipped-UV precompute,
+//! and the `egui-wgpu` `PaintCallback` plus background warm-up.
 
 use std::borrow::Cow;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -23,27 +24,25 @@ const INITIAL_UNIFORM_BUFFER_SLOTS: usize = 64;
 const DEFAULT_BIND_GROUP_CACHE_CAP: usize = 128;
 const BIND_GROUP_STALE_PASS_THRESHOLD: u64 = 16;
 
-/// Filter mode passed into the scaling WGSL modules.
+/// Filter mode passed as `filter_mode`; discriminants must match `FILTER_*` in `scaling_fast.wgsl`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalingFilterMode {
-    /// 4x4 Catmull-Rom bicubic interpolation for magnification and mild scaling.
+    /// 4x4 Catmull-Rom bicubic: magnification and the >1.5 MP unmipmapped minify cap.
     CatmullRom = 0,
-    /// Adaptive Lanczos3 for 1x..=4x minification.
+    /// Adaptive Lanczos3 downscale up to 4x (mipmapped: only below ratio 1/0.90).
     Lanczos3 = 1,
-    /// Hardware mipmapped linear (when mipmaps exist) or 8x8 Lanczos2 fallback (> 4x minify).
+    /// Mipmapped: hardware trilinear (scale <= 0.90). Unmipmapped: 8x8 Lanczos2 (> 4x minify).
     ExtremeMinify = 2,
-    /// Fast hardware linear/1:1 sample when source and destination match 1:1.
+    /// Fast linear 1:1 sample (|src - dst| <= 0.5 px); zero-dimension fallback.
     Exact1To1 = 3,
     /// Crisp nearest-neighbor sampling when explicitly configured by the user.
     Nearest = 4,
 }
 
 impl ScalingFilterMode {
-    /// Whether drawing this mode needs a heavy (Lanczos) shader pipeline. Only
-    /// `Lanczos3` and unmipmapped `ExtremeMinify` (which falls back to the 8x8 Lanczos2
-    /// kernel) execute the heavy kernels; mipmapped `ExtremeMinify` is a plain trilinear
-    /// fetch and stays on the fast tier.
+    /// Whether this mode needs a heavy (Lanczos) pipeline: `Lanczos3` always, `ExtremeMinify`
+    /// only without mipmaps (8x8 Lanczos2 fallback); mipmapped `ExtremeMinify` stays Fast.
     pub fn needs_heavy_pipeline(self, has_mipmaps: bool) -> bool {
         ScalingPipelineTier::for_mode(self, has_mipmaps) != ScalingPipelineTier::Fast
     }
@@ -105,7 +104,8 @@ pub struct ClippedSubUv {
     pub uv_max: [f32; 2],
 }
 
-/// Uniform payload matching `ScalingUniforms` in the scaling WGSL modules (64 bytes, 16-byte aligned).
+/// Uniform payload matching `ScalingUniforms` in all three scaling WGSL modules: 64 bytes,
+/// field order mirrored by `to_bytes`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScalingUniforms {
@@ -149,8 +149,8 @@ impl ScalingUniforms {
     }
 }
 
-/// Maps an angle in degrees to an exact 90-degree clockwise step (`0..=3`), or `None` for
-/// arbitrary angles that must fall back to rotated-quad mesh painting.
+/// Maps degrees to an exact clockwise 90-degree step (`0..=3`), or `None` for non-cardinal
+/// angles (rotated-mesh fallback).
 pub fn exact_rotation_steps_from_degrees(degrees: f32) -> Option<u8> {
     if !degrees.is_finite() {
         return None;
@@ -169,15 +169,15 @@ pub fn exact_rotation_steps_from_degrees(degrees: f32) -> Option<u8> {
     }
 }
 
-/// Destination pixels above which the 121-169-tap Lanczos3 downscale cannot hold a
-/// 144 Hz frame budget (1440p and up), so minification falls back to cheaper filters.
+/// Destination-pixel ceiling above which unmipmapped minification (ratio <= 4x) skips Lanczos3:
+/// its up-to-169 taps can't hold 144 Hz at 1440p/4K, so it falls back to 16-tap Catmull-Rom.
 const LANCZOS3_MAX_DST_PIXELS: f32 = 1_500_000.0;
 
-/// Minify ratio (src/dst) at which the destination scale drops below 0.90.
+/// Minify ratio (src/dst) where dst/src drops to 0.90 (1 / 0.90): mipmapped draws use trilinear.
 const MIP_TRILINEAR_MIN_RATIO: f32 = 1.0 / 0.90;
 
-/// Chooses the appropriate scaling filter mode from user filter preference, texture dimensions,
-/// physical destination dimensions, and 90-degree rotation step.
+/// Chooses the filter mode from user filter preference, texture dimensions, physical
+/// destination size, 90-degree rotation step, and whether the source has a mip chain.
 pub fn select_scaling_filter_mode(
     texture_filter: TextureFilter,
     tex_size: (u32, u32),
@@ -206,16 +206,16 @@ pub fn select_scaling_filter_mode(
     if minify_ratio <= 1.0 {
         ScalingFilterMode::CatmullRom
     } else if has_mipmaps && minify_ratio >= MIP_TRILINEAR_MIN_RATIO {
-        // Hardware trilinear sampling one mip level down replaces the 121-169 tap
-        // Lanczos3 kernel: at 1440p/4K that kernel alone cannot hold 144 FPS.
+        // Mipmapped source past scale 0.90: hardware trilinear at derivative LOD replaces
+        // the Lanczos3 kernel, whose up-to-169 taps cannot hold 144 FPS at 1440p/4K.
         ScalingFilterMode::ExtremeMinify
     } else if !has_mipmaps
         && dst_size_px.0 * dst_size_px.1 > LANCZOS3_MAX_DST_PIXELS
         && minify_ratio <= 4.0
     {
-        // No mip chain to lean on, but the surface is too large for Lanczos3:
-        // 16-tap Catmull-Rom keeps 144 Hz headroom (mipmapped textures take the
-        // branch above instead).
+        // No mip chain, but the destination is too large for Lanczos3: 16-tap Catmull-Rom
+        // keeps 144 Hz headroom (a mipmapped source past scale 0.90 already took the branch
+        // above; one in the 0.90..1.0 window still runs Lanczos3).
         ScalingFilterMode::CatmullRom
     } else if minify_ratio <= 4.0 {
         ScalingFilterMode::Lanczos3
@@ -224,8 +224,8 @@ pub fn select_scaling_filter_mode(
     }
 }
 
-/// Applies inverse 90-degree clockwise rotation and horizontal/vertical flip to normalized
-/// screen-quad coordinates in `[0.0, 1.0]^2`, returning texture-space coordinates.
+/// Screen-quad -> texture UV (`[0.0, 1.0]^2`): inverse clockwise quarter-turn
+/// (`rotation_steps & 3`) then H/V flips; must match `apply_rotation_and_flip` in the WGSL.
 pub fn apply_rotation_and_flip_point(
     q: [f32; 2],
     rotation_steps: u8,
@@ -247,10 +247,9 @@ pub fn apply_rotation_and_flip_point(
     r
 }
 
-/// Intersects `final_rect` with `clip_rect` and computes the exact texture-space `(uv_min, uv_max)`
-/// sub-rectangle covering `clipped_rect`, accounting for 90-degree rotation steps and flips.
-///
-/// Returns `None` if either rect is non-positive or the intersection has zero area.
+/// Intersects `final_rect` with `clip_rect` and returns the clipped rect plus its texture-space
+/// `(uv_min, uv_max)` after rotation/flip; `None` if either rect is non-positive or the
+/// intersection has zero area.
 pub fn compute_clipped_sub_uv(
     final_rect: egui::Rect,
     clip_rect: egui::Rect,
@@ -295,12 +294,10 @@ struct CachedTextureBindGroup {
     last_used_pass: u64,
 }
 
-/// GPU pipeline, uniform ring staging, and cached per-texture bind groups registered in
-/// `egui_wgpu::CallbackResources`.
-///
-/// The fast-tier pipeline is built eagerly in [`Self::new`]; the heavy Lanczos3 and Lanczos2
-/// pipelines are compiled lazily on the first draw that requests them (or warmed in the
-/// background when startup predicts a Lanczos3 frame).
+/// GPU pipelines, uniform staging, and LRU per-texture bind groups in
+/// `egui_wgpu::CallbackResources`. Fast tier is built eagerly in [`Self::new`]; heavy
+/// Lanczos3/Lanczos2 compile lazily on first demand or are adopted from the startup warm-up
+/// (`predicted_startup_scaling_tier`).
 pub struct ScalingPipelineResources {
     pipeline: wgpu::RenderPipeline,
     lanczos3_pipeline: Option<wgpu::RenderPipeline>,
@@ -320,9 +317,8 @@ pub struct ScalingPipelineResources {
     bind_groups: LruCache<egui::TextureId, CachedTextureBindGroup>,
 }
 
-/// Bind-group and pipeline layouts shared by the fast and heavy scaling pipelines. Created
-/// first, before either FXC compile, so the heavy warm-up thread can start its pipeline
-/// concurrently with the fast one using the exact same layout handles.
+/// Layout handles shared by the fast and heavy pipelines. Created before any FXC compile so
+/// the heavy warm-up thread can compile concurrently with the fast one on the same handles.
 struct ScalingLayouts {
     uniform_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -387,14 +383,13 @@ impl ScalingLayouts {
 }
 
 impl ScalingPipelineResources {
-    /// Builds the scaling render pipeline matching `egui`'s exact `target_format` and
-    /// premultiplied-alpha `BlendState`.
+    /// Builds the fast-tier pipeline and layouts for `egui`'s `target_format` and
+    /// premultiplied-alpha `BlendState`; heavy pipelines start as `None`.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         Self::from_layouts(ScalingLayouts::new(device), device, target_format)
     }
 
-    /// Builds the fast-tier resources on layouts the warm-up already created (and possibly
-    /// handed to the heavy warm-up thread).
+    /// Builds the fast-tier resources on the shared layouts (also used by the warm-up thread).
     fn from_layouts(
         layouts: ScalingLayouts,
         device: &wgpu::Device,
@@ -406,9 +401,8 @@ impl ScalingPipelineResources {
             pipeline_layout,
         } = layouts;
 
-        // Startup only ever draws Exact1To1 / CatmullRom: compile just the fast module here.
-        // The heavy Lanczos module is compiled on demand (or warmed in the background when
-        // startup predicts a Lanczos frame).
+        // Compile only the fast module here; heavy Lanczos3/Lanczos2 pipelines are built by
+        // the heavy warm-up thread (same layouts) or lazily in `ensure_heavy_pipeline`.
         let pipeline = Self::create_pipeline(
             device,
             &pipeline_layout,
@@ -460,8 +454,7 @@ impl ScalingPipelineResources {
         }
     }
 
-    /// Creates one scaling render pipeline from a WGSL module, sharing the uniform/texture
-    /// layouts, pipeline layout and blend state of this resource set.
+    /// Compiles one scaling pipeline from a WGSL module on the shared layout and blend state.
     fn create_pipeline(
         device: &wgpu::Device,
         pipeline_layout: &wgpu::PipelineLayout,
@@ -475,6 +468,8 @@ impl ScalingPipelineResources {
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
         });
 
+        // sRGB targets take linear shader output (hardware encodes on store); linear targets
+        // take gamma-encoded output (`fs_main_gamma`).
         let fragment_entry = if target_format.is_srgb() {
             "fs_main_linear"
         } else {
@@ -534,8 +529,7 @@ impl ScalingPipelineResources {
         })
     }
 
-    /// Compiles the heavy pipeline for `tier` on first demand, adopting a pipeline the
-    /// background warm-up already produced when one is waiting.
+    /// Lazily compiles `tier`'s heavy pipeline, adopting a finished warm-up result if waiting.
     fn ensure_heavy_pipeline(&mut self, device: &wgpu::Device, tier: ScalingPipelineTier) {
         let Some((wgsl, shader_label, pipeline_label)) = tier.wgsl() else {
             return;
@@ -563,7 +557,6 @@ impl ScalingPipelineResources {
         *slot = Some(pipeline);
     }
 
-    /// The pipeline for a draw resolved to a scaling tier.
     fn pipeline_for(&self, tier: ScalingPipelineTier) -> &wgpu::RenderPipeline {
         match tier {
             ScalingPipelineTier::Fast => &self.pipeline,
@@ -621,6 +614,7 @@ impl ScalingPipelineResources {
         texture_id: egui::TextureId,
         texture: &wgpu::Texture,
     ) {
+        // egui re-points ids: reuse only a bind group wrapping this exact texture.
         if let Some(cached) = self.bind_groups.get_mut(&texture_id) {
             if cached.texture == *texture {
                 cached.last_used_pass = self.pass_counter;
@@ -655,6 +649,8 @@ impl ScalingPipelineResources {
             return;
         }
 
+        // Only entries untouched in the current pass are evictable; when every entry was
+        // used this pass, grow the cache by 16 instead of thrashing a live bind group.
         while self.bind_groups.len() >= self.bind_groups.cap().get() {
             if self
                 .bind_groups
@@ -698,6 +694,7 @@ impl ScalingPipelineResources {
             self.staging_data.clear();
         }
         self.needs_upload = false;
+        // One tick per frame that staged uniforms; bind groups unused for > 16 ticks get pruned.
         self.pass_counter = self.pass_counter.wrapping_add(1);
 
         let pass_now = self.pass_counter;
@@ -727,9 +724,8 @@ fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }
 
-/// Registers [`ScalingPipelineResources`] in `render_state.renderer`'s `callback_resources`.
-/// Normally initialized lazily on first [`ScalingPaintCallback::prepare`] so image startup does
-/// not block Frame 1 on WGSL shader compilation.
+/// Registers [`ScalingPipelineResources`] eagerly (uncalled in-tree, `#[allow(dead_code)]`);
+/// the app inserts resources lazily in `ScalingPaintCallback::prepare`.
 #[allow(dead_code)]
 pub fn register_scaling_resources(render_state: &egui_wgpu::RenderState) {
     let mut renderer = render_state.renderer.write();
@@ -743,7 +739,7 @@ pub fn register_scaling_resources(render_state: &egui_wgpu::RenderState) {
     }
 }
 
-/// Fast-tier pipeline built on a background thread while startup frames render.
+/// Container for fast-tier resources compiled on the `"scaling-fast-warmup"` thread.
 struct ScalingWarmup {
     finished: AtomicBool,
     resources: Mutex<Option<ScalingPipelineResources>>,
@@ -766,8 +762,8 @@ impl ScalingWarmup {
     }
 }
 
-/// Marks a warm-up attempt finished even if the compiler panics, so painting falls back to a
-/// synchronous compile instead of waiting on a dead thread forever.
+/// Sets `finished`/`SCALING_FAST_READY` on drop, even on a compiler panic, so painting falls
+/// back to a synchronous compile instead of waiting on a dead thread.
 struct WarmupFinishGuard(Arc<ScalingWarmup>);
 
 impl Drop for WarmupFinishGuard {
@@ -803,7 +799,7 @@ impl ScalingHeavyWarmup {
     }
 }
 
-/// Marks a heavy warm-up attempt finished even if the compiler panics, so `startup_ready_to_show`
+/// Sets `finished`/`SCALING_HEAVY_READY` on drop, even on panic, so `startup_ready_to_show`
 /// never waits on a dead thread and painting falls back to a synchronous compile.
 struct HeavyWarmupFinishGuard(Arc<ScalingHeavyWarmup>);
 
@@ -821,12 +817,10 @@ static SCALING_HEAVY_WARMUP: Mutex<Option<Arc<ScalingHeavyWarmup>>> = Mutex::new
 /// `true` when no heavy warm-up is pending, or the predicted one has finished compiling.
 static SCALING_HEAVY_READY: AtomicBool = AtomicBool::new(true);
 
-/// Starts compiling the fast-tier scaling pipeline on a `"scaling-fast-warmup"` worker
-/// thread, without holding the renderer lock, so the first painted image does not block on
-/// the fast-module FXC compile. When `warm_tier` is a heavy tier (startup predicts a
-/// Lanczos frame), that tier's pipeline is compiled on `"scaling-heavy-warmup"` concurrently
-/// using the same layout handles. The finished resources are adopted into
-/// `CallbackResources` on first use; `wake` repaints the UI when either compile lands.
+/// Compiles the fast-tier pipeline on `"scaling-fast-warmup"` without holding the renderer
+/// lock (no FXC block on the first paint). A heavy `warm_tier` compiles concurrently on
+/// `"scaling-heavy-warmup"` with the same layouts. Results are adopted into
+/// `CallbackResources` on first use; `wake` repaints when either lands. No-op if pending.
 pub(crate) fn start_fast_scaling_warmup(
     render_state: &egui_wgpu::RenderState,
     wake: impl Fn() + Send + Sync + 'static,
@@ -890,8 +884,7 @@ pub(crate) fn start_fast_scaling_warmup(
     }
 }
 
-/// Spawns the `"scaling-heavy-warmup"` worker on layouts published by the fast warm-up
-/// thread, so both FXC compiles can run concurrently.
+/// Spawns `"scaling-heavy-warmup"` on the fast warm-up's layouts to overlap both FXC compiles.
 fn spawn_heavy_scaling_warmup(
     device: &wgpu::Device,
     pipeline_layout: wgpu::PipelineLayout,
@@ -943,8 +936,7 @@ pub(crate) fn heavy_scaling_ready() -> bool {
     SCALING_HEAVY_READY.load(Ordering::Acquire)
 }
 
-/// Takes the prebuilt fast-tier resources when the background warm-up finished, clearing the
-/// shared slot so they are inserted into egui's callback resources exactly once.
+/// Takes finished fast-tier resources, clearing the slot so they are adopted exactly once.
 pub(crate) fn take_warm_scaling_resources() -> Option<ScalingPipelineResources> {
     let mut slot = SCALING_FAST_WARMUP.lock();
     let warmup = slot.clone()?;
@@ -955,9 +947,9 @@ pub(crate) fn take_warm_scaling_resources() -> Option<ScalingPipelineResources> 
     resources
 }
 
-/// Takes the prebuilt heavy-tier pipeline for `tier` when the background warm-up finished,
-/// clearing the shared slot so it is adopted into `ScalingPipelineResources` exactly once.
-/// A warm-up for the other heavy tier is dropped: a predicted draw did not land there.
+/// Takes the prebuilt heavy-tier pipeline for `tier` and clears the shared slot so it is
+/// adopted exactly once; a ready warm-up for the other tier is taken and dropped (NOTE:
+/// the slot clears on any tier, which discards a ready Lanczos2 warm-up; see `prepare`).
 fn take_warm_heavy_pipeline(tier: ScalingPipelineTier) -> Option<wgpu::RenderPipeline> {
     let mut slot = SCALING_HEAVY_WARMUP.lock();
     let warmup = slot.clone()?;
@@ -983,8 +975,9 @@ struct ScalingPaintCallback {
     texture_filter: TextureFilter,
     tint_alpha: f32,
     target_format: wgpu::TextureFormat,
+    // Published by `prepare` for `paint`; same render thread, so Relaxed atomics suffice.
     uniform_offset: AtomicU32,
-    /// Set during `prepare`: the [`ScalingPipelineTier`] this draw resolved to.
+    /// The [`ScalingPipelineTier`] this draw resolved to (`from_u32` defaults to Fast).
     pipeline_tier: AtomicU32,
 }
 
@@ -1011,6 +1004,10 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
             .expect("ScalingPipelineResources inserted above");
         // Adopt a finished background heavy pipeline into its matching slot (or drop it
         // when that slot already holds one).
+        // KNOWN BUG: Lanczos3 is queried first and `take_warm_heavy_pipeline` clears the
+        // single slot on any tier, so a ready Lanczos2 warm-up is dropped here (a pending one
+        // is never adopted either) and `ensure_heavy_pipeline` below compiles Lanczos2
+        // synchronously on the render thread.
         for tier in [ScalingPipelineTier::Lanczos3, ScalingPipelineTier::Lanczos2] {
             let existing = match tier {
                 ScalingPipelineTier::Lanczos3 => resources.lanczos3_pipeline.is_some(),
@@ -1078,6 +1075,7 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        // Runs per callback after all prepares: the first call uploads + ticks `pass_counter`.
         if let Some(resources) = callback_resources.get_mut::<ScalingPipelineResources>() {
             resources.flush_uploads_and_prune(device, queue);
         }
@@ -1109,11 +1107,12 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
     }
 }
 
-/// Paints an axis-aligned (or 90°-step rotated + H/V flipped) image via the WGSL scaling shader.
+/// Paints an axis-aligned (or 90°-step rotated + H/V flipped) image via the scaling shader.
 ///
-/// Returns `true` when handled (including when completely clipped offscreen), or `false` when the
-/// caller should fall back to standard `egui` painting (headless mode, newly uploaded/updated
-/// textures pending `TexturesDelta`, or non-uniform RGB tints).
+/// `true` when handled: callback queued, clipped offscreen, or non-positive `final_rect`.
+/// `false` keeps egui's quad path (repaint requested for transient cases): headless, fast
+/// warm-up pending, non-uniform RGB tint, texture updated/missing/size mismatch, or
+/// non-positive `clip_rect`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_scaled_image(
     ctx: &egui::Context,
@@ -1140,7 +1139,7 @@ pub(crate) fn paint_scaled_image(
         return false;
     }
 
-    // Only pure white-alpha tints match premultiplied `tint_alpha` without RGB channel modulation.
+    // Premultiplied scalar tint only supports r == g == b == a (white at alpha); else fall back.
     if !(tint.r() == tint.a() && tint.g() == tint.a() && tint.b() == tint.a()) {
         return false;
     }
@@ -1365,7 +1364,7 @@ mod tests {
             ScalingFilterMode::Lanczos3
         );
 
-        // Extreme minification (> 4x) -> Mipmapped linear / Lanczos2 fallback
+        // Extreme minification (> 4x, no mipmaps) -> ExtremeMinify (Lanczos2 tier)
         assert_eq!(
             select_scaling_filter_mode(
                 TextureFilter::Linear,
@@ -1494,7 +1493,7 @@ mod tests {
     #[test]
     fn clipped_sub_uv_zoomed_pan_and_flips() {
         let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 800.0));
-        // 2000x1600 rect panned so visible region covers [0.25..0.75] x [0.125..0.625] in screen space
+        // 2000x1600 rect panned so the clip covers UV [0.25..0.75] x [0.125..0.625]
         let final_rect =
             egui::Rect::from_min_max(egui::pos2(-500.0, -200.0), egui::pos2(1500.0, 1400.0));
 
@@ -1628,7 +1627,7 @@ mod tests {
         let mut fallback_triggered = false;
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            // Headless (render_state = None) must fall back cleanly to egui painter.
+            // Headless only (render_state = None): the offscreen-clip branch is not exercised.
             fallback_triggered = !paint_scaled_image(
                 ui.ctx(),
                 ui.painter(),
@@ -1649,9 +1648,9 @@ mod tests {
         assert!(fallback_triggered);
     }
 
-    /// Headless `wgpu` render-pass timing: a 7968x5320 texture drawn full-screen at
-    /// 1440p and 4K for 100 frames, mip-trilinear (new minification path) vs the old
-    /// Lanczos3 kernel. The frame budget at 144 Hz is 6.94 ms.
+    /// Headless `wgpu` render-pass timing (real adapter, `#[ignore]`d): 7968x5320 source at
+    /// 1440p/4K, mipmapped ExtremeMinify vs Lanczos3 on a single-mip copy. Elapsed is 110
+    /// frames (10 warm-up) / 100, asserts worst trilinear < 6.94 ms (144 Hz budget).
     ///
     /// Run with: `cargo test --release bench_wgpu_scaling_144hz -- --ignored --nocapture`
     #[test]
@@ -1706,8 +1705,8 @@ mod tests {
         };
         let mip_tex = make_src(mip_levels, "riv bench src mip");
         let flat_tex = make_src(1, "riv bench src flat");
-        // Level-0 payload only: mip tails are uninitialized, which is fine for timing
-        // (the sampler still fetches the same bytes per fragment).
+        // Level-0 payload only: mip-tail contents are unspecified (timing only; the sampler
+        // runs the same fetch path regardless).
         let payload = vec![0x7fu8; (src_w * src_h * 4) as usize];
         for tex in [&mip_tex, &flat_tex] {
             queue.write_texture(

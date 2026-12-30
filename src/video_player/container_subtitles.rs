@@ -10,6 +10,9 @@
 //!
 //! The scan is keyed by path, file length and modification time, cancellable, and publishes
 //! progressively so the first minutes of a movie are usable while the rest is still read.
+//!
+//! Bitmap codecs (PGS/VobSub/DVB) are listed in the track order but never parsed: only
+//! `playbin` can render them.
 
 #![allow(unused_imports)]
 
@@ -24,7 +27,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Containers whose embedded text subtitles this module can extract sparsely.
 pub(crate) const SPARSE_SUBTITLE_CONTAINER_EXTENSIONS: [&str; 5] =
     ["mkv", "webm", "mp4", "m4v", "mov"];
 
@@ -34,34 +36,28 @@ const DEFAULT_EMBEDDED_CUE_DURATION: Duration = Duration::from_secs(3);
 /// Largest subtitle payload read into memory; a corrupt size can never allocate the file.
 const MAX_SUBTITLE_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Largest header element (Info/Tracks) read; anything bigger is skipped, not trusted.
+/// Largest header element (Info/Tracks/SeekHead/TrackEntry) parsed; bigger ones are skipped.
 const MAX_HEADER_ELEMENT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Largest CodecPrivate kept: an ASS header with its style table is a few KB.
+/// Largest `CodecPrivate` read; only ASS/SSA tracks retain it as their script header.
 const MAX_ASS_HEADER_BYTES: u64 = 1024 * 1024;
 
-/// Largest one attached file (a font) read into memory.
 const MAX_ATTACHED_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Largest Attachments element walked.
 const MAX_ATTACHMENTS_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Most font attachments kept from one file.
 const MAX_FONT_ATTACHMENTS: usize = 64;
 
-/// Largest `moov` atom read into memory.
+/// Largest `moov` payload read (subtitle scan truncates to it; keyframe scan rejects).
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Track entries parsed from one `Tracks` element.
 const MAX_TRACK_ENTRIES: usize = 512;
 
-/// Samples a single MP4 subtitle track may declare.
+/// Cap on the sample/stss entries parsed from one MP4 track table.
 const MAX_MP4_SAMPLES: usize = 1_000_000;
 
-/// Clusters between two progressive cache publishes.
 const CLUSTERS_PER_PUBLISH: usize = 250;
 
-/// Wall clock between two progressive cache publishes.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Whether `path` is a container the sparse extractor understands.
@@ -75,10 +71,8 @@ pub(crate) fn container_supports_sparse_subtitle_extraction(path: &Path) -> bool
         })
 }
 
-/// Whether a subtitle codec is a bitmap (image) format rather than text.
-///
-/// Covers Matroska codec ids (`S_VOBSUB`, `S_HDMV/PGS`, `S_DVBSUB`, ...), GStreamer caps
-/// names (`subpicture/x-dvd`) and the MP4 sample format `mp4s` used by `subp` tracks.
+/// Whether a subtitle codec is a bitmap (image) format rather than text: Matroska ids
+/// (`S_VOBSUB`, `S_HDMV/PGS`, `S_DVBSUB`, ...), GStreamer caps (`subpicture/x-dvd`), MP4 `mp4s`.
 pub(crate) fn is_bitmap_subtitle_codec(codec: &str) -> bool {
     let codec = codec.trim();
     let upper = codec.to_ascii_uppercase();
@@ -95,11 +89,9 @@ pub(crate) fn is_bitmap_subtitle_codec(codec: &str) -> bool {
 
 /// One embedded subtitle stream as the container header describes it.
 ///
-/// `index` is the stream's 0-based position among the container's subtitle streams, the same
-/// order `playbin` enumerates them in (`n-text`/`get-text-tags`).
-///
-/// shortcut: the order assumes demuxers expose subtitle streams in container order, which
-/// Matroska and ISO-BMFF do; revisit if a demuxer ever reorders them.
+/// A track's position in the `Vec` is its 0-based position among the container's subtitle
+/// streams, the order `playbin` enumerates (`n-text`/`get-text-tags`). shortcut: demuxers are
+/// assumed to keep container order (Matroska and ISO-BMFF do); revisit if one reorders them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EmbeddedSubtitleTrackInfo {
     pub(crate) codec: String,
@@ -127,7 +119,7 @@ enum ScanUpdate {
     /// The container header's subtitle tracks, in stream order.
     Tracks(Vec<EmbeddedSubtitleTrackInfo>),
     /// The cues of one track found so far (replaced wholesale, sorted), plus the exact
-    /// `assrender` input when it is an ASS/SSA track.
+    /// `assrender` input for an ASS/SSA track. Empty updates are dropped by the sink.
     Cues {
         track: usize,
         cues: Vec<SubtitleCue>,
@@ -150,8 +142,8 @@ fn finished_scans() -> &'static FinishedScanCache {
     FINISHED_SCANS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-/// Keep a completed scan for the next player opening the same file. Called only for a scan
-/// that ran to its end (a cancelled or failed one would cache partial cues).
+/// Keep a completed scan for the next player opening the same file. Cancelled scans (partial
+/// cues) are never stored; an I/O error mid-scan still marks the scan finished and is cached.
 fn store_finished_scan(key: EmbeddedCacheKey, shared: Arc<Mutex<EmbeddedScanShared>>) {
     let mut cache = finished_scans().lock();
     cache.retain(|(cached, _)| *cached != key);
@@ -159,8 +151,7 @@ fn store_finished_scan(key: EmbeddedCacheKey, shared: Arc<Mutex<EmbeddedScanShar
     cache.truncate(FINISHED_SCAN_CACHE_CAPACITY);
 }
 
-/// Identity of the scan a cache belongs to: the same file reopened (a pipeline rebuild, an
-/// HQ swap) reuses its finished cues instead of reading the container again.
+/// Identity of the scan a cache belongs to (path + len + mtime); a reopened file reuses its cues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EmbeddedCacheKey {
     path: PathBuf,
@@ -176,13 +167,10 @@ struct EmbeddedScanShared {
     finished: bool,
 }
 
-/// The background scan of one local container's embedded subtitles.
-///
-/// Bounded by construction: it holds at most the current file's text cues and the snapshots
-/// already published. Dropping it (a player swap, a new file) cancels the thread at its next
-/// checkpoint.
+/// The background scan of one local container's embedded subtitles. Bounded: it holds only
+/// the file's text cues and published snapshots; dropping it (player swap, new file) cancels
+/// the thread at its next checkpoint.
 pub(crate) struct EmbeddedSubtitleCache {
-    /// Identity of the scanned file: same path, length and mtime means the same cues.
     key: Option<EmbeddedCacheKey>,
     shared: Arc<Mutex<EmbeddedScanShared>>,
     cancel: Arc<AtomicBool>,
@@ -260,12 +248,10 @@ impl EmbeddedSubtitleCache {
         }
     }
 
-    /// Whether a scan thread is still running.
     pub(crate) fn scan_in_progress(&self) -> bool {
         self.key.is_some() && !self.shared.lock().finished
     }
 
-    /// The codec name of a track, once the header has been parsed.
     pub(crate) fn track_codec(&self, index: usize) -> Option<String> {
         self.shared
             .lock()
@@ -283,7 +269,6 @@ impl EmbeddedSubtitleCache {
             .map(|track| !track.is_text)
     }
 
-    /// What the cache can serve for one track right now.
     pub(crate) fn state_for_track(&self, index: usize) -> EmbeddedTrackCacheState {
         let shared = self.shared.lock();
         match shared.tracks.get(index) {
@@ -298,7 +283,7 @@ impl EmbeddedSubtitleCache {
         }
     }
 
-    /// Wait (bounded) for the scan to finish. Tests only: the UI never blocks on the scan.
+    /// Wait (bounded) for the scan to finish; tests only, the UI never blocks on the scan.
     #[cfg(test)]
     pub(crate) fn wait_until_finished(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
@@ -312,8 +297,7 @@ impl EmbeddedSubtitleCache {
     }
 }
 
-/// A cache holding one track at a chosen scan stage, so tests of the overlay (and of the
-/// app-overlay classification) need no real container file.
+/// One-track cache at a chosen scan stage, so overlay tests need no real container file.
 #[cfg(test)]
 pub(crate) fn embedded_cache_for_test(
     is_text: bool,
@@ -395,6 +379,7 @@ impl SharedScanSink {
                 cues,
                 ass_payload,
             } => {
+                // Empty updates are dropped so they never clear a previous snapshot.
                 if cues.is_empty() {
                     return;
                 }
@@ -456,7 +441,7 @@ const MKV_TRACK_TYPE_VIDEO: u64 = 0x01;
 /// Matroska track type `subtitle`.
 const MKV_TRACK_TYPE_SUBTITLE: u64 = 0x11;
 
-/// One EBML element header: its raw id, payload size (`None` = unknown size) and byte length.
+/// One EBML element header: its raw id and payload size (`None` = unknown size).
 struct EbmlElement {
     id: u32,
     size: Option<u64>,
@@ -533,12 +518,7 @@ const MAX_MKV_KEYFRAMES: usize = 1_000_000;
 /// Segment-header bytes scanned while hunting Info/Tracks/SeekHead before the first cluster.
 const MAX_HEADER_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Video keyframe timestamps (ns, stream time) from a Matroska file's `Cues` index.
-///
-/// Muxers cue the video track at keyframes, so the cue times name every keyframe
-/// without walking a single cluster — the index lives at the SeekHead-listed offset
-/// (usually near EOF) and parses in milliseconds. Empty when the file has no usable
-/// Cues (no SeekHead entry, no video track, truncated/hostile input).
+/// Test hook for [`matroska_video_keyframe_times_ns`] over an arbitrary reader.
 #[cfg(test)]
 pub(crate) fn matroska_video_keyframe_times_ns_from_reader<R: Read + Seek>(
     reader: &mut R,
@@ -546,6 +526,10 @@ pub(crate) fn matroska_video_keyframe_times_ns_from_reader<R: Read + Seek>(
     matroska_video_keyframe_times_inner(reader).unwrap_or_default()
 }
 
+/// Video keyframe timestamps (ns, stream time) from a Matroska file's `Cues` index: muxers
+/// cue the video track at keyframes, so the SeekHead-listed index (usually near EOF) names
+/// every keyframe without walking a cluster. Empty when there is no usable Cues (no SeekHead
+/// entry, no video track, truncated/hostile input).
 pub(crate) fn matroska_video_keyframe_times_ns(path: &Path) -> Vec<u64> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
@@ -687,7 +671,6 @@ fn matroska_video_keyframe_times_inner<R: Read + Seek>(reader: &mut R) -> io::Re
     Ok(times)
 }
 
-/// `TimestampScale` of one `Info` element, when it carries one.
 fn read_info_timestamp_scale<R: Read + Seek>(
     reader: &mut R,
     element: &EbmlElement,
@@ -708,7 +691,6 @@ fn read_info_timestamp_scale<R: Read + Seek>(
     scale
 }
 
-/// Track number of the first video track in one `Tracks` element, when present.
 fn read_tracks_video_track<R: Read + Seek>(
     reader: &mut R,
     element: &EbmlElement,
@@ -852,7 +834,6 @@ fn read_attached_file<R: Read + Seek>(
     }))
 }
 
-/// Whether an attached file is a font, by its extension or MIME type.
 fn is_font_attachment(filename: &str, mime_type: &str) -> bool {
     let extension = filename
         .rsplit_once('.')
@@ -868,7 +849,7 @@ fn is_font_attachment(filename: &str, mime_type: &str) -> bool {
         || mime.contains("ms-opentype")
 }
 
-/// Read a big-endian unsigned integer payload (`TimestampScale`, `BlockDuration`, ...).
+/// Read a big-endian uint payload; empty, >8-byte or unknown-size payloads yield `None`.
 fn read_uint_data<R: Read + Seek>(reader: &mut R, size: Option<u64>) -> io::Result<Option<u64>> {
     let Some(size) = size else {
         return Ok(None);
@@ -884,7 +865,7 @@ fn read_uint_data<R: Read + Seek>(reader: &mut R, size: Option<u64>) -> io::Resu
     Ok(Some(value))
 }
 
-/// Read a short string payload, skipping the rest past `cap`.
+/// Read a short string payload (lossy UTF-8), skipping the rest past `cap`.
 fn read_string_data<R: Read + Seek>(
     reader: &mut R,
     size: Option<u64>,
@@ -940,7 +921,7 @@ struct RawCue {
 }
 
 /// Sort and clamp a track's cues: an end the container did not give is cut at the next cue
-/// (never past the 3 s default).
+/// (never past the 3 s default); zero/negative-length cues are dropped.
 fn finalized_raw_cues(raw: &[RawCue]) -> Vec<RawCue> {
     let mut cues: Vec<RawCue> = raw.to_vec();
     cues.sort_by_key(|raw| raw.cue.start);
@@ -958,7 +939,7 @@ fn finalized_raw_cues(raw: &[RawCue]) -> Vec<RawCue> {
     cues
 }
 
-/// Text lines of one Matroska subtitle payload, by codec.
+/// Text lines of one Matroska subtitle payload, by codec (WebVTT headers/`-->` filtered).
 fn mkv_text_lines(codec: &str, payload: &[u8]) -> Vec<String> {
     let text = decode_subtitle_bytes(payload);
     let upper = codec.to_ascii_uppercase();
@@ -1222,9 +1203,9 @@ impl MkvScanState {
                 EBML_ID_FLAG_FORCED => {
                     entry.is_forced = read_uint_data(reader, child.size)?.unwrap_or(0) != 0;
                 }
-                // CodecPrivate carries headers/styles, never the cue text this module draws.
-                // It is kept only for an ASS/SSA track (the script header libass parses
-                // first), decided once the whole entry - including a later CodecID - is read.
+                // CodecPrivate carries headers/styles, never cue text. It is read for any
+                // track (CodecID may come later in the entry) but only retained on an ASS/SSA
+                // `MkvAssTrack`, whose script header libass parses first.
                 EBML_ID_CODEC_PRIVATE => {
                     entry.codec_private = read_bytes(reader, child.size, MAX_ASS_HEADER_BYTES)?;
                 }
@@ -1473,6 +1454,7 @@ impl MkvScanState {
     }
 }
 
+/// Element ids that may appear inside a Cluster; the first non-member ends an unknown-size cluster.
 fn is_cluster_child(id: u32) -> bool {
     matches!(
         id,
@@ -1532,8 +1514,9 @@ fn read_mkv_block<R: Read + Seek>(
         return Ok(None);
     };
     if lacing != 0 {
-        // shortcut: laced subtitle frames are not split; the track falls back to playbin's
-        // text output instead of showing a partial cue.
+        // shortcut: laced subtitle frames are not split - the whole block is skipped, so its
+        // cues are dropped (playbin's text branch is off for sparse containers, so there is
+        // no fallback renderer).
         reader.seek(SeekFrom::Current(remaining.min(i64::MAX as u64) as i64))?;
         return Ok(None);
     }
@@ -1686,7 +1669,7 @@ fn scan_mkv_segment<R: Read + Seek>(
 // MP4 / M4V / MOV: ISO-BMFF boxes
 // ---------------------------------------------------------------------------------------
 
-/// Walk the boxes of a byte slice.
+/// Walk the boxes of a byte slice; a malformed or non-advancing box ends the walk silently.
 fn for_each_box<'a>(data: &'a [u8], mut visit: impl FnMut(&'a [u8; 4], &'a [u8])) {
     let mut offset = 0usize;
     while offset + 8 <= data.len() {
@@ -1944,6 +1927,7 @@ fn parse_stsz(payload: &[u8]) -> Vec<u32> {
     sizes
 }
 
+/// `stz2` compact sizes; only 8-/16-bit field sizes are parsed (4-bit tables yield no sizes).
 fn parse_stz2(payload: &[u8]) -> Vec<u32> {
     let field_size = payload.get(7).copied().unwrap_or(0);
     let count = be_u32(payload, 8).unwrap_or(0).min(MAX_MP4_SAMPLES as u32) as usize;
@@ -2090,8 +2074,8 @@ fn parse_trak(payload: &[u8]) -> Mp4Track {
                 track.language = parse_mdhd_language(data);
             }
             b"hdlr" => track.handler = parse_hdlr_handler(data),
-            // Only a subtitle track needs its sample table; the video/audio ones are never
-            // expanded (that would be millions of samples per file for nothing).
+            // Only a subtitle track needs its sample table (video/audio would be millions of
+            // samples); relies on `hdlr` preceding `minf` in `mdia` (the standard order).
             b"minf" if track.is_subtitle_handler() => {
                 if let Some(stbl) = find_box(data, b"stbl") {
                     if let Some((codec, samples)) = parse_stbl(stbl) {
@@ -2145,8 +2129,8 @@ fn read_top_level_box(
 
 /// Map a raw sample time (track timescale ticks) to stream time, through the track's edits.
 ///
-/// An empty edit (`media_time == -1`) delays the track by its segment duration; the first
-/// real edit says which media time becomes the start of the presentation.
+/// Empty edits (`media_time < 0`, spec `-1`) add their segment duration; the first real edit
+/// sets presentation zero and later edits are ignored. Only-empty edits drop the delay.
 fn map_mp4_time(
     raw: i64,
     edits: &[Mp4Edit],
@@ -2182,8 +2166,8 @@ fn parse_stss(payload: &[u8]) -> Vec<u32> {
 
 /// Video keyframe timestamps (ns, stream time) from an MP4/MOV file's `stss` sync-sample
 /// table — the MP4 counterpart of the Matroska Cues index. Only the video track's table
-/// is read (the `moov` is capped like the subtitle scan); sample presentation times come
-/// from `stts`/`ctts` mapped through the track edits, exactly as subtitle timing does.
+/// is read (a `moov` over `MAX_MOOV_BYTES` is rejected, not truncated); sample presentation
+/// times come from `stts`/`ctts` mapped through the track edits, like subtitle timing.
 ///
 /// Empty when anything is missing or implausible (no `moov`, no video track, no sync
 /// samples, or the first keyframe not near zero — a correct parse always starts there).
@@ -2340,7 +2324,7 @@ fn mp4_video_keyframe_times_from_trak(trak: &[u8], movie_timescale: u32) -> Opti
     (times.first().is_some_and(|first| *first <= 2_000_000_000)).then_some(times)
 }
 
-/// The text of one `tx3g`/`text` sample: a 16-bit big-endian length and then UTF-8.
+/// One `tx3g`/`text` sample: 16-bit BE length then that many text bytes (clamped, decoded).
 fn parse_mp4_text_sample(payload: &[u8]) -> Option<String> {
     let length = be_u16(payload, 0)? as usize;
     if length == 0 || payload.len() < 2 {
@@ -2371,6 +2355,7 @@ fn scan_mp4(
             break;
         };
         if &kind == b"moov" {
+            // A bigger `moov` is truncated to its prefix; the keyframe scan rejects it instead.
             let read_len = payload_size.min(MAX_MOOV_BYTES);
             let mut data = vec![0u8; read_len as usize];
             file.seek(SeekFrom::Start(payload_offset))?;
@@ -2558,8 +2543,7 @@ mod tests {
         ebml(&[0xAE], &payload)
     }
 
-    /// A 1080p-ish MKV with a video, an audio, two text subtitle tracks (SRT and ASS) and a
-    /// bitmap subtitle track: only the text ones may be extracted.
+    /// MKV with video, audio, SRT + ASS text tracks and a bitmap track: only text is extracted.
     fn write_mkv_fixture(dir: &Path, unknown_sizes: bool) -> PathBuf {
         let info = ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000);
         let mut tracks = mkv_track_entry(1, 1, "V_VP9", &[]);
@@ -2717,8 +2701,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Matroska Cues name the video keyframes: the index parse must keep only the video
-    /// track's cue times (scaled to ns, sorted, deduped) and ignore audio cues.
+    /// Matroska Cues keyframe index: video track cue times only (ns, sorted, deduped).
     #[test]
     fn matroska_cues_give_video_keyframe_times() {
         fn sized(id: &[u8], payload: &[u8]) -> Vec<u8> {
@@ -2790,9 +2773,8 @@ mod tests {
         assert_eq!(times, vec![295_000_000_000, 600_000_000_000]);
     }
 
-    /// MP4 `stss` sync samples of the video track are the keyframe index: an audio track
-    /// ahead of the video one must be skipped, and sample times map through the track
-    /// timescale like subtitle timing does.
+    /// MP4 `stss` sync samples are the keyframe index: an audio track ahead of the video one
+    /// is skipped, and sample times map through the track timescale.
     #[test]
     fn mp4_stss_gives_video_keyframe_times() {
         fn mdhd_box(timescale: u32) -> Vec<u8> {
@@ -2914,8 +2896,7 @@ mod tests {
         let cover = ebml(&[0x61, 0xA7], &cover);
         let attachments = ebml(&[0x19, 0x41, 0xA4, 0x69], &[font, cover].concat());
 
-        // A fixed-width SeekPosition keeps the SeekHead's own length stable, so the position
-        // it stores can be computed from that length.
+        // Fixed-width SeekPosition keeps the SeekHead length stable, so the position is computable.
         let seek_head_with = |position: u64| {
             let mut seek = ebml(&[0x53, 0xAB], &[0x19, 0x41, 0xA4, 0x69]);
             seek.extend(ebml(&[0x53, 0xAC], &position.to_be_bytes()));
@@ -2938,8 +2919,7 @@ mod tests {
         path
     }
 
-    /// Font attachments are often at the end of an anime MKV: SeekHead has to reach them
-    /// before the clusters so the first ASS cue renders with its embedded font at t = 0.
+    /// Trailing SeekHead attachments: fonts load before clusters so the t = 0 ASS cue has them.
     #[test]
     fn reads_mkv_font_attachments_from_a_trailing_seek_head() {
         let dir = temp_dir("mkv_attach");
@@ -3039,7 +3019,7 @@ mod tests {
     }
 
     /// A `trak` with one subtitle handler, a `tx3g` (or `mp4s`) sample entry and a sample
-    /// table of `size` samples spread over one chunk.
+    /// table for `sizes.len()` samples spread over one chunk.
     fn mp4_subtitle_trak(
         handler: &[u8; 4],
         codec: &[u8; 4],
@@ -3211,8 +3191,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A text track of a sparse container is app-drawn (never a rebuild); a bitmap one still
-    /// needs playbin's text branch once it is off.
+    /// Sparse-container text is app-drawn (no rebuild); bitmap still needs playbin's text branch.
     #[test]
     fn a_bitmap_track_falls_back_to_the_text_branch() {
         use gstreamer as gst;

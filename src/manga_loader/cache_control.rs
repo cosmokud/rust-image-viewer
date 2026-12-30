@@ -50,13 +50,13 @@ impl MangaLoader {
         self.probe_blocked.clear();
         self.video_revive.clear();
 
-        // Clear dimension cache
+        // Clear dimension cache and fallback flags unless the caller keeps dims warm.
         if !preserve_dimensions {
             self.dimension_cache.clear();
             self.fallback_dimension_indices.clear();
         }
 
-        // Clear any queued dimension probes
+        // Forget pending probes; queued DimRequests die on the generation check.
         self.dim_pending.clear();
         clear_all_probe_cooldowns();
 
@@ -69,23 +69,21 @@ impl MangaLoader {
         self.stats = LoaderStats::default();
     }
 
-    /// Clear all caches and reset state (called when exiting manga mode).
+    /// Clear all caches and loader state, including cached dimensions.
     pub fn clear(&mut self) {
         self.clear_with_dimension_policy(false);
     }
 
-    /// Clear runtime state but keep the current list's cached dimensions warm.
-    /// Drop runtime state; keep the cached dimensions warm. Distinct from `cancel_all`:
-    /// this drops dimensions, `cancel_all` keeps them and only cancels pending work.
+    /// Reset runtime state (generations, queues, loaded/retry/probe bookkeeping) but keep
+    /// `dimension_cache`/`fallback_dimension_indices` warm. Distinct from `cancel_all`, which keeps
+    /// loaded/retry bookkeeping and cancels pending work.
     pub fn clear_preserving_dimensions(&mut self) {
         self.clear_with_dimension_policy(true);
     }
 
-    /// Applies new metadata options to every future probe and decode.
-    ///
-    /// In-RAM dimensions and pending probes were computed under the old standards, so they are
-    /// dropped and both generations are bumped. The app clears the texture cache and layout
-    /// caches alongside this: they are keyed by the dimensions this invalidates.
+    /// Applies new metadata options to future probes/decodes. On change, `clear()` drops
+    /// dimensions/pending probes computed under the old standards and bumps both generations;
+    /// the app calls this alongside `invalidate_for_metadata_change` (clears texture/layout caches).
     pub fn set_metadata_options(&mut self, opts: crate::image_metadata::MetadataOptions) {
         if self.metadata_options == opts {
             return;
@@ -94,8 +92,8 @@ impl MangaLoader {
         self.clear();
     }
 
-    /// Forget loaded/retry bookkeeping for evicted indices so they can be re-requested.
-    /// In-flight requests are untouched; only `reset_index_state` clears those.
+    /// Remove `loaded_levels` + `retry_state` for evicted indices (also clears a retry ceiling);
+    /// `loading_indices`/probe state untouched; `reset_index_state_for` clears everything.
     pub fn forget_indices<I>(&mut self, indices: I)
     where
         I: IntoIterator<Item = usize>,
@@ -108,18 +106,17 @@ impl MangaLoader {
         }
     }
 
-    /// Release one index's in-flight and loaded bookkeeping but keep its failure history.
-    ///
-    /// Used for work that has been in flight far too long: the tile must be able to re-request,
-    /// but a file that already exhausted its retry budget must stay at the ceiling. Clearing the
-    /// retry state here instead would give a corrupt file a fresh budget every stale sweep.
+    /// Release one index's loading/loaded bookkeeping but keep failure history. Used by the stale
+    /// in-flight sweep: the tile must be re-requestable, but a corrupt file at the ceiling must
+    /// not get a fresh budget every sweep.
     pub fn release_inflight(&mut self, index: usize) {
         self.loading_indices.write().remove(&index);
         self.loaded_levels.write().remove(&index);
         self.stats.images_pending = self.loading_indices.read().len();
     }
 
-    /// Drop all bookkeeping for one index so a stale/placeholder tile can re-request.
+    /// Drop all bookkeeping (loading/loaded/retry/probe cooldown) so a stale tile can re-request;
+    /// wipes the retry ceiling (use `release_inflight` to keep it).
     pub fn reset_index_state_for(&mut self, index: usize) {
         self.loading_indices.write().remove(&index);
         self.loaded_levels.write().remove(&index);
@@ -129,14 +126,13 @@ impl MangaLoader {
         self.stats.images_pending = self.loading_indices.read().len();
     }
 
-    /// Cancel all pending work when leaving the current position entirely (exit, strip
-    /// return, list change). Scrolling and Home/End jumps must not call this: their decodes
-    /// stay useful because the texture cache keeps everything under the byte budget.
-    /// Stale in-flight results are dropped by generation checks in the coordinator.
+    /// Cancel all pending work when leaving the position entirely (exit, strip return, list change).
+    /// Scrolling and Home/End jumps must not call this: their decodes stay useful under the byte
+    /// budget. Stale in-flight results are dropped by generation checks in the coordinator.
     pub fn cancel_all(&mut self) {
-        // Increment generation to invalidate in-flight requests.
-        // `SeqCst` pairs with `publish_one`'s locked generation check so no worker can write
-        // `loaded_levels` / `retry_state` after we drain `result_rx`.
+        // Increment generation to invalidate in-flight requests. `SeqCst` pairs with the
+        // coordinator worker's generation re-check under the `loaded_levels`/`retry_state` locks
+        // after its `try_send`, so a payload this drain discards cannot leave a stale loaded level.
         self.current_generation += 1;
         self.generation
             .store(self.current_generation, Ordering::SeqCst);
@@ -147,9 +143,8 @@ impl MangaLoader {
         self.scheduler.clear();
         self.loading_indices.write().clear();
 
-        // Drain result channel to clear stale decoded images.
-        // Any drained decoded index may have been marked as loaded by workers,
-        // so clear loaded bookkeeping for those entries.
+        // Drain result channel to clear stale decoded images. A drained index may already have
+        // been marked loaded, so clear its `loaded_levels` and `retry_state` entries.
         let mut drained_indices: Vec<usize> = Vec::new();
         while let Ok(decoded) = self.result_rx.try_recv() {
             drained_indices.push(decoded.index);
@@ -169,7 +164,7 @@ impl MangaLoader {
         self.video_revive.clear();
         clear_all_probe_cooldowns();
 
-        // Clear any queued dimension probes and drain stale results
+        // Forget pending dim probes (queued messages die on the generation bump) and drain stale results.
         self.current_dim_generation += 1;
         self.dim_generation
             .store(self.current_dim_generation, Ordering::Release);
@@ -179,8 +174,7 @@ impl MangaLoader {
         self.stats.images_pending = 0;
     }
 
-    /// Drop stale queued dimension probes (e.g. on Home/End large jumps) without cancelling
-    /// already-decoded textures or discarding cached dimensions.
+    /// Drop stale queued dimension probes (e.g. Home/End jumps) without cancelling decoded textures or dims.
     pub fn cancel_pending_dimension_probes(&mut self) {
         self.current_dim_generation += 1;
         self.dim_generation
@@ -194,8 +188,7 @@ impl MangaLoader {
         self.dimension_cache.get(&index).map(|(w, h, _)| (*w, *h))
     }
 
-    /// Get cached media info for an index (width, height, media_type).
-    /// Get media type for an index.
+    /// Get cached media type for an index.
     pub fn get_media_type(&self, index: usize) -> Option<MangaMediaType> {
         self.dimension_cache.get(&index).map(|(_, _, mt)| *mt)
     }
@@ -210,7 +203,8 @@ impl MangaLoader {
         !self.fallback_dimension_indices.is_empty()
     }
 
-    /// Update dimensions for a video (called when actual dimensions are known from playback).
+    /// Update cached video dims from playback; returns `true` if changed. Rejects `0` sides, clears
+    /// the fallback flag, and ignores <=2px / <=0.003-aspect jitter so decoders do not reshuffle masonry.
     pub fn update_video_dimensions(&mut self, index: usize, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 {
             return false;
@@ -248,7 +242,7 @@ impl MangaLoader {
 }
 
 impl MangaTextureCache {
-    /// Clear the entire cache.
+    /// Clear pinned/unpinned entries and pins, and reset `resident_total_bytes` to 0.
     pub fn clear(&mut self) {
         self.pinned_entries.clear();
         self.unpinned_entries.clear();

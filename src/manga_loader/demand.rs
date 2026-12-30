@@ -35,9 +35,9 @@ use std::time::{Duration, Instant};
 impl MangaLoader {
     /// The only way the viewer says "this is what is on screen".
     ///
-    /// Owns the whole derived sequence: LOD side, dimension-probe window, preload queue,
-    /// cache capacity target, pinned set and keep-window eviction. The texture cache stays
-    /// with the caller (it holds egui handles), so the plan comes back rather than gets applied.
+    /// Runs the derived sequence in order: LOD side, capacity/visible count, screen-first `prefetch`
+    /// (retarget, keep-window eviction, queueing), dimension-probe window, stamp re-arm. The texture
+    /// cache stays with the app (egui handles): capacity target and pins return in `DemandPlan`.
     pub fn demand(&mut self, demand: &Demand<'_>) -> DemandPlan {
         let image_list = demand.image_list;
         let visible_indices_count = demand.visible_indices.len().max(1);
@@ -88,7 +88,7 @@ impl MangaLoader {
             self.rearm_failed_in_window(image_list, cache_start, cache_end);
         }
 
-        // Wanted texture-cache state; main.rs owns the cache (egui handles) and applies it.
+        // Wanted texture-cache state; the app owns the cache (egui handles) and applies it.
         // Retention is not planned here: the cache evicts only when its byte budget is exceeded.
         DemandPlan {
             cache_capacity,

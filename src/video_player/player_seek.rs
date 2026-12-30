@@ -34,7 +34,7 @@ pub(crate) enum SeekExecution {
     },
     /// Downstream-only decode-through: pause, arm the gate at `target_ns`, seek to
     /// `position` (the preceding keyframe when the container has an index), wait for the
-    /// paused target preroll, then resume if playback was active.
+    /// paused target preroll; left PAUSED, the caller resumes if playback was active.
     DecodeThrough {
         flags: gst::SeekFlags,
         position: gst::ClockTime,
@@ -44,11 +44,12 @@ pub(crate) enum SeekExecution {
 
 /// Decide how a queued seek should run.
 ///
-/// Accurate video seeks use the downstream-only decode-through path: from the preceding
-/// keyframe when the container's index names one, or with demuxer keyframe snapping when
-/// the container has no index (WebM/AVI/TS/Cues-less MKV). Keyframe drag previews use the
-/// preceding indexed keyframe directly when the container has an index, falling back to the
-/// demuxer's keyframe snap without one; audio-only files keep the plain flushing seek.
+/// Audio-only (`!has_video`): `Plain` with `Accurate` flags at `target`, whatever the mode.
+/// With an indexed preceding keyframe (`keyframes`, sorted ns): `Accurate` decodes through
+/// from that keyframe; `Keyframe` is a `Plain` `Accurate` seek straight to it (never KEY_UNIT,
+/// which snaps mid-GOP on open-GOP Matroska). Without an index: `Accurate` decodes through
+/// with `Keyframe` flags (demuxer snap, e.g. AVI/TS/Cues-less MKV) at `target`; `Keyframe`
+/// is the same snap as a `Plain` seek.
 pub(crate) fn plan_control_seek(
     target: gst::ClockTime,
     mode: VideoSeekMode,
@@ -97,8 +98,9 @@ pub(crate) fn plan_control_seek(
 
 /// Decide how a seek that runs on the calling (off-UI) thread should run.
 ///
-/// Decode-through needs both a video stream and the sink-bin probe that enforces
-/// [`SeekDecodeGate`]; keyframe drags and audio-only files keep the plain flushing seek.
+/// Decode-through needs both a video stream and the sink-bin probe (`gate_attached`, i.e.
+/// [`VideoState::seek_decode_gate_attached`]) that enforces [`SeekDecodeGate`]; audio-only
+/// files and probe-less pipelines keep the plain flushing seek.
 pub(crate) fn plan_sync_seek(
     target: gst::ClockTime,
     mode: VideoSeekMode,
@@ -130,6 +132,7 @@ impl VideoPlayer {
         gst::ClockTime::from_nseconds(duration.as_nanos().min(u64::MAX as u128) as u64)
     }
 
+    /// Prime the post-seek frame into `state` for a paused player (playing gets sink frames).
     pub(crate) fn prime_post_seek_frame(&self, mode: VideoSeekMode) {
         if self.is_playing {
             return;
@@ -142,8 +145,8 @@ impl VideoPlayer {
         target: gst::ClockTime,
         mode: VideoSeekMode,
     ) -> Result<(), String> {
-        // Clamp a past-EOF target to the known duration: the decode-through segment rewrite
-        // must not be asked to seek past the stream end.
+        // Clamp a past-EOF target to the known duration so UI seeks to the end land at EOF
+        // instead of arming the decode-through gate past the stream (`u64::MAX` = no position).
         let target = match self.duration {
             Some(duration) => {
                 let max_ns = duration.as_nanos().min(u64::MAX as u128) as u64;
@@ -163,9 +166,9 @@ impl VideoPlayer {
                 Instant::now(),
             )));
         }
-        // The UI thread only enqueues: a seek on a wedged pipeline would freeze the drawing
-        // frame for the whole `SEEK_TIMEOUT`. The control thread runs it, closes the seek
-        // window it opens here, and primes a paused pipeline's frame afterwards.
+        // The UI thread only enqueues (sending opens the shared seek window): a seek on a
+        // wedged pipeline would freeze the drawing frame for the whole `SEEK_TIMEOUT`. The
+        // control thread runs it, closes the window, and primes a paused pipeline's frame.
         if on_ui_thread() && self.control_queue.is_some() {
             if self.is_wedged() {
                 return Err(WEDGED_PIPELINE_ERROR.to_string());
@@ -198,8 +201,7 @@ impl VideoPlayer {
         // Not on the UI thread (or no control queue): this seek runs here, so its window is a
         // matched pair around the blocking call, never a count a coalesced command could leak.
         self.state.begin_sync_seek();
-        // Supersede any in-flight decode-through seek and take ownership of the generation
-        // this seek's gate belongs to.
+        // Supersede any in-flight decode-through seek; take the generation this gate owns.
         let generation = self.state.next_seek_generation();
         self.state.disarm_seek_decode_gate();
         self.state.clear_frames();
@@ -209,9 +211,9 @@ impl VideoPlayer {
         self.state.clear_eos_seen();
         self.last_frame_at.set(None);
 
-        // FIX: Wait for the pipeline to finish any pending state changes
-        // (like reaching PAUSED on initial load) before seeking.
-        // If it's already playing/paused, this returns instantly so scrubbing stays smooth!
+        // Wait up to 500 ms for a pending async state change (e.g. the initial PAUSED preroll)
+        // to settle before seeking; a pipeline already in a stable state returns at once, so
+        // synchronous scrubbing stays smooth.
         let _ = self.pipeline.state(gst::ClockTime::from_mseconds(500));
 
         let plan = plan_sync_seek(
@@ -263,9 +265,8 @@ impl VideoPlayer {
                     }
                     DecodeThroughOutcome::Wedged | DecodeThroughOutcome::TimedOut => {
                         self.state.mark_wedged();
-                        // The decoder that hung the seek would be autoplugged again on the
-                        // reload: demote the ones this pipeline uses so the retry actually
-                        // decodes.
+                        // Demote this pipeline's decoders: the hung one would be autoplugged
+                        // again on reload, so the retry must pick the software fallback.
                         demote_active_decoders(&self.pipeline);
                         Err(
                             "Timed out while seeking: the video pipeline is unresponsive (a \
@@ -285,9 +286,8 @@ impl VideoPlayer {
                     Some(result) => result.map_err(|e| format!("Failed to seek: {}", e)),
                     None => {
                         self.state.mark_wedged();
-                        // The decoder that hung the seek would be autoplugged again on the
-                        // reload: demote the ones this pipeline uses so the retry actually
-                        // decodes.
+                        // Demote this pipeline's decoders: the hung one would be autoplugged
+                        // again on reload, so the retry must pick the software fallback.
                         demote_active_decoders(&self.pipeline);
                         Err(
                             "Timed out while seeking: the video pipeline is unresponsive (a \
@@ -308,7 +308,7 @@ impl VideoPlayer {
         seek_result
     }
 
-    /// Seek to a position (0.0 to 1.0) using the provided mode.
+    /// Seek to a position (0.0 to 1.0) using the provided mode; no-op without a known duration.
     pub fn seek_with_mode(&mut self, position: f64, mode: VideoSeekMode) -> Result<(), String> {
         let position = position.clamp(0.0, 1.0);
 
@@ -335,7 +335,7 @@ impl VideoPlayer {
         Ok(())
     }
 
-    /// Get current playback position in seconds
+    /// Get the current playback position, TTL-cached and corrected for an in-flight seek.
     pub fn position(&self) -> Option<Duration> {
         const QUERY_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -344,9 +344,8 @@ impl VideoPlayer {
             if now.duration_since(queried_at) < QUERY_MIN_INTERVAL {
                 cached
             } else if !self.pipeline_reads_allowed() {
-                // A wedged pipeline, an in-flight seek or track switch, or one queued on the
-                // control thread: never spawn a (250ms, possibly leaking) query thread into
-                // `playbin`. Serve the last known position instead.
+                // Wedged, seeking, switching tracks, or a blocking command queued: never spawn
+                // a (250ms, possibly leaking) query thread into `playbin`; serve the cached one.
                 self.last_position
                     .get()
                     .and_then(|(_, cached)| cached)
@@ -383,11 +382,10 @@ impl VideoPlayer {
         result
     }
 
-    /// While a seek is still flushing/prerolling, the pipeline reports 0 or nothing;
-    /// serve the seek target instead so positions (seekbar thumb, time label) hold
-    /// at the committed spot. The target clears once a real query lands within a
-    /// second of it (keyframe seeks may land earlier — those keep showing the
-    /// target until the age bound) or after 2.5 s, whichever comes first.
+    /// While a seek is still flushing/prerolling, the pipeline reports 0 or nothing; serve
+    /// the seek target instead so positions (seekbar thumb, time label) hold at the committed
+    /// spot. The target clears once a real query lands within 1 s of it (keyframe seeks land
+    /// earlier and keep showing the target) or after 2.5 s, whichever comes first.
     fn seek_corrected_position(&self, queried: Option<Duration>) -> Option<Duration> {
         let Some((target, sent_at)) = self.seek_target.get() else {
             return queried;

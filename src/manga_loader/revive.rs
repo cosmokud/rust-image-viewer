@@ -96,11 +96,11 @@ impl MangaLoader {
     }
 
     /// Hover/visible demand on a video tile: drop the pacing so the next pump re-opens the budget
-    /// now, and clear the gate backoff so the probe is not refused. Never runs a probe itself — a
-    /// first-frame decode on the frame path freezes the window for its whole timeout.
+    /// now, and clear gate backoff so the probe is not refused. Never probes inline; a first-frame
+    /// decode on the frame path freezes the window for its whole timeout.
     ///
-    /// Callers run this every frame on the hovered tile, so it is a no-op unless the tile is
-    /// actually pacing: clearing a fresh backoff each frame would re-queue a probe every pump.
+    /// The hover path may call this each frame, so it is a no-op unless the tile is actually
+    /// pacing: clearing a fresh backoff every frame would re-queue a probe every pump.
     pub fn accelerate_video_thumbnail_revive(&mut self, index: usize) {
         let now = Instant::now();
         let pacing = self.probe_blocked.contains_key(&index)
@@ -118,11 +118,10 @@ impl MangaLoader {
         }
     }
 
-    /// Re-open the spent thumbnail budget of every video in the window whose revive window has
-    /// elapsed. Images are untouched: their ceiling means the file is broken.
-    ///
-    /// This is the only path that needs a schedule at all — a visible video tile is therefore
-    /// re-opened by the frame loop alone, with no hover, no click and no file change.
+    /// Re-open the spent thumbnail budget of every video in `visible`/`[start, end)` whose revive
+    /// window elapsed. Images are untouched (retry ceiling = broken file). Called from `prefetch()`
+    /// on every pass, so a visible video is re-opened by the frame loop alone: no hover, click or
+    /// file change needed.
     pub(crate) fn revive_spent_video_thumbnails(
         &mut self,
         image_list: &[PathBuf],
