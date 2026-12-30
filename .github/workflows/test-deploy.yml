@@ -110,11 +110,11 @@ jobs:
           # Both deploy workflows must keep the `## [v" version "]` awk arm: tags carry `v`
           # while headings may not, so matching the raw tag alone misses `## [0.4.2]` headings.
           if ! grep -qF '## [v" version "]' .github/workflows/deploy.yml; then
-            echo "::error::deploy.yml matches the changelog heading by the tag alone: a `v0.4.2` tag would find no `## [0.4.2]` section"
+            echo '::error::deploy.yml matches the changelog heading by the tag alone: a `v0.4.2` tag would find no `## [0.4.2]` section'
             exit 1
           fi
           if ! grep -qF '## [v" version "]' .github/workflows/manual-deploy.yml; then
-            echo "::error::manual-deploy.yml matches the changelog heading by the tag alone: a `v0.4.2` tag would find no `## [0.4.2]` section"
+            echo '::error::manual-deploy.yml matches the changelog heading by the tag alone: a `v0.4.2` tag would find no `## [0.4.2]` section'
             exit 1
           fi
 

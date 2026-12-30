@@ -815,10 +815,8 @@ Section Uninstall
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
 
-  ; NOTE: association.ext is not in cargo-packager's file_associations data (Install uses
-  ; association.extensions), so this loop emits nothing and file associations survive uninstall.
   {{#each file_associations as |association| ~}}
-    {{#each association.ext as |ext| ~}}
+    {{#each association.extensions as |ext| ~}}
       !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
     {{/each}}
   {{/each}}
