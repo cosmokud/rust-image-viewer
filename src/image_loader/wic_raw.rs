@@ -811,44 +811,112 @@ mod platform {
         None
     }
 
-    /// All metadata paths the container exposes, capped at `cap`, each non-null PWSTR COM-allocated
-    /// and freed here. Known leak (not UB): a failing `Next` with `fetched > 0`, or the `cap` early
-    /// return mid-batch, skips freeing the remaining non-null PWSTRs of `items`.
+    /// A batch of `IEnumString::Next` output slots. Every non-null PWSTR left in it is freed
+    /// with `CoTaskMemFree` when the batch drops: the success, `cap` early-return, failing
+    /// `Next` and unwind paths all free the COM strings exactly once, since each freed slot is
+    /// nulled as it is freed and the batch is rebuilt inside every loop iteration.
+    struct PwstrBatch([PWSTR; 16]);
+
+    impl PwstrBatch {
+        /// Frees every non-null slot and nulls it. Split out of `Drop` so the test can run the
+        /// free loop twice on the same batch and prove the second pass frees nothing.
+        fn free_all(&mut self) {
+            for slot in &mut self.0 {
+                if !slot.is_null() {
+                    // SAFETY: `slot` is a non-null COM string from `IEnumString::Next` that has
+                    // not been freed yet; freeing it once and nulling the slot rules out a
+                    // second free when the array is inspected or dropped again.
+                    unsafe { CoTaskMemFree(Some(slot.0 as *const c_void)) };
+                    *slot = PWSTR::null();
+                }
+            }
+        }
+    }
+
+    impl Drop for PwstrBatch {
+        fn drop(&mut self) {
+            self.free_all();
+        }
+    }
+
+    /// All metadata paths the container exposes, capped at `cap`. Every non-null PWSTR COM
+    /// string `Next` writes is owned by the local `PwstrBatch` guard, whose `Drop` frees
+    /// whatever remains on a failing `Next`, the `cap` early return or an unwind.
     fn enumerate_paths(reader: &IWICMetadataQueryReader, cap: usize) -> Vec<String> {
-        // SAFETY: `reader` is live; on success the enumerator yields COM-allocated PWSTRs freed
-        // below; Err maps to an empty list.
+        // SAFETY: `reader` is live; on success the enumerator yields COM-allocated PWSTRs owned
+        // by that iteration's `PwstrBatch`; Err maps to an empty list.
         let Ok(enumerator) = (unsafe { reader.GetEnumerator() }) else {
             return Vec::new();
         };
         let mut paths = Vec::new();
         loop {
-            let mut items = [PWSTR::null(); 16];
+            let mut batch = PwstrBatch([PWSTR::null(); 16]);
             let mut fetched = 0_u32;
-            // SAFETY: `enumerator` is live; `items` is 16 null PWSTR slots passed as celt, and
+            // SAFETY: `enumerator` is live; `batch.0` is 16 null PWSTR slots passed as celt, and
             // `fetched` is a valid out slot; S_FALSE (fewer) is detected via `fetched < 16`.
-            let hr = unsafe { enumerator.Next(&mut items, Some(&mut fetched)) };
+            // `batch` is rebuilt every iteration and owns every non-null slot `Next` writes, so
+            // `break`, `return` or unwind frees them all exactly once via `PwstrBatch::drop`.
+            let hr = unsafe { enumerator.Next(&mut batch.0, Some(&mut fetched)) };
             if hr.is_err() || fetched == 0 {
                 break;
             }
-            for item in items.iter().take(fetched as usize) {
+            let count = (fetched as usize).min(batch.0.len());
+            for item in &batch.0[..count] {
                 if !item.is_null() {
-                    // SAFETY: a non-null PWSTR from IEnumString::Next is NUL-terminated COM
-                    // string; invalid UTF-16 returns Err (still freed below).
+                    // SAFETY: a non-null PWSTR from IEnumString::Next is a NUL-terminated COM
+                    // string borrowed from `batch` (invalid UTF-16 returns Err); it is freed
+                    // once by `PwstrBatch::drop` when this iteration ends or unwinds.
                     if let Ok(text) = unsafe { item.to_string() } {
                         paths.push(text);
                     }
-                    // SAFETY: non-null item is the enumerator's CoTaskMemAlloc string, freed once.
-                    unsafe { CoTaskMemFree(Some(item.0 as *const c_void)) };
                 }
                 if paths.len() >= cap {
                     return paths;
                 }
             }
-            if fetched < items.len() as u32 {
+            if fetched < batch.0.len() as u32 {
                 break;
             }
         }
         paths
+    }
+
+    #[cfg(test)]
+    mod pwstr_batch_tests {
+        use super::PwstrBatch;
+        use windows::core::PWSTR;
+        use windows::Win32::System::Com::CoTaskMemAlloc;
+
+        /// A COM-allocated NUL-terminated UTF-16 copy of `text`, freed by `PwstrBatch::drop`.
+        fn com_wide(text: &str) -> PWSTR {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = wide.len() * std::mem::size_of::<u16>();
+            // SAFETY: `CoTaskMemAlloc` with a non-zero byte count returns an uninitialized block
+            // of that size (or null, asserted below); the block is written in full before read.
+            let raw = unsafe { CoTaskMemAlloc(bytes) } as *mut u16;
+            assert!(!raw.is_null(), "CoTaskMemAlloc failed");
+            // SAFETY: `raw` points to `bytes` bytes of freshly allocated, uninitialized memory
+            // and `wide` holds `wide.len()` initialized u16s; the ranges do not overlap and the
+            // block is large enough for the copy.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len()) };
+            PWSTR(raw)
+        }
+
+        #[test]
+        fn pwstr_batch_drop_frees_every_non_null_slot_once() {
+            let mut batch = PwstrBatch([PWSTR::null(); 16]);
+            batch.0[0] = com_wide("alpha");
+            batch.0[5] = com_wide("beta");
+            batch.0[15] = com_wide("gamma");
+            // `free_all` is exactly what `Drop` runs; every freed slot is nulled, so running it
+            // a second time (and the automatic `Drop` when `batch` goes out of scope) must free
+            // nothing. Explicit `PwstrBatch::drop` is rejected by rustc (E0040), hence the split.
+            batch.free_all();
+            assert!(batch.0.iter().all(|slot| slot.is_null()));
+            batch.free_all();
+            assert!(batch.0.iter().all(|slot| slot.is_null()));
+            drop(batch);
+        }
     }
 
     /// Up to 4 WIC color contexts -> `(last ICC bytes <= 8 MiB, last non-zero ExifColorSpace)`.

@@ -1373,9 +1373,11 @@ fn ghost_window() -> Option<HWND> {
     }
 }
 
-/// A top-down 32-bit BI_RGB DIB: `(memory DC, bitmap, bits)`. Caller owns the DC and bitmap
-/// (delete bitmap before DC); `bits` is the bitmap's pixel memory, valid until the bitmap is
-/// deleted. `None` on DC/DIB creation failure (DC cleaned up).
+/// A top-down 32-bit BI_RGB DIB: `(memory DC, bitmap, bits)`. Caller owns the DC and bitmap;
+/// when the bitmap was selected into the DC, restore the previously selected object
+/// (`SelectObject`) before deleting the bitmap, and delete the DC last. `bits` is the
+/// bitmap's pixel memory, valid until the bitmap is deleted. `None` on DC/DIB creation failure
+/// (DC cleaned up).
 fn create_dib(
     screen: winapi::shared::windef::HDC,
     width: i32,
@@ -1585,7 +1587,8 @@ fn prepare_cover(
     // `words.len() >= source_w * source_h` check above makes the copy and sample in bounds
     // (`cover_blit_geometry` clamps the source rect to the frame); both bitmaps are selected
     // before drawing. On the fail path both old objects are restored before deletion; on success
-    // the source's is restored and the cover DC/bitmap are handed off. The `cover_bits.add`
+    // the source's is restored and the cover DC/bitmap are handed off with `previous_cover`,
+    // which `drop_prepared_cover` restores before deleting the bitmap. The `cover_bits.add`
     // indices are strictly below `width * height` (both dimensions >= 1 checked).
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
@@ -1674,6 +1677,7 @@ fn prepare_cover(
         *prepared = Some(PreparedCover {
             dc: cover_dc as isize,
             bitmap: cover_bitmap as isize,
+            previous_bitmap: previous_cover as isize,
             left: rect.left,
             top: rect.top,
             width,
@@ -1694,13 +1698,14 @@ fn prepare_cover(
 /// The cover built for a placement, standing ready until the placement arrives.
 ///
 /// GDI handles are stored as integers and used/deleted only on the UI thread that created them.
-/// KNOWN LEAK: `prepare_cover` hands over `dc` with `bitmap` still selected into it (the old
-/// `previous_cover` is never restored), so `DeleteObject(bitmap)` in `drop_prepared_cover` can
-/// fail and the bitmap stays allocated. (Solid covers never select their DIB at all — see
-/// `prepare_solid_cover`.)
+/// `bitmap` is selected into `dc`; `previous_bitmap` is the object `SelectObject` returned when
+/// it was selected in (0 for null or -1 for `HGDI_ERROR` when the selection failed).
+/// `drop_prepared_cover` restores `previous_bitmap` before deleting `bitmap`, so the delete is
+/// not blocked by the bitmap still being selected into the DC.
 struct PreparedCover {
     dc: isize,
     bitmap: isize,
+    previous_bitmap: isize,
     left: i32,
     top: i32,
     width: i32,
@@ -1709,17 +1714,24 @@ struct PreparedCover {
 
 static PREPARED_COVER: std::sync::Mutex<Option<PreparedCover>> = std::sync::Mutex::new(None);
 
-/// Gives back the surface a cover was drawn on (bitmap first, then its DC).
+/// Gives back the surface a cover was drawn on: restores the DC's previously selected object,
+/// then deletes the bitmap and finally its DC.
 fn drop_prepared_cover(cover: Option<PreparedCover>) {
-    use winapi::um::wingdi::{DeleteDC, DeleteObject};
+    use winapi::shared::windef::{HDC, HGDIOBJ};
+    use winapi::um::wingdi::{DeleteDC, DeleteObject, SelectObject};
 
     if let Some(cover) = cover {
         // SAFETY: handles come from an owned `PreparedCover` created by `create_dib` (non-null)
-        // and this is their single destroy site. No memory unsafety if `DeleteObject` fails
-        // because the bitmap is still selected into the DC (see the leak note on `PreparedCover`).
+        // and this is their single destroy site. `previous_bitmap` is the `SelectObject` result
+        // recorded by the cover's builder; 0 (null) and -1 (`HGDI_ERROR`) are skipped as invalid.
+        // Restoring it deselects `bitmap` so `DeleteObject` can free it; the `SelectObject`
+        // return (the now-discarded bitmap) is intentionally ignored. The DC is deleted last.
         unsafe {
+            if cover.previous_bitmap != 0 && cover.previous_bitmap != -1 {
+                SelectObject(cover.dc as HDC, cover.previous_bitmap as HGDIOBJ);
+            }
             DeleteObject(cover.bitmap as *mut _);
-            DeleteDC(cover.dc as winapi::shared::windef::HDC);
+            DeleteDC(cover.dc as HDC);
         }
     }
 }
@@ -1785,9 +1797,9 @@ fn present_cover_surface(cover: PreparedCover) -> bool {
     let (left, top, width, height) = (cover.left, cover.top, cover.width, cover.height);
     // SAFETY: `screen` is null-checked; `destination`/`size`/`origin`/`blend` are live locals with
     // the layout UpdateLayeredWindow expects, and the size passed is `cover.width x
-    // cover.height`. `cover.dc` is a memory DC from `create_dib` (for the solid path's unselected
-    // DIB see `prepare_solid_cover`'s KNOWN BUG). `ghost` is the cached ghost HWND; the cover is
-    // dropped after the call and `ReleaseDC` pairs with `GetDC(NULL)`.
+    // cover.height`. `cover.dc` is a memory DC from `create_dib` with `cover.bitmap` selected
+    // into it (both `prepare_cover` and `prepare_solid_cover` select it). `ghost` is the cached
+    // ghost HWND; the cover is dropped after the call and `ReleaseDC` pairs with `GetDC(NULL)`.
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         if screen.is_null() {
@@ -1888,12 +1900,11 @@ fn solid_cover_pixel(colorref: u32) -> u32 {
     0xFF00_0000 | (red << 16) | (green << 8) | blue
 }
 
-/// A solid opaque surface filled with the viewer's own background colour, alpha 255.
-///
-/// KNOWN BUG: the DIB is filled through `cover_bits` but never `SelectObject`ed into the
-/// returned DC (unlike `prepare_cover`), so that DC still holds the default 1x1 monochrome
-/// bitmap when `present_cover_surface` passes it to `UpdateLayeredWindow`.
+/// A solid opaque surface filled with the viewer's own background colour, alpha 255, whose
+/// DIB is selected into the returned DC (as in `prepare_cover`) so `UpdateLayeredWindow`
+/// presents the filled pixels.
 fn prepare_solid_cover(width: i32, height: i32) -> Option<PreparedCover> {
+    use winapi::um::wingdi::{DeleteDC, DeleteObject, SelectObject};
     use winapi::um::winuser::{GetDC, ReleaseDC};
 
     if width <= 0 || height <= 0 {
@@ -1901,8 +1912,10 @@ fn prepare_solid_cover(width: i32, height: i32) -> Option<PreparedCover> {
     }
     // SAFETY: `screen` is null-checked and released before `created?`; `cover_bits` is the pixel
     // memory of the `width x height` top-down 32-bit DIB (`create_dib`), `count` is its exact
-    // pixel count (both dimensions > 0 checked), so the slice fill is in bounds. The DC and
-    // bitmap are owned by the returned `PreparedCover`.
+    // pixel count (both dimensions > 0 checked), so the slice fill is in bounds. `cover_bitmap`
+    // is then selected into `cover_dc`: a null or `HGDI_ERROR` (-1) result deletes the bitmap
+    // and DC before returning `None`; on success the DC, the selected bitmap and the returned
+    // previous object are owned by the returned `PreparedCover` (restored/deleted on drop).
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         if screen.is_null() {
@@ -1914,9 +1927,16 @@ fn prepare_solid_cover(width: i32, height: i32) -> Option<PreparedCover> {
         let pixel = solid_cover_pixel(WINDOW_BACKGROUND.load(Ordering::Relaxed));
         let count = (width as usize) * (height as usize);
         std::slice::from_raw_parts_mut(cover_bits, count).fill(pixel);
+        let previous = SelectObject(cover_dc, cover_bitmap as *mut _);
+        if previous.is_null() || previous as isize == -1 {
+            DeleteObject(cover_bitmap as *mut _);
+            DeleteDC(cover_dc);
+            return None;
+        }
         Some(PreparedCover {
             dc: cover_dc as isize,
             bitmap: cover_bitmap as isize,
+            previous_bitmap: previous as isize,
             left: 0,
             top: 0,
             width,
@@ -6537,6 +6557,27 @@ mod cover_aspect_fit_tests {
             cover_blit_geometry(3440, 1440, 1200, 675, Some((5000, 0, 100, 100))),
             None
         );
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod solid_cover_tests {
+    use super::{drop_prepared_cover, prepare_solid_cover};
+    use winapi::shared::windef::{HDC, HGDIOBJ};
+    use winapi::um::wingdi::{GetCurrentObject, OBJ_BITMAP};
+
+    #[test]
+    fn solid_cover_selects_its_bitmap_into_the_dc_and_drops_cleanly() {
+        let cover = prepare_solid_cover(4, 4).expect("solid cover");
+        // SAFETY: `cover.dc` is the live memory DC owned by `cover`; GetCurrentObject only reads
+        // which object of type OBJ_BITMAP is currently selected into it.
+        let selected = unsafe { GetCurrentObject(cover.dc as HDC, OBJ_BITMAP) };
+        assert_eq!(selected, cover.bitmap as HGDIOBJ);
+        assert!(
+            cover.previous_bitmap != 0 && cover.previous_bitmap != -1,
+            "the previous selection must be recorded for the drop restore"
+        );
+        drop_prepared_cover(Some(cover));
     }
 }
 
