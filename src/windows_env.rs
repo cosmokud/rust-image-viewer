@@ -2488,21 +2488,25 @@ static PREVIOUS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 // ── Native move/resize loop ─────────────────────────────────────────────────────────────
 
-/// Set while Windows is running its modal move/size loop (`WM_ENTERSIZEMOVE` until
-/// `WM_EXITSIZEMOVE`): the OS owns the window rectangle, so the app's geometry passes stand
-/// aside and intermediate move notifications are kept from the app until the drop.
+/// Set from `WM_ENTERSIZEMOVE` to `WM_EXITSIZEMOVE` (also cleared by the proc's
+/// `WM_NCLBUTTONDOWN` cancellation path if the drag never enters the loop): the OS owns the
+/// window rect, geometry passes stand aside, and per-step notifications are suppressed until
+/// `WM_EXITSIZEMOVE` forwards one synthetic `WM_WINDOWPOSCHANGED` at the resting rect.
 static IN_NATIVE_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
 
-/// Set from the moment this app posts the `WM_NCLBUTTONDOWN(HTCAPTION)` that starts a native
-/// window drag until its `WM_EXITSIZEMOVE`. winit's own `dragging` marker stays false on this
-/// path, so the end of the move loop owes egui the `WM_LBUTTONUP` winit would otherwise post.
+/// Set before this app posts the `WM_NCLBUTTONDOWN(HTCAPTION)` that starts a native window drag,
+/// cleared at `WM_EXITSIZEMOVE` (or by the proc's cancellation paths if the post never reaches
+/// the move loop). winit's own `dragging` marker stays false on this path, so the end of the move
+/// loop owes egui the `WM_LBUTTONUP` winit would otherwise post.
 static NATIVE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Set when a `WM_SIZE` arrives inside the current native move loop: a real resize (or a
 /// `WM_DPICHANGED` rect change) needs frames again, so `WM_PAINT` forwarding resumes at once.
 static NATIVE_MOVE_SAW_SIZE: AtomicBool = AtomicBool::new(false);
 
-/// True while Windows' modal move/size loop owns the window's rectangle.
+/// True while Windows' modal move/size loop owns the window's rectangle (`IN_NATIVE_SIZE_MOVE`)
+/// or a native drag this app started is in flight (`NATIVE_DRAG_ACTIVE` also covers the gap
+/// between the posted `WM_NCLBUTTONDOWN` and `WM_ENTERSIZEMOVE`).
 pub fn is_native_size_move_active() -> bool {
     IN_NATIVE_SIZE_MOVE.load(Ordering::Acquire) || NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
 }
@@ -2537,7 +2541,7 @@ fn should_suppress_paint_during_native_drag(in_native_size_move: bool, saw_size:
     in_native_size_move && !saw_size
 }
 
-/// Most distinct `WM_WINDOWPOSCHANGED` flag combinations kept in a drag's diag summary.
+/// Cap on distinct `(flags, suppressed)` samples kept per drag's diag summary.
 const NATIVE_DRAG_FLAG_CAP: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
@@ -2611,9 +2615,11 @@ fn note_native_drag(update: impl FnOnce(&mut NativeDragStats)) {
 
 /// Starts a native window drag through Windows' modal move loop (`WM_NCLBUTTONDOWN` with
 /// `HTCAPTION`), which lets the compositor move the window at the display's refresh rate
-/// instead of one app frame at a time. Returns `false` without posting anything when the
-/// window cannot be dragged now; a second call while a drag this app started is already pending
-/// returns `true` without posting again.
+/// instead of one app frame at a time. `NATIVE_DRAG_ACTIVE` is set before the post and cleared
+/// by the proc at `WM_EXITSIZEMOVE` or on its cancellation paths; a second call while it is set
+/// returns `true` without rechecking the window or posting again. Returns `false` for a
+/// null/iconic window, a primary button that is not down, or a failed post — in the failed-post
+/// case a button already released still gets its `WM_LBUTTONUP` posted.
 pub fn start_native_window_drag(hwnd: HWND) -> bool {
     use winapi::shared::windef::POINT;
     use winapi::um::winuser::{
@@ -2622,24 +2628,36 @@ pub fn start_native_window_drag(hwnd: HWND) -> bool {
         WS_THICKFRAME,
     };
 
+    // SAFETY: handle-only query; `hwnd` is null-filtered by the short-circuit, and a stale HWND
+    // makes `IsIconic` return 0 (treated as not iconic).
     if hwnd.is_null() || unsafe { IsIconic(hwnd) } != 0 {
         return false;
     }
+    // SAFETY: argument-only global key-state query (no pointers); bit 15 (`0x8000`) is the
+    // physical down state of the primary mouse button.
     if unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 } {
         return false;
     }
     if NATIVE_DRAG_ACTIVE.swap(true, Ordering::AcqRel) {
         return true;
     }
+    // SAFETY: handle + index read (no pointers); returns the style as `isize` or 0 on a dead
+    // handle, in which case the post below fails and clears `NATIVE_DRAG_ACTIVE`.
     let mut style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
     if (style & WS_THICKFRAME) != 0 {
         // Safety net: winit rewrites the whole `GWL_STYLE` from its flags on `set_visible`,
         // minimize/restore and DPI changes, putting the sizing border back; with it set, the
         // posted `HTCAPTION` press turns into Windows 11 Aero Snap.
         strip_thick_frame(hwnd);
+        // SAFETY: same handle + index read as above, re-read after `strip_thick_frame` so the
+        // diag line reports the style actually posted against.
         style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
     }
     let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: `pt` is a live local `POINT` written by `GetCursorPos` before it is read;
+    // `ReleaseCapture` takes no arguments and only releases capture owned by this thread (no-op
+    // otherwise); `PostMessageW` queues an integer-only message to `hwnd` (coordinates travel
+    // by value in `lparam`, no pointers) and fails on a dead handle.
     let posted = unsafe {
         GetCursorPos(&mut pt) != 0 && {
             ReleaseCapture();
@@ -2669,7 +2687,11 @@ pub fn start_native_window_drag(hwnd: HWND) -> bool {
     }
     if !posted {
         NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
+        // SAFETY: argument-only global key-state query; bit 15 is the current primary-button
+        // state.
         if unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 } {
+            // SAFETY: `hwnd` is the non-null window this call started on; the callee only reads
+            // the cursor and posts an integer-only `WM_LBUTTONUP` to it.
             unsafe { post_left_button_up_at_cursor(hwnd) };
         }
         return false;
@@ -2680,7 +2702,11 @@ pub fn start_native_window_drag(hwnd: HWND) -> bool {
 /// Posts the `WM_LBUTTONUP` egui expects at the end of a native move loop this app started:
 /// winit only posts it from `WM_EXITSIZEMOVE` when its own `dragging` flag is set, which
 /// `StartDrag` sets and this path does not. The coordinates are the cursor's client position so
-/// the release lands where the pointer actually is after the window stopped moving.
+/// the release lands where the pointer actually is after the window stopped moving; `lparam` 0
+/// (client origin) is the fallback when either cursor query fails.
+// SAFETY: `hwnd` must be a live window handle (callers pass the window the drag started on);
+// the body only queries the cursor and posts an integer-only `WM_LBUTTONUP`, and a dead handle
+// just makes the post fail.
 unsafe fn post_left_button_up_at_cursor(hwnd: HWND) {
     use winapi::shared::windef::POINT;
     use winapi::um::winuser::{GetCursorPos, PostMessageW, ScreenToClient, WM_LBUTTONUP};
@@ -2715,6 +2741,8 @@ static LAST_WIN_CHORD_MS: AtomicU64 = AtomicU64::new(0);
 pub fn win_key_down() -> bool {
     use winapi::um::winuser::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
 
+    // SAFETY: both are argument-only global key-state queries (no handles or pointers); bit 15
+    // (`0x8000`) is the physical down state of the left/right Windows key.
     unsafe {
         (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
             || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0
@@ -2724,6 +2752,8 @@ pub fn win_key_down() -> bool {
 fn shift_key_down() -> bool {
     use winapi::um::winuser::{GetAsyncKeyState, VK_SHIFT};
 
+    // SAFETY: argument-only global key-state query; bit 15 is the physical down state of the
+    // generic Shift key (either side).
     unsafe { (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 }
 }
 
@@ -2736,20 +2766,21 @@ fn win_chord_just_seen(within_ms: u64) -> bool {
     stamped != 0 && chord_clock_ms().saturating_sub(stamped) < within_ms
 }
 
-/// True while Windows, not this app, owns the viewer's rectangle.
+/// True while Windows, not this app, owns the viewer's rectangle: the Win key is physically down
+/// (`win_key_down`) or a chord was stamped/made by this app < 400ms ago (`win_chord_just_seen`).
 ///
-/// Win+arrow chords are the shell's: it moves the window itself and sends the app nothing.
-/// Win+Shift+Left/Right carries the window to the neighbouring display, Win+Left/Right snaps it
-/// to half of the current one. Every geometry pass the app runs (the floating clamp, the
-/// autosize, the scale guard, the maximize answer) has to stand aside while that is in flight,
-/// or it puts the window back where it came from a frame later — which is exactly why a
-/// Win+Shift+arrow move never arrived. The stamp also covers the frames just after the keys are
-/// released, when the rectangle the shell wrote has not reached egui yet.
+/// Win+arrow chords are the shell's: Win+Shift+Left/Right moves the window to the neighbour
+/// display, Win+Left/Right snaps it, and the shell sends the app nothing. Every geometry pass
+/// (floating clamp, autosize, scale guard, maximize answer) must stand aside while that is in
+/// flight or it puts the window back a frame later — the bug that made Win+Shift+arrow moves
+/// never arrive. The 400ms tail covers the frames after key release, when the shell's rect has
+/// not reached egui yet.
 pub fn shell_owns_window_rect() -> bool {
     win_key_down() || win_chord_just_seen(400)
 }
 
-/// Stamped when this proc carries a window to the neighbour display for a chord.
+/// Stamped when a chord move is carried to the neighbour display, or when a redirected placement
+/// already landed on the target (`settle_chord`).
 static LAST_CARRY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// True for `within_ms` after this proc carried the window for a chord.
@@ -2789,6 +2820,9 @@ fn chord_anchor() -> Option<crate::window_geometry::Rect> {
 }
 
 /// Moves a window without touching its size, its place in the z-order or the focus.
+// SAFETY: `hwnd` must be a live window handle (or null, which fails harmlessly); `SetWindowPos`
+// takes only a handle, integer coordinates and flags and may target a window owned by another
+// thread. `SWP_NOZORDER` makes the null `hwndInsertAfter` unused.
 unsafe fn set_window_position(hwnd: HWND, x: i32, y: i32) -> bool {
     use winapi::um::winuser::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
 
@@ -2828,6 +2862,8 @@ fn move_chord_window_to(hwnd: HWND, x: i32, y: i32) -> bool {
         );
         return post_window_rect(hwnd, rect, true);
     }
+    // SAFETY: `hwnd` is the caller's window handle and the callee passes it straight to
+    // `SetWindowPos` with no pointers; `SWP_NOACTIVATE` leaves focus untouched.
     unsafe { set_window_position(hwnd, x, y) }
 }
 
@@ -2883,6 +2919,8 @@ fn winapi_rect_from(rect: crate::window_geometry::Rect) -> RECT {
 fn chord_direction() -> Option<i32> {
     use winapi::um::winuser::{GetAsyncKeyState, VK_LEFT, VK_RIGHT};
 
+    // SAFETY: argument-only global key-state queries for both arrow keys; bit 15 is the
+    // physical down state.
     unsafe {
         if (GetAsyncKeyState(VK_LEFT as i32) as u16 & 0x8000) != 0 {
             Some(-1)
@@ -2919,7 +2957,8 @@ fn chord_destination_info() -> Option<MonitorBox> {
     monitor_info_for_rect(winapi_rect_from(destination))
 }
 
-/// The final rectangle a Win+Shift+arrow placement should land on, when a chord is in flight.
+/// The final rectangle a Win+Shift+arrow placement should land on, when a chord is in flight;
+/// `None` outside a chord or for a native-maximized fullscreen window (the OS owns its rect).
 ///
 /// Borderless fullscreen lands on the destination display's fullscreen target; a floating window
 /// keeps the chord anchor's physical size at the neighbour position, so no placement in one press
@@ -3020,8 +3059,8 @@ struct TransitionCloakState {
     /// and the floating zoom stage own the cloak their own way and must never be uncloaked here.
     owns_cloak: bool,
     cover_shown: bool,
-    /// Set once we have uncloaked underneath the ghost; when it is set the tracker is in the
-    /// second reveal phase.
+    /// Set when `UncloakUnderGhost` is chosen; from then on the tracker is in the second reveal
+    /// phase.
     uncloak_at: Option<std::time::Instant>,
     painted_at_uncloak: u32,
     /// Last observed external-owner state, for the `WM_GHOST_DOWN` safety handler.
@@ -3111,7 +3150,7 @@ impl TransitionCloakState {
     }
 }
 
-/// Whether a laid-out frame may count as painted at the transition cloak's target.
+/// A frame counts only when it is final and the live rect is already at the target (within 2px).
 fn transition_cloak_frame_counts(frame_ready: bool, rect_matches: bool) -> bool {
     frame_ready && rect_matches
 }
@@ -3128,7 +3167,11 @@ fn may_cloak_behind_cover(
     cover_shown && window_visible && !already_cloaked && !zoom_session_active
 }
 
-/// Decides the next step of a covered transition from the tracker and live window state.
+/// Decides the next step of a covered transition. An external cloak owner always wins
+/// (`ReleaseWithoutUncloak`). Phase one waits for placed + rect match + final frame +
+/// `TRANSITION_PAINTED_FRAMES` painted frames (or the hard cap), then uncloaks under the ghost
+/// only when this tracker owns the cloak and the window is visible; phase two hides the ghost on
+/// the first uncloaked painted frame, the hold timeout, or the cap.
 #[allow(clippy::too_many_arguments)]
 fn covered_transition_step_decision(
     phase: CoveredTransitionPhase,
@@ -3171,13 +3214,13 @@ fn covered_transition_step_decision(
     }
 }
 
-/// Whether a `WM_GHOST_DOWN` safety message belongs to the currently tracked cover.
+/// True only when a `WM_GHOST_DOWN` carries the active tracker's exact generation.
 fn ghost_down_matches_generation(active_generation: Option<u64>, posted_generation: u64) -> bool {
     active_generation.is_some_and(|generation| generation == posted_generation)
 }
 
-/// On a safety timeout, only uncloak a cloak this tracker applied itself and no external owner
-/// has taken over.
+/// On a safety timeout, only uncloak a cloak this tracker applied itself, while no external
+/// owner has taken over and the window is still visible.
 fn safety_timeout_uncloaks(owns_cloak: bool, external_owner: bool, window_visible: bool) -> bool {
     owns_cloak && !external_owner && window_visible
 }
@@ -3194,8 +3237,10 @@ enum CrossMonitorCloakArm {
 
 /// Whether a placement/DPI change should cloak, retarget, or leave the window's cloak alone.
 ///
-/// A window another owner already cloaked (startup preroll, exit, or the floating zoom stage)
-/// is never taken over: the tracker only ever uncloaks a cloak it applied itself.
+/// `already_armed` always wins (`Retarget`); otherwise only a visible, uncloaked window with no
+/// zoom session gets `CloakAndArm`. A window another owner already cloaked (startup preroll,
+/// exit, or the floating zoom stage) is never taken over: the tracker only ever uncloaks a cloak
+/// it applied itself.
 fn cross_monitor_cloak_arm_decision(
     already_armed: bool,
     window_visible: bool,
@@ -3221,6 +3266,10 @@ fn spawn_ghost_down_safety_thread(hwnd: HWND, generation: u64) {
     let window = hwnd as usize;
     std::thread::spawn(move || {
         std::thread::sleep(GHOST_DOWN_SAFETY_DELAY);
+        // SAFETY: `window` is the HWND captured as `usize` before the thread spawned;
+        // `PostMessageW` carries only integer wparam/lparam (no pointers) and fails harmlessly
+        // on a destroyed handle; a recycled HWND with another generation is ignored by
+        // `handle_safety_ghost_down`.
         unsafe {
             winapi::um::winuser::PostMessageW(
                 window as HWND,
@@ -3286,10 +3335,14 @@ fn begin_solid_covered_transition(hwnd: HWND, target: crate::window_geometry::Re
     if !show_solid_cover(target.left, target.top, target.width(), target.height()) {
         return false;
     }
+    // SAFETY: `DwmFlush` takes no arguments or pointers and blocks this thread until DWM has
+    // composed the pending cover update.
     unsafe { winapi::um::dwmapi::DwmFlush() };
     let mut owns_cloak = false;
     if may_cloak_behind_cover(true, visible, already_cloaked, zoom_active) {
         if set_window_cloaked(hwnd, true) {
+            // SAFETY: `DwmFlush` is argument-free; waits for the cloak of the visible cover's
+            // window to compose before the tracker arms.
             unsafe { winapi::um::dwmapi::DwmFlush() };
             owns_cloak = true;
         }
@@ -3327,6 +3380,8 @@ pub fn arm_transition_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
             if !show_solid_cover(target.left, target.top, target.width(), target.height()) {
                 return;
             }
+            // SAFETY: `DwmFlush` is argument-free; waits for the retargeted cover to compose
+            // before the window is re-cloaked or the tracker re-armed.
             unsafe { winapi::um::dwmapi::DwmFlush() };
             let (was_uncloaked, owns_before) = {
                 let state = TRANSITION_CLOAK
@@ -3338,6 +3393,8 @@ pub fn arm_transition_cloak(hwnd: HWND, target: crate::window_geometry::Rect) {
             if was_uncloaked {
                 let cloaked = set_window_cloaked(hwnd, true);
                 if cloaked {
+                    // SAFETY: `DwmFlush` is argument-free; waits for the re-applied cloak to
+                    // compose before the tracker re-arms.
                     unsafe { winapi::um::dwmapi::DwmFlush() };
                 }
                 owns = cloaked;
@@ -3392,7 +3449,8 @@ pub fn transition_cloak_active() -> bool {
 }
 
 /// Counts the frame just laid out at the end of a frame when it is final for the transition and
-/// the live window rectangle has reached `target` within 2px.
+/// the live window rectangle has reached `target` within 2px; also latches `placed` once the
+/// live rect matches.
 ///
 /// The counted frame is presented after this call; `step_transition_cloak` runs at the start of
 /// the next frame, so the cloak is never removed before the counted frame is on screen.
@@ -3416,8 +3474,9 @@ pub fn note_transition_cloak_frame(hwnd: HWND, frame_ready: bool) {
 /// Phase one waits until the placement is at the target, two final frames are painted there, and
 /// the hard cap has not expired; it then flushes and uncloaks `main_hwnd` underneath the opaque
 /// ghost. Phase two waits one painted frame while uncloaked (or its short sub-timeout), flushes
-/// again, and hides the ghost. `external_owner` is true while startup, exit or the floating zoom
-/// stage owns the cloak: that tracker is released without uncloaking it.
+/// again, and hides the ghost. `external_owner` (OR'ed with the live zoom-session check) means
+/// startup, exit or the floating zoom stage owns the cloak: that tracker is released without
+/// uncloaking it.
 pub fn step_transition_cloak(hwnd: HWND, external_owner: bool) {
     let external = external_owner || crate::windows_zoom_stage::is_zoom_session_active();
     let window_visible = is_window_visible(hwnd);
@@ -3444,10 +3503,14 @@ pub fn step_transition_cloak(hwnd: HWND, external_owner: bool) {
     match action {
         CoveredTransitionStep::Wait => {}
         CoveredTransitionStep::UncloakUnderGhost => {
+            // SAFETY: `DwmFlush` is argument-free; waits for the last (counted) presented frame
+            // to compose before the window is uncloaked underneath the ghost.
             unsafe { winapi::um::dwmapi::DwmFlush() };
             set_window_cloaked(hwnd, false);
         }
         CoveredTransitionStep::HideGhost => {
+            // SAFETY: `DwmFlush` is argument-free; waits for the uncloaked frame to compose
+            // before the ghost (the cover) is hidden.
             unsafe { winapi::um::dwmapi::DwmFlush() };
             hide_ghost_window();
         }
@@ -3471,6 +3534,8 @@ fn mark_covered_transition_placed() {
 fn wake_for_covered_transition(hwnd: HWND) {
     crate::windows_zoom_stage::request_repaint_now();
     if !hwnd.is_null() {
+        // SAFETY: `hwnd` is non-null (checked above); `InvalidateRect` takes a handle and a null
+        // rect (whole client area, no out-params) and fails harmlessly on a dead handle.
         unsafe {
             winapi::um::winuser::InvalidateRect(hwnd, std::ptr::null(), 0);
         }
@@ -3529,6 +3594,8 @@ pub fn cancel_covered_transition_uncloak(hwnd: HWND, external_owner: bool) {
         || {
             set_window_cloaked(hwnd, false);
         },
+        // SAFETY: `DwmFlush` is argument-free; runs only after `set_window_cloaked(hwnd, false)`
+        // when `uncloak` is true, so DWM composes the uncloaked window before the ghost hides.
         || unsafe {
             winapi::um::dwmapi::DwmFlush();
         },
@@ -3586,6 +3653,8 @@ fn handle_safety_ghost_down(hwnd: HWND, posted_generation: u64) {
         || {
             set_window_cloaked(hwnd, false);
         },
+        // SAFETY: `DwmFlush` is argument-free; runs only after uncloaking, so DWM composes the
+        // uncloaked window before the ghost hides.
         || unsafe {
             winapi::um::dwmapi::DwmFlush();
         },
@@ -3595,10 +3664,13 @@ fn handle_safety_ghost_down(hwnd: HWND, posted_generation: u64) {
 
 // ── Covered native maximize/restore ──────────────────────────────────────────────────
 
-/// True while this thread is inside a covered native window-state call, so a nested
-/// `WM_SYSCOMMAND` cannot start a second covered transition.
+/// Set while the UI thread is inside a covered native window-state call, so a nested
+/// `WM_SYSCOMMAND` cannot start a second covered transition. A plain global, not thread-local:
+/// only `scale_change_wndproc` (UI thread) reads it. `CoveredCallGuard` swaps the previous bool
+/// back on drop, so nesting is safe and the flag stays set until the outermost drop.
 static COVERED_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// RAII toggler for `COVERED_CALL_ACTIVE`; restores the previous bool on drop.
 struct CoveredCallGuard {
     was_active: bool,
 }
@@ -3620,7 +3692,8 @@ impl Drop for CoveredCallGuard {
 /// What the window procedure should do with a `WM_SYSCOMMAND`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeSysCommand {
-    /// Forward untouched (minimize, restore from minimized, already zoomed, or a chord).
+    /// Forward untouched (minimize, restore from minimized, already zoomed, a Win-held restore,
+    /// or a nested covered call).
     Pass,
     /// Refuse the chord's maximize (Win+Up).
     RefuseMaximize,
@@ -3632,9 +3705,10 @@ enum NativeSysCommand {
 
 /// Classifies a `WM_SYSCOMMAND` for the covered native transition handling.
 ///
-/// Minimize and restore-from-minimized are left to the shell untouched. Maximize and
-/// restore-from-maximized are covered unless the Win key is held or this call is already inside
-/// a covered transition. The low four bits of `wparam` are masked (`& 0xFFF0`) as Windows does.
+/// Minimize and restore-from-minimized are left to the shell untouched; maximize and
+/// restore-from-maximized are covered unless the call is already inside a covered transition.
+/// With the Win key down, `SC_MAXIMIZE` is refused (the chord's Win+Up) and every other command
+/// passes. The low four bits of `wparam` are masked (`& 0xFFF0`) as Windows does.
 fn classify_syscommand(
     wparam: WPARAM,
     zoomed: bool,
@@ -3677,8 +3751,12 @@ fn native_restore_cover_target(hwnd: HWND) -> Option<crate::window_geometry::Rec
     if hwnd.is_null() {
         return None;
     }
+    // SAFETY: `WINDOWPLACEMENT` is a plain POD struct of integers/`POINT`/`RECT`; an all-zero
+    // value is valid and `length` is set on the next line.
     let mut placement: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
     placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    // SAFETY: `hwnd` is null-checked above; `placement` is a live local with `length` already
+    // set to its own byte size, as `GetWindowPlacement` requires, and is written synchronously.
     if unsafe { GetWindowPlacement(hwnd, &mut placement) } == 0 {
         return None;
     }
@@ -3690,8 +3768,10 @@ fn native_restore_cover_target(hwnd: HWND) -> Option<crate::window_geometry::Rec
 }
 
 /// Applies a native maximize/restore behind an opaque solid cover, flushing the cover and the
-/// cloak before `ShowWindow`. If another owner holds the cloak or the window is hidden, the OS
-/// call still runs but no cover or cloak is started here.
+/// cloak before `ShowWindow`. If the window is hidden, another owner holds the cloak, or the
+/// zoom stage is active, the OS call still runs but no cover or cloak is started here. `park`
+/// (when given) is written before `ShowWindow` so `WM_GETMINMAXINFO` sees the parked centre, and
+/// the window is forced onto `target` within 2px afterwards while still behind the cover.
 fn apply_native_window_state_covered(
     hwnd: HWND,
     maximize: bool,
@@ -3716,6 +3796,8 @@ fn apply_native_window_state_covered(
     let covered = if can_cover {
         let shown = show_solid_cover(target.left, target.top, target.width(), target.height());
         if shown {
+            // SAFETY: `DwmFlush` is argument-free; waits for the cover to compose before the
+            // cloak is applied.
             unsafe { winapi::um::dwmapi::DwmFlush() };
         }
         shown
@@ -3729,6 +3811,8 @@ fn apply_native_window_state_covered(
             owns_cloak = our_cloak && !zoom_active;
         } else if may_cloak_behind_cover(covered, window_visible, already_cloaked, zoom_active) {
             if set_window_cloaked(hwnd, true) {
+                // SAFETY: `DwmFlush` is argument-free; waits for the cloak to compose before
+                // arming the tracker around `ShowWindow`.
                 unsafe { winapi::um::dwmapi::DwmFlush() };
                 owns_cloak = true;
             }
@@ -3756,6 +3840,10 @@ fn apply_native_window_state_covered(
             set_window_rect(hwnd, park.left, park.top, park.width(), park.height());
         }
         let cmd = if maximize { SW_MAXIMIZE } else { SW_RESTORE };
+        // SAFETY: `hwnd` is non-null (checked at entry) and still the caller's window;
+        // `ShowWindow` takes a handle and an SW_* command with no pointers. It runs on the UI
+        // thread inside `CoveredCallGuard`/`RestoreWriteGuard`, so nested `WM_SYSCOMMAND`/
+        // `WM_SIZE` messages land while the guards are held.
         unsafe {
             ShowWindow(hwnd, cmd);
         }
@@ -3790,7 +3878,8 @@ pub fn apply_native_window_state_now(
     apply_native_window_state_covered(hwnd, maximize, target, park);
 }
 
-/// Posts a covered native maximize/restore for after the frame being drawn.
+/// Posts a covered native maximize/restore for after the frame being drawn (overwrites any
+/// pending request). Returns false and clears the queued request when `PostMessageW` fails.
 pub fn post_native_window_state(
     hwnd: HWND,
     maximize: bool,
@@ -3822,6 +3911,9 @@ pub fn post_native_window_state(
             target.height()
         )
     });
+    // SAFETY: `hwnd` is non-null (checked at entry); `PostMessageW` queues an integer-only
+    // message (no pointers) and returns 0 on a dead handle, in which case the stored request is
+    // cleared below.
     let posted = unsafe { PostMessageW(hwnd, WM_NATIVE_WINDOW_STATE, 0, 0) != 0 };
     if !posted {
         *POSTED_NATIVE_WINDOW_STATE
@@ -3838,8 +3930,9 @@ pub fn clear_posted_native_window_state() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-/// The rectangle the app's `request_native_maximize` handler should cover for a native
-/// maximize/restore, using the window's display / normal placement when no app anchor is known.
+/// Fallback cover target for a native maximize: the work area of the monitor nearest the
+/// window's centre (used by the app's `request_native_maximize` handler after its own
+/// display-derived rect). Pair with `native_restore_target` for restore.
 pub fn native_maximize_target(hwnd: HWND) -> Option<crate::window_geometry::Rect> {
     native_maximize_cover_target(hwnd)
 }
@@ -3849,7 +3942,8 @@ pub fn native_restore_target(hwnd: HWND) -> Option<crate::window_geometry::Rect>
     native_restore_cover_target(hwnd)
 }
 
-/// Applies the native maximize/restore a `WM_NATIVE_WINDOW_STATE` message carries.
+/// Applies the native maximize/restore a `WM_NATIVE_WINDOW_STATE` message carries (takes and
+/// clears the queued request; no-op when none is pending).
 fn place_native_window_state(hwnd: HWND) {
     let request = POSTED_NATIVE_WINDOW_STATE
         .lock()
@@ -3917,7 +4011,8 @@ fn dpi_floating_target(
     crate::window_geometry::Rect::new(left, top, left + width, top + height)
 }
 
-/// Does a live window rectangle match `target` within `tolerance` physical pixels on each edge?
+/// Does a live window rect match `target` within `tolerance` physical pixels (left, top,
+/// width, height)?
 fn rect_matches_within(now: RECT, target: crate::window_geometry::Rect, tolerance: i32) -> bool {
     (now.left - target.left).abs() <= tolerance
         && (now.top - target.top).abs() <= tolerance
@@ -3926,6 +4021,9 @@ fn rect_matches_within(now: RECT, target: crate::window_geometry::Rect, toleranc
 }
 
 /// Rewrites a placement to `target`, clearing the flags that would leave its move or size alone.
+// SAFETY: `lparam` must come from a live `WM_WINDOWPOSCHANGING` message on the UI thread (0 is
+// tolerated): a writable `WINDOWPOS*` valid for the duration of the call, with no aliasing
+// references held across this write.
 unsafe fn force_windowpos_rect(lparam: LPARAM, target: crate::window_geometry::Rect) {
     use winapi::um::winuser::{SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
 
@@ -4040,6 +4138,9 @@ where
 /// corner and back. A placement arrives as `WM_WINDOWPOSCHANGING`, before it reaches the screen,
 /// so the whole rectangle is rewritten to the one the carry would write and the bad rectangle is
 /// never shown.
+// SAFETY: `lparam` must come from a live `WM_WINDOWPOSCHANGING` message (0 is tolerated and
+// returns false) on the UI thread: a writable `WINDOWPOS*` valid for the call, with no
+// aliasing references; `hwnd` is the window receiving the message.
 unsafe fn redirect_chord_placement(hwnd: HWND, lparam: LPARAM) -> bool {
     use winapi::um::winuser::{SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
 
@@ -4154,6 +4255,9 @@ fn handle_win_chord_key(hwnd: HWND, vk: WPARAM, key_up: bool, repeat: bool) -> b
 /// The displays this desktop is made of, in physical pixels.
 fn monitor_rects() -> Vec<crate::window_geometry::Rect> {
     let mut monitors: Vec<crate::window_geometry::Rect> = Vec::new();
+    // SAFETY: null HDC/rect filters enumerate all displays; the callback runs synchronously on
+    // this thread with `&mut monitors` as lparam, which stays exclusively borrowed for the
+    // call and receives only copied `Rect` values.
     unsafe {
         winapi::um::winuser::EnumDisplayMonitors(
             std::ptr::null_mut(),
@@ -4166,17 +4270,15 @@ fn monitor_rects() -> Vec<crate::window_geometry::Rect> {
 }
 
 /// Carries the window to the display the chord is for — one display left (`direction < 0`) or
-/// right of `from` — keeping its size and its offset on that display.
+/// right of `from` — via `adjacent_display_position` (same size, offset clamped into the target
+/// display). Returns the position written, or `None` when the window is already within 2px of it
+/// (the shell or a redirected placement put it there), the rect is unreadable, or the post fails;
+/// `settle_chord` still stamps the already-at-target case.
 ///
-/// `from` is the rectangle the chord began on, not the live one: the shell has usually moved the
-/// window already, and where it put the window says nothing about which display the chord is for.
-/// A window too large for the neighbour is left by the shell straddling the seam with its centre
-/// still on the display it came from, and every geometry pass in the app then reads that centre
-/// as "still on the old display" and drags it straight back. Placing it here, with its centre
-/// inside the display the chord is for, is what makes the move stick.
-///
-/// A window already resting on that display is left exactly where the shell put it. Returns the
-/// display and position written when the window had to be carried.
+/// `from` is the rect the chord began on, not the live one: the shell has usually moved the
+/// window already, and where it landed says nothing about the intended display. A window too
+/// large for the neighbour is left straddling the seam with its centre on the old display, so
+/// every geometry pass would drag it back; placing it on the destination display sticks.
 fn carry_to_neighbour(
     hwnd: HWND,
     direction: i32,
@@ -4212,6 +4314,9 @@ fn carry_to_neighbour(
         }
         return posted.then_some((x, y));
     }
+    // SAFETY: `SetWindowPos` takes the window handle plus integer coordinates/flags (`null`
+    // insert-after is unused under `SWP_NOZORDER`); callable from this watcher thread on any
+    // live window and fails harmlessly on a dead handle.
     let moved = unsafe {
         winapi::um::winuser::SetWindowPos(
             hwnd,
@@ -4231,6 +4336,11 @@ fn carry_to_neighbour(
     moved.then_some((x, y))
 }
 
+/// `EnumDisplayMonitors` callback: pushes the monitor's physical rect into the `Vec<Rect>`
+/// passed as `lparam`, deduplicated; always returns 1 to continue enumeration.
+// SAFETY: called synchronously by `EnumDisplayMonitors` on the enumerating thread with the live
+// `&mut Vec<Rect>` passed as `lparam` (unique for the call); `_hdc`/`_clip` are ignored and
+// `GetMonitorInfoW` writes into a live zeroed local `MONITORINFO` whose `cbSize` is set first.
 unsafe extern "system" fn collect_monitor_rect(
     monitor: winapi::shared::windef::HMONITOR,
     _hdc: winapi::shared::windef::HDC,
@@ -4267,6 +4377,8 @@ unsafe extern "system" fn collect_monitor_rect(
 ///
 /// The rectangle is sampled when the Windows key goes down — always before the shell acts — and
 /// is brought up to date after each move, so repeated presses within one hold of the key work.
+/// Only the first non-null call spawns the process-lifetime `win-chord-watch` thread (`STARTED`
+/// is process-wide); a failed spawn is traced and never retried.
 pub fn spawn_win_chord_watch(hwnd: HWND) {
     static STARTED: OnceLock<()> = OnceLock::new();
 
@@ -4292,7 +4404,10 @@ fn win_chord_watch(hwnd: HWND) {
 
     let arrow = || {
         // A chord with both arrows down has no direction: answer `None` for it.
+        // SAFETY: argument-only global key-state query (no pointers); bit 15 is the physical
+        // down state.
         let left = unsafe { (GetAsyncKeyState(VK_LEFT as i32) as u16 & 0x8000) != 0 };
+        // SAFETY: same argument-only key-state query for the right arrow.
         let right = unsafe { (GetAsyncKeyState(VK_RIGHT as i32) as u16 & 0x8000) != 0 };
         match (left, right) {
             (true, false) => Some(-1),
@@ -4360,6 +4475,8 @@ fn win_chord_watch(hwnd: HWND) {
         win_was_down = win_down;
         let plain_arrow = [VK_LEFT, VK_RIGHT, VK_UP]
             .into_iter()
+            // SAFETY: argument-only key-state query for the candidate VK (`*vk` is one of
+            // `VK_LEFT`/`VK_RIGHT`/`VK_UP`); no pointers.
             .find(|vk| unsafe { (GetAsyncKeyState(*vk as i32) as u16 & 0x8000) != 0 });
 
         let plain_pressed = plain_arrow.is_some() && plain_was_down.is_none();
@@ -4590,24 +4707,18 @@ fn settle_chord<F: Fn() -> Option<crate::window_geometry::Rect>>(
     (rect(), carried)
 }
 
-/// Re-asserts the window's physical outer size across a display scale change.
-///
-/// Windows answers `WM_DPICHANGED` with a rectangle that keeps the window's *logical* size, so a
-/// window moved to a display of another scale comes out rescaled although nothing about its
-/// content changed. The pre-change outer size is snapshotted here, winit is still given the
-/// message (`CallWindowProcW`), and the physical size is written back over the OS's suggestion in
-/// the same message: winit's `ScaleFactorChanged` (which egui turns into `pixels_per_point`) and
-/// the window geometry then agree, and the image keeps its physical size instead of growing.
-///
-/// Only the size is restored; the position the OS chose is kept, then pulled inside the work area
-/// of the display that now holds the window centre, so a restore cannot leave it off screen.
-/// Tracks whether `main_hwnd` received `WM_MOUSELEAVE` without a subsequent `WM_MOUSEMOVE`
-/// (e.g., while `zoom_hwnd` covered `main_hwnd`), so a stationary-cursor move or click after reveal
-/// can synchronously synthesize a 1px-nudged `WM_MOUSEMOVE` before forwarding to winit.
+/// Set by `WM_MOUSELEAVE`, cleared by the next `WM_MOUSEMOVE`, any button-down message, or
+/// `sync_main_window_cursor_pos`. winit keeps its `last_position` cache across a leave (e.g.
+/// while `zoom_hwnd` covered `main_hwnd`), so a stationary-cursor move or click after reveal
+/// would be deduplicated and egui would miss it; the proc uses this flag to synthesize a
+/// 1px-nudged `WM_MOUSEMOVE` before forwarding winit's message.
 static MAIN_POINTER_GONE: AtomicBool = AtomicBool::new(false);
 
-/// Native Win32 primary mouse button events captured directly on `main_hwnd` so floating-mode
-/// double-click detection works even when the cursor never moves a single pixel after zoom.
+/// Native Win32 primary mouse button events captured directly on `main_hwnd` (in the proc, not
+/// via winit) so floating-mode double-click detection works even when the cursor never moves a
+/// single pixel after zoom. `client_pt` is the message's client coordinate and `screen_pt` is
+/// `ClientToScreen` of it (cursor position fallback); `ctrl`/`shift`/`alt` are sampled from
+/// `GetKeyState` at the down event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MainPrimaryMouseEvent {
     PrimaryDown {
@@ -4624,6 +4735,8 @@ pub enum MainPrimaryMouseEvent {
     OtherButtonDown,
 }
 
+/// Bounded FIFO (cap 64, oldest dropped) from `scale_change_wndproc` (UI thread) to the main
+/// viewer's per-frame `drain_main_primary_mouse_events`.
 static MAIN_PRIMARY_MOUSE_EVENTS: std::sync::Mutex<
     std::collections::VecDeque<MainPrimaryMouseEvent>,
 > = std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -4652,11 +4765,15 @@ pub fn clear_main_primary_mouse_events() {
     guard.clear();
 }
 
+/// Packs client `x`/`y` into a `WM_MOUSEMOVE` lparam: low/high 16-bit words, truncated like
+/// `MAKELPARAM` (the receiving side unpacks them as signed `i16`, so negative coords survive).
 #[inline]
 fn pack_client_lparam(x: i32, y: i32) -> LPARAM {
     ((x as u16 as usize) | ((y as u16 as usize) << 16)) as LPARAM
 }
 
+/// Picks a client x one pixel away from `x` inside `[min_x, max_x_exclusive)` so winit's
+/// `last_position` dedup cannot swallow the synthetic move; returns `x` for a 1px-wide client.
 #[inline]
 fn nudge_client_x(x: i32, min_x: i32, max_x_exclusive: i32) -> i32 {
     if x > min_x {
@@ -4668,6 +4785,12 @@ fn nudge_client_x(x: i32, min_x: i32, max_x_exclusive: i32) -> i32 {
     }
 }
 
+/// Unpacks a client-space mouse-message `lparam` and converts it with `ClientToScreen`.
+/// Returns `((screen_x, screen_y), (client_x, client_y))`; if the handle rejects the conversion
+/// the screen point falls back to `GetCursorPos`, then to the raw client point.
+// SAFETY: `hwnd` is only passed to `ClientToScreen` (a dead/foreign handle returns 0 and falls
+// back to `GetCursorPos`); both write into live local `POINT`s, and `lparam` is a packed
+// coordinate value, not a pointer.
 unsafe fn client_lparam_to_screen_point(hwnd: HWND, lparam: LPARAM) -> ((i32, i32), (i32, i32)) {
     use winapi::shared::windef::POINT;
     use winapi::um::winuser::{ClientToScreen, GetCursorPos};
@@ -4695,6 +4818,11 @@ unsafe fn client_lparam_to_screen_point(hwnd: HWND, lparam: LPARAM) -> ((i32, i3
 /// `pointer_pos_in_points` as `None`. Delivering a 1px nudged move immediately followed by the
 /// exact cursor coordinate **synchronously** (never `PostMessageW`, which Windows can coalesce)
 /// forces `winit` to emit `CursorMoved` at the exact real position.
+///
+/// No-op when `hwnd` is null, either coordinate query fails, or the cursor is outside the client
+/// rect. Goes straight to the previous proc via `CallWindowProcW` when `PREVIOUS_WNDPROC` is
+/// installed (the subclass passes the message through unchanged), else `SendMessageW`. Clears
+/// `MAIN_POINTER_GONE`.
 pub fn sync_main_window_cursor_pos(hwnd: HWND) {
     use winapi::shared::windef::POINT;
     use winapi::um::winuser::{
@@ -4704,6 +4832,12 @@ pub fn sync_main_window_cursor_pos(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    // SAFETY: must be called on the window's UI thread; `hwnd` is non-null and is the
+    // subclassed viewer window; `PREVIOUS_WNDPROC` only ever holds the non-zero `GWLP_WNDPROC`
+    // value read by `install_scale_change_guard` (a `winit` proc pointer for this window), so
+    // transmuting it back to `WNDPROC` is ABI-exact; `CallWindowProcW`/`SendMessageW` run
+    // synchronously with integer wparam/lparam (the lparam is packed client coords, not a
+    // pointer) and the POINT/RECT out-params are live locals.
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut pt) == 0 {
@@ -4738,17 +4872,19 @@ pub fn sync_main_window_cursor_pos(hwnd: HWND) {
     }
 }
 
-/// Gives a borderless window the whole of its client area.
+/// `WM_NCCALCSIZE` helper for the borderless main window. The caller answers `wParam` TRUE by
+/// returning 0, which gives the window the whole rect as client and removes the one-row
+/// non-client strip eframe's undecorated drop shadow leaves at the top (clicks on the window's
+/// top edge were swallowed there, and fullscreen kept a dead row where the display's top pixel
+/// should be).
 ///
-/// winit extends the client area over the window for an undecorated window, but leaves one row
-/// of non-client area at the top (and pushes the client one row past the bottom) while the
-/// undecorated drop shadow is on — which eframe requests for every borderless window. That row
-/// belongs to no widget: a click on the window's top edge is swallowed before it reaches the app,
-/// and fullscreen keeps a dead row where the display's top pixel should be. Answering the message
-/// here removes the shadow's row.
-///
-/// A maximized window is the exception: the shell sizes its outer rectangle by the frame, so its
-/// client stays the display's work area, exactly the answer winit gives for that case.
+/// Only a maximized window needs an override: the shell sizes its outer rect by the frame, so
+/// the whole-window client would spill past the display; `rgrc[0]` is pinned to the monitor's
+/// work area, matching the answer winit gives for that case. A non-maximized window returns
+/// early (the caller's `return 0` already gives it the whole window), as does `lparam == 0`.
+// SAFETY: `lparam` must be the `NCCALCSIZE_PARAMS*` of a live `WM_NCCALCSIZE` message with
+// `wParam` TRUE (the caller checks that); it is writable for the duration of the call and only
+// dereferenced synchronously on the UI thread. `hwnd` is the message's window.
 unsafe fn cover_window_with_client_area(hwnd: HWND, lparam: LPARAM) {
     use winapi::um::winuser::{
         GetMonitorInfoW, IsZoomed, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
@@ -4771,6 +4907,26 @@ unsafe fn cover_window_with_client_area(hwnd: HWND, lparam: LPARAM) {
     }
 }
 
+/// Subclass procedure for the main viewer (installed by `install_scale_change_guard`; the
+/// original proc is `PREVIOUS_WNDPROC`).
+///
+/// DPI: Windows answers `WM_DPICHANGED` with a rect that keeps the window's *logical* size, so a
+/// window moved to a display of another scale would come out rescaled. Before winit sees the
+/// message, `compute_dpi_target` (or `choose_dpi_target` while the floating zoom stage settles)
+/// picks the one final rect; `DpiChangeGuard` publishes it so nested `WM_WINDOWPOSCHANGING`
+/// placements are forced to it, winit still gets `WM_DPICHANGED` through `CallWindowProcW` so
+/// its `ScaleFactorChanged` (`pixels_per_point`) agrees with the geometry, and the rect is
+/// re-asserted afterwards if winit skipped its own placement. Only the physical size is
+/// preserved (chord anchor, else last settled rect, else the already-rescaled live rect as a
+/// last resort); a native-maximized window has no target (the OS owns its rect) and fullscreen
+/// uses the destination's fullscreen target. `SCALE_RESTORED` is armed before winit when the
+/// target restored the physical size (and after placement when `!restored && !already`), so
+/// eframe's synchronous `WM_SIZE` frame consumes it.
+///
+/// Also owns: `WS_THICKFRAME` filtering (`WM_STYLECHANGING`), native move-loop suppression
+/// (`WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`), Win+arrow chords, covered `WM_SYSCOMMAND`
+/// maximize/restore, `WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_PLACE_RECT`/
+/// `WM_NATIVE_WINDOW_STATE`/`WM_GHOST_DOWN`, and the post-`WM_MOUSELEAVE` pointer re-sync.
 unsafe extern "system" fn scale_change_wndproc(
     hwnd: HWND,
     msg: UINT,

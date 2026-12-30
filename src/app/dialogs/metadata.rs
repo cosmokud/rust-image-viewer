@@ -1,10 +1,6 @@
-//! The detached View Metadata window.
-//!
-//! Opened from `View Metadata` in either file-action menu, it shows every metadata standard
-//! the current toggles read for one file, grouped in cards, with the dimensions and the
-//! transforms they apply. It is a window of its own like Settings and Stash: the viewer stays
-//! usable behind it, Esc or its close button closes it, and Copy Summary puts the whole
-//! report on the clipboard.
+//! The detached View Metadata window (opened from the View Metadata file-action row): header card,
+//! section cards from the current metadata options, disabled-toggles hint; Copy Summary copies
+//! `metadata_viewer_text` without closing. NOTE: `cache_for` re-probes only on options-mask change.
 
 #![allow(unused_imports)]
 
@@ -77,7 +73,7 @@ impl ImageViewer {
         );
         state.place_frames = place_frames;
 
-        // The native close button arrives through the frame, Esc and Close through the body.
+        // Native close arrives as `frame_choice` Cancel; Esc and footer Close set `close_requested`.
         if close_requested || frame_choice == Some(DialogChoice::Cancel) {
             self.close_metadata_viewer(ctx);
             return;
@@ -88,8 +84,8 @@ impl ImageViewer {
         self.metadata_viewer = Some(state);
     }
 
-    /// Plain-text report Copy Summary puts on the clipboard: the header facts, every present
-    /// standard and the standards the current toggles leave unread.
+    /// Plain-text report Copy Summary copies: path, container label, raw/display dims, transforms,
+    /// summary text, disabled hint.
     pub(crate) fn metadata_viewer_text(
         path: &Path,
         cache: &MetadataViewerCache,
@@ -126,7 +122,8 @@ impl ImageViewer {
     }
 }
 
-/// Container the file was read as, for the header and the copied report.
+/// Extension-based container label (no sniffing): RAW via `is_raw_extension`, extension match
+/// for jpg/jpeg/png/webp/tiff/gif/bmp/psd/ico, else "Image".
 fn image_container_label(path: &Path) -> &'static str {
     if crate::image_loader::is_raw_extension(path) {
         return "RAW";
@@ -149,7 +146,10 @@ fn image_container_label(path: &Path) -> &'static str {
     }
 }
 
-/// The metadata standards that actually change the picture, in the order they are applied.
+/// Display-only labels in fixed order (EXIF orientation, XMP orientation, XMP crop, XMP tonal,
+/// ICC -> sRGB). Can diverge from `effective_visual_metadata`/pixels: both orientations listed
+/// though XMP overrides EXIF; prefers `crs_orientation` degrees over `tiff_orientation` (pipeline
+/// opposite); no 1..=8 clamp; ICC listed after tonal though pixels apply ICC then tonal.
 fn metadata_transform_labels(
     summary: &ImageMetadataSummary,
     opts: &MetadataOptions,
@@ -207,7 +207,7 @@ fn metadata_transform_labels(
     labels
 }
 
-/// The muted note listing what the current toggles leave unread, or `None` when all is on.
+/// Muted note of Apply Metadata toggles off (EXIF, IPTC, XMP, C2PA, ICC, MakerNotes), or None.
 fn disabled_metadata_hint(opts: &MetadataOptions) -> Option<String> {
     let mut disabled = Vec::new();
     if !opts.exif {
@@ -302,7 +302,7 @@ fn draw_metadata_viewer_header(
         });
 }
 
-/// One standard's card: its title and every key/value line, monospace, wrapped and selectable.
+/// One standard's card: uppercased title + monospace wrapped/selectable lines (blank line = 4 px gap).
 fn draw_metadata_section_card(ui: &mut egui::Ui, title: &str, body: &str) {
     let palette = ui_palette_for_ui(ui);
     ui.add_space(10.0);

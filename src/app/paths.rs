@@ -1,10 +1,12 @@
-//! Path stamps and small path/shortcut helpers.
+//! File stamps, the Windows Ctrl+V poll and the cached-dims memo key.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
+/// Cache-invalidation stamp: file size + mtime (secs, nanos since `UNIX_EPOCH`). Follows
+/// symlinks; None on stat/modified/duration error. Not a content hash (same size+mtime collides).
 pub(crate) fn file_stamp_for_path(path: &Path) -> Option<FileStamp> {
     let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?;
@@ -17,6 +19,7 @@ pub(crate) fn file_stamp_for_path(path: &Path) -> Option<FileStamp> {
     })
 }
 
+/// OS Ctrl+V poll (V + either Ctrl, no Shift/Alt) as focus-independent fallback when egui misses the key; false off Windows.
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_ctrl_v_shortcut_down() -> bool {
     use winapi::um::winuser::{
@@ -25,6 +28,10 @@ pub(crate) fn windows_ctrl_v_shortcut_down() -> bool {
 
     pub(crate) const VK_V_KEY: i32 = 0x56;
 
+    // SAFETY: `GetAsyncKeyState` is a user32 FFI taking an integer virtual-key code and returning
+    // a SHORT: no pointers, buffers, handles or lifetimes, and every code passed is a valid
+    // virtual-key code (`VK_V_KEY` = 0x56 plus winapi VK_* constants). Results are masked to the
+    // 0x8000 "key down" bit (low "pressed" bit ignored); safe from any thread, reads async state.
     unsafe {
         let v_down = (GetAsyncKeyState(VK_V_KEY) as u16 & 0x8000) != 0;
         let ctrl_down = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
@@ -42,7 +49,7 @@ pub(crate) fn windows_ctrl_v_shortcut_down() -> bool {
     false
 }
 
-/// Memo key/value for [`ImageViewer::current_image_cached_dimensions`].
+/// Memo for [`ImageViewer::current_image_cached_dimensions`]; only Some hits are stored (`media/dims.rs`), so misses re-query each frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageCachedDimsMemo {
     pub(crate) list_signature: u64,

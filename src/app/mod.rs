@@ -1,4 +1,4 @@
-//! Application state and the pieces that must stay private to it.
+//! `ImageViewer` state, shared constants, and crate-internal re-exports of the `app` submodules.
 
 #![allow(unused_imports)]
 
@@ -139,13 +139,11 @@ impl Default for FullscreenViewState {
 
 /// The one frame a floating media swap spends changing the window's client size.
 ///
-/// On Windows the presented swapchain surface keeps the old client size until the next frame's
-/// `ResizeBuffers`. Painting the swap for the old client and letting the desktop compositor
-/// scale it into the new one is the stretch that was visible on next/previous navigation. The
-/// media is drawn full-client in the old surface instead, so the compositor's non-uniform scale
-/// into the new client lands on the target aspect exactly; the native rectangle is written
-/// before Present so no composition shows the frame at the old rectangle. No extra frame, no CPU
-/// rescale of the frame.
+/// The surface is still old-client-sized: the media is painted full-client in it so the
+/// compositor's non-uniform scale into the new client lands on the target aspect (no CPU
+/// rescale, no extra frame), and the native rect is written before Present so no composition
+/// shows the old rect. Armed only for an unrotated view whose new client matches the media
+/// aspect (`arm_floating_resize_pre_distort`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FloatingResizePreDistortFrame {
     pub(crate) old_client_size_pt: egui::Vec2,
@@ -155,22 +153,17 @@ pub(crate) struct FloatingResizePreDistortFrame {
 /// Tolerance in points for matching the content rectangle against a pending layout target.
 pub(crate) const FLOATING_LAYOUT_SIZE_TOLERANCE_PT: f32 = 2.0;
 /// Bounded fallback for `pending_floating_layout` when the target size never lands.
-///
-/// Kept below the 150ms transition-cloak cap so a timeout reveal has already applied the
-/// floating fit before the cloak can drop.
+/// Kept below `TRANSITION_CLOAK_CAP` so a timeout reveal has applied the floating fit first.
 pub(crate) const PENDING_FLOATING_LAYOUT_TIMEOUT: Duration = Duration::from_millis(120);
 /// Bounded fallback for `pending_fullscreen_layout` when the target rect never lands.
-///
-/// Kept below the 150ms transition-cloak cap so a timeout reveal has already applied the
-/// fullscreen fit before the cloak can drop.
+/// Kept below `TRANSITION_CLOAK_CAP` so a timeout reveal has applied the fullscreen fit first.
 pub(crate) const PENDING_FULLSCREEN_LAYOUT_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// A floating layout waiting for the window to reach its target size before the zoom changes.
-///
-/// Leaving fullscreen keeps the fullscreen zoom/render while the window shrinks: only once the
-/// content rectangle matches the placement made for the floating layout (or the bounded fallback
-/// expires) does the zoom switch to the floating fit (or stay untouched when `reset_fit` is
-/// false, which is what `fullscreen_reset_fit_on_mode_switch = false` preserves).
+/// Leaving fullscreen keeps the fullscreen zoom/render while the window shrinks; when the
+/// content rect matches the placement (or the bounded fallback expires) the zoom switches to
+/// the floating fit, or stays untouched when `reset_fit` is false
+/// (`fullscreen_reset_fit_on_mode_switch = false`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingFloatingLayout {
     /// Inner size in points the placement asked the window to take.
@@ -183,17 +176,16 @@ pub(crate) struct PendingFloatingLayout {
     pub(crate) target_zoom: f32,
     /// Exact floating view restored when a non-reset exit reaches its target size.
     pub(crate) restore_view: Option<FloatingViewRestore>,
-    /// Armed by a Strip -> Floating exit, whose fullscreen-fit frame must survive the swap's
-    /// async media completion until the window reaches the floating target size.
+    /// Strip -> Floating exit: keeps the fullscreen-fit frame across the swap's async media
+    /// completion until the window reaches the floating target size.
     pub(crate) from_strip_exit: bool,
-    /// Fullscreen fit bounds captured when a Strip -> Floating exit armed the layout, so a
-    /// later same-item dimension update fits against the fullscreen size while the window is
-    /// still shrinking to the floating target.
+    /// Fullscreen fit bounds captured on a Strip -> Floating exit so a later same-item dimension
+    /// update fits against the fullscreen size while the window is still shrinking.
     pub(crate) fullscreen_bounds: Option<egui::Vec2>,
 }
 
-/// The `#1` floating window's view captured when fullscreen is entered, so leaving fullscreen
-/// returns to the live floating state instead of the fullscreen camera or a stale corner.
+/// Floating window view captured on entering fullscreen; leaving returns to it instead of to
+/// the fullscreen camera or a stale corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FloatingTransitionSnapshot {
     /// Physical outer window rectangle at the moment fullscreen was entered.
@@ -229,9 +221,9 @@ pub(crate) struct TransitionCover {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Vec<u32>,
-    /// Cropped region `(x, y, width, height)` of the captured frame to show instead of the
-    /// whole frame: the solo media quad of a Fullscreen → Floating shrink, in physical pixels.
-    /// `None` shows the whole frame aspect-fit (Floating → Fullscreen and every other placement).
+    /// `(x, y, width, height)` crop of the captured frame: the solo media quad for a
+    /// Fullscreen → Floating shrink, in physical pixels; `None` = whole frame aspect-fit
+    /// (Floating → Fullscreen and every other placement).
     pub(crate) source_crop: Option<(i32, i32, i32, i32)>,
 }
 
@@ -241,14 +233,12 @@ pub(crate) struct PendingTransitionScreenshot {
     pub(crate) generation: u64,
     pub(crate) rect: crate::window_geometry::Rect,
     pub(crate) image: std::sync::Arc<egui::ColorImage>,
-    /// Cropped region `(x, y, width, height)` of `image` to stand over a Fullscreen → Floating
-    /// shrink; `None` stands the whole frame over the placement.
+    /// `(x, y, width, height)` crop of `image` for a Fullscreen → Floating shrink; `None` = whole frame.
     pub(crate) source_crop: Option<(i32, i32, i32, i32)>,
 }
 
-/// A transition screenshot request still in flight: the generation its delivery will carry and
-/// the placement and frame size it was asked for, so wait frames keep the request alive instead
-/// of replacing it before the renderer can hand it back.
+/// A transition screenshot request still in flight: generation, placement and frame size, so
+/// wait frames keep it alive instead of replacing it before the renderer can hand it back.
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TransitionCoverRequest {
@@ -258,25 +248,19 @@ pub(crate) struct TransitionCoverRequest {
     pub(crate) height: usize,
 }
 
-/// Application state
 pub(crate) struct ImageViewer {
-    /// Current loaded image
     pub(crate) image: Option<LoadedImage>,
-    /// Texture handle for the current frame
     pub(crate) texture: Option<egui::TextureHandle>,
-    /// Dimensions corresponding to the current `texture`.
-    /// Used to keep showing the last image frame while replacement media is loading.
+    /// Dimensions of `texture`; kept so the last frame stays visible while replacement media loads.
     pub(crate) image_texture_dims: Option<(u32, u32)>,
-    /// Draw-path memo for `current_image_cached_dimensions`: that cache lookup can land behind
-    /// the metadata-cache writer (file opens, redb commit, fsync), which froze the frame loop
-    /// while the disk was saturated. Keyed on every input it depends on, so a change misses.
+    /// Memo for `current_image_cached_dimensions`, whose cache lookup can block behind the
+    /// metadata-cache writer (redb commit/fsync) on saturated disks; keyed on every input.
     pub(crate) image_cached_dims_memo: Cell<Option<ImageCachedDimsMemo>>,
     /// Whether the current static image texture was uploaded with mipmaps enabled.
     /// Used to trigger a one-time quality upgrade when users zoom out after initial load.
     pub(crate) image_texture_mipmap_enabled: bool,
     /// Current texture frame index (for animation detection)
     pub(crate) texture_frame: usize,
-    /// List of images in the current directory
     pub(crate) image_list: Vec<PathBuf>,
     /// Stable signature for the current `image_list` contents.
     pub(crate) image_list_signature: u64,
@@ -298,20 +282,15 @@ pub(crate) struct ImageViewer {
     /// Pending async directory scan for the currently loaded media path.
     pub(crate) pending_media_directory_scan:
         Option<crossbeam_channel::Receiver<DirectoryScanResult>>,
-    /// Path associated with `pending_media_directory_scan`.
     pub(crate) pending_media_directory_target: Option<PathBuf>,
-    /// Purpose of the in-flight async directory scan.
     pub(crate) pending_media_directory_scan_kind: Option<PendingMediaDirectoryScanKind>,
-    /// Start time for the in-flight async directory scan.
     pub(crate) pending_media_directory_started_at: Option<Instant>,
     /// Pending async folder jump from a folder card/breadcrumb in Gallery or Masonry.
     pub(crate) pending_folder_navigation: Option<PendingFolderNavigation>,
-    /// Next/previous/first/last navigation requested before the initial directory list has
-    /// resolved; replayed as soon as the scan applies so startup input never gets dropped.
+    /// Next/previous/first/last navigation requested before the initial directory list resolves;
+    /// replayed as soon as the scan applies so startup input is never dropped.
     pub(crate) pending_solo_navigation: Option<SoloPendingNavigation>,
-    /// Monotonic request id for non-blocking solo media loads.
     pub(crate) next_media_load_request_id: u64,
-    /// Latest-only non-blocking solo media load coordinator.
     pub(crate) media_load_coordinator: MediaLoadCoordinator,
     /// Latest-only background probe worker for floating/fullscreen navigation windows.
     pub(crate) solo_probe_coordinator: SoloProbeCoordinator,
@@ -319,24 +298,20 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_media_load: Option<PendingMediaLoad>,
     /// Startup image prewarm receiver adopted for the active pending image load.
     pub(crate) startup_prewarm_rx: Option<StartupPrewarmReceiver>,
-    /// Monotonic request id for async manga-focused video startup.
     pub(crate) next_manga_video_load_request_id: u64,
-    /// Latest-only coordinator for async manga-focused video startup.
     pub(crate) manga_video_load_coordinator: MangaFocusedVideoLoadCoordinator,
     /// Active async manga-focused video startup request.
     pub(crate) pending_manga_video_load: Option<PendingMangaFocusedVideoLoad>,
-    /// Current image index in the list
     pub(crate) current_index: usize,
     /// File paths explicitly marked by the user for bulk actions.
     pub(crate) marked_files: HashSet<PathBuf>,
     /// File paths currently prepared on the shell clipboard for cut/copy paste.
     pub(crate) prepared_clipboard_paths: HashMap<PathBuf, FileClipboardOperation>,
-    /// Pointer-anchored file actions context menu state.
     pub(crate) file_action_menu: Option<FileContextMenuState>,
     /// Pointer-anchored menu for the text on the chrome bar (title and breadcrumbs).
     pub(crate) chrome_text_menu: Option<ChromeTextMenuState>,
-    /// Title bar text the bar's own bookkeeping has selected, kept here because egui drops its
-    /// highlight on the next press; `Copy` reads this.
+    /// Title-bar text selected by the bar's own bookkeeping (egui drops its highlight on the next
+    /// press); `Copy` reads this.
     pub(crate) title_bar_selection: Option<ChromeTextSelection>,
     /// Position of the primary press in flight on bar text, if one is down.
     pub(crate) title_bar_press: Option<egui::Pos2>,
@@ -344,22 +319,17 @@ pub(crate) struct ImageViewer {
     pub(crate) title_bar_font: Option<egui::FontId>,
     /// Title bar text as last drawn, so a selection can be measured and repainted under it.
     pub(crate) title_bar_text_segments: Vec<ChromeTextSegment>,
-    /// File whose "Open with" picker waits for the fullscreen exit that precedes it, and the
-    /// frames it may still wait before being shown anyway.
+    /// File whose "Open with" picker waits for the preceding fullscreen exit, plus frames left to wait.
     pub(crate) pending_open_with_path: Option<(PathBuf, u8)>,
-    /// Rename dialog state for single-file or bulk rename operations.
     pub(crate) rename_overlay: Option<RenameOverlayState>,
     /// Frames left to re-center the detached delete window while its native window appears.
     pub(crate) delete_dialog_place_frames: u8,
-    /// Same, for the detached rename window.
+    /// Frames left to re-center the detached rename window while its native window appears.
     pub(crate) rename_dialog_place_frames: u8,
-    /// The detached View Metadata window, when it is open.
     pub(crate) metadata_viewer: Option<MetadataViewerState>,
     /// File mutations that can still be undone, oldest first. RAM only.
     pub(crate) undo_history: Vec<HistoryAction>,
-    /// Mutations undone and waiting to be redone, oldest first.
     pub(crate) redo_history: Vec<HistoryAction>,
-    /// The undo/redo confirmation waiting for the user, if any.
     pub(crate) history_confirm: Option<HistoryConfirmState>,
     /// True while a confirmed entry is being applied: the mutations it performs must not record
     /// themselves as new history.
@@ -372,21 +342,19 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_viewer_close: bool,
     /// Inner size the viewer had when it was closed by a Stash/Settings window still being open.
     pub(crate) parked_viewer_inner_size: Option<egui::Vec2>,
-    /// Display and outer rectangle (physical pixels) the viewer was closed on, captured while it
-    /// was still on screen. The parked window stands beside the desktop, so the display the OS
-    /// reports for it is the neighbour's: reopening the viewer from the Stash measured its
-    /// fullscreen rectangle there and brought the window back on the second monitor.
+    /// Display and outer rect (physical px) the viewer was closed on, captured while still on
+    /// screen: the parked window sits beside the desktop, so the OS reports the neighbour's display
+    /// (reopening from the Stash measured a fullscreen rect there and came back on monitor 2).
     pub(crate) parked_display: Option<crate::window_geometry::Display>,
     pub(crate) parked_viewer_rect: Option<crate::window_geometry::Rect>,
-    /// Rectangle (physical pixels) a reopened viewer is being put back at, and the frames it is
-    /// still asserted for. Coming back from the parked position crosses displays, and the OS
-    /// answers that move with a DPI adjustment that rewrites the rectangle the window was just
-    /// given: a window reopened into a fullscreen rectangle came back at its old size in the
-    /// new display's corner.
+    /// Rect (physical px) a reopened viewer is being put back at, and the frames it is still
+    /// asserted for: coming back from the parked position crosses displays and the OS answers
+    /// with a DPI adjustment that rewrites the just-given rect (a fullscreen reopen came back
+    /// at the old size in the new display's corner).
     pub(crate) viewer_place_rect: Option<crate::window_geometry::Rect>,
     pub(crate) viewer_place_frames: u8,
-    /// Set when the viewer comes back at that remembered size: the next floating layout fits the
-    /// media into the window instead of resizing the window to the media.
+    /// Set on a remembered-size return: the next floating layout fits the media into the window
+    /// instead of resizing the window to the media.
     pub(crate) restore_viewer_size_pending: bool,
     /// The exact fullscreen camera the viewer was closed at, together with the file it belonged
     /// to: reopening that file from the Stash must come back to this view, not to a fresh fit.
@@ -395,9 +363,7 @@ pub(crate) struct ImageViewer {
     pub(crate) restore_parked_fullscreen_view_pending: bool,
     /// Active Ctrl+drag marquee selection used to mark multiple files in strip/masonry mode.
     pub(crate) mark_selection_box: Option<MarkSelectionBoxState>,
-    /// Delete-confirmation target for a single-file action.
     pub(crate) pending_single_delete_target: Option<PathBuf>,
-    /// Delete-confirmation target for marked-file actions.
     pub(crate) pending_marked_delete_targets: Vec<PathBuf>,
     /// Settings dialog state: every preset setting, the preset list and the help page.
     pub(crate) settings: SettingsModal,
@@ -408,7 +374,6 @@ pub(crate) struct ImageViewer {
     /// Physical numpad key state for the current frame (egui merges numpad keys
     /// into their main-keyboard counterparts, so the shortcut layer reads this).
     pub(crate) numpad_input: NumpadInputState,
-    /// Cached thumbnail textures used by delete/rename dialogs.
     pub(crate) modal_thumbnail_cache: HashMap<PathBuf, ModalThumbnailTexture>,
     /// Background folder scan jobs currently in-flight for placeholder media candidate selection.
     pub(crate) folder_placeholder_preview_scan_pending: HashSet<PathBuf>,
@@ -422,17 +387,14 @@ pub(crate) struct ImageViewer {
     pub(crate) folder_placeholder_thumbnail_pending: HashSet<PathBuf>,
     /// Recently failed folder-placeholder thumbnail loads (for retry backoff).
     pub(crate) folder_placeholder_thumbnail_failures: HashMap<PathBuf, Instant>,
-    /// Files known to be undrawable (folder-card and dialog thumbnails, solo neighbours),
-    /// pinned to the file shape that failed. Kept apart from any retry backoff: an entry here
-    /// means "do not decode this again until the file changes".
+    /// Files known to be undrawable (folder-card/dialog thumbnails, solo neighbours), pinned to
+    /// the shape that failed: never decoded again until the file changes (no retry backoff).
     pub(crate) unloadable_files: HashMap<PathBuf, Option<FileStamp>>,
-    /// Screen-prioritized folder-placeholder thumbnail queue, shared with its workers.
-    ///
-    /// The draw path re-keys every card it paints to the top band, so a card that is on screen
-    /// never waits behind thumbnails the viewport scrolled past.
+    /// Screen-prioritized folder-placeholder thumbnail queue shared with its workers: the draw
+    /// path re-keys every card it paints to the top band, so on-screen cards never wait behind
+    /// thumbnails the viewport scrolled past.
     pub(crate) folder_placeholder_thumbnail_scheduler:
         Arc<crate::work_queue::WorkQueue<PathBuf, FolderPlaceholderThumbnailLoadRequest>>,
-    /// Worker-thread completion channel for folder-placeholder thumbnails.
     pub(crate) folder_placeholder_thumbnail_result_rx:
         crossbeam_channel::Receiver<FolderPlaceholderThumbnailLoadResult>,
     /// Cached per-folder media picks for folder placeholders (max 4 from tail of raw directory order).
@@ -444,77 +406,51 @@ pub(crate) struct ImageViewer {
     pub(crate) folder_placeholder_stamp_cache: HashMap<PathBuf, CachedPathStamp>,
     /// Rate limit for rescanning the current folder after external file moves/deletes.
     pub(crate) last_missing_media_refresh_check: Instant,
-    /// Current zoom level (1.0 = 100%)
     pub(crate) zoom: f32,
-    /// Target zoom for smooth animation in floating mode
     pub(crate) zoom_target: f32,
-    /// Zoom velocity for critically-damped spring animation
+    /// Spring velocity for critically-damped zoom animation.
     pub(crate) zoom_velocity: f32,
     /// Number of 90° clockwise rotations applied to the current loaded image (0-3).
     pub(crate) current_rotation_steps: u8,
     /// Current arbitrary fullscreen image rotation in degrees.
     pub(crate) precise_rotation_degrees: f32,
-    /// Target arbitrary fullscreen image rotation in degrees.
     pub(crate) precise_rotation_target_degrees: f32,
-    /// Velocity for smooth fullscreen precise-rotation animation.
     pub(crate) precise_rotation_velocity: f32,
-    /// Whether the current solo media is mirrored horizontally.
     pub(crate) flip_horizontal: bool,
-    /// Whether the current solo media is mirrored vertically.
     pub(crate) flip_vertical: bool,
-    /// Image offset for panning
     pub(crate) offset: egui::Vec2,
-    /// Whether we're currently panning/dragging window
     pub(crate) is_panning: bool,
-    /// Last mouse position for panning
     pub(crate) last_mouse_pos: Option<egui::Pos2>,
-    /// Last physical screen cursor position (`GetCursorPos` units) for Phase 2 floating image pan.
-    /// Allows smooth, zero-jump panning even when handed off from the layered zoom stage or when
-    /// the cursor moves outside `main_hwnd` without Win32 mouse capture.
+    /// Last physical screen cursor position (`GetCursorPos` units) for floating image pan: smooth,
+    /// zero-jump handoff from the layered zoom stage and outside `main_hwnd` without Win32 capture.
     pub(crate) pan_last_cursor_phys: Option<egui::Pos2>,
-    /// Which pointer button started the current pan/window drag (if any).
-    /// Once held, that button alone keeps the drag alive: egui drops the pointer
-    /// (`hover_pos()` becomes `None`) as soon as the cursor leaves the window, which
-    /// used to end a floating-window drag the moment the window lagged behind the cursor.
+    /// Pointer button that started the current pan/window drag: once held, it alone keeps the drag
+    /// alive because egui drops the pointer (`hover_pos() == None`) when the cursor leaves the window.
     pub(crate) pan_drag_button: Option<egui::PointerButton>,
-    /// Drag detent latched on press (window move vs in-window image pan), so the
-    /// roll-over that makes the window lag can never flip the drag mode mid-drag.
+    /// Drag detent latched on press (window move vs in-window pan) so window-lag roll-over cannot flip the mode mid-drag.
     pub(crate) pan_drag_moves_window: bool,
-    /// Last observed pointer hover position, used for cursor-idle detection.
     pub(crate) last_pointer_hover_pos: Option<egui::Pos2>,
-    /// Time of the most recent pointer move/click/wheel event.
     pub(crate) last_pointer_activity_at: Instant,
-    /// Configuration
     pub(crate) config: Config,
     /// One-shot deferred preset-file repair for fast startup.
     pub(crate) pending_idle_config_sync: bool,
     /// Current presentation mode plus the latches its transitions set.
     pub(crate) mode_state: ModeState,
-    /// Whether to show the control bar
     pub(crate) show_controls: bool,
-    /// Whether to show the breadcrumb address bar under the title bar.
     pub(crate) show_breadcrumb_bar: bool,
-    /// Folder traversal history for breadcrumb back/forward navigation.
     pub(crate) folder_navigation_history: Vec<PathBuf>,
-    /// Active index into `folder_navigation_history` for Explorer-like traversal.
     pub(crate) folder_navigation_history_index: Option<usize>,
     /// Grace timeout for closing the back-history hover popup while transitioning pointer focus.
     pub(crate) breadcrumb_back_history_popup_hover_deadline: Option<Instant>,
-    /// Path whose breadcrumb separator currently owns the child-folder popup.
     pub(crate) breadcrumb_child_popup_path: Option<PathBuf>,
-    /// Whether the breadcrumb bar is currently an editable path field.
     pub(crate) breadcrumb_edit_active: bool,
-    /// Text held by the editable path field.
     pub(crate) breadcrumb_edit_text: String,
     /// One-shot focus (with everything selected) for the path field, set when editing starts.
     pub(crate) breadcrumb_edit_focus_requested: bool,
-    /// Time when controls were last shown
     pub(crate) controls_show_time: Instant,
-    /// Error message to display
     pub(crate) error_message: Option<String>,
     /// Last rendered solo error card rect (blocks pan/window-drag/zoom while selecting error text)
     pub(crate) solo_error_panel_rect: Option<egui::Rect>,
-    /// Brief feedback deadline after clicking "Copy" on the solo error card
     pub(crate) solo_error_copied_until: Option<Instant>,
     /// Whether we should apply post-load layout logic next frame
     pub(crate) image_changed: bool,
@@ -523,45 +459,35 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_media_layout: bool,
     /// When `pending_fullscreen_layout` was armed, for its bounded fallback.
     pub(crate) pending_fullscreen_layout_armed_at: Option<Instant>,
-    /// A floating layout waiting for the window to reach its target size before the zoom changes.
     pub(crate) pending_floating_layout: Option<PendingFloatingLayout>,
     /// Media display dimensions the current `from_strip_exit` pending layout was armed for.
     pub(crate) strip_exit_placeholder_dims: Option<(u32, u32)>,
-    /// The fullscreen window was carried to another display and its camera still belongs to the
-    /// one it came from: fit it once the new rectangle has landed.
+    /// Fullscreen window was carried to another display and its camera still belongs to the one
+    /// it came from: fit it once the new rectangle has landed.
     pub(crate) pending_display_refit: bool,
     /// The display the fullscreen viewer is on, to tell when it has been carried to another one.
     pub(crate) fullscreen_display_origin: Option<(i32, i32)>,
-    /// Screen size
     pub(crate) screen_size: egui::Vec2,
     /// Last `pixels_per_point` a frame ran at; a change means a display scale change.
     pub(crate) last_ppp: f32,
     /// Native window handle of the main window (0 until the window exists).
     pub(crate) main_hwnd: isize,
-    /// Last valid monitor size reported by the viewport.
     pub(crate) last_known_monitor_size: egui::Vec2,
-    /// Request to exit
     pub(crate) should_exit: bool,
-    /// Request fullscreen toggle
     pub(crate) toggle_fullscreen: bool,
-    /// Force the next fullscreen toggle to use the manual borderless path even when
-    /// native maximize/restore transitions are enabled.
+    /// Force the next fullscreen toggle onto the manual borderless path even when native maximize/restore transitions are enabled.
     pub(crate) toggle_fullscreen_force_borderless: bool,
     /// True when fullscreen toggle was requested by the title-bar maximize/restore button.
     pub(crate) toggle_fullscreen_from_titlebar: bool,
-    /// Request minimize
     pub(crate) request_minimize: bool,
     /// Request native maximize (`Some(true)`) or restore (`Some(false)`) for the root window.
     pub(crate) request_native_maximize: Option<bool>,
-    /// Window's physical outer rect before a native maximize: restore lands the window back on
-    /// the display it came from, not on the one the OS thinks is current.
+    /// Physical outer rect before a native maximize: restore returns to the display it came from, not the OS's current guess.
     pub(crate) maximize_restore_anchor: Option<crate::window_geometry::Rect>,
-    /// The scale guard restored the window's physical size in this frame: the position rules
-    /// stand aside until the restored rect has reached the viewport.
+    /// The scale guard restored the window's physical size this frame: position rules stand aside until the rect reaches the viewport.
     pub(crate) scale_restore_in_flight: bool,
 
-    /// Maximum supported texture side for the active GPU backend.
-    /// Used to prevent crashes when attempting to upload oversized images.
+    /// Max supported texture side for the active GPU backend; prevents oversized-upload crashes.
     pub(crate) max_texture_side: u32,
     /// Shared egui-wgpu render state for custom WGSL scaling/video shaders (`None` in headless tests).
     pub(crate) wgpu_render_state: Option<eframe::egui_wgpu::RenderState>,
@@ -570,29 +496,24 @@ pub(crate) struct ImageViewer {
     /// Manga item indices whose animated texture was updated in-place via `.set()` this frame.
     pub(crate) manga_anim_updated_this_frame: HashSet<usize>,
 
-    /// Apply startup window mode (floating/fullscreen) exactly once.
     pub(crate) startup_window_mode_applied: bool,
 
-    /// Pending native window title update (e.g., when switching media).
     pub(crate) pending_window_title: Option<String>,
-    /// Current resize direction
     pub(crate) resize_direction: ResizeDirection,
-    /// Whether we're currently resizing
     pub(crate) is_resizing: bool,
     /// Image index at the moment we entered fullscreen (used to detect next/prev navigation)
     pub(crate) saved_fullscreen_entry_index: Option<usize>,
-    /// Fullscreen transition animation progress (0.0 = floating, 1.0 = fullscreen)
+    /// Instant-switch latch: 1.0 after fullscreen enter, 0.0 after exit; no current readers (the
+    /// transition animation was removed).
     pub(crate) fullscreen_transition: f32,
-    /// Fullscreen transition target (0.0 or 1.0)
+    /// Target counterpart of `fullscreen_transition`; also write-only (no readers).
     pub(crate) fullscreen_transition_target: f32,
     /// Whether the image was rotated and needs layout update
     pub(crate) image_rotated: bool,
     /// Pending window resize to apply after a frame delay (to prevent flash on fullscreen exit)
     pub(crate) pending_window_resize: Option<(egui::Vec2, egui::Pos2, u8)>,
-    /// A whole-rectangle placement waiting for the end of the frame.
-    ///
-    /// The window is placed last thing in the frame: an area the window gains before it has a
-    /// frame of its own to show is the desktop until the frame is painted.
+    /// Whole-rectangle placement waiting for the end of the frame: the window is placed last thing
+    /// in the frame, as area gained before the frame that shows it is desktop until presented.
     #[cfg(target_os = "windows")]
     pub(crate) pending_viewer_rect: Option<crate::window_geometry::Rect>,
     /// Set for the one frame a floating media swap changes the window size: the frame is painted
@@ -601,85 +522,66 @@ pub(crate) struct ImageViewer {
     pub(crate) floating_resize_pre_distort_frame: Option<FloatingResizePreDistortFrame>,
     /// The frame the app painted last, kept to stand over a resize that covers a display.
     pub(crate) transition_cover: Option<TransitionCover>,
-    /// Screenshot delivered asynchronously by `egui::Context::request_screenshot` for `transition_cover`.
     #[cfg(target_os = "windows")]
     pub(crate) pending_transition_screenshot:
         std::sync::Arc<parking_lot::Mutex<Option<PendingTransitionScreenshot>>>,
-    /// Monotonic generation of the latest transition screenshot request; deliveries whose
-    /// generation no longer matches are discarded.
+    /// Monotonic generation of the latest transition screenshot request; deliveries with a stale generation are discarded.
     #[cfg(target_os = "windows")]
     pub(crate) transition_cover_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Frames spent waiting for that frame to arrive before the resize goes ahead without it.
     pub(crate) transition_cover_waits: u8,
-    /// The screenshot request the cover wait is still waiting on, kept across wait frames so its
-    /// delivery is not discarded before the renderer can return it.
     #[cfg(target_os = "windows")]
     pub(crate) transition_cover_request: Option<TransitionCoverRequest>,
     /// The next placement shows another mode, and is covered even if it stays inside the window's
     /// own display area: switching modes resizes the window, and a resize empties it either way.
     pub(crate) cover_next_placement: bool,
-    /// Largest inner size a floating window may take when the next/previous file is laid out:
-    /// the first opened file's size, replaced by the size the user resizes the window to.
+    /// Largest inner size a floating window may take on next/prev layout: the first file's size, replaced by the user's resize.
     pub(crate) floating_size_cap: Option<egui::Vec2>,
-    /// Where the floating window last stood, so a next/previous layout can keep it there
-    /// instead of re-centring it (and so a fullscreen exit comes back to it).
+    /// Last floating window position so next/prev keeps it there instead of re-centring (also the fullscreen exit target).
     pub(crate) floating_window_position: Option<egui::Pos2>,
-    /// Outer centre of the floating window in physical pixels: next/previous and fullscreen
-    /// exits anchor the window's centre here instead of its top-left corner.
+    /// Outer centre of the floating window in physical px: next/prev and fullscreen exits anchor the centre here, not the top-left.
     pub(crate) floating_window_centre_physical: Option<egui::Pos2>,
     /// Exact `#1` floating state captured on entering fullscreen from floating solo.
     pub(crate) floating_transition_snapshot: Option<FloatingTransitionSnapshot>,
     /// Floating zoom/pan captured for the next fullscreen entry layout.
     pub(crate) pending_floating_fullscreen_view_state: Option<FloatingFullscreenViewState>,
 
-    /// Per-image view state cache for fullscreen mode.
-    /// Maps image paths to their saved view states (zoom, pan, rotation, flip).
-    /// Only active in fullscreen mode; cleared when exiting fullscreen.
+    /// Per-path fullscreen view state (zoom, pan, rotation, flip); only used in fullscreen. Cleared
+    /// on exit unless `fullscreen_remember_view_state_in_ram` keeps it.
     pub(crate) fullscreen_view_states: HashMap<PathBuf, FullscreenViewState>,
-    /// True when the current fullscreen solo-media view was explicitly changed by the user.
-    /// Default fit-to-screen transitions keep this false so next/previous only restore real
-    /// pan/zoom/rotation memories instead of whatever transform happened to be visible.
+    /// True when the current fullscreen solo view was explicitly changed by the user: default
+    /// fit-to-screen transitions stay false, so next/prev restores only real pan/zoom/rotation memories.
     pub(crate) current_fullscreen_view_has_memory: bool,
 
-    /// One-shot fullscreen-fit override for strip or masonry quick-open into solo fullscreen.
-    /// These transitions should start from the usual fit-to-screen layout instead of reviving
-    /// an older cached fullscreen zoom or pan state for the target file.
+    /// One-shot fullscreen-fit override for strip/masonry quick-open into solo fullscreen: start
+    /// at the usual fit instead of reviving a cached fullscreen zoom/pan for the target file.
     pub(crate) strip_open_force_fit_path: Option<PathBuf>,
 
     // ============ VIDEO-SPECIFIC FIELDS ============
-    /// Current video player (None if viewing an image)
     pub(crate) video_player: Option<VideoPlayer>,
-    /// Path currently owned by `video_player` / `video_texture`.
-    /// Video loads don't have a `LoadedImage`, so this is the authoritative
-    /// solo-video identity during fullscreen/floating -> strip returns.
+    /// Path currently owned by `video_player` / `video_texture`: video loads have no `LoadedImage`,
+    /// so this is the authoritative solo-video identity for fullscreen/floating -> strip returns.
     pub(crate) current_video_path: Option<PathBuf>,
-    /// Video texture for rendering RGBA / placeholder video frames
     pub(crate) video_texture: Option<egui::TextureHandle>,
     /// Active GPU video shader backend and dimensions (`VideoSurfaceKey::Solo`).
     pub(crate) solo_video_gpu_surface: Option<(crate::wgpu_shaders::GpuVideoSurfaceKind, u32, u32)>,
     /// Path that produced `video_texture` / `solo_video_gpu_surface`; prevents stale cross-video reuse.
     pub(crate) video_texture_source_path: Option<PathBuf>,
-    /// Dimensions corresponding to the current `video_texture`.
-    /// Used to keep showing the last frame while a new video is loading.
+    /// Dimensions of `video_texture`; keeps the last frame visible while a new video loads.
     pub(crate) video_texture_dims: Option<(u32, u32)>,
-    /// Exact ASS/SSA overlay renderer (a standalone `assrender` micro-pipeline; the main
-    /// playback pipeline is never involved).
+    /// Exact ASS/SSA overlay renderer (standalone `assrender` micro-pipeline; the main playback pipeline is never involved).
     pub(crate) ass_overlay_renderer: AssOverlayRenderer,
     /// The uploaded exact-ASS overlay texture and the frame generation it came from.
     pub(crate) ass_overlay_texture: Option<(u64, egui::TextureHandle)>,
     /// Same, for the focused manga video tile.
     pub(crate) manga_ass_overlay_texture: Option<(u64, egui::TextureHandle)>,
-    /// Current media type being displayed
     pub(crate) current_media_type: Option<MediaType>,
     /// Prefetched first-frame thumbnail used while a solo video is still warming up.
     pub(crate) pending_video_thumbnail_placeholder: Option<PendingVideoThumbnailPlaceholder>,
-    /// One-shot placeholder to keep the currently visible strip item on screen
-    /// while switching from strip mode back to solo mode.
+    /// One-shot placeholder keeping the visible strip item on screen while switching back to solo.
     pub(crate) pending_mode_switch_placeholder: Option<ModeSwitchPlaceholder>,
     /// Live strip/grid video player being handed off directly to solo mode without cold restart.
     pub(crate) pending_solo_video_handoff: Option<PendingSoloVideoHandoff>,
-    /// Request ID of a silent background full-res solo video upgrade (when a tile-scaled grid
-    /// player was handed off immediately to solo mode).
+    /// Request id of a silent background full-res upgrade when a tile-scaled grid player was handed off straight to solo.
     pub(crate) pending_solo_video_upgrade_request_id: Option<u64>,
     /// Live playhead shared with the worker preparing that upgrade.
     pub(crate) pending_solo_video_upgrade_sync: Option<Arc<SoloVideoUpgradeSync>>,
@@ -687,21 +589,16 @@ pub(crate) struct ImageViewer {
     pub(crate) staged_solo_video_upgrade: Option<StagedSoloVideoUpgrade>,
     /// Re-dispatch budget for a staged upgrade whose lead the LQ playhead outran.
     pub(crate) solo_video_upgrade_reseek_attempts: u8,
-    /// True while a previous solo-media texture is intentionally kept visible
-    /// until a replacement load finishes.
+    /// True while the previous solo-media texture stays visible until the replacement load finishes.
     pub(crate) retained_media_placeholder_visible: bool,
     /// Defers zoom/pan reset while a retained solo-media placeholder is still visible.
     pub(crate) defer_media_view_reset: bool,
-    /// Index allowed to reuse the pre-strip solo texture/video as a temporary fallback.
-    /// This prevents stale fullscreen frames from showing on unrelated items while scrolling.
+    /// Index allowed to reuse the pre-strip solo texture/video as a fallback (no stale fullscreen frames on unrelated items).
     pub(crate) strip_entry_placeholder_index: Option<usize>,
-    /// Path paired with `strip_entry_placeholder_index`; guards against index reuse after
-    /// list refreshes while returning from solo fullscreen.
+    /// Path paired with `strip_entry_placeholder_index`; guards against slot reuse after list refreshes.
     pub(crate) strip_entry_placeholder_path: Option<PathBuf>,
-    /// Most recent reason why video playback is unavailable for the current solo video.
-    /// When set, we keep preview/zoom active but block play attempts.
+    /// Most recent reason solo video playback is unavailable: preview/zoom stay active, play attempts blocked.
     pub(crate) video_playback_unavailable_reason: Option<String>,
-    /// Expiration time for the transient "playback unavailable" popup overlay.
     pub(crate) video_playback_popup_until: Option<Instant>,
     /// Transient title/detail/expiry notice for a failed track switch or a runtime bus error.
     pub(crate) video_notice: Option<(String, String, Instant)>,
@@ -709,72 +606,51 @@ pub(crate) struct ImageViewer {
     pub(crate) external_subtitle_cache: ExternalSubtitleCache,
     /// Rect of the audio/subtitle popup drawn last frame, so pointer over it never pans the image.
     pub(crate) video_track_popup_rect: Option<egui::Rect>,
-    /// Whether to show video controls bar
     pub(crate) show_video_controls: bool,
-    /// Time when video controls were last shown
     pub(crate) video_controls_show_time: Instant,
-    /// Whether mouse is over the video controls bar
     pub(crate) mouse_over_video_controls: bool,
-    /// Whether mouse is over the window control buttons (top-right).
-    /// Used to prevent our custom window-drag handler from stealing clicks.
+    /// Pointer is over the window control buttons (top-right); stops the custom drag handler from stealing clicks.
     pub(crate) mouse_over_window_buttons: bool,
-    /// Whether the pointer is over selectable title-bar text (filename, resolution, zoom, etc.).
-    /// Used to suppress drag/pan/double-click gestures while selecting/copying title text.
+    /// Pointer is over selectable title-bar text; suppresses drag/pan/double-click gestures while selecting/copying.
     pub(crate) mouse_over_title_text: bool,
-    /// Whether the pointer is over the chrome bar itself (not over title text or a window
-    /// button), in a mode where the bar drags the window. Filled by `draw_controls`, which runs
-    /// before the input pass, so a press on the empty bar starts a window drag like a native
-    /// title bar instead of doing nothing.
+    /// Pointer is over the chrome bar itself (not title text/buttons) in a mode where the bar drags
+    /// the window. Filled by `draw_controls`, which runs before the input pass, so a bar press
+    /// starts a window drag like a native title bar.
     pub(crate) mouse_over_title_bar_drag_handle: bool,
-    /// Whether the title-bar FAB menu button or popup is active.
-    /// Used to keep the title bar visible and block click-through into the main view.
+    /// Title-bar FAB menu button or popup is active: keeps the title bar visible and blocks click-through into the view.
     pub(crate) title_bar_menu_active: bool,
-    /// Whether title-bar text is currently being drag-selected.
-    /// This stays true even if the pointer leaves the title bar during the drag.
+    /// Title-bar text is being drag-selected; stays true even if the pointer leaves the bar mid-drag.
     pub(crate) title_text_dragging: bool,
-    /// Whether user is dragging the seek bar
     pub(crate) is_seeking: bool,
     /// Seekbar fraction to display while dragging (prevents flicker)
     pub(crate) seek_preview_fraction: Option<f32>,
     /// Last fraction actually sent to the player during an active drag.
     pub(crate) seek_last_requested_fraction: Option<f32>,
-    /// Rate-limit continuous seeks while dragging
     pub(crate) last_seek_sent_at: Instant,
-    /// Whether the video was playing when a seek interaction started
     pub(crate) seek_was_playing: bool,
-    /// Whether user is dragging the volume slider
     pub(crate) is_volume_dragging: bool,
     /// Smoothed visual value used to animate the volume slider thumb.
     pub(crate) volume_slider_visual: f32,
-    /// Short guard window after wheel-adjusting FPS/volume sliders to avoid accidental
-    /// main-view zoom when the pointer leaves the bar quickly.
+    /// Short guard after wheel-adjusting FPS/volume sliders: no accidental main-view zoom when the pointer leaves the bar.
     pub(crate) media_slider_wheel_guard_until: Option<Instant>,
     /// Deferred solo-video audio switch to reduce visible stutter on large files.
     pub(crate) pending_solo_audio_track_switch: Option<(Instant, usize, VideoAudioSelection)>,
-    /// Deferred manga-video audio switches keyed by image-list index.
     pub(crate) pending_manga_audio_track_switches: HashMap<usize, (Instant, VideoAudioSelection)>,
     // ============ RESIZE STATE FIELDS ============
-    /// Initial window outer position when resize started (in screen coordinates)
     pub(crate) resize_start_outer_pos: Option<egui::Pos2>,
-    /// Initial window inner size when resize started
     pub(crate) resize_start_inner_size: Option<egui::Vec2>,
     /// Global screen cursor position when resize started (from Windows API GetCursorPos)
     pub(crate) resize_start_cursor_screen: Option<egui::Pos2>,
-    /// Last commanded window size during resize (for stable content rendering)
     pub(crate) resize_last_size: Option<egui::Vec2>,
-    /// Initial window outer position when a manual floating-window drag starts, in physical
-    /// screen pixels (`GetCursorPos` units), so a mid-drag `pixels_per_point` change cannot
-    /// leak into the drag delta.
+    /// Outer position when a manual floating-window drag starts, in physical screen pixels
+    /// (`GetCursorPos` units), so a mid-drag `pixels_per_point` change cannot leak into the delta.
     pub(crate) floating_drag_start_outer_pos: Option<egui::Pos2>,
-    /// Global screen cursor position when a manual floating-window drag starts, in physical
-    /// screen pixels (`GetCursorPos` units), to match `OuterPosition` after the conversion
-    /// applied in `drag_floating_window_without_native_snap`.
+    /// Screen cursor position when a manual floating-window drag starts, in physical pixels
+    /// (`GetCursorPos` units) to match `OuterPosition` after `drag_floating_window_without_native_snap`.
     pub(crate) floating_drag_start_cursor_screen: Option<egui::Pos2>,
-    /// True once the active floating-window drag has moved past the click deadzone so normal
-    /// click/double-click tremor never jiggles the window.
+    /// True once the active floating-window drag passes the click deadzone, so click/double-click tremor never jiggles the window.
     pub(crate) floating_drag_threshold_crossed: bool,
-    /// When true, floating autosize is suppressed while zoomed media exceeds the viewport.
-    /// Set by explicit user window drag/resize while in zoom-inside-window mode.
+    /// Suppresses floating autosize while zoomed media exceeds the viewport: set by an explicit user drag/resize in zoom-inside-window mode.
     pub(crate) floating_zoom_inside_window_locked: bool,
     /// Zoom value handed off from the layered floating zoom stage; suppresses redundant autosize while unchanged.
     pub(crate) floating_zoom_settled_zoom: Option<f32>,
@@ -789,8 +665,7 @@ pub(crate) struct ImageViewer {
     /// Active floating scroll-zoom session driving `zoom_stage_window`.
     #[cfg(target_os = "windows")]
     pub(crate) floating_zoom_session: Option<FloatingZoomSession>,
-    /// L3-resident proxy of the zoom source for the current gesture (built once,
-    /// dropped when the gesture ends or the source frame changes).
+    /// L3-resident proxy of the zoom source for the current gesture (built once; dropped on gesture end or source-frame change).
     #[cfg(target_os = "windows")]
     pub(crate) floating_zoom_source_proxy: Option<FloatingZoomSourceProxy>,
     /// DIB contents identity of the last committed stage frame, for pure-pan reuse.
@@ -802,57 +677,38 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_zoom_stage_secondary_press: Option<PendingZoomStageClick>,
 
     // ============ PERFORMANCE OPTIMIZATION FIELDS ============
-    /// Whether any animation or state change requires a repaint
     pub(crate) needs_repaint: bool,
-    /// Last time there was any user activity or animation
     pub(crate) last_activity_time: Instant,
-    /// Whether the viewer is in idle state (no animations, no user interaction)
     pub(crate) is_idle: bool,
-    /// Idle repaint interval counter - skip unnecessary repaints when truly idle
     pub(crate) idle_frame_skip_counter: u32,
 
-    /// Rolling runtime metrics used for perf diagnostics.
     pub(crate) perf_metrics: PerfMetrics,
 
     // ============ FPS DEBUG OVERLAY ============
-    /// Last time we recorded a frame (for FPS calculation)
     pub(crate) fps_last_frame_at: Instant,
-    /// Last time the app rendered an actively-updating frame.
     pub(crate) fps_last_active_frame_at: Instant,
-    /// Whether the previous frame represented active rendering work.
     pub(crate) fps_last_frame_was_active: bool,
-    /// Exponentially-smoothed FPS value
     pub(crate) fps_smoothed: f32,
-    /// Most recent frame delta time in seconds
     pub(crate) fps_last_dt_s: f32,
-    /// Throttled FPS value shown by the overlay.
     pub(crate) fps_overlay_smoothed: f32,
-    /// Throttled frame delta shown by the overlay.
     pub(crate) fps_overlay_last_dt_s: f32,
-    /// Last time we refreshed overlay FPS numbers.
     pub(crate) fps_overlay_last_update_at: Instant,
     /// Active monitor refresh rate used to keep FPS overlay & scroll physics vsync-aware.
     pub(crate) fps_display_refresh_hz: Option<f32>,
-    /// Last time the active window's monitor refresh rate was queried.
     pub(crate) last_monitor_refresh_hz_check_at: Instant,
-    /// Last HWND used for monitor refresh-rate lookup.
     pub(crate) last_monitor_refresh_hz_hwnd: isize,
 
-    /// Whether the update chip's dialog is on screen.
     pub(crate) update_dialog_open: bool,
-    /// Whether the manual check in Settings is waiting for its result to be reported.
     pub(crate) pending_manual_update_check: bool,
 
     /// CJK font bytes loaded from the system, kept so a subtitle font change can rebuild the
     /// whole egui font set without losing them. `None` until the first load is requested.
     pub(crate) windows_cjk_font_data: Option<Vec<(String, Arc<egui::FontData>)>>,
-    /// Pending background load for Windows CJK font bytes.
     pub(crate) pending_windows_cjk_font_load:
         Option<crossbeam_channel::Receiver<Vec<(String, Vec<u8>)>>>,
     /// System subtitle font bytes for the family they were loaded for; the inner `None`
     /// records a family whose font files are missing, so it is not retried every frame.
     pub(crate) subtitle_font_data: Option<(SubtitleFontFamily, Option<SubtitleFontData>)>,
-    /// Pending background load for one subtitle family.
     pub(crate) pending_subtitle_font_load: Option<(
         SubtitleFontFamily,
         crossbeam_channel::Receiver<Option<SubtitleFontData>>,
@@ -860,21 +716,16 @@ pub(crate) struct ImageViewer {
     /// `(subtitle family, CJK font count, system face loaded)` currently installed in egui, so
     /// the font set is rebuilt only when one of them changes.
     pub(crate) installed_font_set: Option<(SubtitleFontFamily, usize, bool)>,
-    /// Pending background metadata probe for title-bar file size text.
     pub(crate) pending_file_size_probe:
         Option<crossbeam_channel::Receiver<(PathBuf, Option<String>)>>,
-    /// Path associated with `pending_file_size_probe`.
     pub(crate) pending_file_size_probe_path: Option<PathBuf>,
-    /// Cached file-size label for the currently displayed path.
     pub(crate) current_file_size_label: Option<String>,
-    /// Path associated with `current_file_size_label`.
     pub(crate) current_file_size_label_path: Option<PathBuf>,
 
     /// Whether GStreamer has been initialized (deferred until first video load)
     pub(crate) gstreamer_initialized: bool,
 
-    /// Keep the window hidden until we've applied initial layout.
-    /// This prevents the default empty window flashing for a few milliseconds on startup.
+    /// Keep the window hidden until initial layout is applied, so the default empty window never flashes at startup.
     pub(crate) startup_window_shown: bool,
     /// True while DWMWA_CLOAK hides the window across eframe's frame-1 `set_visible(true)` and initial resize swap.
     pub(crate) startup_window_cloaked: bool,
@@ -888,40 +739,27 @@ pub(crate) struct ImageViewer {
     pub(crate) pending_masonry_solo_reentry: Option<PendingMasonrySoloReentry>,
     /// Saved masonry viewport state while temporarily opening a single item fullscreen.
     pub(crate) strip_return_masonry_state: Option<MasonryReturnState>,
-    /// Exact masonry image-list snapshot captured when entering solo fullscreen from masonry.
-    /// Restored from RAM before fullscreen -> masonry return so cached layout signatures still match.
+    /// Exact image-list snapshot captured entering solo from masonry; restored from RAM before return so cached layout signatures still match.
     pub(crate) strip_return_masonry_list_snapshot: Option<Vec<PathBuf>>,
-    /// Full masonry mode session snapshot used to preserve layout across temporary mode switches.
     pub(crate) masonry_mode_session_snapshot: Option<MasonryModeSessionSnapshot>,
     /// True while solo fullscreen is keeping masonry caches alive for potential middle-click return.
     pub(crate) strip_return_preserve_masonry_cache: bool,
     /// Image-list signature whose masonry runtime cache must stay resident across mode switches.
     pub(crate) masonry_runtime_cache_signature: u64,
-    /// User-selected masonry density (items per row), controlled by slider.
     pub(crate) masonry_items_per_row: usize,
-    /// Whether the manga mode toggle button should be shown (on hover bottom-right)
     pub(crate) show_manga_toggle: bool,
-    /// Pointer position that triggered the last mode switch. While the pointer still sits
-    /// there, the bottom overlays stay down: a switch must not reveal them on its own.
+    /// Pointer position that triggered the last mode switch; while it stays there the bottom overlays stay down.
     pub(crate) bottom_overlays_reveal_anchor: Option<egui::Pos2>,
-    /// Time when manga toggle was last shown (for auto-hide)
     pub(crate) manga_toggle_show_time: Instant,
 
-    /// Whether the manga zoom bar should be shown (on hover bottom-right)
     pub(crate) show_manga_zoom_bar: bool,
-    /// Time when manga zoom bar was last shown (for auto-hide)
     pub(crate) manga_zoom_bar_show_time: Instant,
-    /// Whether the plus button is being held
     pub(crate) manga_zoom_plus_held: bool,
-    /// Whether the minus button is being held
     pub(crate) manga_zoom_minus_held: bool,
-    /// Time when zoom button hold started (for acceleration)
     pub(crate) manga_zoom_hold_start: Instant,
-    /// Vertical scroll offset for manga mode (in pixels)
+    /// Vertical scroll offset in manga mode, in logical points from the top of the strip.
     pub(crate) manga_scroll_offset: f32,
-    /// Target scroll offset for smooth scrolling animation
     pub(crate) manga_scroll_target: f32,
-    /// Scroll velocity for momentum scrolling
     pub(crate) manga_scroll_velocity: f32,
     /// `manga_scroll_offset` carried at f64 precision so the wheel spring can still settle at
     /// deep offsets, where one f32 ULP is coarser than the settle epsilon. `None` means resync.
@@ -935,70 +773,49 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_scroll_just_woke_from_idle: bool,
     /// Cached per-frame scroll dt (seconds) shared between `handle_input` and `draw_manga_mode`.
     pub(crate) manga_scroll_frame_dt_s: Option<f32>,
-    /// Timestamp of the most recent mouse-wheel scroll input in strip/masonry mode.
     pub(crate) last_manga_wheel_input_at: Option<Instant>,
-    /// High-performance parallel image loader for manga mode
     pub(crate) manga_loader: Option<MangaLoader>,
     /// Signature of the image list currently represented by `manga_loader.dimension_cache`.
     pub(crate) manga_dimension_cache_list_signature: u64,
-    /// In-memory per-folder masonry metadata snapshots (path -> dimensions/media kind),
-    /// kept across folder switches until process exit under a global RAM cap.
+    /// In-memory per-folder masonry metadata (path -> dims/media kind), kept across folder switches until exit under a global RAM cap.
     pub(crate) masonry_folder_metadata_ram_cache: MasonryFolderMetadataRamCache,
-    /// When non-zero and equal to `image_list_signature`, masonry dimension updates from
-    /// async probes/decodes are ignored to keep layout geometry stable.
+    /// Non-zero `image_list_signature` whose async masonry dimension updates are ignored to keep layout geometry stable.
     pub(crate) masonry_authoritative_dimension_signature: u64,
     /// Folder key backing the active authoritative masonry-dimension snapshot.
     pub(crate) masonry_authoritative_dimension_folder: Option<PathBuf>,
-    /// LRU texture cache for manga mode
     pub(crate) manga_texture_cache: MangaTextureCache,
     /// Decoded-image mailbox drained on the UI thread so visible uploads can win over speculative ones.
     pub(crate) manga_decoded_mailbox: VecDeque<DecodedImage>,
-    /// Whether the scrollbar is being dragged
     pub(crate) manga_scrollbar_dragging: bool,
-    /// Most recent time the masonry scrollbar thumb actually moved.
     pub(crate) masonry_scrollbar_last_motion_at: Option<Instant>,
-    /// Most recent time masonry autoscroll actually moved the viewport.
     pub(crate) masonry_autoscroll_last_motion_at: Option<Instant>,
-    /// Browser-style autoscroll mode state for manga strip layouts.
     pub(crate) manga_autoscroll_active: bool,
     /// Anchor point where middle-click autoscroll was activated.
     pub(crate) manga_autoscroll_anchor: Option<egui::Pos2>,
-    /// True when the current autoscroll session was started by a middle-button press.
     pub(crate) manga_autoscroll_middle_hold_tracking: bool,
-    /// Latched once middle button remains held beyond the initial press frame.
-    /// When latched, releasing middle click cancels autoscroll.
+    /// Latched once middle button stays held past the press frame; when set, releasing middle click cancels autoscroll.
     pub(crate) manga_autoscroll_cancel_on_middle_release: bool,
-    /// Timestamp when a middle-click started an autoscroll session.
     pub(crate) manga_autoscroll_middle_hold_started_at: Option<Instant>,
-    /// Horizontal velocity used for smooth shift+wheel panning in strip/masonry layouts.
     pub(crate) manga_shift_wheel_pan_velocity_x: f32,
-    /// Fractional wheel-tick backlog for discrete scroll-bound actions in solo mode:
-    /// whole ticks fire once each, sub-tick remainders carry over between frames.
+    /// Fractional wheel-tick backlog for discrete solo scroll-bound actions: whole ticks fire once, remainders carry over between frames.
     pub(crate) solo_scroll_tick_accumulator: f32,
-    /// Horizontal twin of `solo_scroll_tick_accumulator` for `scroll_left/right` bindings.
     pub(crate) solo_scroll_tick_accumulator_x: f32,
 
-    /// Cached total height of all pages in manga mode for the current zoom/screen height.
-    /// This avoids an O(n) scan on every scroll tick for large folders.
+    /// Cached total height of all manga pages for the current zoom/screen height, avoiding an O(n) scan per scroll tick.
     pub(crate) manga_total_height_cache: f32,
     pub(crate) manga_total_height_cache_zoom: f32,
     pub(crate) manga_total_height_cache_screen_y: f32,
     pub(crate) manga_total_height_cache_len: usize,
     pub(crate) manga_total_height_cache_valid: bool,
 
-    /// Cached cumulative Y offsets for manga pages.
-    ///
-    /// When valid: `manga_layout_offsets.len() == image_list.len() + 1` and
-    /// page `i` spans `offsets[i]..offsets[i+1]` in absolute strip coordinates.
+    /// Cached cumulative Y offsets for manga pages. When valid: `len == image_list.len() + 1`
+    /// and page `i` spans `offsets[i]..offsets[i+1]` in absolute strip coordinates.
     pub(crate) manga_layout_offsets: Vec<f32>,
-    /// Spatial index for long-strip page bounds.
     pub(crate) manga_strip_spatial_index: Option<MangaSpatialIndex>,
 
     /// Cached per-item layout for masonry mode (absolute strip coordinates).
     pub(crate) masonry_layout_items: Vec<MasonryItemLayout>,
-    /// Spatial index for masonry item bounds.
     pub(crate) masonry_spatial_index: Option<MangaSpatialIndex>,
-    /// Cached total height for masonry mode.
     pub(crate) masonry_layout_total_height: f32,
     pub(crate) masonry_layout_screen_x: f32,
     pub(crate) masonry_layout_items_per_row: usize,
@@ -1007,8 +824,7 @@ pub(crate) struct ImageViewer {
     pub(crate) masonry_layout_valid: bool,
     /// Whether the cached masonry layout was built for Gallery (`true`) or Masonry (`false`).
     pub(crate) masonry_layout_is_gallery: bool,
-    /// Dimension/layout updates received while masonry navigation is active.
-    /// These are applied once motion settles to avoid repeated expensive relayouts.
+    /// Dimension/layout updates received during masonry navigation, applied once motion settles to avoid repeated relayouts.
     pub(crate) masonry_layout_invalidation_deferred: bool,
     /// Smallest Long Strip item index whose dimension update was deferred mid-scroll.
     pub(crate) manga_strip_deferred_dim_min_idx: Option<usize>,
@@ -1023,10 +839,8 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_visible_indices_draw_scratch: Vec<usize>,
     pub(crate) manga_visible_set_scratch: HashSet<usize>,
     pub(crate) manga_mailbox_budget_scratch: Vec<(usize, usize)>,
-    /// True when the previous frame's update ran under VSync immediate pacing (used for upload
-    /// SwapBuffers stall backoff without falsely counting 16ms/66ms intentional sleep timers).
+    /// True when the previous update ran under VSync immediate pacing: backs upload SwapBuffers-stall backoff without counting intentional sleeps.
     pub(crate) manga_last_upload_vsync_paced: bool,
-    /// Last timestamp when vertical-scroll / pan / zoom navigation was active.
     pub(crate) last_manga_nav_active_at: Option<Instant>,
     /// Earliest instant when post-scroll deferred mipmap upgrades can begin after settle debounce.
     pub(crate) manga_deferred_mipmap_wake_at: Option<Instant>,
@@ -1042,55 +856,36 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_demand_last_layout: MangaLayoutMode,
     pub(crate) manga_demand_last_checked_at: Instant,
 
-    /// Whether startup metadata pre-scan is active for masonry mode.
     pub(crate) masonry_metadata_preload_active: bool,
-    /// Total number of items to scan for metadata.
     pub(crate) masonry_metadata_preload_total: usize,
-    /// Number of items with dimensions already resolved.
     pub(crate) masonry_metadata_preload_loaded: usize,
-    /// Cursor used to warm remaining masonry dimensions progressively in the background.
     pub(crate) masonry_metadata_preload_cursor: usize,
-    /// Image-list signature paired with the current masonry metadata warm-up state.
     pub(crate) masonry_metadata_preload_list_signature: u64,
-    /// Item to restore once startup metadata warmup finishes rebuilding the masonry layout.
     pub(crate) masonry_metadata_preload_restore_index: Option<usize>,
     /// Keep the warmup overlay visible briefly so fast scans still show progress feedback.
     pub(crate) masonry_metadata_preload_overlay_hold_until: Option<Instant>,
     /// Defer first warm-up tick so folder travel can paint destination + overlay first.
     pub(crate) masonry_metadata_preload_defer_first_tick: bool,
-    /// Timestamp when masonry metadata warm-up last stopped making progress.
     pub(crate) masonry_metadata_preload_stall_since: Option<Instant>,
     /// Deferred folder-travel restore payload applied after masonry metadata warmup completes.
     pub(crate) pending_masonry_folder_travel_restore: Option<(usize, f32)>,
-    /// True if masonry was actively scrolling/panning/zooming on the previous frame.
     pub(crate) masonry_navigation_was_active: bool,
-    /// Earliest time when a post-navigation visible-quality refinement pass may begin.
     pub(crate) masonry_quality_refine_due_at: Option<Instant>,
-    /// Remaining frames for the post-navigation visible-quality refinement pass.
     pub(crate) masonry_quality_refine_frames_remaining: u8,
 
     /// Cooldown frames before updating preload queue (prevents cache churn during rapid navigation)
     pub(crate) manga_preload_cooldown: u32,
-    /// Last frame when preload queue was updated (throttle updates)
     pub(crate) manga_last_preload_update: std::time::Instant,
-    /// Last strip background placeholder tick while focused video playback is active.
     pub(crate) manga_last_strip_playback_background_tick: std::time::Instant,
-    /// Last scroll position for detecting large jumps
     pub(crate) manga_last_scroll_position: f32,
-    /// Adaptive target cache capacity for manga/masonry textures.
     pub(crate) manga_cache_target_capacity: usize,
-    /// Dynamic target texture side used for preload/retry requests.
     pub(crate) manga_target_texture_side: u32,
-    /// Visible item still needs a request while nothing is in flight; keeps the pump alive
-    /// without pointer input (backlog counters only report in-flight work).
+    /// Visible item still needs a request while nothing is in flight: keeps the pump alive without pointer input (backlog counters only report in-flight work).
     pub(crate) manga_demand_outstanding: bool,
-    /// Earliest time the stalled (zero in-flight) preload pump may run again.
     pub(crate) manga_demand_pump_at: Instant,
     /// Visible index with no cached texture while the loader may still call it satisfied.
     pub(crate) manga_texture_missing_since: HashMap<usize, Instant>,
-    /// Placeholder-spinner budget left in the current frame.
     pub(crate) manga_placeholder_spinners_left: usize,
-    /// Per-frame GPU upload budget left for lazy vertical tiles.
     pub(crate) manga_tile_uploads_left: usize,
     /// Set when visible/prefetch tiles remained un-uploaded after exhausting the per-frame budget.
     pub(crate) manga_tile_uploads_pending_repaint: bool,
@@ -1103,213 +898,147 @@ pub(crate) struct ImageViewer {
     pub(crate) manga_texture_heal_budget: HashMap<usize, (u32, Instant)>,
     /// First-seen instant per in-flight decode index, for stale in-flight eviction.
     pub(crate) manga_inflight_since: HashMap<usize, Instant>,
-    /// First-seen instant per pending dimension probe, for stale probe eviction.
     pub(crate) manga_pending_probe_since: HashMap<usize, Instant>,
     /// Earliest time the next stale in-flight/dimension-probe scan may run.
     pub(crate) manga_stale_scan_at: Instant,
-    /// Adaptive decoded-upload batch size used by manga texture uploads.
     pub(crate) manga_upload_batch_limit: usize,
-    /// Visible-set signature the decode queue was last re-keyed from, so the frame-path screen
-    /// sync only runs when the viewport actually changed.
+    /// Visible-set signature the decode queue was last re-keyed from: the frame-path screen sync runs only when the viewport changed.
     pub(crate) manga_screen_priority_signature: (u64, usize, bool, bool),
-    /// Last sampled number of visible media tiles in manga mode.
     pub(crate) manga_visible_indices_last: usize,
-    /// Last sampled long-strip viewport coverage expressed as visible-page equivalents.
     pub(crate) manga_visible_strip_equivalent_last: f32,
-    /// Peak sampled number of visible media tiles in manga mode.
     pub(crate) manga_visible_indices_peak: usize,
-    /// Peak background request queue depth while in manga mode.
     pub(crate) manga_pending_loads_peak: usize,
-    /// Peak decoded-result queue depth while in manga mode.
     pub(crate) manga_pending_decoded_peak: usize,
-    /// First time a visible item was observed without an uploaded texture.
     pub(crate) manga_ttv_pending: HashMap<usize, Instant>,
-    /// Recent time-to-visible samples for manga/masonry (milliseconds).
     pub(crate) manga_ttv_samples_ms: VecDeque<f32>,
-    /// Track if left arrow was down last frame (to detect hold vs single tap)
     pub(crate) manga_arrow_left_was_down: bool,
-    /// Track if right arrow was down last frame (to detect hold vs single tap)
     pub(crate) manga_arrow_right_was_down: bool,
-    /// Next repeat deadline while holding a mouse-bound previous-image action in solo mode.
     pub(crate) prev_image_mouse_repeat_at: Option<Instant>,
-    /// Next repeat deadline while holding a mouse-bound next-image action in solo mode.
     pub(crate) next_image_mouse_repeat_at: Option<Instant>,
-    /// Solo fullscreen navigation momentum used to bias neighbor preload direction.
     pub(crate) solo_preload_momentum: SoloPreloadMomentum,
-    /// Expiry timestamp for solo fullscreen preload momentum.
     pub(crate) solo_preload_momentum_until: Option<Instant>,
-    /// Inputs the last submitted solo probe window was built from; an unchanged window is
-    /// not rebuilt on every frame.
+    /// Inputs of the last submitted solo probe window; an unchanged window is not rebuilt every frame.
     pub(crate) solo_probe_window_signature: u64,
-    /// When that window was last submitted, so a dropped batch can retry.
     pub(crate) solo_probe_window_at: Option<Instant>,
     /// A dimension probe finished: rebuild the neighbor window once the active batch drains.
     pub(crate) solo_probe_reschedule_pending: bool,
-    /// Bumped whenever a solo texture cache entry is added or removed: the neighbour
-    /// preload pass only has new work to do when this changes.
+    /// Bumped when a solo texture cache entry is added/removed: the neighbour preload pass only has new work when this changes.
     pub(crate) solo_texture_cache_generation: u64,
     /// Inputs of the last neighbour texture preload pass, and when it ran.
     pub(crate) solo_preload_window_signature: u64,
     pub(crate) solo_preload_window_at: Option<Instant>,
-    /// Next repeat deadline while holding a mouse-bound previous-image action in long-strip mode.
     pub(crate) manga_prev_image_mouse_repeat_at: Option<Instant>,
-    /// Next repeat deadline while holding a mouse-bound next-image action in long-strip mode.
     pub(crate) manga_next_image_mouse_repeat_at: Option<Instant>,
 
     // ============ MANGA VIDEO PLAYBACK FIELDS ============
-    /// Video players for manga mode, keyed by image list index.
-    /// Only the focused video is actively playing; others are paused or not yet created.
+    /// Manga-mode video players keyed by image-list index; only the focused one plays, others are paused or not yet created.
     pub(crate) manga_video_players: HashMap<usize, VideoPlayer>,
     /// Path paired with each manga video player. Prevents index reuse from controlling the wrong decoder.
     pub(crate) manga_video_player_paths: HashMap<usize, PathBuf>,
-    /// RAM-only last known playback position (seconds) for previewed videos.
-    /// Entries are kept only while the corresponding item remains visible.
+    /// RAM-only last playback position (seconds) for previewed videos, kept only while the item is visible.
     pub(crate) manga_video_preview_resume_secs: HashMap<usize, f64>,
-    /// Path-keyed preview playback positions survive temporary index churn while
-    /// switching between strip/masonry previews and solo video playback.
+    /// Path-keyed preview positions that survive index churn between strip/masonry previews and solo playback.
     pub(crate) manga_video_preview_resume_by_path: HashMap<PathBuf, f64>,
-    /// Video textures for manga mode, keyed by image list index.
-    /// Stores the latest frame texture for RGBA / fallback videos.
+    /// Manga-mode video textures keyed by image-list index: latest frame texture for RGBA / fallback videos.
     pub(crate) manga_video_textures: HashMap<usize, (egui::TextureHandle, u32, u32)>,
     /// Active GPU video shader backend and dimensions (`VideoSurfaceKey::Manga(idx)`) keyed by list index.
     pub(crate) manga_video_gpu_surfaces:
         HashMap<usize, (crate::wgpu_shaders::GpuVideoSurfaceKind, u32, u32)>,
-    /// Path paired with each live manga video texture. Index-only ownership is
-    /// unsafe during strip/fullscreen/strip churn because list slots can be reused.
+    /// Path paired with each live manga video texture: index-only ownership is unsafe across strip/fullscreen churn because list slots are reused.
     pub(crate) manga_video_texture_paths: HashMap<usize, PathBuf>,
     /// Monotonic last-used stamp for each resident manga video texture / GPU surface (LRU eviction).
     pub(crate) manga_video_texture_last_used: HashMap<usize, u64>,
-    /// Monotonic clock incremented whenever a manga video tile texture is uploaded, installed, or focused.
     pub(crate) manga_video_texture_use_clock: u64,
     /// Videos that failed focused playback startup, with the failure time so the memo expires.
     pub(crate) manga_video_failed: HashMap<usize, Instant>,
     /// Rate-limits the "control queue refused play" diag line.
     pub(crate) last_video_play_refused_log: Option<Instant>,
-    /// Index of the currently focused (playing) video in manga mode.
-    /// Only one video plays at a time; all others are paused.
+    /// Focused (playing) video index in manga mode; only one video plays at a time, all others are paused.
     pub(crate) manga_focused_video_index: Option<usize>,
-    /// `stream_time` PTS of the focused manga tile's frame last uploaded, with the tile index
-    /// it belongs to: the overlay stays locked to the texture on screen across seeks. `None`
-    /// falls back to the player's displayed position.
+    /// `stream_time` PTS of the focused manga tile's frame last uploaded + its tile index: keeps the
+    /// overlay locked to the texture on screen across seeks. `None` falls back to the player position.
     pub(crate) manga_focused_video_frame_pts: Option<(usize, Duration)>,
-    /// Index of a newly prerolled focused manga video whose `play_async()` is deferred until
-    /// the frame after its initial frame 0 has been uploaded, painted, and presented.
+    /// Newly prerolled focused manga video whose `play_async()` waits until frame 0 has been uploaded, painted and presented.
     pub(crate) manga_video_pending_play_after_paint: Option<usize>,
-    /// Per-hover forensic trace budget populated only when `RIV_DIAG=1`:
-    /// `(index, arrived_at, frames_logged, last_pts)`.
+    /// Per-hover forensic trace budget populated only when `RIV_DIAG=1`: `(index, arrived_at, frames_logged, last_pts)`.
     pub(crate) diag_hover_trace: Option<(usize, Instant, u8, Option<Duration>)>,
-    /// Hovered media index in masonry mode, updated from pointer position.
-    /// Drives hover autoplay (videos and animated images) and masonry hover zoom/LOD.
+    /// Hovered media index in masonry, from pointer position; drives hover autoplay and masonry hover zoom/LOD.
     pub(crate) manga_hovered_media_index: Option<usize>,
-    /// Earliest time when masonry hover autoplay is allowed to resume.
-    /// Extended while user is actively scrolling/panning/zooming/autoscrolling.
+    /// Earliest time masonry hover autoplay may resume; extended while the user scrolls/pans/zooms/autoscrolls.
     pub(crate) manga_hover_autoplay_resume_at: Instant,
-    /// Maximum number of video players to keep alive in manga mode.
-    /// Beyond this, the furthest-from-view players are disposed.
+    /// Max live manga video players; beyond this the furthest-from-view players are disposed.
     pub(crate) manga_max_video_players: usize,
-    /// Animated images (GIFs) for manga mode, keyed by image list index.
-    /// These hold the LoadedImage with all frames for animation updates.
+    /// Animated images (GIFs) in manga mode, keyed by image-list index; hold the LoadedImage with all frames.
     pub(crate) manga_animated_images: HashMap<usize, LoadedImage>,
-    /// Index of the currently focused animated image in manga mode.
-    /// Only this item is allowed to animate/stream at a time.
+    /// Focused animated image index in manga mode; only this item may animate/stream.
     pub(crate) manga_focused_anim_index: Option<usize>,
-    /// Media indices whose file could not produce a drawable texture, with the file they failed
-    /// at. The tile paints an X and issues no further decode requests; a different path at the
-    /// same index, or a rewrite of the file (stamp change), clears the mark.
+    /// Media indices that could not produce a drawable texture, kept with the path and stamp they
+    /// failed at: the tile paints an X and stops requesting decodes until path or stamp changes.
     pub(crate) manga_unloadable_media: HashMap<usize, (PathBuf, Option<FileStamp>)>,
     /// When the unloadable marks above were last re-stamped (`stat` each, throttled).
     pub(crate) manga_unloadable_recheck_at: Instant,
 
     // ============ GIF PLAYBACK CONTROL FIELDS ============
-    /// Whether the current GIF animation is paused (for non-manga mode)
     pub(crate) gif_paused: bool,
-    /// Whether user is seeking the GIF (dragging seek bar)
     pub(crate) gif_seeking: bool,
-    /// Preview frame index while seeking GIF
     pub(crate) gif_seek_preview_frame: Option<usize>,
-    /// Optional playback FPS override for animated WebP/GIF media.
-    /// `None` keeps native per-frame timing.
+    /// Optional FPS override for animated WebP/GIF media; `None` keeps native per-frame timing.
     pub(crate) webp_fps_override: Option<u32>,
-    /// Custom FPS value used when custom mode is selected.
     pub(crate) webp_custom_fps: u32,
-    /// Manual text input state for animated-image FPS popup.
     pub(crate) webp_custom_fps_input: String,
-    /// Whether to show the custom FPS slider in the animated-image controls bar.
     pub(crate) webp_show_custom_fps_slider: bool,
-    /// Tracks which animated media path initialized the current custom FPS value.
     pub(crate) webp_fps_custom_media_path: Option<PathBuf>,
     /// Fast memoized WEBP animation probes for strip/masonry placeholder overlays.
     pub(crate) animation_probe_cache: HashMap<PathBuf, (FileStamp, bool)>,
 
     // ============ BACKGROUND ANIMATION STREAMING ============
-    /// Receiver that yields individual `ImageFrame`s as they are decoded on a
-    /// background thread (non-manga mode).  Frames are appended to `self.image`
-    /// progressively so the animation can start playing immediately.
+    /// Background decoder stream for the non-manga animation: frames append to `self.image`
+    /// progressively so playback starts immediately.
     pub(crate) anim_stream_rx: Option<crossbeam_channel::Receiver<ImageFrame>>,
-    /// Path of the image currently being streamed.
     pub(crate) anim_stream_path: Option<PathBuf>,
     /// `true` once the background decoder has finished (sender dropped).
     pub(crate) anim_stream_done: bool,
     /// Stabilized frame count for the GIF/WebP seekbar while streaming.
     pub(crate) anim_seekbar_total_frames: Option<usize>,
-    /// Solo frame to jump to once the stream reaches it (the frame the manga placeholder
-    /// was parked at), mirroring video preview resume into Solo.
+    /// Solo frame to jump to once the stream reaches it (the frame the manga placeholder was parked at).
     pub(crate) anim_resume_pending: Option<usize>,
     /// Focused strip animation captured for Solo entry (see PendingAnimHandoff).
     pub(crate) pending_solo_anim_handoff: Option<PendingAnimHandoff>,
-    /// Background Solo-resolution re-stream after a handoff: frames collect here until
-    /// the buffer covers the playhead, then swap into `self.image` wholesale.
+    /// Background Solo-resolution re-stream after a handoff: frames collect in `anim_upgrade_frames` until they cover the playhead, then swap into `self.image` wholesale.
     pub(crate) anim_upgrade_rx: Option<crossbeam_channel::Receiver<ImageFrame>>,
     pub(crate) anim_upgrade_frames: Vec<ImageFrame>,
     pub(crate) anim_upgrade_ended: bool,
 
-    /// Per-index streaming receivers for manga mode animated WebPs.
-    /// Multiple animations can stream in parallel (one per visible animated item).
+    /// Per-index streaming receivers for manga animated WebPs; multiple animations stream in parallel.
     pub(crate) manga_anim_streams: HashMap<usize, crossbeam_channel::Receiver<ImageFrame>>,
-    /// Tracks which manga animated-image entries still have frames incoming.
-    /// `true` = still streaming, `false` = done.
+    /// Whether each manga animated-image entry is still streaming (`true`) or done (`false`).
     pub(crate) manga_anim_stream_done: HashMap<usize, bool>,
-    /// Set of manga indices that were attempted and confirmed non-animated or
-    /// failed to decode, so we don't retry them forever.
+    /// Manga indices confirmed non-animated or failed to decode, so they are not retried forever.
     pub(crate) manga_anim_failed: HashSet<usize>,
-    /// Stabilized frame count for manga seekbars while streaming.
     pub(crate) manga_anim_seekbar_total_frames: HashMap<usize, usize>,
-    /// Frame each animated image was parked at (by path, like video preview resume): the
-    /// tile keeps showing that frame as its placeholder and playback resumes from it.
+    /// Frame each animated image was parked at (by path): the tile shows it as placeholder and playback resumes from it.
     pub(crate) manga_anim_resume_by_path: HashMap<PathBuf, usize>,
-    /// In-flight asynchronous preparations of focused animated images (first frame or
-    /// windowed load on a worker). Scrolling never waits on these; the tile keeps showing
-    /// its thumbnail until the prep lands.
+    /// In-flight async prep of focused animated images (first frame / windowed load off-thread):
+    /// scrolling never waits; the tile shows its thumbnail until the prep lands.
     pub(crate) manga_anim_preps: HashMap<usize, crossbeam_channel::Receiver<MangaAnimPrepResult>>,
-    /// When the current focused animated index first became focused (hover/center
-    /// stability timer for the anim_hover_delay_ms debounce; any scroll source that
-    /// churns focus resets it).
+    /// When the focused animated index first became focused (hover/center stability for the
+    /// `anim_hover_delay_ms` debounce; any scroll source that churns focus resets it).
     pub(crate) manga_anim_focus_since: Option<(usize, Instant)>,
-    /// Parked animated indices whose current frame still needs uploading into the tile
-    /// texture slot (e.g. frames transferred back from Solo).
+    /// Parked animated indices whose current frame still needs uploading into the tile texture slot (e.g. frames returned from Solo).
     pub(crate) manga_anim_placeholder_uploads: HashSet<usize>,
-    /// Whether a keyboard scroll binding (pan/page keys for the current layout) was
-    /// physically held at the last animated-texture update. Animation prep holds only
-    /// for this — mouse scrolling/hovering never delays a placeholder's playback.
+    /// A keyboard scroll binding (pan/page keys) was physically held at the last animated-texture
+    /// update — animation prep holds only for this, never for mouse scroll/hover.
     pub(crate) manga_anim_keyboard_nav_held: bool,
 
     // ============ MANGA VIDEO CONTROLS FIELDS ============
-    /// Whether seeking is active in manga mode video controls
     pub(crate) manga_video_seeking: bool,
-    /// Preview fraction for manga video seekbar
     pub(crate) manga_video_seek_preview_fraction: Option<f32>,
-    /// Last fraction actually sent to the focused manga video during an active drag.
     pub(crate) manga_video_seek_last_requested_fraction: Option<f32>,
-    /// Whether the manga video was playing when seek started
     pub(crate) manga_video_seek_was_playing: bool,
-    /// Last seek sent time for manga video (rate limiting)
     pub(crate) manga_video_last_seek_sent: Instant,
-    /// Whether volume dragging is active in manga video controls
     pub(crate) manga_video_volume_dragging: bool,
-    /// User-chosen mute state for manga mode videos (persists across video changes)
-    /// None means use config default, Some(bool) means user has explicitly set it
+    /// User-chosen mute state for manga videos (persists across changes); `None` = config default.
     pub(crate) manga_video_user_muted: Option<bool>,
-    /// User-chosen volume for manga mode videos (persists across video changes)
     pub(crate) manga_video_user_volume: Option<f64>,
 
     // ============ SINGLE INSTANCE FIELDS ============
@@ -1318,9 +1047,8 @@ pub(crate) struct ImageViewer {
     pub(crate) file_receiver: Option<FileReceiver>,
 }
 
-/// Apply the decoder-rank preferences from the configuration BEFORE any GStreamer
-/// initialization can happen (GST_PLUGIN_FEATURE_RANK is only consulted during
-/// `gst::init()`, so a late application is silently ignored).
+/// Applies decoder-rank preferences from `Config` before any GStreamer init:
+/// `GST_PLUGIN_FEATURE_RANK` is only read during `gst::init()`, so a late apply is ignored.
 pub(crate) fn apply_decoder_preferences_from_config(config: &Config) {
     // Not a decoder rank: the VP8/VP9-alpha fallback is read live by playback and thumbnails.
     crate::video_player::set_alpha_opaque_fallback_enabled(config.video_alpha_opaque_fallback);
@@ -1331,8 +1059,7 @@ pub(crate) fn apply_decoder_preferences_from_config(config: &Config) {
     );
     crate::image_loader::set_parallel_large_decodes(config.parallel_large_decodes);
     crate::image_loader::set_memory_guard_enabled(config.decode_memory_guard);
-    // Store the GStreamer decoder preference without probing GStreamer DLLs on image startup;
-    // `apply_pending_decoder_preference_before_gst_init()` applies it right before `gst::init()`.
+    // Store the GStreamer decoder preference without probing GStreamer DLLs on image startup; `apply_pending_decoder_preference_before_gst_init()` applies it right before `gst::init()`.
     crate::video_player::set_pending_decoder_preference(
         crate::video_player::PendingDecoderPreference {
             use_hardware_acceleration: config.use_hardware_acceleration,
@@ -1354,11 +1081,8 @@ impl ImageViewer {
         // Built-ins are regenerated whenever their bytes drift from the embedded template.
         let _ = crate::settings_registry::ensure_builtin_presets();
 
-        // Apply the decoder-rank preferences BEFORE anything can call gst::init().
-        // GST_PLUGIN_FEATURE_RANK is only read while GStreamer initializes, so applying
-        // it lazily inside VideoPlayer::new (after probe workers may already have run
-        // gst::init) silently disables the whole hardware-preference system — including
-        // the d3d12av1dec stability demotion that prevents AV1 pipeline hangs.
+        // Must run before anything can call `gst::init()`: applying lazily in `VideoPlayer::new` (after
+        // probe workers may have run init) silently drops hardware preference — including the d3d12av1dec AV1-hang demotion.
         apply_decoder_preferences_from_config(&config);
 
         let show_breadcrumb_bar = config.state_show_breadcrumb_bar;
@@ -1509,10 +1233,9 @@ impl ImageViewer {
             last_pointer_hover_pos: None,
             last_pointer_activity_at: Instant::now(),
             config,
-            // A test viewer must never write a preset: `Drop` flushes this flag straight to
-            // `config.save()`, which would overwrite the user's live preset with whatever the
-            // test mutated in memory. The sandboxed config dir in `app_dirs` is the second line
-            // of defence; this one stops the write from being requested at all.
+            // A test viewer must never write a preset: `Drop` flushes this flag to `config.save()`, overwriting
+            // the live preset with whatever the test mutated. The sandboxed config dir in `app_dirs` is the
+            // second line of defence; this stops the write from being requested at all.
             pending_idle_config_sync: !cfg!(test),
             mode_state: ModeState::default(),
             show_controls: false,
@@ -1912,9 +1635,8 @@ impl ImageViewer {
 
     pub(crate) const TOP_CONTROLS_HOTZONE_EXTRA: f32 = 18.0;
 
-    /// Drawn window-button size in the title bar, and the gap the cluster keeps at its right edge.
-    /// `title_bar_buttons_pointer_zone` derives the drag-handle boundary from these, so the strip
-    /// where a press cannot move the window is exactly as wide as the buttons it protects.
+    /// Drawn window-button size in the title bar; `title_bar_buttons_pointer_zone` builds the
+    /// non-drag strip from this and the spacing constants so it matches the cluster it protects.
     pub(crate) const TITLE_BAR_BUTTON_SIZE: egui::Vec2 = egui::vec2(32.0, 32.0);
 
     pub(crate) const TITLE_BAR_BUTTON_TRAILING_GAP: f32 = 2.0;
@@ -1927,8 +1649,7 @@ impl ImageViewer {
 
     pub(crate) const MANGA_HUD_PANEL_WIDTH: f32 = 224.0;
 
-    /// Lucide box for the transport icons. The SVG grid is 24px, so a 16px box
-    /// keeps their stroke weight in line with the drawn transport glyphs.
+    /// Lucide box for transport icons: the SVG grid is 24px, so 16px keeps stroke weight in line with the drawn glyphs.
     pub(crate) const VIDEO_LUCIDE_ICON_SIZE: f32 = 16.0;
 
     pub(crate) const MANGA_HUD_PANEL_HEIGHT: f32 = 32.0;
@@ -2019,9 +1740,8 @@ impl ImageViewer {
 
     pub(crate) const MANGA_STRIP_PLAYBACK_PRELOAD_INTERVAL_MS: u64 = 120;
 
-    /// Preload-pass pacing while the viewport is moving. The pass is what discovers tiles the
-    /// previous window did not contain, so during a fling it runs per frame; the screen-priority
-    /// queue keeps the order, the pass only has to keep the window populated.
+    /// Preload-pass pacing while the viewport moves: the pass discovers tiles the previous window
+    /// missed, so it runs per frame during a fling (the screen-priority queue keeps the order).
     pub(crate) const MANGA_NAV_PRELOAD_INTERVAL: Duration = Duration::from_millis(16);
 
     /// Pump pacing when nothing is in flight but visible items are still unsatisfied.
@@ -2065,15 +1785,13 @@ impl ImageViewer {
     /// Failed-video memo lifetime; the tile retries after this instead of failing for the session.
     pub(crate) const MANGA_VIDEO_FAILED_COOLDOWN: Duration = Duration::from_secs(30);
 
-    /// How often the unloadable-media marks are re-stamped. The X card must go away when the
-    /// user fixes the file, but a broken file must not cost a `stat` every frame.
+    /// How often unloadable-media marks are re-stamped: the X card must clear when the file is fixed, but a broken file must not cost a `stat` every frame.
     pub(crate) const UNLOADABLE_STAMP_RECHECK: Duration = Duration::from_secs(5);
 
     /// One "control queue refused play" diag line per this interval.
     pub(crate) const MANGA_VIDEO_PLAY_REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
-    /// Maximum number of paused/live manga video textures & GPU surfaces kept resident across
-    /// offscreen scrolling before oldest offscreen entries are LRU-evicted.
+    /// Max paused/live manga video textures & GPU surfaces kept resident across offscreen scrolling before LRU eviction.
     pub(crate) const MANGA_MAX_RESIDENT_VIDEO_TEXTURES: usize = 24;
 
     pub(crate) const MANGA_STRIP_PLAYBACK_BACKGROUND_TICK_MS: u64 = 80;
@@ -2104,9 +1822,8 @@ impl ImageViewer {
     pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_VISIBLE_TTL: Duration =
         Duration::from_millis(200);
 
-    /// Off screen for this long is far enough away to drop the pending decode. The card is
-    /// re-requested the moment it is painted again, so the cost is one decode later, not a
-    /// thumbnail that never appears.
+    /// Off screen for this long is far enough away to drop the pending decode; the card is
+    /// re-requested when painted again, so the cost is one later decode, not a missing thumbnail.
     pub(crate) const FOLDER_PLACEHOLDER_THUMBNAIL_PENDING_DROP_AFTER: Duration =
         Duration::from_millis(1500);
 

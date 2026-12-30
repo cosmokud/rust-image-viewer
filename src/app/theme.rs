@@ -1,4 +1,6 @@
-//! Shared colour palette and the widget painters built on it.
+//! Viewer chrome/dialog palettes, shared widget painters and text-field selection helpers.
+//! Palette/contrast invariants are enforced by the tests at the bottom (WCAG ratios, off-track
+//! visibility, update-chip contrast, popup-fill isolation); update the tests with any color change.
 
 #![allow(unused_imports)]
 
@@ -8,8 +10,8 @@ use crate::prelude::*;
 pub(crate) const GSTREAMER_MISSING_VIDEO_ERROR_TEXT: &str =
     "Cannot open video files because the GStreamer library is not installed. Please install GStreamer to enable video playback.";
 
-/// Semantic colour palette for translucent chrome overlays (titlebar, breadcrumb bar,
-/// video/GIF/WebP control bars, manga HUD panels, page/FPS pills, and preload card).
+/// Semantic palette for translucent viewer chrome overlays: titlebar, breadcrumb, media
+/// control bars, manga HUD/pills and the preload card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChromePalette {
     // Titlebar
@@ -203,10 +205,9 @@ pub(crate) fn chrome_palette_for_ui(ui: &egui::Ui) -> &'static ChromePalette {
     chrome_palette(ui.visuals().dark_mode)
 }
 
-/// Semantic colour palette shared by secondary windows, dialogs, menus, and popups.
-///
-/// Deliberately monochrome gray: the viewer chrome is a neutral tool window, so dialogs follow it
-/// instead of introducing a second accent hue.
+/// Semantic palette for secondary windows, dialogs, menus and popups. Grayscale by design (a
+/// neutral tool window, no second accent hue); only `danger_*`/`error_cross` add red for
+/// destructive/error states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UiPalette {
     pub(crate) window: egui::Color32,
@@ -224,11 +225,8 @@ pub(crate) struct UiPalette {
     pub(crate) accent: egui::Color32,
     /// Text and knobs drawn on top of `accent`.
     pub(crate) accent_text: egui::Color32,
-    /// Off-state toggle track fill.
     pub(crate) toggle_off_track: egui::Color32,
-    /// Off-state toggle track fill while hovered.
     pub(crate) toggle_off_track_hover: egui::Color32,
-    /// Custom context-menu container fill and outer border.
     pub(crate) menu_bg: egui::Color32,
     pub(crate) menu_border: egui::Color32,
     /// Menu action row text, border, and hover/active fills.
@@ -236,14 +234,14 @@ pub(crate) struct UiPalette {
     pub(crate) menu_item_border: egui::Color32,
     pub(crate) menu_hover: egui::Color32,
     pub(crate) menu_active: egui::Color32,
-    /// Destructive menu action row text, border, and hover/active fills.
+    /// Destructive row counterparts of the `menu_*` colors.
     pub(crate) danger_text: egui::Color32,
     pub(crate) danger_border: egui::Color32,
     pub(crate) danger_hover: egui::Color32,
     pub(crate) danger_active: egui::Color32,
     /// Marquee selection fill in the Stash gallery.
     pub(crate) marquee_fill: egui::Color32,
-    /// Error cross for unloadable thumbnails in the Stash gallery.
+    /// Error cross for unloadable media (Stash tiles, solo error panel).
     pub(crate) error_cross: egui::Color32,
     /// Backdrop scrim behind in-window modal overlays.
     pub(crate) modal_scrim: egui::Color32,
@@ -362,11 +360,9 @@ pub(crate) fn ui_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-/// Rounded surface with an optional hairline border.
-///
-/// The border is a second fill, not a `Stroke`: the tessellator draws a 1px stroke around the
-/// path, so it lands between pixel centres and reads as a jagged, aliased hairline on rounded
-/// corners. Fills are feathered, so two stacked fills stay smooth at any scale.
+/// Rounded surface with an optional hairline border. The border is a second fill, not a
+/// `Stroke`: tessellated 1px strokes sit between pixel centres and alias on rounded corners,
+/// while fills are feathered so two stacked fills stay smooth at any scale.
 pub(crate) fn ui_paint_surface(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -388,19 +384,16 @@ pub(crate) fn ui_paint_surface(
     }
 }
 
-/// Horizontal padding inside a single-line text field. The vertical padding is zero on
-/// purpose; see [`text_field_layouter`].
+/// Horizontal padding inside a single-line text field; vertical padding is intentionally 0
+/// (see [`text_field_layouter`]).
 pub(crate) const TEXT_FIELD_PADDING_X: f32 = 8.0;
 
-/// Layouter for a single-line text field whose glyph row spans the field's whole height.
-///
-/// egui hit-tests a click against the galley's rows and clamps a position above or below them
-/// to the start or end of the line, so a click in a field's vertical padding selects the first
-/// word instead of the word under the pointer. A single row as tall as the field, with the
-/// glyphs centred inside it, makes every pixel of the box map to its own column.
-///
-/// Use it with `egui::vec2(TEXT_FIELD_PADDING_X, 0.0)` and a `min_size` height
-/// equal to `height`, so the row covers the whole clickable box.
+/// Single-line layouter whose one glyph row is as tall as the field. egui hit-tests clicks
+/// against galley rows and clamps positions outside them to line start/end, so vertical
+/// padding turns clicks into caret jumps. A row covering the whole box with glyphs centered
+/// (`first_row_min_height` + `valign`) maps every pixel to its own column. Callers must pass
+/// vertical margin `0.0` and `min_size` height equal to `height`; horizontal margin is
+/// `TEXT_FIELD_PADDING_X` or the row's own.
 pub(crate) fn text_field_layouter(
     font_id: egui::FontId,
     height: f32,
@@ -420,9 +413,9 @@ pub(crate) fn text_field_layouter(
     }
 }
 
-/// Character range of the word around `index`: ASCII alphanumeric/underscore run.
-/// A double-click selects this word (`shift` in `shift+scroll_down`), matching
-/// Notepad/Windows edit double-click behavior.
+/// Character range of the run around `index`: the ASCII alphanumeric/underscore run, or the
+/// separator run when the caret borders no word. Notepad/Windows edit rules; differs from
+/// egui's Unicode `is_word_char`.
 pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
@@ -430,8 +423,8 @@ pub(crate) fn word_range_at(text: &str, index: usize) -> (usize, usize) {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let before = index.checked_sub(1).and_then(|i| chars.get(i).copied());
     let after = chars.get(index).copied();
-    // The character before the caret decides the run, so a click inside a word selects that
-    // word rather than the separator beside it.
+    // Class comes from the char before the caret, or the one after when the caret sits on a
+    // separator: clicking inside a word selects that word run, not the separator beside it.
     let word = match (before, after) {
         (Some(b), _) if is_word(b) => true,
         (Some(_), Some(a)) => is_word(a),
@@ -466,10 +459,8 @@ pub(crate) fn line_range_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Selection range for one rapid-click streak step, matching Notepad/Windows edit
-/// click counting: double-click (2) selects the word (`shift`), triple-click (3+)
-/// selects the whole line. A single click returns `None` so egui places the caret
-/// normally.
+/// Notepad/Windows click-cycle range: streak 2 selects the word, 3+ the whole line; `None`
+/// for a single click so egui places the caret normally.
 fn click_cycle_range_at(text: &str, index: usize, streak: u32) -> Option<(usize, usize)> {
     match streak {
         2 => Some(word_range_at(text, index)),
@@ -485,10 +476,9 @@ struct ClickCycleState {
     last_pos: Option<egui::Pos2>,
 }
 
-/// Standard Notepad/Windows edit click selection: double-click selects the word
-/// (`shift` in `shift+scroll_down`), triple-click selects the whole line. Track the
-/// rapid-click streak per field so both the press and release frames of a gesture
-/// apply the same range instead of egui's triple-click selection flashing.
+/// Notepad/Windows edit click selection: double-click selects the word at the caret, triple
+/// click the whole line; shift is left to egui. The rapid-click streak is tracked per field
+/// (`response.id`) so the press and release frames of one gesture resolve the same range.
 pub(crate) fn tame_triple_click(
     ui: &egui::Ui,
     output: &mut egui::widgets::text_edit::TextEditOutput,
@@ -553,7 +543,7 @@ pub(crate) fn tame_triple_click(
     ui.ctx().request_repaint();
 }
 
-/// One device-pixel hairline that fills the available width, used as a section divider.
+/// Full-width 1-point `palette.border` hairline (a fill, not a stroke) used as a section divider.
 pub(crate) fn ui_divider(ui: &mut egui::Ui) {
     let palette = ui_palette_for_ui(ui);
     let (rect, _) =
@@ -561,13 +551,11 @@ pub(crate) fn ui_divider(ui: &mut egui::Ui) {
     ui.painter().rect_filled(rect, 0.0, palette.border);
 }
 
-/// Installs the per-theme visuals the viewer runs under: Dark keeps egui's neutral dark
-/// widget surfaces and Light uses the crisp dialog palette. Neither theme copies the viewer
-/// canvas background (`background_rgb`) into `window_fill`/`panel_fill`: egui's default
-/// frame for popups, menus, and tooltips (`Frame::popup`) fills from `window_fill`, so a
-/// custom canvas colour placed there leaked into the hamburger menu, breadcrumb popups, and
-/// tooltips in dark mode. The viewer's own `CentralPanel` paints `background_color32()`
-/// explicitly in both themes.
+/// Installs both theme visual sets: Dark keeps egui's default dark widgets, Light uses the
+/// dialog palette. Neither writes `background_rgb` into `window_fill`/`panel_fill`:
+/// `Frame::popup` (popups, menus, tooltips) fills from `window_fill`, so a custom canvas
+/// colour there leaked into the hamburger menu, breadcrumb popups and tooltips. The
+/// viewer's `CentralPanel` paints `background_color32()` explicitly in both themes.
 pub(crate) fn install_viewer_visuals(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
     ctx.set_visuals_of(egui::Theme::Light, settings_visuals(false));
@@ -640,7 +628,8 @@ pub(crate) fn settings_visuals(dark_mode: bool) -> egui::Visuals {
     widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, palette.text);
     widgets.noninteractive.corner_radius = rounding;
 
-    // Inputs use `bg_fill`, buttons use `weak_bg_fill`: inputs sink into the card, buttons rise.
+    // egui widget slots: `bg_fill` backs inputs (TextEdit) and `weak_bg_fill` backs buttons, so
+    // the two groups get opposite tones (`palette.window` vs `palette.surface`) in both themes.
     widgets.inactive.bg_fill = palette.window;
     widgets.inactive.weak_bg_fill = palette.surface;
     widgets.inactive.bg_stroke = input_stroke;
@@ -677,10 +666,9 @@ pub(crate) enum SettingsButtonKind {
     Secondary,
 }
 
-/// Monochrome button drawn from fills only, with explicit hover and pressed steps.
-///
-/// `egui::Button` cannot express that here: setting its `fill` also disables its hover
-/// feedback, and its outline stroke is the aliasing source this dialog avoids everywhere.
+/// Monochrome button drawn from fills only, with explicit hover/pressed steps. `egui::Button`
+/// can't express that: its `fill` overrides hover effects, and its outline stroke aliases on
+/// rounded corners (the dialog avoids strokes; see `ui_paint_surface`).
 pub(crate) fn settings_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -759,8 +747,8 @@ pub(crate) enum SettingsButtonIcon {
     ScanSquare,
 }
 
-/// Icon-only sibling of [`settings_button`]: same fills, hover/pressed steps and
-/// disabled tone, with a Lucide glyph centred on the button.
+/// Icon-only sibling of [`settings_button`]: same fill/hover/pressed/disabled tones, with a
+/// Lucide glyph (assets/lucide/*.svg) centered on the button.
 pub(crate) fn settings_icon_button(
     ui: &mut egui::Ui,
     icon: SettingsButtonIcon,
@@ -822,16 +810,12 @@ pub(crate) fn settings_icon_button(
     }
 }
 
-/// Paint a smooth, semi-transparent loading spinner in the bottom-right corner
-/// of the given rectangle.  The spinner is a rotating arc that indicates
-/// background frame decoding is in progress.
-///
-/// * `painter` – the egui painter to draw on.
-/// * `rect`    – bounding rectangle of the image being loaded.
-/// * `time`    – monotonic time in seconds (e.g. `ctx.input(|i| i.time)`).
+/// Rotating-arc loading spinner over a tile: bottom-right corner marker, or centered when the
+/// visible slice is too small. `time` is seconds from the egui clock (spinner only turns on
+/// frames callers repaint).
 pub(crate) fn paint_loading_spinner(painter: &egui::Painter, rect: egui::Rect, time: f64) {
-    // Clamp to the painter's clip rect so tall or partially scrolled tiles still show the spinner
-    // inside the visible portion of the tile instead of off-screen below the viewport.
+    // Clamp to the painter's clip rect so tall/scrolled tiles show the spinner inside the visible
+    // slice rather than off-screen below the viewport (fully-clipped tiles fall back to `rect`).
     let visible_rect = rect.intersect(painter.clip_rect());
     let target_rect = if visible_rect.is_positive() {
         visible_rect
@@ -854,8 +838,8 @@ pub(crate) fn paint_loading_spinner(painter: &egui::Painter, rect: egui::Rect, t
     paint_loading_spinner_arc(painter, center, radius, time);
 }
 
-/// Paint the loading spinner centred exactly on `center`, for placeholders that show the spinner
-/// over empty space (solo pending load) rather than as a corner marker over a tile.
+/// Spinner centered on `center` for placeholders over empty space (solo pending load) rather
+/// than as a corner marker over a tile.
 pub(crate) fn paint_loading_spinner_centered(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -890,10 +874,9 @@ pub(crate) fn paint_loading_spinner_ring(
     track_color: egui::Color32,
     arc_color: egui::Color32,
 ) {
-    // Faint track ring.
     painter.circle_stroke(center, radius, egui::Stroke::new(2.0_f32, track_color));
 
-    // Spinning arc — approximated with a polyline.
+    // Spinning arc approximated by a 28-segment polyline.
     let start_angle = (time * 4.0) as f32; // ~4 rad/s ≈ 0.64 rev/s
     let sweep = std::f32::consts::PI * 1.4; // ~250°
     let segments = 28;
@@ -914,8 +897,7 @@ fn scale_overlay_alpha(alpha: u8, opacity_percent: u8) -> u8 {
     ((alpha as u32 * percent + 50) / 100).min(255) as u8
 }
 
-/// Subtle translucent loading overlay painted over the previous image/video frame while the
-/// next/previous file is still loading in Floating or Solo Fullscreen.
+/// Translucent loading overlay over the previous media frame while a solo next/previous load pends.
 pub(crate) fn paint_solo_loading_overlay(
     ui: &egui::Ui,
     media_rect: egui::Rect,
@@ -1021,8 +1003,10 @@ pub(crate) fn paint_solo_loading_overlay(
     painter.galley(text_pos, galley, text_color);
 }
 
-/// The X drawn over a tile whose file cannot be decoded. One shape for every surface (strip
-/// tiles, folder previews, dialog thumbnails) so "unloadable" reads the same everywhere.
+/// The X drawn over tiles that cannot be decoded/played; one shape for every surface (strip
+/// tiles, folder previews, dialog thumbnails, solo error panel, blocked-playback glyph) so
+/// "unloadable" reads the same everywhere. Cross size is 26% of the min side clamped to
+/// 8-40 px, stroke 11% of that clamped 1.5-4 px; callers wanting a bigger X pass a bigger `rect`.
 pub(crate) fn paint_unloadable_cross(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -1048,6 +1032,7 @@ pub(crate) fn paint_unloadable_cross(
     );
 }
 
+/// Static gray hourglass while a folder tile's preview thumbnail is queued/loading.
 pub(crate) fn paint_static_hourglass_placeholder(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -1560,9 +1545,8 @@ mod tests {
                 contrast_ratio(c.page_pill_text, pill)
             );
 
-            // The layout stack: the buttons are translucent, so the text is measured against
-            // the button composited over whatever is behind it. The hover fill is checked too,
-            // since a hovered button is the one the pointer is about to click.
+            // Layout-stack buttons are translucent: measure text over the button composited on
+            // each backdrop, idle and hover (the state a click lands on).
             for (state_name, fill) in [
                 ("idle", c.layout_button_bg),
                 ("hover", c.layout_button_hover),

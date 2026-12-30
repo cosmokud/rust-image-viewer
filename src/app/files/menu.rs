@@ -1,4 +1,5 @@
-//! File action menu labels, widths and the menu content.
+//! File-action menu row model, labels and width maths, metadata viewer open/close, and video
+//! resource teardown for paths about to be moved or deleted.
 
 #![allow(unused_imports)]
 
@@ -6,8 +7,8 @@ use crate::app::*;
 use crate::image_metadata::ImageMetadataSummary;
 use crate::prelude::*;
 
-/// One row of the single-file block. Rendering, the pointer menu's width and the title-bar
-/// pop-up's width all walk this one list, so a label is written once.
+/// One row of the single-file block: rendering and both menus' width maths walk this same list
+/// (title-bar pop-up only shows the block with a solo target), so labels/icons are written once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SingleFileMenuAction {
     Mark,
@@ -124,14 +125,15 @@ impl MarkedFileMenuAction {
         }
     }
 
-    /// Only `Mark All` survives an empty mark set.
+    /// Only `Mark All` survives an empty mark set (others filtered by `push_marked_action_rows`).
     pub(crate) fn needs_marked(self) -> bool {
         self != Self::MarkAll
     }
 }
 
-/// One row of the file-action menus, in drawing order. The Ctrl+right-click menu and the
-/// title-bar pop-up both walk a list of these, so order, separators and labels are written once.
+/// One row of both file-action menus, in drawing order: the Ctrl+right-click menu and the
+/// title-bar pop-up walk `Vec<FileMenuRow>` through `render_file_menu_rows` and
+/// `menu_row_labels`, so order, separators and labels are written once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileMenuRow {
     Single(SingleFileMenuAction),
@@ -159,14 +161,16 @@ impl FileMenuRow {
     }
 }
 
-/// The manga pop-up row is the widest label the title-bar menu can show, so its width maths
-/// reads this const rather than a copy of the string.
+/// `Paste Marked File(s) Into This Folder`: widest title-bar menu label; width maths reads
+/// this const, not a copy.
 pub(crate) const PASTE_MARKED_INTO_FOLDER_LABEL: &str = "Paste Marked File(s) Into This Folder";
 
 /// Label of the metadata viewer row, shared by the row list and its width maths.
 pub(crate) const VIEW_METADATA_LABEL: &str = "View Metadata";
 
 impl ImageViewer {
+    /// Opens the Ctrl+right-click menu at `screen_pos` for `target_index` (out-of-range index
+    /// ignored) and reveals the controls overlay.
     pub(crate) fn open_file_action_menu(&mut self, screen_pos: egui::Pos2, target_index: usize) {
         if target_index >= self.image_list.len() {
             return;
@@ -180,13 +184,13 @@ impl ImageViewer {
         self.controls_show_time = Instant::now();
     }
 
+    /// True when at least one marked path still exists on disk (missing marks do not count).
     pub(crate) fn has_marked_files(&self) -> bool {
         !self.collect_marked_paths_in_current_order().is_empty()
     }
 
-    /// The single menu target's summary, when it is an image carrying metadata under the
-    /// current toggles. Only ever called for the file a menu is opened on; the summary cache
-    /// turns repeat frames into a RAM lookup.
+    /// Summary for the menu target when it is an image with metadata under the current toggles;
+    /// `probe_metadata_cached` makes repeat frames a RAM lookup. Called only for the menu target.
     pub(crate) fn metadata_menu_summary(
         &self,
         target_index: usize,
@@ -203,8 +207,8 @@ impl ImageViewer {
         self.metadata_menu_summary(target_index).is_some()
     }
 
-    /// Opens the detached View Metadata window on one file. A window already showing that
-    /// file is only raised, so its position and cached probe are kept.
+    /// Opens the detached View Metadata window on one file. An existing window on the same file
+    /// is only focused (position + cached probe kept); another file gets a fresh state/window.
     pub(crate) fn open_metadata_viewer(&mut self, ctx: &egui::Context, target_index: usize) {
         let Some(path) = self.image_list.get(target_index).cloned() else {
             return;
@@ -236,7 +240,8 @@ impl ImageViewer {
         }
     }
 
-    /// Rows of the Ctrl+right-click menu for `target_index`.
+    /// Rows of the Ctrl+right-click menu for `target_index`: single-file block, marked-file
+    /// block (when the list is non-empty), open/launch block, optional View Metadata row.
     pub(crate) fn file_action_menu_rows(&self, target_index: usize) -> Vec<FileMenuRow> {
         let mut rows = Vec::with_capacity(16);
         for action in SINGLE_FILE_MENU_ACTIONS {
@@ -257,8 +262,8 @@ impl ImageViewer {
         rows
     }
 
-    /// Rows of the title-bar hamburger menu: the same blocks as the pointer menu, then the
-    /// folder/stash rows.
+    /// Title-bar hamburger rows: single block (solo target), marked block (non-empty list),
+    /// open/metadata block (with target), Paste (manga), Stash, Settings. Width: `title_bar_menu_labels`.
     pub(crate) fn title_bar_menu_rows(&self) -> Vec<FileMenuRow> {
         let target_index = self.current_fab_single_action_index();
         let mut rows = Vec::with_capacity(24);
@@ -351,6 +356,11 @@ impl ImageViewer {
         Self::menu_labels_content_width(ctx, &labels).clamp(128.0, 360.0)
     }
 
+    /// Tears down live video state for `paths` before a move/delete so no player/texture holds an
+    /// open handle: solo pending load/playback/anim stream, pending manga load, list players
+    /// (saving each removed player's position to `manga_video_preview_resume_by_path`), resume/
+    /// texture maps, GPU surfaces + `VideoSurfaceKey::Manga`. Stale-path players are dropped too;
+    /// `manga_focused_video_index` clears only if its player was removed.
     pub(crate) fn release_video_resources_for_paths(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;

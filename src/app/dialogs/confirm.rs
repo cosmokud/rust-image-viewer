@@ -1,4 +1,4 @@
-//! Delete and rename modals.
+//! Rename modal only (delete confirmation lives in `preview.rs`).
 
 #![allow(unused_imports)]
 
@@ -6,8 +6,10 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Rename dialog in its own native window: the viewer and the Stash stay usable behind it,
-    /// and the window carries the Settings palette and buttons.
+    /// Native-window rename dialog (Settings palette/buttons via `dialog_window_frame` +
+    /// `dialog_footer`). Cards come from `original_path`; drafts live in a local `rename_overlay`
+    /// clone stored back each frame. Enter confirms / Esc cancels unless capture is armed; native
+    /// close is frame Cancel. Confirm runs `commit_inline_rename` (rejection keeps window + error).
     pub(crate) fn draw_rename_modal(&mut self, ctx: &egui::Context) {
         let Some(rename_state) = self.rename_overlay.clone() else {
             return;
@@ -43,8 +45,8 @@ impl ImageViewer {
         let mut choice = None;
         let capture_active = self.input_capture_active();
 
-        // The frame reports the native title-bar close button; the body reports its buttons
-        // and Esc. Discarding the frame's answer left that close button doing nothing.
+        // `frame_choice` = native title-bar close (Cancel); body reports buttons/Esc/Enter into
+        // `choice`; `choice.or(frame_choice)` lets the body win.
         let frame_choice = dialog_window_frame(
             ctx,
             viewport_id,
@@ -108,9 +110,8 @@ impl ImageViewer {
         );
         self.rename_dialog_place_frames = place_frames;
 
-        // Typed edits live in the local clone while the window draws, so they are stored back
-        // every frame: a text field must keep what the user types, and `just_opened` has to
-        // clear or the first field would steal focus back on every pass.
+        // Store the local clone back every frame so typed text survives; clear `just_opened` or
+        // the first field steals focus on every pass.
         self.rename_overlay = Some(edited_state);
 
         let Some(choice) = choice.or(frame_choice) else {
@@ -123,7 +124,6 @@ impl ImageViewer {
                 self.cancel_inline_rename();
             }
             DialogChoice::Confirm => {
-                // A rejected rename keeps the window open with its error message on screen.
                 self.commit_inline_rename();
                 if self.rename_overlay.is_none() {
                     ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Close);

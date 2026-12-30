@@ -1,4 +1,4 @@
-//! Human-readable names for the keys shown in the shortcut help.
+//! Human-readable shortcut-help key labels; legacy file name (no exit dialog here; see `src/app/exit.rs`).
 
 #![allow(unused_imports)]
 

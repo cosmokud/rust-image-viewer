@@ -5,7 +5,7 @@
 use crate::app::*;
 use crate::prelude::*;
 
-/// Frame line fields for the diag trace; only built when diag is enabled.
+/// Builds the diag trace fields (only when diag is enabled); `backlog` = (loads, decoded, dimension_results, dimension_probes).
 pub(crate) fn diag_frame_stats(
     viewer: &ImageViewer,
     frame_started: Instant,

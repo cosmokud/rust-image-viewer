@@ -1,4 +1,7 @@
-//! Multi-file mark selection and prepared clipboard targets.
+//! Multi-file mark set, persistent stash coupling, prepared clipboard operation set, and the
+//! synchronous directory refresh used after path mutations. Invariant: `stash.entries` and
+//! `marked_files` are the same set (unmarking forgets the stash entry; loading the stash
+//! marks every entry), and all `prepared_clipboard_paths` entries share one operation.
 
 #![allow(unused_imports)]
 
@@ -6,6 +9,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Per-mode mark bindings: strip grid (Masonry/Gallery) -> `masonry_*`, strip LongStrip ->
+    /// `manga_*`, solo -> `mark_file`/`toggle_mark_file`.
     pub(crate) fn active_mark_shortcuts(&self) -> (Option<ShortcutKey>, Option<ShortcutModifier>) {
         if self.mode().is_strip() {
             if self.mode().is_masonry() {
@@ -33,6 +38,7 @@ impl ImageViewer {
             && modifiers.alt == modifier.alt
     }
 
+    /// Only real media entries are markable: up-navigation (`..`) entries are rejected.
     pub(crate) fn is_markable_index(&self, index: usize) -> bool {
         self.image_list
             .get(index)
@@ -64,8 +70,8 @@ impl ImageViewer {
         self.prepared_clipboard_paths.remove(path).is_some()
     }
 
-    /// Drops marks for paths the stash removed, and the prepared clipboard set that followed them.
-    /// Used when the stash, not the viewer, is what dropped the file.
+    /// Drops marks for paths the stash removed, plus their prepared clipboard entries (only when
+    /// the mark existed). Used when the stash, not the viewer, dropped the file.
     pub(crate) fn forget_marks(&mut self, paths: &[PathBuf]) {
         let mut prepared_changed = false;
         for path in paths {
@@ -87,6 +93,7 @@ impl ImageViewer {
         self.stash_forget_paths(&stashed);
     }
 
+    /// Clears marks + prepared clipboard; re-syncs the system clipboard only if prepared had entries.
     pub(crate) fn clear_all_marks(&mut self) {
         self.marked_files.clear();
         let had_prepared_clipboard_paths = !self.prepared_clipboard_paths.is_empty();
@@ -96,12 +103,15 @@ impl ImageViewer {
         }
     }
 
-    /// True while the settings window is open. The window is detached from the viewer, so this
-    /// only reports its lifetime: it never gates viewer input.
+    /// Whether the detached Settings window is open. It is its own top-level window, so this
+    /// only reports lifetime (modal-count change detection); it never gates viewer input.
     pub(crate) fn settings_modal_open(&self) -> bool {
         self.settings.open
     }
 
+    /// Dialogs/overlays that block viewer shortcuts and gestures (Update dialog, folder loading
+    /// overlay included). Settings and Stash are excluded: independent windows the viewer stays
+    /// usable behind.
     pub(crate) fn any_modal_dialog_open(&self) -> bool {
         self.rename_overlay.is_some()
             || self.pending_single_delete_target.is_some()
@@ -142,6 +152,7 @@ impl ImageViewer {
             return false;
         }
 
+        // `insert` returning false means it was already marked -> toggle off.
         if !self.marked_files.insert(path.clone()) {
             self.marked_files.remove(&path);
             if self.clear_prepared_clipboard_for_path(&path) {
@@ -156,6 +167,8 @@ impl ImageViewer {
         true
     }
 
+    /// Batch toggle for rubber-band selection: dedups by path, skips up-navigation entries, and defers
+    /// prepared-clipboard sync and stash writes to one pass; returns the toggled count.
     pub(crate) fn toggle_marks_for_indices(&mut self, indices: &[usize]) -> usize {
         let mut changed = 0usize;
         let mut prepared_clipboard_changed = false;
@@ -194,6 +207,7 @@ impl ImageViewer {
         changed
     }
 
+    /// Marks every markable (non-up-navigation) entry; returns the count newly added.
     pub(crate) fn mark_all_files(&mut self) -> usize {
         let mut added = 0usize;
         let mut stashed_paths: Vec<PathBuf> = Vec::new();
@@ -211,6 +225,8 @@ impl ImageViewer {
         added
     }
 
+    /// Drops marks whose file vanished, and prepared clipboard entries whose file vanished or
+    /// is no longer marked. Re-syncs the system clipboard only if the prepared count changed.
     pub(crate) fn clear_stale_marked_files(&mut self) {
         let prepared_count_before = self.prepared_clipboard_paths.len();
         self.marked_files.retain(|path| path.exists());
@@ -221,6 +237,7 @@ impl ImageViewer {
         }
     }
 
+    /// Drops only non-existent prepared paths (does not check the mark set).
     pub(crate) fn clear_stale_prepared_clipboard_paths(&mut self) {
         let prepared_count_before = self.prepared_clipboard_paths.len();
         self.prepared_clipboard_paths
@@ -230,6 +247,8 @@ impl ImageViewer {
         }
     }
 
+    /// Prepared targets in visible order: list entries with the set's shared operation, then off-list
+    /// entries sorted; None when empty. Missing files are skipped without pruning the set.
     pub(crate) fn collect_prepared_clipboard_targets(
         &self,
     ) -> Option<(Vec<PathBuf>, FileClipboardOperation)> {
@@ -265,6 +284,8 @@ impl ImageViewer {
         }
     }
 
+    /// Mirrors the prepared set to the system clipboard (write with its operation, or clear when
+    /// empty); errors go to `error_message`.
     pub(crate) fn sync_prepared_clipboard_with_system(&mut self) {
         let result = match self.collect_prepared_clipboard_targets() {
             Some((paths, operation)) => write_shell_file_list_to_clipboard(&paths, operation),
@@ -276,6 +297,8 @@ impl ImageViewer {
         }
     }
 
+    /// Throttled (750 ms) external-change check: skips fast-startup defer, pending scans, and an anchor
+    /// still resolvable from the directory cache; otherwise starts an `ExternalRefresh` scan.
     pub(crate) fn refresh_media_list_if_entries_disappeared(&mut self) {
         const MISSING_MEDIA_REFRESH_INTERVAL: Duration = Duration::from_millis(750);
 
@@ -314,6 +337,8 @@ impl ImageViewer {
         );
     }
 
+    /// Replaces the prepared set: every existing path records the same `operation` (invariant
+    /// `collect_prepared_clipboard_targets` relies on).
     pub(crate) fn set_prepared_clipboard_targets(
         &mut self,
         paths: &[PathBuf],
@@ -330,6 +355,8 @@ impl ImageViewer {
     }
 
     pub(crate) fn mark_visual_for_path(&self, path: &Path) -> Option<FileMarkVisual> {
+        // Prepared clipboard wins over the plain mark: a marked file currently on the clipboard
+        // shows COPIED/CUT until its prepared entry is cleared/synced away.
         match self.prepared_clipboard_operation_for_path(path) {
             Some(FileClipboardOperation::Copy) => Some(FileMarkVisual::Copied),
             Some(FileClipboardOperation::Cut) => Some(FileMarkVisual::Cut),
@@ -344,6 +371,8 @@ impl ImageViewer {
             .and_then(|path| self.mark_visual_for_path(path))
     }
 
+    /// Marked paths that still exist: current list order first, then marked paths outside the
+    /// current folder appended sorted (cut/copy/delete/rename use this order).
     pub(crate) fn collect_marked_paths_in_current_order(&self) -> Vec<PathBuf> {
         let mut ordered: Vec<PathBuf> = self
             .image_list
@@ -363,6 +392,8 @@ impl ImageViewer {
         ordered
     }
 
+    /// Fallback path after removing `removed_paths`: current if it survives, else nearest existing
+    /// entry after it, else nearest before it (reverse scan).
     pub(crate) fn choose_fallback_path_after_removal(
         &self,
         removed_paths: &HashSet<PathBuf>,
@@ -393,6 +424,8 @@ impl ImageViewer {
         None
     }
 
+    /// Resets to an empty list: clears media state/probes/labels/thumbnails/modals, unmarks all
+    /// (emptying the stash), and in manga mode leaves strip + disables the metadata cache.
     pub(crate) fn clear_current_media_after_all_files_removed(&mut self) {
         self.clear_pending_media_load();
         self.clear_pending_manga_video_load();
@@ -431,6 +464,12 @@ impl ImageViewer {
         }
     }
 
+    /// Synchronous folder rebuild after path mutations (delete, rename, paste, undo): invalidates
+    /// the directory cache, clears subtitle cache + pending scan, rescans via
+    /// `get_media_in_directory` + mtime, replaces `image_list`, then prunes stale marks/prepared
+    /// entries, stash entries (callers snapshot stashed paths before calling) and modal thumbnails.
+    /// Preferred path wins selection if present, else current, else first; manga mode also clears
+    /// caches, ensures the loader, restores the masonry metadata snapshot and updates preload.
     pub(crate) fn refresh_media_list_after_path_mutation(
         &mut self,
         preferred_current_path: Option<PathBuf>,
@@ -517,6 +556,8 @@ impl ImageViewer {
         }
     }
 
+    /// Refreshes synchronously when the anchor vanished or the cached directory changed (dropping
+    /// `strip_return_masonry_list_snapshot` first), then reports whether the list is non-empty.
     pub(crate) fn refresh_media_list_before_masonry_entry(&mut self) -> bool {
         let anchor_path = self
             .current_media_path()

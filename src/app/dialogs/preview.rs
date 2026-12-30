@@ -1,4 +1,4 @@
-//! Modal preview, metadata chips and the item card.
+//! Delete confirmation modal, modal thumbnail preview, metadata chips and the item card.
 
 #![allow(unused_imports)]
 
@@ -6,8 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// True when the dialog thumbnail for `path` is known to be undrawable: the preview paints
-    /// the X and never runs another decode for it until the file changes.
+    /// True when `path` is pinned unloadable with the current stamp (missing file's None counts):
+    /// preview paints the X and skips decode. A changed stamp clears the pin/failure/thumbnail.
     pub(crate) fn modal_thumbnail_is_unloadable(&mut self, path: &Path) -> bool {
         let Some(stamp) = self.unloadable_files.get(path) else {
             return false;
@@ -116,7 +116,6 @@ impl ImageViewer {
             .corner_radius(12.0)
             .inner_margin(1)
             .show(ui, |ui| {
-                // The card is a row, not a chip: it spans the dialog's full width.
                 ui.set_min_width(ui.available_width());
                 egui::Frame::NONE
                     .fill(palette.window)
@@ -181,8 +180,9 @@ impl ImageViewer {
             });
     }
 
-    /// Delete confirmation in its own native window: the viewer stays visible and usable while
-    /// the user decides, and the window carries the Settings palette and buttons.
+    /// Delete confirmation native window: single target or marked batch (single wins), cards from
+    /// `delete_modal_item_info`, Confirm -> `perform_delete_targets`, Cancel clears pending targets.
+    /// NOTE: recycle-bin failure only sets `error_message`, leaving pending targets so the modal reopens.
     pub(crate) fn draw_delete_confirmation_modal(&mut self, ctx: &egui::Context) {
         let (targets, title, summary) =
             if let Some(path) = self.pending_single_delete_target.clone() {
@@ -217,8 +217,8 @@ impl ImageViewer {
         let mut choice = None;
         let capture_active = self.input_capture_active();
 
-        // The frame reports the native title-bar close button; the body reports its buttons
-        // and Esc. Discarding the frame's answer left that close button doing nothing.
+        // `frame_choice` = native title-bar close (Cancel); body reports buttons/Esc/Enter in
+        // `choice`; `choice.or(frame_choice)` lets the body win.
         let frame_choice = dialog_window_frame(
             ctx,
             viewport_id,

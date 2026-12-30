@@ -1,4 +1,6 @@
-//! Cut/copy/paste plumbing over the media list.
+//! Cut/copy/paste/delete plumbing over the media list. The shell file clipboard
+//! (CF_HDROP + "Preferred DropEffect") lives in `src/app/platform.rs` and is Windows-only
+//! there: elsewhere Cut/Copy/Paste fail into `error_message`.
 
 #![allow(unused_imports)]
 
@@ -10,6 +12,8 @@ impl ImageViewer {
         &mut self,
         ctx: &egui::Context,
     ) -> Vec<PathBuf> {
+        // Priority: marked paths (list order) > pointer-hovered item > current media path;
+        // every candidate must still exist on disk.
         let marked_paths = self.collect_marked_paths_in_current_order();
         if !marked_paths.is_empty() {
             return marked_paths;
@@ -40,12 +44,16 @@ impl ImageViewer {
         }
 
         self.file_action_menu = None;
+        // Writes CF_HDROP + "Preferred DropEffect" (Copy=1, Cut=2). On failure (all
+        // non-Windows platforms included) no state changes beyond the error banner.
         if let Err(err) = write_shell_file_list_to_clipboard(&paths, operation) {
             self.error_message = Some(err);
         } else {
+            // Cut releases players/textures first so open handles don't block the move.
             if operation == FileClipboardOperation::Cut {
                 self.release_video_resources_for_paths(&paths);
             }
+            // Existing targets join marks/stash (same set); prepared set records the operation.
             for path in &paths {
                 if path.exists() {
                     self.marked_files.insert(path.clone());
@@ -139,11 +147,16 @@ impl ImageViewer {
             return;
         }
 
+        // Missing/unreadable "Preferred DropEffect" defaults to Copy (also what
+        // `platform.rs` returns off Windows); only clipboard *list* read errors surface.
         let operation = match read_drop_effect_from_clipboard() {
             Ok(op) => op,
             Err(_) => FileClipboardOperation::Copy,
         };
 
+        // Strip mode refreshes a stale folder first (`refresh_media_list_before_masonry_entry`
+        // rebuilds when the anchor is missing or the cached folder changed); every mode then
+        // pastes into the current file's folder, falling back to the first listed entry.
         let target_directory = if self.mode().is_strip() && !self.image_list.is_empty() {
             if !self.refresh_media_list_before_masonry_entry() {
                 if let Some(path) = self.current_media_path() {
@@ -199,6 +212,9 @@ impl ImageViewer {
                 None => continue,
             };
 
+            // Collision name "stem (N).ext"/"stem (N)" for N=1..; after 1000 attempts `dest_path`
+            // may still exist, which Copy/Cut would overwrite (`fs::copy` overwrites; `fs::rename`
+            // fails then falls back to copy).
             let mut dest_path = target_directory.join(file_name);
             let mut suffix = 1;
             while dest_path.exists() {
@@ -228,6 +244,8 @@ impl ImageViewer {
                         err
                     )),
                 },
+                // Same-volume move first; rename error (cross-volume/lock) falls back to copy +
+                // remove. If remove fails, the copied destination is orphaned (not in `new_paths`).
                 FileClipboardOperation::Cut => match std::fs::rename(source_path, &dest_path) {
                     Ok(_) => new_paths.push(dest_path.clone()),
                     Err(_) => match std::fs::copy(source_path, &dest_path) {
@@ -265,7 +283,8 @@ impl ImageViewer {
             }
             let _ = clear_system_clipboard();
 
-            // FIX: Use the robust synchronous refresh we just fixed for deletions
+            // Synchronous rebuild (not an async directory scan): the pasted files are in
+            // `image_list` this frame, same refresh path deletions use.
             let preferred_anchor = self.current_media_path();
             self.refresh_media_list_after_path_mutation(preferred_anchor);
         }
@@ -285,6 +304,8 @@ impl ImageViewer {
         let current_path_before = self.current_media_path();
         let fallback_path = self.choose_fallback_path_after_removal(&removed_paths);
 
+        // Release players/textures before the recycle-bin move: open handles block deletes,
+        // and this is the only teardown point (the confirmation dialog releases nothing).
         self.release_video_resources_for_paths(&existing_paths);
 
         // Captured before the deletion: the refresh that follows prunes the stash entries of
@@ -303,6 +324,8 @@ impl ImageViewer {
                     stashed: stashed_paths,
                 });
 
+                // Drop deleted paths from marks/prepared/thumbnails; sync the system clipboard
+                // once if the prepared set changed.
                 let mut prepared_clipboard_changed = false;
                 for path in &existing_paths {
                     self.marked_files.remove(path);
@@ -325,6 +348,8 @@ impl ImageViewer {
                     .is_some_and(|current| removed_paths.contains(current));
                 let refresh_anchor = fallback_path.clone().or(current_path_before.clone());
 
+                // Solo must reload the replacement (or clear when none is left); strip/grid refresh
+                // resolves the new current item from the list.
                 if removed_current && self.mode().is_solo() {
                     if let Some(path) = refresh_anchor {
                         self.refresh_media_list_after_path_mutation(Some(path.clone()));

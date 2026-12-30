@@ -1,4 +1,4 @@
-//! FPS sampling and the metrics series.
+//! FPS sampling for the debug overlay and the frame-time budget (`fps_last_dt_s`).
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Samples FPS from the frame interval; `frame_was_active` = previous frame's activity flag
+    /// (app_loop). Inactive wakeups never feed the average; 350 ms without an active frame resets
+    /// smoothed/overlay values to 0. `fps_last_dt_s` doubles as frame-load proxy elsewhere (0.0 = not tight).
     pub(crate) fn update_fps_stats(
         &mut self,
         frame_was_active: bool,
@@ -19,7 +22,7 @@ impl ImageViewer {
             self.fps_last_active_frame_at = now;
 
             let mut dt_s = dt.as_secs_f32();
-            // Guard against huge dt (e.g., debugging breakpoints / system sleep)
+            // Ignore non-positive and >= 1 s intervals (debugger stop / sleep): they poison EMA and fps_last_dt_s.
             if dt_s.is_finite() && dt_s > 0.0 && dt_s < 1.0 {
                 if self.config.vsync {
                     let monitor_floor = self
@@ -31,8 +34,8 @@ impl ImageViewer {
                         .map(|hint| hint.clamp(0.001, 0.1));
 
                     if let Some(floor_dt_s) = monitor_floor.or(hint_floor) {
-                        // Egui can issue multiple update callbacks inside one swap interval.
-                        // For vsync-on diagnostics, keep FPS tied to display cadence.
+                        // Egui can fire several update callbacks per swap interval; with vsync on clamp
+                        // dt up to the display cadence floor (24..1000 Hz, 0.001..0.1 s) so FPS tracks refresh.
                         dt_s = dt_s.max(floor_dt_s);
                     }
                 }
@@ -42,7 +45,7 @@ impl ImageViewer {
                 if self.fps_smoothed <= 0.0 {
                     self.fps_smoothed = fps;
                 } else {
-                    // Simple EMA smoothing to avoid jitter
+                    // EMA (alpha 0.10) against jitter; the 0.0 sentinel seeds the first sample.
                     let alpha = 0.10;
                     self.fps_smoothed = (1.0 - alpha) * self.fps_smoothed + alpha * fps;
                 }
@@ -62,7 +65,7 @@ impl ImageViewer {
             return;
         }
 
-        // Overlay-only wakeups should not masquerade as low FPS rendering.
+        // Overlay-only wakeups must not masquerade as low FPS rendering: reset after 350 ms idle.
         if now.saturating_duration_since(self.fps_last_active_frame_at)
             >= Duration::from_millis(Self::FPS_IDLE_RESET_AFTER_MS)
         {

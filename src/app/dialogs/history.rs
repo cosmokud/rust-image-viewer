@@ -1,8 +1,6 @@
-//! Undo/redo confirmation.
-//!
-//! Ctrl+Z and Ctrl+Y never touch a file on their own: this window lists every path the entry
-//! covers first, and the mutation only runs on Confirm. It is a detached window like the delete
-//! and rename dialogs, so the viewer stays visible while the user decides.
+//! Undo/redo confirmation window: lists every path the entry covers and runs only on Confirm
+//! (Cancel/Esc/native close leaves the stacks untouched). Confirm calls
+//! `commit_history_confirmation`, which drops the whole entry if any file fails.
 
 #![allow(unused_imports)]
 
@@ -32,8 +30,8 @@ impl ImageViewer {
         let mut choice = None;
         let capture_active = self.input_capture_active();
 
-        // The frame reports the native title-bar close button; the body reports its buttons and
-        // Esc, exactly like the other confirmation dialogs.
+        // `frame_choice` = native title-bar close (Cancel); body reports buttons/Esc/Enter in
+        // `choice` (body wins via `choice.or(frame_choice)`).
         let frame_choice = dialog_window_frame(
             ctx,
             viewport_id,
@@ -56,6 +54,7 @@ impl ImageViewer {
                 }
 
                 dialog_heading(ui, &title, &summary);
+                // Advisory (computed on open): the Recycle Bin can change before Confirm.
                 if !unrestorable.is_empty() {
                     ui.add_space(8.0);
                     let names = unrestorable
@@ -128,8 +127,8 @@ impl ImageViewer {
         }
     }
 
-    /// A card for one file of a history entry. A file that is still deleted on disk has no size
-    /// or dimensions to probe here, so the stash's captured-metadata fallback is used instead.
+    /// Card data for one path: existing files via `delete_modal_item_info`; still-deleted paths
+    /// via `stash_item_info` (captured metadata, or its unknown-size/dims fallback).
     fn history_item_info(&self, path: &PathBuf) -> DeleteModalItemInfo {
         if path.exists() {
             self.delete_modal_item_info(path)

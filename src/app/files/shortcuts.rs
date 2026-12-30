@@ -1,4 +1,5 @@
-//! Global file-action keyboard shortcuts.
+//! Marked-file keyboard shortcuts (cut/copy/paste/delete), Ctrl+primary mark toggle, and the
+//! file-action context-menu painter.
 
 #![allow(unused_imports)]
 
@@ -33,6 +34,8 @@ impl ImageViewer {
         let ctrl_v_pressed_edge = ctrl_v_down && !self.paste_shortcut_ctrl_v_was_down;
         self.paste_shortcut_ctrl_v_was_down = ctrl_v_down;
 
+        // The latch above is updated even while a modal/menu blocks the actions, so closing
+        // one while Ctrl+V is still held does not replay a paste.
         if self.any_modal_dialog_open() || self.viewer_menu_open() {
             return false;
         }
@@ -121,6 +124,7 @@ impl ImageViewer {
             }
         });
 
+        // Paste needs no target paths: handled before the title-bar/keyboard guard and target collection.
         if let Some(MarkedFileShortcut::Paste) = shortcut {
             self.request_paste_marked_files_into_current_folder();
             return true;
@@ -135,7 +139,7 @@ impl ImageViewer {
                 self.collect_keyboard_clipboard_targets(ctx)
             }
             Some(MarkedFileShortcut::Delete) => self.collect_keyboard_file_action_targets(),
-            // Use a wildcard catch-all here to satisfy the compiler for None and Paste
+            // None/Paste reach here (Paste returned above); only Copy/Cut/Delete need targets.
             _ => return false,
         };
 
@@ -164,10 +168,12 @@ impl ImageViewer {
         if self.image_list.is_empty() || self.any_modal_dialog_open() || self.viewer_menu_open() {
             return false;
         }
+        // Ctrl+click uses only the toggle modifier; the mark key binding is irrelevant here.
         let (_, toggle_modifier) = self.active_mark_shortcuts();
         let Some(toggle_modifier) = toggle_modifier else {
             return false;
         };
+        // Strip layout targets the page under the pointer; solo accepts only the current media rect.
         let manga_fullscreen = self.mode().is_strip();
 
         let target_index = ctx
@@ -209,6 +215,9 @@ impl ImageViewer {
         }
     }
 
+    /// Draws the open Ctrl+right-click file-action menu at its stored anchor. The menu state is
+    /// cloned so the content closure can mutably borrow `self`; width and rows are recomputed
+    /// each frame from the target index, and a close (action, outside click, Esc) clears it.
     pub(crate) fn draw_file_action_context_menu(&mut self, ctx: &egui::Context) {
         let Some(menu_state) = self.file_action_menu.clone() else {
             return;

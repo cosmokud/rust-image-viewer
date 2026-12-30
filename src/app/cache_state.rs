@@ -1,4 +1,4 @@
-//! Decoded-image / texture cache entry types and limits.
+//! Decoded-image / texture cache entry types, limits and related cache/navigation enums.
 
 #![allow(unused_imports)]
 
@@ -7,8 +7,8 @@ use crate::prelude::*;
 
 pub(crate) const DECODED_IMAGE_CACHE_MAX_BYTES: u64 = 768 * 1024 * 1024;
 
-// Large RAW frames (a 7968x5320 demosaic is ~162 MiB) must fit: a skipped entry is a full WIC
-// demosaic thrown away, and the zoom path then decodes the same file again.
+/// Frames above this are never cached (the probe helper returns None): a 7968x5320 RAW demosaic
+/// is ~162 MiB; dropping it wastes a WIC demosaic and the next zoom/load decodes it again.
 pub(crate) const DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub(crate) struct CachedPathStamp {
     pub(crate) checked_at: Instant,
 }
 
+/// Cached first frame (key: cache_key + TextureSide). `original_width/height` are source dims
+/// (not necessarily `first_frame` size); `stream_kind` Some = streamed animation (restarts on hit).
 #[derive(Clone)]
 pub(crate) struct CachedDecodedImage {
     pub(crate) stamp: FileStamp,
