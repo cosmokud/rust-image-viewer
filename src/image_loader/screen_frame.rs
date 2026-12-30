@@ -1,4 +1,5 @@
-//! Which frame is on screen and the dimensions it occupies.
+//! Composited GIF screen -> `ImageFrame` conversion and the first-frame-only load entry
+//! points (GIF / APNG / WebP fast paths).
 
 #![allow(unused_imports)]
 
@@ -33,7 +34,8 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
-    /// RGBA of one composited screen, resized to the target dimensions.
+    /// One composited screen as an `ImageFrame` resized to the target dimensions, with
+    /// default (no-op) metadata; used where no `MetadataOptions` are in play.
     #[allow(dead_code)]
     pub(crate) fn screen_frame(
         screen: &mut gif_dispose::Screen,
@@ -52,7 +54,9 @@ impl LoadedImage {
         )
     }
 
-    /// [`Self::screen_frame`] with orientation/crop/ICC/XMP applied before the target resize.
+    /// [`Self::screen_frame`] with `visual` applied (orientation, XMP crop, ICC, tonal) and
+    /// the result bounded by `max(target_width, target_height)`. The target was derived from
+    /// the display size, so the long-edge limit lands on the requested frame size.
     pub(crate) fn screen_frame_with_visual(
         screen: &mut gif_dispose::Screen,
         target_width: u32,
@@ -74,8 +78,9 @@ impl LoadedImage {
 
         let src_w_u32 = src_w as u32;
         let src_h_u32 = src_h as u32;
-        // The target was derived from the display size, so orienting and cropping first lands
-        // exactly on it.
+        // Target came from the display size: orienting/cropping first reproduces it, and the
+        // no-crop branch (downscale then orient) matches because the long edge is invariant
+        // under the 90/270-degree axis swap.
         let max_side = target_width.max(target_height).max(1);
         let (final_w, final_h, final_pixels) = apply_visual_metadata(
             pixels,
@@ -94,11 +99,12 @@ impl LoadedImage {
         ))
     }
 
-    /// Fast load for animated WebP: decode only the first frame so the UI can
-    /// show something immediately.  Returns a single-frame `LoadedImage` that
-    /// appears static.  Call `load_full_animated_webp` later to get all frames.
-    ///
-    /// For GIF or non-animated WebP files this falls through to the normal loader.
+    /// First-frame-only load so the UI can show frame 1 while `start_streaming_animation*`
+    /// streams the rest: GIF -> `load_gif_first_frame_with_options`; animated PNG ->
+    /// `load_apng_first_frame_with_options` (error falls back to `load_static_with_options`);
+    /// WebP -> `load_webp_first_frame_with_options` (non-animated or error falls back to
+    /// `load_static_with_options`). Non-animated PNG and every other format use
+    /// `load_with_max_texture_side_and_options`.
     #[allow(dead_code)]
     pub fn load_first_frame_only(
         path: &Path,
@@ -117,6 +123,7 @@ impl LoadedImage {
     }
 
     /// [`Self::load_first_frame_only`] with metadata options and the RAW thumbnail preference.
+    /// The animated fast paths use `gif_filter`; `downscale_filter` applies to static fallbacks.
     pub fn load_first_frame_only_with_options(
         path: &Path,
         max_texture_side: Option<u32>,

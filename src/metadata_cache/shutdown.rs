@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
+/// Sets the shutdown flag (rejects new stores), best-effort pokes the writer (`try_send` can
+/// fail on a full queue; flag re-checked on wakeup), then spins until `CACHE_WRITE_ACTIVE` is 0
+/// so any started write finishes. Queued ops are discarded, not flushed; flag never reset here.
 pub fn request_metadata_cache_shutdown() {
     CACHE_WRITE_SHUTDOWN.store(true, Ordering::Release);
 

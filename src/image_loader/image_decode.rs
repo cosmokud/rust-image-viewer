@@ -31,14 +31,17 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
+/// `image`-crate static decode with the shared budget: header probe -> `decode_budget_error`
+/// -> `decode_alloc_budget` as `Limits::max_alloc` -> large-decode permit -> decode -> re-check.
 pub(crate) fn decode_static_with_image_reader_limits(
     path: &Path,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     // Legacy fallback for static formats not currently routed to zune-image.
-    // We keep this for formats like ICO/TIFF while fast-pathing common formats via zune.
+    // We keep this for formats like ICO/TIFF and the static WebP fallback; common formats
+    // (jpg/jpeg/png/bmp/psd) are fast-pathed via zune.
     let (w, h) = probe_image_dimensions(path).unwrap_or((0, 0));
 
-    // Same fixed budget as the zune path; header dims are attacker-controlled.
+    // Same configured pixel/RAM budget as the zune path; probed dims are attacker-controlled.
     if let Some(err) = decode_budget_error(w, h) {
         return Err(err);
     }
@@ -55,7 +58,11 @@ pub(crate) fn decode_static_with_image_reader_limits(
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(max_alloc);
 
-    // Also relax dimension limits (still bounded by whatever the header claims).
+    // Pin decoder dimensions to the probed dims (0 = probe failed, leave unset).
+    // `Limits::default()` has no dimension caps and a 512 MiB `max_alloc`, which is
+    // replaced by the header-derived budget above. CAUTION: `probe_image_dimensions` returns
+    // EXIF-oriented *display* dims, so for a stored frame with orientation 5..8 this cap is
+    // the swapped size and the decoder may reject the real stored width/height.
     if w > 0 {
         limits.max_image_width = Some(w);
     }
@@ -64,7 +71,8 @@ pub(crate) fn decode_static_with_image_reader_limits(
     }
 
     reader.limits(limits);
-    // Same exclusive gate as the zune path; header dims are what the budget was sized from.
+    // Same process-wide large-decode gate as the zune path (held until the pixels are out);
+    // probed dims are what the budget was sized from. A failed probe (0x0) is never gated.
     let _large = LargeDecodePermit::for_dimensions(w, h);
     let decoded = reader
         .decode()
@@ -80,6 +88,8 @@ pub(crate) fn decode_static_with_image_reader_limits(
     Ok((width, height, raw))
 }
 
+/// Static decode dispatch: zune-image for `ZUNE_STATIC_EXTENSIONS`, the `image` crate
+/// otherwise (WebP fallback after native libwebp fails, ICO, TIFF, ...).
 pub(crate) fn open_image_with_reasonable_limits(
     path: &Path,
 ) -> Result<(u32, u32, Vec<u8>), String> {

@@ -1,24 +1,23 @@
-//! Module map for the split of `metadata_cache.rs`.
+//! Module map for `metadata_cache`.
 //!
-//! The cache is a `redb` file plus an in-RAM mirror. Lookups hit the mirror and
-//! only fall back to disk; writes are queued and committed by one background
-//! writer, which is what keeps the UI frame path free of file I/O.
+//! `redb` file + in-RAM mirror: lookups hit the mirror then disk; stores enqueue to a bounded
+//! channel drained by one writer thread (file opens + commits), keeping those off the UI frame path.
 //!
 //! | Concern | Where |
 //! | --- | --- |
-//! | Limits and capacity constants | [`constants`] |
-//! | Process switches/counters | [`flags`] |
-//! | Public types and stats | [`types`] |
-//! | The on-disk file-type code table | [`file_type`] |
-//! | Record / write-op types | [`records`] |
+//! | Constants, statics, counters, enable switch | [`constants`], [`flags`] |
+//! | Public types | [`types`] |
+//! | On-disk file-type code table | [`file_type`] |
+//! | Record / write-op / probe types | [`records`] |
 //! | In-memory mirror, batching, pruning | [`cache`] |
 //! | Global handle and writer thread | [`global`], [`writer`] |
 //! | Shutdown handshake | [`shutdown`] |
-//! | Module API used by the app | [`api`] |
-//! | Stats for diagnostics | [`stats`] |
-//! | Size-limited backend, schema checks | [`backend`], [`open`] |
-//! | Header-based type/animation detection | [`detect`] |
+//! | App-facing API | [`api`] |
+//! | Diagnostics stats | [`stats`] |
+//! | Size-limited backend, open/schema checks | [`backend`], [`open`] |
+//! | Header type/animation detection | [`detect`] |
 //! | Record encoding | [`encode`] |
+//! | Wall clock; test hooks (`tests` is cfg(test)) | [`time`], [`test_hooks`] |
 
 #![allow(unused_imports)]
 

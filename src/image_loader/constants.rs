@@ -1,4 +1,5 @@
-//! Decode constants: extension sets, channel capacities, GIF window thresholds.
+//! Decode constants: extension sets, streaming channel capacity, RAW preview side gate,
+//! GIF window/budget thresholds.
 
 #![allow(unused_imports)]
 
@@ -31,6 +32,8 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
+/// Extensions routed to the `zune-image` static path (`should_decode_static_with_zune`):
+/// jpg/jpeg/png direct interleaved fast paths, bmp/psd generic; no WebP (libwebp, `image`).
 pub(crate) const ZUNE_STATIC_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "bmp", "psd"];
 
 /// Camera RAW extensions decoded through Windows WIC (Microsoft Raw Image Extension).
@@ -43,19 +46,27 @@ pub(crate) const RAW_IMAGE_EXTENSIONS: &[&str] = &[
     "x3f",
 ];
 
+/// Extensions treated as JPEG: `turbojpeg` fast path, zune-jpeg RGBA output, EXIF IFD1
+/// thumbnail fast path, and the `image`-crate fallback.
 pub(crate) const ZUNE_JPEG_EXTENSIONS: &[&str] = &["jpg", "jpeg"];
 
+/// Streaming channel bound shared by the GIF/APNG/WebP workers: decoded frames buffered
+/// between producer and UI before `send` blocks (each is RGBA + pre-built `ColorImage`).
 pub(crate) const WEBP_STREAM_CHANNEL_CAPACITY: usize = 96;
 
-/// Up to this texture side a RAW load is a grid/thumbnail request, so WIC may serve the
-/// embedded preview or a codec-scaled decode instead of a full demosaic. Solo and fullscreen
-/// requests above it get the full frame (scaled by the codec when it exceeds the limit).
+/// Side gate in `decode_raw_primary`: at or below this side a WIC RAW decode may use the
+/// embedded preview or a codec-scaled decode instead of a full demosaic. NOTE: that RAW
+/// branch is unreachable today; live callers pass `prefer_raw_thumbnail_or_scaled` explicitly
+/// (true for grid/thumbnail decodes, false for Solo/Floating loads).
 pub(crate) const RAW_THUMBNAIL_PREFERENCE_MAX_SIDE: u32 = 2048;
 
+/// Frames kept in the GIF sliding window (`AnimationStorage::GifWindow`) once a GIF exceeds
+/// `GIF_FULL_DECODE_BUDGET_BYTES`; seeks re-decode a window and prefetch the next at halfway.
 pub(crate) const GIF_FRAME_WINDOW_SIZE: usize = 72;
 
-/// Estimated decoded bytes (RGBA pixels + pre-built ColorImage, 8 bytes/px summed over all
-/// frames) up to which a GIF is decoded in full up front — the same all-frames-in-RAM model
-/// animated WebP streaming uses, which makes seeking a plain frame swap. Only above this
-/// budget does the sliding window keep RAM bounded for monster GIFs.
+/// Estimated decoded bytes (RGBA pixels + pre-built `ColorImage`, 8 bytes/px summed over all
+/// frames) under which GIF and APNG load/stream in full — the all-frames-in-RAM model (the UI
+/// appends streamed frames to `LoadedImage::frames`), so seeking is a plain frame swap.
+/// `gif_decode` switches to the sliding window at `>=`, `animation_stream_kind` only streams
+/// below it, and the GIF/APNG stream workers stop sending at `>=` as a safety net.
 pub(crate) const GIF_FULL_DECODE_BUDGET_BYTES: usize = 1024 * 1024 * 1024;

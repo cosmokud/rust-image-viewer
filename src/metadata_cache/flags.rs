@@ -1,4 +1,4 @@
-//! Process-wide switches and counters (enabled, shutdown, in-flight writes).
+//! Process-wide cache enable switch and its test serialization guard.
 
 #![allow(unused_imports)]
 

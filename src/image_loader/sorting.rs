@@ -1,4 +1,4 @@
-//! Natural filename ordering.
+//! Natural filename ordering (ASCII case-insensitive, digit runs compared numerically).
 
 #![allow(unused_imports)]
 
@@ -31,8 +31,13 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
-/// Simple natural sort comparison for filenames
+/// Natural comparison for filenames, used by `directory`: runs of ASCII digits on both sides
+/// compare numerically (as `u64`; a run too long for `u64` parses as `0`), everything else
+/// compares ASCII-case-insensitively. Equal-valued digit runs (`"01"` vs `"1"`) tie and the
+/// comparison continues with the rest of the name.
 pub mod natord {
+    /// Compare `a` and `b` naturally; not a bytewise order (e.g. `"img2" < "img10"`).
+    /// Overflowing digit runs degrade to `0`, so mixed huge/short numbers can order oddly.
     pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
         let mut a_chars = a.chars().peekable();
         let mut b_chars = b.chars().peekable();

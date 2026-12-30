@@ -34,10 +34,11 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
-    /// Whether this file's animation should play from a streamed first frame (frame 1 now,
-    /// the rest from a background worker) rather than a synchronous full/windowed load.
-    /// GIFs only qualify under the full-decode budget — past it the sliding window keeps RAM
-    /// bounded and loads as one piece.
+    /// Whether this file loads as a streamed animation (frame 1 now, rest from a background
+    /// worker via `start_streaming_animation*`). WebP streams whenever animated; GIF and
+    /// APNG only while estimated all-frames cost (`target_w * target_h * 8` bytes/frame:
+    /// RGBA + `ColorImage`) is under `GIF_FULL_DECODE_BUDGET_BYTES` — over-budget GIFs use the
+    /// sliding window, APNGs the synchronous capped load; APNG also rejects > 20000 frames.
     pub(crate) fn animation_stream_kind(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -78,9 +79,9 @@ impl LoadedImage {
         None
     }
 
-    /// Start streaming frames 2.. of an animated image in the background. The caller already
-    /// holds frame 1 (see `load_first_frame_only`); each following frame is sent as soon as it
-    /// decodes. Returns `None` when the file is not a streamable animated image.
+    /// Stream frames 2.. of an animated image in the background; the caller already holds
+    /// frame 1 (`load_first_frame_only`). Receiver disconnect = worker done or error (partial
+    /// frames stay usable). `None` unless GIF (extension only), animated WebP or animated PNG.
     #[allow(dead_code)]
     pub(crate) fn start_streaming_animation(
         path: &Path,
@@ -96,6 +97,9 @@ impl LoadedImage {
         )
     }
 
+    /// [`Self::start_streaming_animation`] with metadata options and `skip_frames`: leading
+    /// frames the caller already holds (1 for a fresh load, a parked prefix when resuming)
+    /// are still decoded to keep canvas state correct but not sent.
     pub(crate) fn start_streaming_animation_with_options(
         path: &Path,
         max_texture_side: Option<u32>,

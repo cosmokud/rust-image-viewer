@@ -1,4 +1,5 @@
-//! `LoadedImage::from_single_frame` and `load_*` entry points.
+//! `LoadedImage::from_single_frame` (the `load_*` entry points live in `load.rs` and
+//! `decode_static.rs`).
 
 #![allow(unused_imports)]
 
@@ -32,6 +33,9 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
+    /// Wrap one already-decoded frame as a single-frame `FullyDecoded` image. `original_*` are
+    /// the on-screen display dimensions (orientation/crop applied) the caller computed; no
+    /// metadata or scaling is applied here.
     pub fn from_single_frame(
         path: PathBuf,
         frame: ImageFrame,

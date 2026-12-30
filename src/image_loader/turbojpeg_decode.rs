@@ -8,6 +8,11 @@ use turbojpeg::{Decompressor, Image, PixelFormat, ScalingFactor};
 /// Decodes a JPEG via `libjpeg-turbo` using `1/8`, `1/4`, `1/2`, or `1/1` IDCT scaling.
 ///
 /// Returns `(source_width, source_height, out_width, out_height, unmultiplied_rgba)`.
+///
+/// Budget and large-decode gating use the *source* dims (header-declared, attacker
+/// controlled); the scaling factor is set before decompress so a huge JPEG is never decoded
+/// at full size when a coarser IDCT step still covers the target texture side. Any error
+/// makes `decode_static_primary` fall through to the zune/`image` path.
 pub(crate) fn decode_jpeg_with_turbojpeg(
     path: &Path,
     max_texture_side: Option<u32>,
@@ -73,6 +78,9 @@ pub(crate) fn decode_jpeg_with_turbojpeg(
     Ok((src_w, src_h, out_w, out_h, image.pixels))
 }
 
+/// Smallest IDCT step (`1/8`, then `1/4`, `1/2`) whose scaled dims cover
+/// `target_dimensions(src, max_side)`; `1/1` when lossless, no side limit, already fits, or
+/// no coarser step is big enough. `factor.scale` / `header.scaled` both ceil.
 fn select_idct_scaling_factor(
     src_w: u32,
     src_h: u32,

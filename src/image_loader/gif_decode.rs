@@ -1,4 +1,4 @@
-//! GIF frame decode, disposal handling and the sliding window.
+//! GIF frame decode, disposal handling, block-structure scan and the sliding window.
 
 #![allow(unused_imports)]
 
@@ -35,8 +35,7 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
-    /// Load an animated GIF
-    /// Optimized for memory: limits frame count and uses efficient downscaling
+    /// Load a GIF: fully decoded under `GIF_FULL_DECODE_BUDGET_BYTES`, otherwise windowed.
     #[allow(dead_code)]
     pub(crate) fn load_gif(
         path: &Path,
@@ -63,16 +62,15 @@ impl LoadedImage {
         }
         let visual = probe_effective_visual_from_path(path, opts);
 
-        // Each frame stores both unmultiplied RGBA and its pre-built ColorImage.
+        // Each frame holds unmultiplied RGBA plus its pre-built ColorImage: 8 bytes per pixel.
         let estimated_total_bytes = (scan.target_width as usize)
             .saturating_mul(scan.target_height as usize)
             .saturating_mul(8)
             .saturating_mul(scan.total_frames);
 
-        // Fully decode unless the whole animation would hold too much RAM: a decoded GIF
-        // seeks like WebP (every frame already in memory), while the window's re-decode per
-        // segment is what made seeking and loop wraps hitch. The window stays only as the
-        // bound for GIFs past the budget.
+        // Full decode under the budget: seeks are instant and loop wraps do not hitch. The
+        // sliding window stays only as the RAM bound for GIFs at/over the budget, at the cost
+        // of a re-decode per window crossing.
         let use_window_mode = estimated_total_bytes >= GIF_FULL_DECODE_BUDGET_BYTES;
 
         if !use_window_mode {
@@ -150,11 +148,10 @@ impl LoadedImage {
         })
     }
 
-    /// Start streaming GIF frames in the background, mirroring animated WebP: the caller
-    /// already holds frame 1 from `load_gif_first_frame`, and each following composited frame
-    /// is sent as soon as it decodes. Returns `None` for non-GIF paths. Callers gate on
-    /// `animation_stream_kind`, which keeps over-budget GIFs on the windowed loader; the
-    /// thread re-checks the budget as a safety net.
+    /// Start streaming GIF frames in the background: the caller already holds frame 1 from
+    /// `load_gif_first_frame`, and each following composited frame is sent as soon as it
+    /// decodes. `None` for non-GIF paths. Callers gate on `animation_stream_kind` (over-budget
+    /// GIFs stay windowed); `stream_gif_frames` re-checks the budget as a safety net.
     #[allow(dead_code)]
     pub(crate) fn start_streaming_gif(
         path: &Path,
@@ -189,6 +186,8 @@ impl LoadedImage {
         Some(rx)
     }
 
+    /// Composite/send frames after the first `skip_frames`; clean end, corrupt tail, closed
+    /// channel or the 1 GiB budget all stop the stream with frames sent so far usable.
     pub(crate) fn stream_gif_frames(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -300,14 +299,12 @@ impl LoadedImage {
         })
     }
 
-    /// Walk the GIF block structure collecting logical-screen dims, per-frame delays and the
-    /// truncated flag — without decoding any pixels. The previous scan ran every frame through
-    /// the LZW decoder just to read its delay, which cost about as much as the real decode and
-    /// delayed the first frame of large GIFs by seconds.
+    /// Walk the GIF block structure for logical-screen dims, delays and `truncated` without
+    /// touching pixel data — no LZW decode, which cost as much as the real decode and delayed
+    /// the first frame of large GIFs by seconds).
     ///
-    /// Semantics mirror the old decoder-based scan: a malformed stream with no complete frame
-    /// is an error; one that breaks after some frames reports those frames with
-    /// `truncated = true` so callers can render what exists.
+    /// A stream with no complete frame is an error; one that breaks after some frames reports
+    /// those frames with `truncated = true`. Frames past `MAX_FRAMES_SAFETY` (4000) are ignored.
     fn scan_gif_blocks(path: &Path) -> Result<(u16, u16, Vec<u32>, bool), String> {
         fn read_exact(reader: &mut dyn BufReadSeek, buf: &mut [u8]) -> bool {
             reader.read_exact(buf).is_ok()
@@ -370,8 +367,9 @@ impl LoadedImage {
                         break;
                     }
                     if label[0] == 0xF9 {
-                        // Graphic Control Extension: size byte, packed/delay/transparent
-                        // fields, then a zero terminator (read as a sub-block chain).
+                        // Graphic Control Extension: size byte, then `[packed, delay_lo,
+                        // delay_hi, transparent]`; the zero terminator is read by
+                        // `skip_sub_blocks`.
                         let mut size = [0u8; 1];
                         if !read_exact(reader, &mut size) {
                             truncated = true;
@@ -406,8 +404,8 @@ impl LoadedImage {
                     }
                     let mut min_code = [0u8; 1];
                     if !read_exact(reader, &mut min_code) || !skip_sub_blocks(reader) {
-                        // The frame's pixels never completed: it does not count, exactly as
-                        // a decoder error on that frame would not have counted it.
+                        // The frame's pixels never completed: it does not count (a decoder
+                        // error here would not have yielded the frame either).
                         truncated = true;
                         break;
                     }
@@ -455,6 +453,9 @@ impl LoadedImage {
         )
     }
 
+    /// Composite `[start_frame, start_frame + frame_count)` with `visual` applied (earlier
+    /// frames build disposal state). Once one requested frame exists, a decode error is
+    /// tolerated only with `tolerate_truncated_tail`; a blit failure is always tolerated.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_gif_disposal_range_with_visual(
         path: &Path,
@@ -535,6 +536,7 @@ impl LoadedImage {
         Ok(out)
     }
 
+    /// GIF delay in ms from centiseconds (`delay_cs * 10`); 0 maps to the conventional 100 ms.
     pub(crate) fn gif_delay_ms(delay_cs: u16) -> u32 {
         let delay_ms = (delay_cs as u32).saturating_mul(10);
         if delay_ms == 0 {

@@ -1,5 +1,4 @@
-//! Animated PNG: chunk-walk probe, frame iteration via zune-png, and APNG compositing
-//! (blend/dispose) into full-canvas frames — the same shape as the GIF/WebP loaders.
+//! Animated PNG: header chunk-walk probe, zune-png frame iteration — rect-local blend/dispose.
 
 #![allow(unused_imports)]
 
@@ -35,9 +34,8 @@ use zune_core::result::DecodingResult;
 use zune_image::image::Image as ZuneImage;
 use zune_png::{BlendOp, DisposeOp, PngDecoder};
 
-/// Full-canvas RGBA buffer APNG frames composite onto, with APNG blend/dispose handling.
-/// (zune-png's own post-processing clears the whole canvas on BACKGROUND disposal and
-/// approximates PREVIOUS, so compositing lives here where dispose is rect-local.)
+/// Full-canvas RGBA buffer with rect-local blend/dispose (zune-png's `post_process_image`
+/// clears the whole canvas on `Background` and needs a full previous canvas for `Previous`).
 struct ApngCanvas {
     width: u32,
     height: u32,
@@ -78,8 +76,8 @@ impl ApngCanvas {
         }
     }
 
-    /// Blend one frame rect onto the canvas and return the composited full-canvas snapshot.
-    /// The frame's disposal is then applied to the canvas, ready for the next frame.
+    /// Blend one frame rect onto the canvas, return the full-canvas snapshot, then apply
+    /// `dispose` to the canvas so the next frame starts from the disposed state.
     fn apply_frame(
         &mut self,
         rect: (u32, u32, u32, u32),
@@ -89,7 +87,7 @@ impl ApngCanvas {
     ) -> Vec<u8> {
         let (x, y, info_w, info_h) = rect;
         let (w, h) = (info_w, info_h);
-        // Bounds were validated by the decoder against the canvas; clamp defensively anyway.
+        // fcTL offsets/sizes are not trusted to fit the canvas; clamp (source rows stride by info_w).
         let x = x.min(self.width);
         let y = y.min(self.height);
         let w = w.min(self.width - x);
@@ -157,6 +155,7 @@ impl ApngCanvas {
     }
 }
 
+/// `fcTL` delay ms: `num/den` s (`den == 0` -> 100), `num == 0` -> 100, integer-truncated.
 fn apng_delay_ms(num: u16, den: u16) -> u32 {
     if num == 0 {
         return 100;
@@ -172,8 +171,8 @@ fn apng_frame_to_rgba(
     height: usize,
     colorspace: ColorSpace,
 ) -> Result<Vec<u8>, String> {
-    // zune-png's decode() returns a canvas-sized buffer with the frame's pixels packed at
-    // the front (the rest is padding); truncate to the frame rect before converting.
+    // zune-png's decode() allocates the canvas-sized buffer (`png_info` dims) but writes the
+    // frame's rows packed at the front (`inner_buffer_size` = frame dims); truncate to the rect.
     let components = colorspace.num_components();
     let expected = width * height * components;
     let mut img = match pix {
@@ -195,9 +194,8 @@ fn apng_frame_to_rgba(
         .ok_or_else(|| "APNG frame had no pixel data".to_string())
 }
 
-/// Iterator over composited APNG frames: `(canvas RGBA, delay_ms)` per animation frame.
-/// Poster frames (default image not in the sequence) are skipped. Any decode failure ends
-/// the iteration with the frames already yielded still usable.
+/// Iterator over composited APNG frames: `(full-canvas RGBA, delay_ms)`. Non-sequence
+/// (poster) frames are decoded but skipped; a decode failure ends iteration, keeping yielded frames.
 struct ApngFrameIter {
     decoder: PngDecoder<Cursor<Vec<u8>>>,
     canvas: ApngCanvas,
@@ -286,8 +284,8 @@ impl Iterator for ApngFrameIter {
 }
 
 impl LoadedImage {
-    /// Canvas size and declared frame count from a header-only chunk walk (no decoding).
-    /// `None` when the file is not an APNG (no `acTL` before the first `IDAT`).
+    /// `(width, height, num_frames)` from a header-only chunk walk (max 4096 chunks, no
+    /// decoding). `None` when not an APNG (no valid `IHDR`+`acTL` before the first `IDAT`).
     pub(crate) fn apng_canvas_info(path: &Path) -> Option<(u32, u32, u32)> {
         fn read_exact(reader: &mut dyn BufReadSeek, buf: &mut [u8]) -> bool {
             reader.read_exact(buf).is_ok()
@@ -399,6 +397,7 @@ impl LoadedImage {
         (display_w, display_h, target_w, target_h, visual)
     }
 
+    /// Decode all APNG frames synchronously, capped by `MAX_FRAMES_SAFETY` and 512 MiB.
     pub(crate) fn load_apng_with_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -410,8 +409,7 @@ impl LoadedImage {
         let (display_w, display_h, target_w, target_h, visual) =
             Self::apng_display_and_target(path, max_texture_side, opts, canvas_w, canvas_h);
 
-        // Same accumulated-memory cap as the animated WebP loader: past it the animation
-        // simply stops growing (streaming remains available to callers that probe first).
+        // Same 512 MiB cap as animated WebP; sync load stops at MAX_FRAMES_SAFETY (stream: 20000).
         const MAX_ANIMATION_MEMORY: usize = 512 * 1024 * 1024;
         const MAX_FRAMES_SAFETY: usize = 1000;
         let mut frames = Vec::new();
@@ -482,7 +480,7 @@ impl LoadedImage {
         })
     }
 
-    /// Start streaming APNG frames in the background (frame 1 already held by the caller).
+    /// Stream APNG frames in the background (frame 1 already held); `None` if not a multi-frame APNG.
     #[allow(dead_code)]
     pub(crate) fn start_streaming_apng(
         path: &Path,
@@ -517,6 +515,7 @@ impl LoadedImage {
         Some(rx)
     }
 
+    /// Composite/send frames after `skip_frames`; stops at 20000 frames, closed channel, or 1 GiB budget.
     pub(crate) fn stream_apng_frames(
         path: &Path,
         max_texture_side: Option<u32>,

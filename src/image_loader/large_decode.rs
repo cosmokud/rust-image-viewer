@@ -47,8 +47,9 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
-/// Shipped default of the `large_decode_threshold_megapixels` setting: keeps heavy 16+ MP
-/// frames serialized cleanly while smaller photos stay fully parallel.
+/// Shipped default of the `large_decode_threshold_megapixels` setting. The comparison is
+/// strict (`>`), so frames of 16 MP and below stay fully parallel and only heavier ones take
+/// a permit.
 pub(crate) const DEFAULT_LARGE_DECODE_THRESHOLD_MP: u32 = 16;
 
 /// Lowest threshold that is actually published: zero would gate every single file. The upper end
@@ -104,6 +105,7 @@ pub fn set_parallel_large_decodes(permits: u8) {
     }
 }
 
+/// Current permit count as published (never 0).
 pub fn parallel_large_decodes() -> u8 {
     LARGE_DECODE_LIMIT.load(Ordering::Acquire).max(1)
 }
@@ -126,9 +128,9 @@ impl LargeDecodeGate {
         usize::from(self.limit.load(Ordering::Acquire).max(1))
     }
 
-    /// Takes a permit for a header-declared size, yielding to rayon while every permit is held.
-    /// `None` for images at or below the threshold: the common case costs one
-    /// comparison and never touches an atomic.
+    /// Takes a permit for a header-declared size, yielding to rayon while every permit is
+    /// held. `None` for images at or below the threshold: the common case is one threshold
+    /// load + comparison and never touches the gate's counter.
     pub(crate) fn permit_for(
         self: &std::sync::Arc<Self>,
         width: u32,
@@ -192,7 +194,8 @@ impl LargeDecodeGate {
     }
 }
 
-/// A held permit for one oversized decode. Dropping it returns the permit.
+/// A held permit for one oversized decode. Dropping it returns the permit unless it was
+/// granted after the `LARGE_DECODE_WAIT` timeout (`release == false`, nothing was counted).
 pub(crate) struct LargeDecodePermit {
     gate: std::sync::Arc<LargeDecodeGate>,
     release: bool,
@@ -218,13 +221,15 @@ impl Drop for LargeDecodePermit {
     }
 }
 
-/// `true` when a decode of `width`x`height` is expensive enough to be gated.
+/// `true` when a decode of `width`x`height` is strictly above the current large-decode
+/// threshold; the threshold itself is not gated.
 pub(crate) fn needs_large_decode_permit(width: u32, height: u32) -> bool {
     (width as u64).saturating_mul(height as u64) > large_decode_threshold_pixels()
 }
 
-/// The process-wide gate. Its limit is read from the setting on every take, so a change applies
-/// to the next oversized decode without rebuilding anything.
+/// The process-wide gate. `set_parallel_large_decodes` mirrors a new limit into the existing
+/// gate in place, so a change applies to the next take without rebuilding; if the gate does
+/// not exist yet, `large_decode_gate` initialises it from `LARGE_DECODE_LIMIT`.
 static LARGE_DECODE_GATE: std::sync::OnceLock<std::sync::Arc<LargeDecodeGate>> =
     std::sync::OnceLock::new();
 
@@ -241,6 +246,7 @@ fn yield_or_sleep() {
     }
 }
 
+/// Diag-only trace of a permit wait (no-op unless `crate::diag::enabled()`).
 fn log_wait(started: Instant, acquired: bool) {
     if !crate::diag::enabled() {
         return;

@@ -32,12 +32,10 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
-    /// Get display dimensions after rotation
-    /// Since we physically rotate the pixel data, the dimensions are simply
-    /// the current original_width and original_height (which get swapped during rotation)
+    /// On-screen dimensions: `original_width`/`original_height`, which hold the oriented/
+    /// cropped display size and are swapped in place by `apply_rotation*` (frames are
+    /// physically rotated, so no pending transform is tracked here).
     pub fn display_dimensions(&self) -> (u32, u32) {
-        // The original_width/height are already updated when we rotate,
-        // so just return them directly
         (self.original_width, self.original_height)
     }
 }

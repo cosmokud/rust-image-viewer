@@ -1,7 +1,8 @@
 //! Module map for the split of `image_loader.rs`.
 //!
-//! `LoadedImage` ([`loaded`] / [`types`]) is the decoded payload every consumer
-//! shares; the rest of the module is the decode path that produces it.
+//! `LoadedImage` ([`loaded`]) is the decoded payload every consumer shares; `ImageFrame`,
+//! `MediaType`, animation storage and the extension tables live in [`types`]. The rest of the
+//! module is the decode path that produces it.
 //!
 //! | Concern | Where |
 //! | --- | --- |
@@ -10,19 +11,26 @@
 //! | Available-RAM guard | [`memory_budget`] |
 //! | Extension sets and decode constants | [`constants`] |
 //! | Reader abstraction over files | [`reader`] |
-//! | Static decode, `zune-image` vs `image` crate | [`zune`], [`image_decode`], [`decode_static`] |
-//! | Header-only dimension probing | [`probe`] |
+//! | Static decode routing, metadata pipeline | [`decode_static`] |
+//! | `zune-image` static path | [`zune`] |
+//! | `image`-crate fallback | [`image_decode`] |
+//! | Optional libjpeg-turbo JPEG path (feature `turbojpeg`, module is cfg-gated) | `turbojpeg_decode` |
+//! | Native libwebp static WebP | [`webp_native`] |
+//! | Dimension/metadata probing (no pixel decode) | [`probe`] |
+//! | EXIF IFD1 thumbnail fast path | [`exif`] |
+//! | Pure-Rust embedded RAW JPEG previews | [`raw_preview`] |
 //! | Extension helpers and `.lnk` folder shortcuts | [`extensions`], [`shortcuts`] |
-//! | Media type and extension tables | [`types`] |
-//! | Directory enumeration | [`directory`] |
-//! | Loading entry points | [`constructors`], [`load`] |
-//! | On-screen frame, display size, rotation | [`screen_frame`], [`display`], [`rotation`], [`rotate`] |
+//! | Media type, extension tables, frames, animation storage | [`types`] |
+//! | Directory enumeration (folders first, natural order) | [`directory`] |
+//! | Loading entry points | [`load`], [`constructors`] |
+//! | On-screen frame, first-frame load, display size, rotation | [`screen_frame`], [`display`], [`rotation`], [`rotate`] |
+//! | Natural filename ordering | [`sorting`] |
 //! | GIF decode and disposal | [`gif_decode`] |
 //! | Animated-format stream dispatch | [`anim_stream`] |
 //! | Animated WebP (streamed) | [`webp_stream`], [`webp_frames`] |
 //! | Animated PNG | [`apng`] |
 //! | Camera RAW via Windows WIC | [`wic_raw`] |
-//! | The animation interface both share | [`animation`] |
+//! | Shared animation interface (GIF, APNG, WebP) | [`animation`] |
 
 #![allow(unused_imports)]
 

@@ -51,7 +51,8 @@ pub(crate) const MIN_DECODE_ALLOWANCE_BYTES: u64 = 384 * 1024 * 1024;
 /// Test override for available physical memory; `u64::MAX` means "ask the OS".
 static AVAILABLE_PHYSICAL_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Last value the OS reported, kept for diagnostics and for callers that cannot afford the call.
+/// Last value the OS reported, written by `available_physical_bytes`; currently never read
+/// anywhere (dead diag hook: either read it as a cache or delete it with the static).
 static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Test hook: pin the available-memory figure so a budget test does not depend on the machine it
@@ -79,10 +80,13 @@ fn query_available_physical_bytes() -> Option<u64> {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
+    // SAFETY: `status` is a live, fully initialized `MEMORYSTATUSEX` with `dwLength` set to
+    // its own byte size as Win32 requires; the call only writes into that out-struct.
     unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
     Some(status.ullAvailPhys)
 }
 
+/// Non-Windows: no available-RAM query, so the guard is disabled (`None`).
 #[cfg(not(target_os = "windows"))]
 fn query_available_physical_bytes() -> Option<u64> {
     None
@@ -97,12 +101,13 @@ pub(crate) fn estimated_decode_bytes(width: u32, height: u32) -> u64 {
         .saturating_add(DECODE_SCRATCH_ALLOWANCE_BYTES)
 }
 
-/// Error when the decode cannot fit in available RAM. `None` when it can, when the platform does
-/// not report memory, or when the file is below the large-decode threshold: small files are what
-/// the normal parallel path is for, and gating them behind a RAM reading would turn a transient
-/// dip on a busy machine into a failed thumbnail. The guard is for the gigabyte-sized decodes,
-/// which are exactly the ones the threshold marks — the guard must never be the only reason a
-/// legitimate file fails to open.
+/// Error when the decode cannot fit in available RAM. `None` when it can, when the guard is
+/// disabled, when the platform does not report memory, or when the file is at or below the
+/// large-decode threshold (strict `>`, same as `needs_large_decode_permit`): small files are
+/// what the normal parallel path is for, and gating them behind a RAM reading would turn a
+/// transient dip on a busy machine into a failed thumbnail. The guard targets the oversized
+/// decodes the threshold already marks — `allowance = max(available * DECODE_AVAILABLE_RAM_SHARE,
+/// MIN_DECODE_ALLOWANCE_BYTES)` is compared against `estimated_decode_bytes`.
 pub(crate) fn memory_budget_error(width: u32, height: u32) -> Option<String> {
     if !memory_guard_enabled() || !needs_large_decode_permit(width, height) {
         return None;
@@ -127,7 +132,8 @@ pub(crate) fn memory_budget_error(width: u32, height: u32) -> Option<String> {
     ))
 }
 
-/// Whether the RAM guard is enabled (the Performance setting).
+/// Whether the RAM guard is enabled (`decode_memory_guard`, published by
+/// `apply_decoder_preferences_from_config` from the Settings -> Performance toggle).
 static MEMORY_GUARD_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 

@@ -33,15 +33,15 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
-    /// Start streaming WebP animation frames one-by-one through an `mpsc` channel.
+    /// Start streaming WebP animation frames one-by-one through a bounded crossbeam channel
+    /// (capacity `WEBP_STREAM_CHANNEL_CAPACITY`: `send` blocks, bounding frames in flight).
     ///
-    /// The **first frame** is intentionally skipped because the caller already
-    /// has it from `load_first_frame_only`.  Each subsequent frame is sent as
-    /// soon as it is decoded.  When the sender is dropped (thread exits) the
-    /// receiver will see `Disconnected`, which means "all frames sent" (or an
-    /// unrecoverable error, but partial frames are still usable).
-    ///
-    /// Returns `None` if the file is not an animated WebP or cannot be opened.
+    /// The **first frame** is skipped because the caller already has it from
+    /// `load_first_frame_only` (`skip_frames = 1`); later frames are sent as decoded. Dropping
+    /// the sender (worker exit) shows the receiver `Disconnected`: all frames sent, or an
+    /// unrecoverable error — partial frames stay usable. `None` only when the path is not an
+    /// animated WebP (`is_animated_webp`, extension checked first); an open/decode failure in
+    /// the worker just closes the channel.
     #[allow(dead_code)]
     pub fn start_streaming_webp(
         path: &Path,
@@ -57,7 +57,9 @@ impl LoadedImage {
         )
     }
 
-    /// [`Self::start_streaming_webp`] with metadata options applied to every frame.
+    /// [`Self::start_streaming_webp`] with metadata options applied to every frame and
+    /// `skip_frames`: leading frames to decode-and-discard because the caller already holds
+    /// them (`1` for a fresh load, a parked prefix length when resuming).
     pub fn start_streaming_webp_with_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -80,6 +82,11 @@ impl LoadedImage {
         Some(rx)
     }
 
+    /// Worker body: read + sanitise the file, decode every frame, apply `visual` metadata and
+    /// the texture-side limit, send frames `skip_frames..`. Never reports errors: any failure
+    /// returns, dropping `tx`. A per-frame `apply_visual_metadata` error sends the raw
+    /// unscaled, un-oriented frame instead of aborting (unlike the first-frame loader, which
+    /// propagates).
     pub(crate) fn stream_webp_frames(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -106,8 +113,8 @@ impl LoadedImage {
             Err(_) => return,
         };
 
-        // Streaming mode is expected to decode the full animation. Keep a very
-        // high safety cap to avoid infinite loops on corrupt files.
+        // Streaming is expected to decode the full animation (no memory budget); the high
+        // cap is only an infinite-loop guard for corrupt files.
         const MAX_FRAMES_SAFETY: usize = 20000;
         let mut target_width: Option<u32> = None;
         let mut target_height: Option<u32> = None;
@@ -162,13 +169,14 @@ impl LoadedImage {
                 }
             }
 
-            // No memory budget here; streaming is responsible for full decode.
+            // No total memory budget: the bounded channel is the backpressure, and the UI
+            // appends received frames to `LoadedImage::frames` as it drains them.
         }
         // tx is dropped here → receiver sees Disconnected
     }
 
-    /// Check whether a WebP file contains animation without fully decoding it.
-    /// This is cheap — it only reads the file header, not any frame data.
+    /// Animation check without decoding frames: reads the first 21 bytes (after requiring the
+    /// `.webp` extension); `false` when unreadable/short.
     pub fn is_animated_webp(path: &Path) -> bool {
         if !extension_is(path, "webp") {
             return false;
@@ -199,6 +207,8 @@ impl LoadedImage {
         (bytes[20] & 0x02) != 0
     }
 
+    /// Single-frame fast-path entry with default metadata options; `Err` when the file is
+    /// not an animated WebP.
     #[allow(dead_code)]
     pub(crate) fn load_webp_first_frame(
         path: &Path,
@@ -213,6 +223,10 @@ impl LoadedImage {
         )
     }
 
+    /// Decode only frame 1 of an animated WebP (metadata applied, scaled to the display
+    /// size's target dims; `original_*` are display dims). Budget and payload length are
+    /// checked after the first frame decodes; callers stream frames 2.. via
+    /// `start_streaming_webp*`.
     pub(crate) fn load_webp_first_frame_with_options(
         path: &Path,
         max_texture_side: Option<u32>,

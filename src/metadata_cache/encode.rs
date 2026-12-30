@@ -16,19 +16,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
-/// What a stored dimension means. A record written below the current epoch kept a video's
-/// **coded** size: probes before it ignored pixel aspect ratio and container rotation, so an
-/// anamorphic clip (coded 1080x1080, PAR 9:16) was laid out, thumbnailed and played square.
-/// Frames are read-only history; a stale video dimension is dropped and re-probed instead.
+/// Stored-dimension epoch. Video rows below this hold the **coded** frame size from probes
+/// that ignored PAR/container rotation (anamorphic 1080x1080 PAR 9:16 laid out square);
+/// lookups treat them as misses and re-probe. Image dimensions are unaffected.
 pub(crate) const DIMENSION_RECORD_EPOCH: u8 = 2;
 
-/// Current on-disk record schema (see [`encode_record`]). Records written under an older
-/// schema are migrated in place on open (`migrate_legacy_records`), never wiped, as long as
-/// they still decode: only genuinely undecodable rows are dropped, one by one. The one
-/// exception is the pre-split database, whose thumbnail tables are dropped wholesale on open.
+/// Current record schema (see [`encode_record`]). Open-time `migrate_legacy_records`
+/// rewrites older shapes that decode with nonzero dims; undecodable/zero-dim rows stay for
+/// the prune scan. Pre-split databases (thumbnail-table era) are deleted and recreated empty.
 pub(crate) const SCHEMA_VERSION: u8 = 3;
 
-/// Encoded record layout (comma separated):
+/// Encoded record layout (comma separated, positional — append columns, never reorder):
 /// `schema,width,height,file_type,animated,epoch,exif,xmp,crop_w,crop_h,flags,file_size,modified,cached_at`.
 pub(crate) fn encode_record(record: CachedRecord) -> String {
     format!(
@@ -50,18 +48,16 @@ pub(crate) fn encode_record(record: CachedRecord) -> String {
     )
 }
 
-/// Decodes a record in any schema this build can still read:
+/// Decodes every readable record shape:
 ///
-/// - the pre-schema 5-field shape `width,height,file_type,animated,epoch` (epoch optional),
-///   written before `edf467b` prefixed records with a schema version. It carries no stamp or
-///   orientation, so it migrates with `file_size`/`modified_nanos`/`cached_at_secs` = 0: the
-///   zero stamp reads as trusted-as-is and the zero age makes it the first eviction candidate.
-///   Images keep their dimensions; videos below the current epoch are re-probed on lookup.
-/// - schema 2 (13 fields, no `cached_at` column), written Dec 2026– , same migration.
-/// - the current 14-field schema.
+/// - pre-schema 4/5-field `width,height,file_type,animated[,epoch]` (pre-`edf467b`; epoch added
+///   later): zero stamp trusted, zero age evicts first; images keep dims, old videos re-probe.
+/// - schema 2 (13 fields, no `cached_at`), written 2026-12-09 – 2026-12-10 (`edf467b` to
+///   `2d52c582`): migrates with `cached_at_secs` = 0.
+/// - current 14-field schema (`SCHEMA_VERSION`).
 ///
-/// Anything else (wrong field count, unparsable, unknown file type) is `None`: corrupt rows
-/// are dropped individually by the prune/migration scan instead of poisoning the whole file.
+/// Field count and schema digit are independent (13 fields gives `cached_at` = 0; schema must
+/// be 2 or `SCHEMA_VERSION`). Anything else is `None`, left for the prune scan to drop.
 pub(crate) fn decode_record(raw: &str) -> Option<CachedRecord> {
     let fields: Vec<&str> = raw.split(',').collect();
     match fields.len() {
@@ -97,8 +93,8 @@ pub(crate) fn decode_record(raw: &str) -> Option<CachedRecord> {
     }
 }
 
-/// The pre-schema record: `width,height,file_type,animated[,epoch]`. Written by builds before
-/// the schema prefix existed; the epoch column itself was added later, hence 4-field rows.
+/// Pre-schema record `width,height,file_type,animated[,epoch]`: builds before the schema
+/// prefix wrote 4 fields; the epoch column was added later (missing/unparsable epoch becomes 0).
 fn decode_legacy_record(fields: &[&str]) -> Option<CachedRecord> {
     Some(CachedRecord {
         width: fields[0].parse().ok()?,
@@ -117,11 +113,13 @@ fn decode_legacy_record(fields: &[&str]) -> Option<CachedRecord> {
     })
 }
 
-/// True when `raw` is a record this build can read but did not write in the current shape, so
-/// the migration scan should rewrite it. Undecodable values return false (prune drops them).
+/// True when `raw` decodes, has nonzero dimensions, and is not already in the current shape,
+/// so open-time migration rewrites it. Undecodable and zero-dimension rows return false: the
+/// prune scan drops them (open-time migration never deletes rows).
 pub(crate) fn record_needs_migration(raw: &str) -> bool {
-    // Cheap prefix test first: the current writer's output starts with the schema digit(s),
-    // every older shape does not ('2,...' for schema 2, a bare width like '1920,...' before).
+    // Cheap prefix test first: current rows start with "3,", schema 2 with "2,", pre-schema
+    // rows with a bare width. Edge case: a legacy row whose width is exactly 3 also starts
+    // with "3," and is skipped (still decodes, just is not rewritten on open).
     !raw.starts_with(&format!("{SCHEMA_VERSION},"))
         && decode_record(raw).is_some_and(|record| record.width > 0 && record.height > 0)
 }

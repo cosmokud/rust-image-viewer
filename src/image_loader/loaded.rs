@@ -1,4 +1,4 @@
-//! `LoadedImage` and its construction from a single frame.
+//! `LoadedImage`: the decoded image payload shared by every loader and consumer.
 
 #![allow(unused_imports)]
 
@@ -31,7 +31,12 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
-/// Loaded image data
+/// A decoded image. `frames` holds every frame for `FullyDecoded` storage, or only the
+/// current window for `GifWindow` (where `current_frame` is window-relative and
+/// `frame_count()`/`current_frame_index()` route through `AnimationStorage`).
+/// `original_width`/`original_height` are the on-screen display size (orientation/crop
+/// applied) and are swapped in place by each 90-degree rotation; `last_frame_time` drives
+/// `update_animation`.
 pub struct LoadedImage {
     pub path: PathBuf,
     pub frames: Vec<ImageFrame>,

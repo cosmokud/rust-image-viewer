@@ -1,4 +1,4 @@
-//! Metadata-aware decode tests: orientation, ICC, XMP crop and the IFD1 fast path.
+//! Metadata decode tests: EXIF/XMP orientation, ICC, XMP crop, downscale order, IFD1 fast path.
 
 #![allow(unused_imports)]
 #![allow(dead_code)]
@@ -240,9 +240,8 @@ fn decode_static_applies_all_orientations() {
     }
 }
 
-/// Without an XMP crop the texture-side downscale runs before the EXIF rotation: every
-/// orientation must give the same dimensions and the same rotated pixels as rotating at full
-/// resolution first (non-square source, side limit cutting both axes).
+/// Without an XMP crop the side downscale runs before EXIF rotation: every orientation must give
+/// the same dimensions as rotate-first and match pixels within 1 channel step (resampling order).
 #[test]
 fn downscale_before_orientation_matches_rotate_then_downscale_for_all_orientations() {
     let (src_w, src_h) = (120u32, 80u32);
@@ -305,7 +304,8 @@ fn downscale_before_orientation_matches_rotate_then_downscale_for_all_orientatio
     }
 }
 
-/// The raw/tiled path keeps the target side and applies orientation before slicing.
+/// Raw/tiled path: oriented display dims (80x120 for orientation 6) and a buffer bounded by the
+/// target side.
 #[test]
 fn tiled_raw_path_orients_then_scales() {
     let path = temp_path("tiled-orientation.jpg");
@@ -378,7 +378,8 @@ fn decode_applies_icc_profile_when_enabled() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// XMP orientation and crop are applied together, crop staying on full-resolution pixels.
+/// XMP orientation (6) and crop (0..0.5) apply together at full res: orient, then crop, no
+/// downscale.
 #[test]
 fn decode_applies_xmp_orientation_and_crop() {
     let path = temp_path("xmp.jpg");
@@ -474,8 +475,7 @@ fn build_jpeg_with_exif_thumbnail(
     with_segments(primary_jpeg, &[exif_app1(&tiff)])
 }
 
-/// Orientation 6: the IFD1 thumbnail (stored landscape) is upright when the primary is, so
-/// the fast path must compare oriented aspect ratios and accept it.
+/// Orientation 6: the IFD1 thumbnail must be accepted via the oriented aspect comparison.
 #[test]
 fn ifd1_thumbnail_aspect_check_uses_oriented_primary() {
     let path = temp_path("ifd1-orientation.jpg");
@@ -505,8 +505,7 @@ fn ifd1_thumbnail_aspect_check_uses_oriented_primary() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// ICC on the primary image bypasses the IFD1 fast path: the thumbnail cannot carry the
-/// colour transform, so the preview would not match the image.
+/// ICC on the primary bypasses IFD1: the thumbnail cannot carry the colour transform.
 #[test]
 fn ifd1_thumbnail_bypassed_when_primary_has_icc() {
     let path = temp_path("ifd1-icc.jpg");

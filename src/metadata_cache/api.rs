@@ -1,4 +1,4 @@
-//! The module API the rest of the app uses: lookup/store/configure.
+//! App-facing API: dimension lookup and store (stores only enqueue to the writer thread).
 
 #![allow(unused_imports)]
 
@@ -21,8 +21,8 @@ pub fn lookup_cached_dimensions(path: &Path, expected_kind: CachedMediaKind) -> 
     lookup_cached_dimensions_with_options(path, expected_kind, &MetadataOptions::default())
 }
 
-/// Cached display dimensions for `path` under `opts`, or `None` when the record is missing,
-/// stale or was probed with fewer standards than `opts` enables.
+/// Cached display size for `path`; `None` when missing, stale (file stamp changed), or probed
+/// with fewer standards than `opts` enables.
 pub fn lookup_cached_dimensions_with_options(
     path: &Path,
     expected_kind: CachedMediaKind,
@@ -98,8 +98,8 @@ pub fn store_cached_dimensions(path: &Path, media_kind: CachedMediaKind, width: 
     );
 }
 
-/// Stores the result of a metadata probe: the raw frame size and the orientation/crop it was
-/// probed with, so later lookups can answer for any enabled subset of the standards.
+/// Stores an image probe (raw frame size + orientation/crop) so lookups answer any option
+/// subset. Always stored as `Image`; zero raw dimensions are ignored.
 pub fn store_probed_dimensions(path: &Path, info: CachedProbedDims) {
     if info.raw_width == 0 || info.raw_height == 0 {
         return;
@@ -138,8 +138,9 @@ fn enqueue_dimension_store(path: &Path, mut op: PendingDimension) {
     let _ = enqueue_dimension_write(tx, op);
 }
 
-/// Writer thread only. Resolves the disk facts the record needs (file type, animated, stamp):
-/// [`store_cached_dimensions`] can run on the frame loop, so it must not open media files.
+/// Writer thread only. Builds the durable record (`None` on zero dims/unknown type/kind
+/// mismatch); reads file type + `animated` here (never in `store_*`), reuses a nonzero probed
+/// stamp else stats.
 pub(crate) fn resolve_record(
     path: &Path,
     media_kind: CachedMediaKind,

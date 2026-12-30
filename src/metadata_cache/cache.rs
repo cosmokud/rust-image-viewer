@@ -18,12 +18,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 pub struct MetadataCache {
-    // Readers share this handle and never take the writer's path: redb read transactions run
-    // concurrently with writes, so reads used to block only on the lock the writer held. The
-    // inner `Arc` is cloned out under the lock and released first, so no I/O runs under it.
+    // Arc copied under a short read lock and released before redb I/O (reads run alongside
+    // writes); prune_to_size_limit needs Arc::get_mut, so compaction skips while any clone lives.
     pub(crate) db: RwLock<Arc<Database>>,
     pub(crate) cache_path: PathBuf,
-    // Backend-tracked file length: the write-side size gate without a per-write stat.
+    // Shared with `SizeLimitedFileBackend.current_len`; gates read it without a stat (re-synced on prune).
     pub(crate) file_len: Arc<AtomicU64>,
     pub(crate) mirror: RwLock<HashMap<String, CachedRecord>>,
 }
@@ -52,9 +51,8 @@ impl MetadataCache {
         self.lookup_dimensions_with_options(path, expected_kind, &MetadataOptions::default())
     }
 
-    /// Display dimensions for `path`, honouring the enabled `opts` without opening the image:
-    /// the record stores the raw frame size plus its orientation/crop. A record probed with
-    /// fewer standards than `opts` needs is a miss (the caller re-probes and updates it).
+    /// Display size for `path` under `opts` without opening the image; image records need all
+    /// `opts` probe flags (else miss), video records hold display dims and ignore flags.
     pub fn lookup_dimensions_with_options(
         &self,
         path: &Path,
@@ -176,9 +174,8 @@ impl MetadataCache {
         mirror.insert(key, record);
     }
 
-    /// Writer thread only. One write transaction (and one fsync) per drained batch: the batch
-    /// runs behind a queue, so per-record transactions are pure latency for everyone.
-    /// Returns how many records were stored.
+    /// Writer thread only. One write txn + fsync per drained batch; over-cap entries are
+    /// dropped before the txn, mirror updates only after commit, returns committed count.
     pub(crate) fn apply_batch(&self, batch: &[(String, CachedRecord)]) -> usize {
         let max_size_bytes = metadata_cache_max_size_bytes();
         let mut estimated_write_bytes = 0_u64;
@@ -235,9 +232,8 @@ impl MetadataCache {
         accepted.len()
     }
 
-    /// Bytes the live records below occupy on disk (keys + values, at the conservative
-    /// per-record btree/page estimate). The byte cap governs eviction, not the raw file
-    /// length: redb free pages from deleted rows are compaction's problem, not eviction's.
+    /// Live on-disk bytes for `entries` (key + conservative per-record estimate). Eviction is
+    /// governed by this live-byte budget, not raw file length (redb free pages = compaction's).
     pub(crate) fn live_entry_bytes(entries: &[(u64, String)]) -> u64 {
         entries.iter().fold(0_u64, |total, (_, key)| {
             total
@@ -246,10 +242,9 @@ impl MetadataCache {
         })
     }
 
-    /// Over-budget eviction (MB cap only; there is no entry-count cap anymore).
-    /// Drops the oldest-written records until the live entries fit the budget again.
-    /// `entries` is sorted oldest-first by `cached_at_secs`, so eviction is a prefix cut
-    /// plus one trailing partial record when the budget stops mid-entry.
+    /// Over-budget eviction for the MB cap (no disk entry-count cap; RAM mirror cap separate).
+    /// `entries` must be sorted oldest-first by `cached_at_secs`; evicts whole entries from the
+    /// front until live bytes fit (may overshoot by <1 entry), returns count; 0 budget = no cap.
     pub(crate) fn evict_oldest_until_fits(entries: &[(u64, String)], budget_bytes: u64) -> usize {
         if budget_bytes == 0 {
             return 0;
@@ -271,8 +266,8 @@ impl MetadataCache {
         evict_count
     }
 
-    /// Idle-only (writer loop). Never inside a batch: `prune_dimension_table` rewrites the whole
-    /// table and `compact` rewrites the file, which is what used to stall every reader.
+    /// Idle-only (writer timeout tick): full-table prune write scan and possibly file compact,
+    /// neither of which may run inside a batch.
     pub(crate) fn prune_if_due(&self) {
         let last_prune_secs = LAST_PRUNE_SECS.load(Ordering::Relaxed);
         let now_secs = unix_now_secs();
@@ -383,8 +378,7 @@ impl MetadataCache {
             return;
         }
 
-        // `compact` needs `&mut Database`; skip the tick while a reader still holds a clone
-        // (retried on the next idle tick) instead of making readers wait for the rewrite.
+        // `compact` needs `&mut Database`; skip while any reader clone lives (retried next idle tick).
         let mut db = self.db.write();
         let Some(db) = Arc::get_mut(&mut db) else {
             return;

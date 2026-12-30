@@ -1,4 +1,6 @@
-//! Static image load into `LoadedImage`, including rotation.
+//! Static image load into `LoadedImage`: EXIF-thumbnail and RAW/WIC fast paths, static
+//! decoder routing, and the metadata pipeline (orientation, XMP crop, texture-side
+//! downscale, ICC, tonal).
 
 #![allow(unused_imports)]
 
@@ -59,8 +61,12 @@ impl LoadedImage {
     /// first pair is the oriented/cropped on-screen size, the second what the pixels actually
     /// are after the texture-side limit.
     ///
-    /// `prefetched_probe` is a probe the caller already ran (startup prewarm); `None` probes
-    /// the file here as usual.
+    /// `prefer_raw_thumbnail_or_scaled` forwards to the WIC RAW decode (true for grid/thumbnail
+    /// requests, false for Solo/Floating loads); `prefetched_probe` is a probe the caller
+    /// already ran (startup prewarm). An XMP crop forces a full-resolution decode
+    /// (`decode_side = None`); RAW also fills a missing ICC profile/EXIF orientation from WIC.
+    /// A maker-oriented WIC preview (`already_oriented`) clears the orientation so
+    /// `apply_visual_metadata` does not rotate it twice (non-RAW is always `false`).
     pub(crate) fn load_static_raw_rgba_with_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -77,13 +83,13 @@ impl LoadedImage {
             .xmp_adjustments
             .as_ref()
             .is_some_and(|adjustments| adjustments.has_crop);
-        // shortcut: a cropped image decodes at full resolution so the kept region stays sharp;
-        // a proportional pre-crop decode target is the upgrade if memory ever becomes a problem.
+        // A cropped image decodes at full resolution so the kept region stays sharp; a
+        // proportional pre-crop decode target is the upgrade if memory ever becomes a problem.
         let decode_side = if has_crop { None } else { max_texture_side };
 
         let (source_w, source_h, width, height, pixels, already_oriented) = if is_raw_image(path) {
-            // Vertical tiling slices this buffer, so when the caller wants a thumbnail it
-            // is only used if `thumbnail_is_useful` accepted it for the requested side.
+            // Vertical tiling slices this buffer, so the WIC decode only returns a thumbnail
+            // when `thumbnail_is_useful` (wic_raw) accepted it for the requested side.
             let decoded = load_wic_raw_rgba(
                 path,
                 decode_side.unwrap_or(0),
@@ -108,7 +114,8 @@ impl LoadedImage {
                 decoded.width,
                 decoded.height,
                 decoded.rgba,
-                // WIC never rotates frame pixels, but a maker-rotated preview is upright.
+                // WIC never rotates frame pixels (`frame_already_oriented` is always false
+                // and unread here), but a maker-rotated preview is upright.
                 decoded.thumbnail_already_oriented,
             )
         } else {
@@ -137,7 +144,7 @@ impl LoadedImage {
         Ok((display_w, display_h, width, height, pixels))
     }
 
-    /// Load a static image (JPG, PNG, WEBP, etc.)
+    /// Load a static image with default metadata options and no RAW thumbnail preference.
     #[allow(dead_code)]
     pub(crate) fn load_static(
         path: &Path,
@@ -155,6 +162,10 @@ impl LoadedImage {
     }
 
     /// [`Self::load_static`] with metadata options and the RAW thumbnail preference.
+    ///
+    /// Tries the embedded EXIF IFD1 thumbnail first when `0 < max_texture_side <=
+    /// MAX_EXIF_THUMBNAIL_TARGET_SIDE` (`try_load_exif_thumbnail` returns primary display dims
+    /// as `source_*`); otherwise `load_static_raw_rgba_with_options`.
     pub(crate) fn load_static_with_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -205,11 +216,12 @@ impl LoadedImage {
     }
 }
 
-/// Applies the enabled display metadata to decoded pixels, in the order that keeps quality:
-/// orientation, crop (still at full resolution), downscale to the texture side, then the
-/// colour/tonal work on the far smaller result. Without an XMP crop the downscale runs
-/// before the orientation rotation: the side limit bounds the long edge, which is invariant
-/// under 90°/270° swaps, so the rotation only has to touch the already-shrunk buffer.
+/// Applies the enabled display metadata to decoded pixels:
+/// - `Some(xmp_adjustments)`: orient -> crop (full resolution; fractions are relative to the
+///   *oriented* frame, matching `xmp_crop_display_dims`) -> downscale -> ICC -> tonal/small-angle
+///   rotation -> downscale again (rotation can grow the frame past the texture limit).
+/// - `None`: downscale -> orient (long edge is invariant under the 90°/270° axis swap).
+/// An ICC profile that cannot apply to RGBA (e.g. CMYK) leaves pixels untouched by design.
 pub(crate) fn apply_visual_metadata(
     pixels: Vec<u8>,
     width: u32,
@@ -219,8 +231,9 @@ pub(crate) fn apply_visual_metadata(
     visual: &EffectiveVisualMetadata,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let (pixels, width, height) = match &visual.xmp_adjustments {
-        // An XMP crop is expressed in stored-orientation coordinates, so orientation and crop
-        // must stay at full resolution ahead of the texture-side downscale.
+        // Crop fractions are relative to the *oriented* frame (`xmp_crop_display_dims` swaps
+        // the axes first), so orient before cropping; both stay at full resolution before
+        // the downscale so the kept region is cropped, not resampled.
         Some(adjustments) => {
             let (pixels, width, height) =
                 apply_orientation_rgba8(pixels, width, height, visual.orientation);
@@ -229,7 +242,7 @@ pub(crate) fn apply_visual_metadata(
                 downscale_to_texture_side(pixels, width, height, max_texture_side, filter)?;
             (pixels, width, height)
         }
-        // No XMP crop: downscale the stored frame first, then rotate the smaller result.
+        // No XMP adjustments: downscale the stored frame first, then rotate the smaller result.
         None => {
             let (width, height, pixels) =
                 downscale_to_texture_side(pixels, width, height, max_texture_side, filter)?;
@@ -240,7 +253,7 @@ pub(crate) fn apply_visual_metadata(
     let (mut pixels, mut width, mut height) = match &visual.icc_profile {
         Some(profile) => {
             let mut pixels = pixels;
-            // A profile that cannot apply to RGBA leaves the pixels untouched, by design.
+            // Ignore the error on purpose: an inapplicable profile leaves pixels untouched.
             let _ = apply_icc_to_srgb_rgba8(&mut pixels, width, height, profile);
             (pixels, width, height)
         }
@@ -261,6 +274,8 @@ pub(crate) fn apply_visual_metadata(
     Ok((width, height, pixels))
 }
 
+/// Aspect-preserving downscale to `max_texture_side` (no-op for `None`, 0, or already-fitting
+/// sizes); target dims come from `LoadedImage::target_dimensions`.
 fn downscale_to_texture_side(
     pixels: Vec<u8>,
     width: u32,
@@ -280,6 +295,10 @@ fn downscale_to_texture_side(
     Ok((target_w, target_h, resized))
 }
 
+/// Non-RAW static routing: native libwebp for `.webp`, turbojpeg for JPEG (`turbojpeg`
+/// feature), then `open_image_with_reasonable_limits` (zune-image for `ZUNE_STATIC_EXTENSIONS`,
+/// `image` crate otherwise). Failing fast paths fall through. NOTE: the RAW branch below is
+/// unreachable from the only caller (`load_static_raw_rgba_with_options` handles RAW first).
 fn decode_static_primary(
     path: &Path,
     max_texture_side: Option<u32>,
@@ -305,8 +324,8 @@ fn decode_static_primary(
     Ok((w, h, w, h, pixels))
 }
 
-/// RAW through WIC: `source_*` stay the full frame dims, the pixels may be a preview or a
-/// codec-scaled decode for small texture requests.
+/// RAW through WIC (fallback path only; see `decode_static_primary`): `source_*` stay the full
+/// frame dims, the pixels may be a preview or a codec-scaled decode for small texture requests.
 fn decode_raw_primary(
     path: &Path,
     max_texture_side: Option<u32>,

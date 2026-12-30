@@ -1,4 +1,4 @@
-//! Loading by media type against a texture-size limit.
+//! Load dispatch by extension (GIF, animated WebP/PNG, static) against the texture-side limit.
 
 #![allow(unused_imports)]
 
@@ -33,13 +33,9 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
-    /// Load an image with an optional maximum texture side constraint.
-    ///
-    /// If provided, oversized images/frames are downscaled to fit within `max_texture_side`
-    /// to avoid GPU texture creation crashes (common with wgpu validation).
-    ///
-    /// `downscale_filter` - Filter used when downscaling images to fit max texture size
-    /// `gif_filter` - Filter used when resizing GIF frames
+    /// Load an image with an optional texture-side limit: `None`/`Some(0)` means none; oversized
+    /// frames are downscaled to fit (avoiding GPU texture creation failures). `downscale_filter`
+    /// is for static/placeholder downscales, `gif_filter` for GIF/APNG/animated-WebP frames.
     #[allow(dead_code)]
     pub fn load_with_max_texture_side(
         path: &Path,
@@ -58,11 +54,10 @@ impl LoadedImage {
         )
     }
 
-    /// [`Self::load_with_max_texture_side`] with metadata options and the RAW thumbnail
-    /// preference.
-    ///
-    /// `prefetched_probe` carries a header probe the caller already ran (the startup
-    /// prewarm thread); every ordinary caller passes `None`.
+    /// [`Self::load_with_max_texture_side`] with metadata options and RAW thumbnail preference.
+    /// Dispatch is by extension (GIF; WebP -> animated then static; animated PNG -> APNG then
+    /// static; else static). `prefetched_probe` is an already-run header probe (startup prewarm
+    /// only; all other callers pass `None`) so static decode skips re-probing.
     pub fn load_with_max_texture_side_and_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -75,8 +70,8 @@ impl LoadedImage {
         if extension_is(path, "gif") {
             Self::load_gif_with_options(path, max_texture_side, gif_filter, opts)
         } else if extension_is(path, "webp") {
-            // Try loading as animated WEBP; fall back to static if decoding
-            // fails or the file contains only a single frame.
+            // Animated WebP first; error or single-frame animation falls back to static (a
+            // single-frame animation is decoded twice: animation probe, then static).
             match Self::load_animated_webp_with_options(path, max_texture_side, gif_filter, opts) {
                 Ok(img) if img.frame_count() > 1 => Ok(img),
                 _ => Self::load_static_with_options(
@@ -89,8 +84,7 @@ impl LoadedImage {
                 ),
             }
         } else if extension_is(path, "png") && Self::is_animated_png(path) {
-            // Animated PNG: full animation, streamed by callers that probe first;
-            // fall back to the static (poster/first-frame) decode on any failure.
+            // Animated PNG: full animation; error or single frame falls back to the static decode.
             match Self::load_apng_with_options(path, max_texture_side, gif_filter, opts) {
                 Ok(img) if img.frame_count() > 1 => Ok(img),
                 _ => Self::load_static_with_options(
@@ -114,12 +108,10 @@ impl LoadedImage {
         }
     }
 
-    /// First frame only for every animated format: what a thumbnail needs.
-    ///
-    /// A GIF thumbnail through the full loader counts every frame and composites a whole window
-    /// first (a 35 MB / 144-frame GIF costs ~0.6 s of CPU per tile). Thumbnails only ever draw
-    /// frame one, and the full animation is loaded separately by the focused-item path, so this
-    /// reads the header and decodes exactly one frame.
+    /// First frame only for every animated format (GIF, APNG, animated WebP); static files fall
+    /// through to the normal full decode. A full-loader GIF thumbnail counts every frame and
+    /// composites a whole window first (a 35 MB / 144-frame GIF costs ~0.6 s CPU per tile), while
+    /// thumbnails draw frame one and the focused item loads the full animation separately.
     #[allow(dead_code)]
     pub fn load_first_frame_thumbnail(
         path: &Path,
@@ -161,9 +153,8 @@ impl LoadedImage {
         }
     }
 
-    /// Read the GIF header and composite its first frame. `total_frames` stays unknown (1):
-    /// the caller detects animation from the extension, and the seekbar comes from the
-    /// full-animation load.
+    /// Read the GIF header and composite its first frame; `frame_count()` is 1 (total unknown).
+    /// Animation is detected from the extension; the seekbar comes from the full/stream load.
     #[allow(dead_code)]
     pub(crate) fn load_gif_first_frame(
         path: &Path,
@@ -178,6 +169,9 @@ impl LoadedImage {
         )
     }
 
+    /// [`Self::load_gif_first_frame`] with metadata options. `original_*` are the effective
+    /// display dims (orientation/crop aware, from `probe_effective_visual_from_path`), not the
+    /// logical screen size; the visual metadata is applied by `screen_frame_with_visual`.
     pub(crate) fn load_gif_first_frame_with_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -235,8 +229,8 @@ impl LoadedImage {
         })
     }
 
-    /// Scale a logical screen size down to the texture budget: `(width, height)` as-is when it
-    /// already fits, otherwise the congruent size inside `max_texture_side`.
+    /// Aspect-preserving rounded size in `max_texture_side` (`None`/`Some(0)`/fitting = unchanged;
+    /// scaled sides >= 1). Assumes non-zero input: a zero side collapses to 1 if the other exceeds.
     pub(crate) fn target_dimensions(
         width: u32,
         height: u32,

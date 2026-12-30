@@ -1,8 +1,10 @@
-//! Header-only dimension probing.
+//! Dimension probing without decoding pixels.
 //!
 //! Dimensions are reported as the *display* size: the stored frame size with the enabled
-//! metadata (EXIF/XMP orientation, XMP crop) applied. The raw frame size stays available for
-//! callers that decode pixels, because that is what the bitstream actually contains.
+//! metadata (EXIF/XMP orientation, XMP crop) applied. The raw stored size stays available for
+//! callers that decode pixels, because that is what the bitstream contains. RAW containers go
+//! through one WIC decoder open (`GetSize()` plus optional orientation); everything else uses
+//! `imagesize` plus the container metadata parsers.
 
 #![allow(unused_imports)]
 
@@ -59,8 +61,8 @@ pub struct ProbedImageDims {
     /// Display size the XMP crop keeps, when there is one.
     pub crop_width: u32,
     pub crop_height: u32,
-    /// Only filled by [`probe_image`] (decoders that apply the profile): a pure dimension
-    /// probe never reads ICC and always reports `false`.
+    /// Only filled by [`probe_image`] (decoders that apply the profile) and only when
+    /// `opts.icc` is on: a pure dimension probe never reads ICC and always reports `false`.
     pub has_icc_profile: bool,
     /// The [`crate::image_metadata::probe_flags`] bits this probe consulted.
     pub probed_flags: u8,
@@ -73,8 +75,8 @@ pub(crate) struct ProbedImage {
     pub(crate) visual: EffectiveVisualMetadata,
 }
 
-/// Fast image dimension probe using header-only parsing.
-/// Returns `None` when dimensions are unavailable or cannot fit in `u32`.
+/// Dimension probe returning the *display* size (orientation/crop applied). `None` when
+/// dimensions are unavailable, zero, or cannot fit in `u32`.
 pub fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
     probe_image_dimensions_with_options(path, &MetadataOptions::default())
 }
@@ -89,8 +91,9 @@ pub fn probe_image_dimensions_with_options(
 
 /// The full probe result: raw frame size plus the orientation/crop it carries.
 ///
-/// Pure dimension probe: ICC, IPTC and C2PA are never read, because none of them changes
-/// layout size. Callers that also need the display transform use [`probe_image`].
+/// Pure dimension probe (`MetadataOptions::for_dimension_probe` keeps only EXIF, XMP
+/// orientation/crop and makernotes): ICC, IPTC and C2PA are never read, because none of them
+/// changes layout size. Callers that also need the display transform use [`probe_image`].
 pub fn probe_image_dim_info(path: &Path, opts: &MetadataOptions) -> Option<ProbedImageDims> {
     probe_image_inner(path, opts, false).map(|probed| probed.dims)
 }
@@ -183,8 +186,10 @@ fn probe_image_inner(
 }
 
 /// Stored frame dimensions for a RAW container, plus the WIC orientation when the container
-/// parsers left it unknown: one WIC decoder open answers both. The orientation is merged into
-/// `summary` exactly where the WIC metadata fallback would have put it.
+/// parsers left it unknown: one WIC decoder open answers both (`want_orientation` is false
+/// when `summary` already carries an orientation, which skips the metadata query). The
+/// orientation is merged into `summary` exactly where `merge_wic_raw_fallback` puts it.
+/// Falls back to `imagesize` when WIC fails or reports 0x0.
 fn probe_raw_dimensions_with_orientation(
     path: &Path,
     summary: &mut ImageMetadataSummary,
@@ -237,6 +242,7 @@ pub(crate) fn probe_raw_dimensions(path: &Path) -> Option<(u32, u32)> {
     probe_imagesize_dimensions(path)
 }
 
+/// `imagesize` crate header parse; rejects zero or >u32 dimensions.
 fn probe_imagesize_dimensions(path: &Path) -> Option<(u32, u32)> {
     let size = imagesize::size(path).ok()?;
     let width = u32::try_from(size.width).ok()?;
