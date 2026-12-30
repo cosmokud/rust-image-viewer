@@ -1,10 +1,16 @@
-//! EXIF parsing on top of `kamadak-exif`, with a direct TIFF fallback for quirky RAW
-//! variants (`IIU\0`, `IIRO`, `IIRS`) that the generic parser rejects.
+//! EXIF parsing on top of `kamadak-exif`, with a direct IFD0 Orientation fallback for quirky
+//! RAW TIFF variants (`IIU\0`, `IIRO`, `IIRS`) that the generic parser rejects.
+//!
+//! `parse_exif` returns `None` only for input shorter than 8 bytes; an 8+ byte blob kamadak
+//! rejects still yields `Some(ExifSummary)` carrying just the fallback orientation (and empty
+//! fields), so `summary.exif.is_some()` alone does not mean any EXIF field parsed.
 
 use exif::{In, Tag, Value};
 
 use super::types::ExifSummary;
 
+// Cap on rendered `(tag (ifd), value)` rows; the structured summary fields are extracted before
+// the rendered-rows loop.
 const MAX_FIELDS: usize = 128;
 
 pub fn parse_exif(tiff: &[u8]) -> Option<ExifSummary> {
@@ -13,6 +19,8 @@ pub fn parse_exif(tiff: &[u8]) -> Option<ExifSummary> {
     }
     let reader = exif::Reader::new();
     let parsed = reader.read_raw(tiff.to_vec());
+    // Salvage kamadak's PartialResult (e.g. a malformed trailing IFD) instead of dropping all
+    // fields; other errors fall through to the fallback orientation only.
     let exif = match parsed {
         Ok(exif) => Some(exif),
         Err(exif::Error::PartialResult(partial)) => Some(partial.into_inner().0),
@@ -27,6 +35,7 @@ pub fn parse_exif(tiff: &[u8]) -> Option<ExifSummary> {
         return Some(summary);
     };
 
+    // Orientation only overrides the fallback when kamadak yields a value in 1..=8.
     if let Some(field) = exif.get_field(Tag::Orientation, In::PRIMARY) {
         if let Some(value) = field.value.get_uint(0) {
             if (1..=8).contains(&value) {
@@ -39,6 +48,7 @@ pub fn parse_exif(tiff: &[u8]) -> Option<ExifSummary> {
     summary.lens_make = text_field(&exif, Tag::LensMake);
     summary.lens_model = text_field(&exif, Tag::LensModel);
     summary.software = text_field(&exif, Tag::Software);
+    // Precedence: DateTimeOriginal > DateTime > DateTimeDigitized.
     summary.date_time = text_field(&exif, Tag::DateTimeOriginal)
         .or_else(|| text_field(&exif, Tag::DateTime))
         .or_else(|| text_field(&exif, Tag::DateTimeDigitized));
@@ -76,6 +86,8 @@ pub fn parse_exif(tiff: &[u8]) -> Option<ExifSummary> {
     Some(summary)
 }
 
+// ASCII parts join with " "; non-ASCII values fall back to `display_as(tag)`. Trims NUL and
+// space, and treats an all-blank result as absent.
 fn text_field(exif: &exif::Exif, tag: Tag) -> Option<String> {
     let field = exif.get_field(tag, In::PRIMARY)?;
     let text = match &field.value {
@@ -94,6 +106,8 @@ fn text_field(exif: &exif::Exif, tag: Tag) -> Option<String> {
     }
 }
 
+// Zero denominator maps to 0.0 (never NaN); Rational/SRational use the first element, and
+// Short/Long are accepted as direct numeric values.
 fn rational_to_f32(value: &Value) -> Option<f32> {
     match value {
         Value::Rational(values) => values.first().map(|r| {
@@ -116,12 +130,15 @@ fn rational_to_f32(value: &Value) -> Option<f32> {
     }
 }
 
+// Some only when both latitude and longitude parse; formatted with 6 decimals.
 fn gps_string(exif: &exif::Exif) -> Option<String> {
     let lat = gps_coordinate(exif, Tag::GPSLatitude, Tag::GPSLatitudeRef)?;
     let lon = gps_coordinate(exif, Tag::GPSLongitude, Tag::GPSLongitudeRef)?;
     Some(format!("{lat:.6}, {lon:.6}"))
 }
 
+// DMS rationals in In::PRIMARY, denom 0 -> 0.0; the ref value (via display_value) negates on
+// S/W case-insensitively. Only Value::Rational (not SRational) with >= 3 components is read.
 fn gps_coordinate(exif: &exif::Exif, value_tag: Tag, ref_tag: Tag) -> Option<f64> {
     let field = exif.get_field(value_tag, In::PRIMARY)?;
     let Value::Rational(parts) = &field.value else {
@@ -149,7 +166,9 @@ fn gps_coordinate(exif: &exif::Exif, value_tag: Tag, ref_tag: Tag) -> Option<f64
     Some(degrees)
 }
 
-/// Minimal direct IFD0 Orientation reader for TIFF variants kamadak-exif rejects.
+/// Minimal direct IFD0 Orientation reader for TIFF variants kamadak-exif rejects. Checks only
+/// the `II`/`MM` byte order (no magic validation), requires IFD0 count in `1..=512`, and reads
+/// tag 0x0112's inline value as a u16 regardless of field type.
 fn fallback_orientation(tiff: &[u8]) -> Option<u8> {
     if tiff.len() < 8 {
         return None;

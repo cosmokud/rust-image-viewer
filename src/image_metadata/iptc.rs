@@ -1,8 +1,11 @@
-//! IPTC IIM (Information Interchange Model) parser: `0x1C <record> <dataset> <len>`.
+//! IPTC IIM (Information Interchange Model) parser: `0x1C <record> <dataset> <u16 BE len>`.
+//! A length with bit 0x8000 set is the extended form: the low 15 bits give how many following
+//! bytes (1..=4) hold the big-endian actual length.
 
 use super::types::IptcSummary;
 
 const MARKER: u8 = 0x1C;
+// Hard stop after 4096 parsed datasets; also bounds bytewise resync scans on garbage.
 const MAX_DATASETS: usize = 4096;
 
 pub fn parse_iptc(data: &[u8]) -> Option<IptcSummary> {
@@ -14,6 +17,7 @@ pub fn parse_iptc(data: &[u8]) -> Option<IptcSummary> {
     let mut i = 0usize;
     let mut datasets = 0usize;
 
+    // Resync bytewise on MARKER so leading/trailing garbage does not abort the whole stream.
     while i < data.len() && datasets < MAX_DATASETS {
         if data[i] != MARKER {
             i += 1;
@@ -42,6 +46,7 @@ pub fn parse_iptc(data: &[u8]) -> Option<IptcSummary> {
             length = value;
             i += length_bytes;
         }
+        // Truncated payload: stop here but keep the datasets already parsed.
         if i + length > data.len() {
             break;
         }
@@ -49,6 +54,8 @@ pub fn parse_iptc(data: &[u8]) -> Option<IptcSummary> {
         i += length;
         datasets += 1;
 
+        // Record 1:90 is CodedCharacterSet; only the exact UTF-8 escape "ESC % G" flips
+        // decoding. Only record 2 (Application Record) contributes summary fields.
         if record == 1 && dataset == 90 {
             utf8 = value == b"ESC % G";
             continue;
@@ -61,6 +68,7 @@ pub fn parse_iptc(data: &[u8]) -> Option<IptcSummary> {
         if text.is_empty() {
             continue;
         }
+        // Record-2 scalars are last-wins; keywords accumulate.
         match dataset {
             25 => summary.keywords.push(text.clone()),
             120 => summary.caption = Some(text.clone()),
@@ -87,6 +95,7 @@ pub fn parse_iptc(data: &[u8]) -> Option<IptcSummary> {
     }
 }
 
+// UTF-8 lossy only when the coded charset announced it; otherwise Windows-1252.
 fn decode_text(value: &[u8], utf8: bool) -> String {
     if utf8 {
         return String::from_utf8_lossy(value).into_owned();
@@ -94,6 +103,8 @@ fn decode_text(value: &[u8], utf8: bool) -> String {
     value.iter().map(|b| cp1252_char(*b)).collect()
 }
 
+// Windows-1252 0x80..=0x9F table; undefined slots map to the matching C1 control char (the
+// table keeps the raw code point, e.g. 0x81 -> U+0081, rather than replacing it).
 fn cp1252_char(byte: u8) -> char {
     const HIGH: [char; 32] = [
         '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -108,6 +119,7 @@ fn cp1252_char(byte: u8) -> char {
     }
 }
 
+// Subset of record 1/2 dataset names; unknown pairs render as "Dataset".
 fn dataset_name(record: u8, dataset: u8) -> &'static str {
     match (record, dataset) {
         (2, 5) => "ObjectName",

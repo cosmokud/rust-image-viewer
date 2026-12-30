@@ -1,4 +1,4 @@
-//! `MangaTextureCache`: the uploaded texture LRU used by the manga view.
+//! `MangaTextureCache`: pinned + unpinned LRU of uploaded manga textures, byte-budgeted.
 
 #![allow(unused_imports)]
 
@@ -32,25 +32,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// LRU-style texture cache for manga mode.
-/// Keeps track of usage order for eviction.
+/// Texture cache for manga mode: pinned entries, LRU for the rest, `max_bytes` as sole eviction trigger.
 pub struct MangaTextureCache {
-    /// Non-evictable entries for currently visible indices.
+    /// Entries for indices the caller pinned (visible); `evict_to_capacity` never touches this map.
     pub(crate) pinned_entries: HashMap<usize, MangaTextureEntry>,
     /// Evictable entries, ordered by recency.
     pub(crate) unpinned_entries: LruCache<usize, MangaTextureEntry>,
     /// Budget for resident texture memory. The only eviction trigger: nothing is released
     /// while the cache fits, and there is no entry-count ceiling.
     pub(crate) max_bytes: usize,
-    /// Indices that should not be evicted while still visible.
+    /// Indices routed to `pinned_entries` by `insert_entry`; moved between maps by `set_pinned_indices`.
     pub(crate) pinned_indices: HashSet<usize>,
-    /// Running total of `MangaTextureEntry::resident_bytes` over both maps. Every mutation keeps
-    /// it in sync, so the budget check is O(1) instead of walking every resident entry.
+    /// Running total of `MangaTextureEntry::resident_bytes` over both maps, kept in sync by every
+    /// mutation so the budget check is O(1).
     pub(crate) resident_total_bytes: usize,
 }
 
-/// Approximate bytes one uploaded texture occupies: RGBA plus the mip-chain allowance, since
-/// mipmaps are on by default for thumbnails and add about a third.
+/// Approx GPU bytes per uploaded texture: RGBA × 4/3 to budget the mip chain.
 fn upload_bytes(width: u32, height: u32) -> usize {
     let base = (width as usize)
         .saturating_mul(height as usize)
@@ -59,7 +57,7 @@ fn upload_bytes(width: u32, height: u32) -> usize {
 }
 
 impl MangaTileSlot {
-    /// CPU source (kept for instant re-upload) plus its GPU texture when one exists.
+    /// RGBA of `source` (kept for instant re-upload) plus `upload_bytes` of its dims when `gpu` is `Some`.
     fn resident_bytes(&self) -> usize {
         let [width, height] = self.source.size;
         let cpu = width.saturating_mul(height).saturating_mul(4);
@@ -70,9 +68,9 @@ impl MangaTileSlot {
     }
 }
 
-/// One horizontal strip slot inside a vertically-tiled manga texture entry.
-/// `source` remains in RAM for instant GPU re-upload when scrolling back; `gpu` is lazily
-/// created for visible tiles and evicted (`None`) when far outside the viewport.
+/// One horizontal strip slot of a vertically-tiled entry. `y_start`/`height` are pixel offsets
+/// in the full image; slots are contiguous and ordered. `source` stays in RAM for re-upload;
+/// `gpu` is lazily created for visible tiles and evicted (`None`) when far off-screen.
 #[derive(Clone)]
 pub struct MangaTileSlot {
     pub y_start: u32,
@@ -81,7 +79,7 @@ pub struct MangaTileSlot {
     pub gpu: Option<egui::TextureHandle>,
 }
 
-/// Vertically tiled representation of a tall static manga/webtoon page.
+/// Vertically tiled page: `slots` from `slice_rgba_into_vertical_tiles`, `tile_height` their slice height.
 #[derive(Clone)]
 pub struct TiledMangaTexture {
     pub tile_height: u32,
@@ -101,10 +99,11 @@ pub(crate) struct MangaTextureEntry {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) media_type: MangaMediaType,
-    /// Mipmaps were suppressed by temporary navigation/budget gating; settle upgrades re-request.
+    /// Uploaded without mipmaps because the upload policy deferred them (temporary navigation or
+    /// frame-budget gating); the settled upgrade path re-requests (`is_mipmap_deferred_for_path`).
     pub(crate) mipmap_deferred: bool,
-    /// True when the uploaded texture already contains the media's full native source resolution
-    /// (not downscaled). Prevents upgrade loops when the locked Masonry layout uses fallback dims.
+    /// Best resolution available: full native source dims, or a video thumbnail capped below
+    /// `requested_side`. Prevents upgrade loops/spinners when Masonry uses fallback dims.
     pub(crate) full_resolution: bool,
 }
 
@@ -138,8 +137,8 @@ impl MangaTextureEntry {
         self.height
     }
 
-    /// Bytes this entry keeps alive: one texture for a single tile, or every tiled slot's CPU
-    /// source plus whichever slots currently hold a GPU texture.
+    /// Estimated bytes this entry accounts for: `upload_bytes` for a `Single` texture; for
+    /// `Tiled`, every slot's CPU `source` plus `upload_bytes` for slots holding a GPU handle.
     pub(crate) fn resident_bytes(&self) -> usize {
         match &self.kind {
             MangaTextureKind::Single(_) => upload_bytes(self.width, self.height),
@@ -276,9 +275,9 @@ impl MangaTextureCache {
         self.pinned_indices = new_pinned;
     }
 
-    /// Increment frame counter (call once per frame).
+    /// No-op kept for the once-per-frame caller: `LruCache` updates recency on access.
     pub fn tick(&mut self) {
-        // LruCache updates recency on access, so no per-frame bookkeeping is needed.
+        // No per-frame bookkeeping: `LruCache` recency updates happen on access.
     }
 
     pub fn get_texture_info_for_path(
@@ -424,8 +423,9 @@ impl MangaTextureCache {
         })
     }
 
-    /// Upload a lazily-created GPU handle into one tiled slot and account for its bytes.
-    /// Returns `false` if the entry, path, or slot no longer matches.
+    /// Upload a lazily-created GPU handle into one tiled slot and account its bytes in
+    /// `resident_total_bytes`; false if entry/path/slot no longer matches. Does NOT evict: a tiled
+    /// GPU upload can exceed `max_bytes` until the next insert or `set_max_bytes` evicts.
     pub fn set_tiled_slot_gpu(
         &mut self,
         index: usize,
@@ -494,6 +494,8 @@ impl MangaTextureCache {
         indices
     }
 
+    /// Drop GPU handles of tiled slots outside `keep_range` (`None` = all), subtract their bytes,
+    /// and return how many were freed; CPU `source` images stay for re-upload.
     pub fn evict_tiled_gpu_handles_except(
         &mut self,
         index: usize,
@@ -533,8 +535,7 @@ impl MangaTextureCache {
             .is_some_and(|entry| entry.path.as_path() == path)
     }
 
-    /// Insert a single texture into the cache with explicit media type.
-    /// Returns evicted indices if cache was full.
+    /// Insert a single-texture entry (`mipmap_deferred = false`); returns indices evicted to fit `max_bytes`.
     pub fn insert_with_type(
         &mut self,
         index: usize,
@@ -549,8 +550,8 @@ impl MangaTextureCache {
         )
     }
 
-    /// Insert a single texture plus whether mipmap generation was deferred by temporary gating.
-    /// Returns evicted indices when the byte budget forced entries out.
+    /// Insert a single-texture entry recording deferred mipmap gating; returns indices evicted
+    /// to fit `max_bytes`.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_with_type_with_mipmap_deferred(
         &mut self,
@@ -575,8 +576,7 @@ impl MangaTextureCache {
         self.insert_entry(index, entry)
     }
 
-    /// Insert a vertically-tiled tall texture entry into the cache.
-    /// Returns evicted indices if cache was full.
+    /// Insert a vertically-tiled tall texture entry; returns indices evicted to fit `max_bytes`.
     pub fn insert_tiled(
         &mut self,
         index: usize,
@@ -599,8 +599,8 @@ impl MangaTextureCache {
         self.insert_entry(index, entry)
     }
 
-    /// Update an existing texture in the cache (for video frame updates).
-    /// Does not evict anything, just replaces the existing entry.
+    /// Replace an entry with a fresh `Single` texture + dims (video frames), updating bytes and
+    /// bumping unpinned LRU recency. Never evicts; false when index or path does not match.
     pub fn update_texture(
         &mut self,
         index: usize,
@@ -627,7 +627,7 @@ impl MangaTextureCache {
         true
     }
 
-    /// Remove an entry from the cache.
+    /// Remove an entry from either map, drop its pin, and subtract its resident bytes.
     pub fn remove(&mut self, index: usize) {
         let freed_bytes = self
             .peek_entry(index)
@@ -638,12 +638,12 @@ impl MangaTextureCache {
         self.resident_total_bytes = self.resident_total_bytes.saturating_sub(freed_bytes);
     }
 
-    /// Check if cache is empty.
+    /// True when neither map holds an entry.
     pub fn is_empty(&self) -> bool {
         self.total_entries() == 0
     }
 
-    /// Get indices of all cached textures.
+    /// Test helper: indices across both maps (pinned first, then unpinned LRU order).
     #[cfg(test)]
     pub fn cached_indices(&self) -> Vec<usize> {
         let mut indices = Vec::with_capacity(self.total_entries());

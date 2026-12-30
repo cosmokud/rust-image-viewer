@@ -6,8 +6,7 @@ use std::sync::Arc;
 /// Height of each vertical strip tile in pixels (power of two, well within common GPU limits).
 pub const MANGA_TILE_HEIGHT: u32 = 2048;
 
-/// Minimum height before a tall aspect-ratio strip triggers vertical tiling even if
-/// `height <= max_texture_side`.
+/// Height threshold (strictly greater) above which a tall aspect strip tiles even below max_texture_side.
 pub const MANGA_TALL_TILE_MIN_HEIGHT: u32 = 4096;
 
 /// Minimum `height / width` ratio required to trigger aspect-based vertical tiling.
@@ -31,7 +30,8 @@ impl DecodedTile {
     }
 }
 
-/// Returns `true` when an image should be split into contiguous vertical tile strips.
+/// True when an image splits into vertical tile strips: too tall for `max_texture_side`, or
+/// `height > MANGA_TALL_TILE_MIN_HEIGHT` with aspect >= `MANGA_TALL_ASPECT_RATIO`; zero dims never tile.
 pub fn should_tile_vertically(width: u32, height: u32, max_texture_side: u32) -> bool {
     if width == 0 || height == 0 {
         return false;
@@ -43,11 +43,10 @@ pub fn should_tile_vertically(width: u32, height: u32, max_texture_side: u32) ->
             && height >= width.saturating_mul(MANGA_TALL_ASPECT_RATIO))
 }
 
-/// Computes target `(width, height)` for a tall tiled image.
-///
-/// Unlike single-texture downscaling, this caps only the horizontal width to
-/// `target_width_side.min(max_texture_side)` so tall pages (e.g. `800x20000`) stay sharp across
-/// their full width, while clamping total RGBA byte footprint safely within `max_total_bytes`.
+/// Target `(width, height)` for a tall tiled image: caps only width (to
+/// `target_width_side.min(max_texture_side)`; `0` = `max_texture_side`) so tall pages like
+/// `800x20000` stay sharp across full width, then scales both sides down if the RGBA footprint
+/// exceeds `max_total_bytes` (needs >= 4, else `(0, 0)`).
 pub fn compute_tall_tiled_dimensions(
     width: u32,
     height: u32,
@@ -93,9 +92,9 @@ pub fn compute_tall_tiled_dimensions(
     (out_w, out_h)
 }
 
-/// Slices a tight unmultiplied RGBA buffer (`width * height * 4` bytes) into contiguous horizontal
-/// `DecodedTile` strips of up to `tile_height` rows, converting each strip into `egui::ColorImage`
-/// on the calling worker thread.
+/// Slice a tight unmultiplied RGBA buffer (`width * height * 4` bytes) into contiguous
+/// `DecodedTile` strips of up to `tile_height` rows, converting each to `egui::ColorImage` on
+/// the calling worker thread. Empty on zero dims, size overflow or length mismatch.
 pub fn slice_rgba_into_vertical_tiles(
     width: u32,
     height: u32,
@@ -140,10 +139,10 @@ pub fn slice_rgba_into_vertical_tiles(
     tiles
 }
 
-/// Computes the inclusive range of vertical tile indices intersecting `[viewport_top, viewport_bottom]`,
-/// expanded symmetrically by `margin_tiles` (clamped to `[0, tile_count - 1]`).
-///
-/// Returns `None` when the image does not intersect the viewport or inputs are degenerate.
+/// Inclusive vertical tile range intersecting `[viewport_top, viewport_bottom]`, expanded by
+/// `margin_tiles` tiles each side (clamped `[0, tile_count - 1]`). `image_rect_*`/`viewport_*`
+/// are screen-space points; `total_image_height`/`tile_height` are pixels. `None` on degenerate
+/// or non-finite input, or when the image misses the viewport.
 pub fn visible_tile_range(
     image_rect_top: f32,
     image_rect_height: f32,
@@ -193,9 +192,9 @@ pub fn visible_tile_range(
     Some(start..=end)
 }
 
-/// Computes which tiles stay resident in GPU memory for a tiled entry given a viewport keep margin
-/// measured in viewport heights (`viewport_padding`, e.g. `2.0`). Tiles outside the returned range
-/// (or all tiles if `None`) are safe to evict from GPU VRAM.
+/// Tile range to keep resident in GPU memory: `viewport_top/bottom` padded by
+/// `viewport_padding` viewport heights each side (negative clamped to 0), then `visible_tile_range`.
+/// Outside the range (or `None`) GPU handles can drop; CPU sources stay for re-upload.
 pub fn eviction_keep_tile_range(
     image_rect_top: f32,
     image_rect_height: f32,
@@ -337,7 +336,7 @@ mod tests {
         let vp_top = 0.0f32;
         let vp_bottom = 1080.0f32;
 
-        // Top of image aligned with top of viewport: only tile 0 visible, +1 margin -> 0..=1.
+        // Top of image aligned with top of viewport: tile 0 visible (margin 0 -> 0..=0, margin 1 -> 0..=1).
         assert_eq!(
             visible_tile_range(0.0, 20_000.0, vp_top, vp_bottom, total_h, tile_h, 0),
             Some(0..=0)
@@ -367,8 +366,7 @@ mod tests {
             Some(1..=4)
         );
 
-        // Scaled display height (2x minification: 20,000px drawn into 10,000pt).
-        // Viewport 0..1080 covers image pixels 2000..4160 -> tiles 0, 1, 2.
+        // Scaled: 20,000 px into 10,000 pt (2 px/pt); viewport 0..1080 covers px 2000..4160 -> tiles 0..=2.
         assert_eq!(
             visible_tile_range(-1000.0, 10_000.0, vp_top, vp_bottom, total_h, tile_h, 0),
             Some(0..=2)
@@ -384,9 +382,8 @@ mod tests {
             None
         );
 
-        // Eviction keep range (> 2 viewport heights away from 0..1080 keeps -2160..3240).
-        // When scrolled to y=0 (image_rect_top=0): keep window covers img y 0..3240 -> tiles 0..=1 (+1 margin -> 0..=2).
-        // Tiles 3..=9 should be evicted.
+        // Eviction keep range pads viewport by 2x its height: [-2160, 3240]. At
+        // image_rect_top=0 that covers image y 0..3240 -> tiles 0..=1 (+1 margin -> 0..=2); 3..=9 evicted.
         let keep_at_top =
             eviction_keep_tile_range(0.0, 20_000.0, vp_top, vp_bottom, total_h, tile_h, 2.0, 1)
                 .expect("top keep range");
@@ -394,7 +391,7 @@ mod tests {
         assert!(!keep_at_top.contains(&3));
         assert!(!keep_at_top.contains(&9));
 
-        // When page is > 2 viewport heights off-screen (e.g., image_rect_top = -23_000), keep range is None -> evict all.
+        // Page > 2 viewport heights above the viewport (rect top -23_000, bottom -3000): None -> evict all.
         assert_eq!(
             eviction_keep_tile_range(
                 -23_000.0, 20_000.0, vp_top, vp_bottom, total_h, tile_h, 2.0, 1

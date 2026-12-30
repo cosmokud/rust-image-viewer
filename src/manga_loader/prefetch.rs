@@ -1,4 +1,4 @@
-//! Preload/prefetch window maths.
+//! Prefetch pass: windows, capacity hint, jump prime, enqueue/merge, retarget, trim.
 
 #![allow(unused_imports)]
 
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Preload counts (ahead, behind) from the applied visible-item signal.
+    /// Preload counts `(ahead, behind)` in items from `visible_page_count` (min 1).
     pub(crate) fn calculate_preload_counts(&self) -> (usize, usize) {
         let visible_items = self.visible_page_count.max(1);
         let ahead = visible_items
@@ -46,6 +46,8 @@ impl MangaLoader {
         (ahead, behind)
     }
 
+    /// Strip counts `(behind, ahead)`: `ceil(visible × multiplier)`, min 1 each. Tuple order is
+    /// the opposite of `effective_preload_counts`/`calculate_preload_counts` (`(ahead, behind)`).
     pub(crate) fn strip_window_counts(visible_item_equivalent: f32) -> (usize, usize) {
         let visible = visible_item_equivalent.max(1.0);
         let behind = (visible * STRIP_PRELOAD_LOOK_BEHIND_MULTIPLIER)
@@ -69,8 +71,9 @@ impl MangaLoader {
         }
     }
 
-    /// Dimension-probe window around the anchor, biased by scroll direction.
-    /// Grid layouts get row-scaled 384/768 caps; strip gets its fractional look window.
+    /// Probe window `(behind, ahead)` around `demand.anchor_index`, scroll-biased. Grid: forward
+    /// `max(visible×2, rows×8)`, backward `max(visible, rows×4)`, capped 384×rows / 768×rows;
+    /// strip: fractional look window.
     pub(crate) fn probe_window(demand: &Demand<'_>) -> (usize, usize) {
         if demand.layout.is_grid() {
             let rows = demand.masonry_rows.clamp(2, 100);
@@ -101,7 +104,9 @@ impl MangaLoader {
         }
     }
 
-    /// Entry-count capacity target: visible density × zoom tier, byte-clamped for grid layouts.
+    /// Capacity hint (not an eviction bound: the cache evicts by bytes): grid `visible×(3+rows)×zoom`
+    /// (byte-clamped), strip `visible×5×zoom`; `preserve_recent_cache` floors at 7/8 of previous
+    /// target (or visible count).
     pub(crate) fn cache_capacity_target(
         visible_indices_count: usize,
         demand: &Demand<'_>,
@@ -163,6 +168,7 @@ impl MangaLoader {
             target = target.min(byte_limited_capacity.max(keep_floor));
         }
 
+        // Retain floor: preserving keeps >= 7/8 of the previous target (or visible count).
         if demand.preserve_recent_cache {
             let retain_floor = demand
                 .previous_cache_capacity
@@ -180,7 +186,7 @@ impl MangaLoader {
         Self::strip_window_counts(visible_item_equivalent)
     }
 
-    /// Jump-prime window (behind, ahead) for a destination far from the current demand.
+    /// Jump-prime window `(behind, ahead)` from the last demand's `last_*` layout fields.
     pub(crate) fn prime_window(&self) -> (usize, usize) {
         if self.last_layout.is_grid() {
             let rows = self.last_masonry_rows.clamp(2, 100);
@@ -194,8 +200,9 @@ impl MangaLoader {
         }
     }
 
-    /// Load a navigation destination before the viewport actually arrives there.
-    /// Same windows and priority path as a `demand` at that index, minus the cache plan.
+    /// Load a navigation destination (`index` clamped) before it arrives: `prime_window` probes
+    /// plus a retarget-less `prefetch` anchored at it (`PRIORITY_JUMP_TARGET`); adds work without
+    /// touching the queue's current screen order, no demand cache plan.
     pub fn prime(
         &mut self,
         image_list: &[PathBuf],
@@ -214,8 +221,8 @@ impl MangaLoader {
         let target_texture_side =
             Self::quantize_target_texture_side(target_texture_side, max_texture_side);
         self.rearm_failed_in_window(image_list, start, end);
-        // The destination is the only on-screen tile of a prime; the queue's own screen is
-        // somewhere else, so the pass adds work without retargeting (or dropping) anything.
+        // No `visible`, `retarget: false`: `anchor` is the only on-screen tile and nothing is
+        // re-keyed or dropped.
         let screen = ScreenView {
             visible: &[],
             anchor: index,
@@ -234,6 +241,9 @@ impl MangaLoader {
         );
     }
 
+    /// Apply one screen view: retarget/window update, drop or re-arm left-window indices, revive
+    /// due videos, then enqueue missing decodes (visible first, then window order) under the
+    /// in-flight cap and trim overflow. `screen.anchor` is not clamped to `image_list.len()`.
     pub(crate) fn prefetch(
         &mut self,
         image_list: &[PathBuf],
@@ -248,8 +258,9 @@ impl MangaLoader {
             return;
         }
 
-        // Deliberately unclamped: an anchor past the end means the caller is describing a
-        // position this list does not have, and the window below then selects nothing.
+        // Deliberately unclamped: callers may describe an anchor past the end of this list.
+        // `visible_index` still drives direction/preload window, and the window below covers
+        // `anchor.saturating_sub(behind)..len` — empty only once `anchor >= len + behind`.
         let visible_index = screen.anchor;
         let target_texture_side =
             Self::quantize_target_texture_side(target_texture_side, max_texture_side);
@@ -259,15 +270,13 @@ impl MangaLoader {
             (downscale_filter, gif_filter)
         };
 
-        // Retarget first: pending work the viewport has left behind is demoted (or dropped when
-        // it is more than the keep window away) before the in-flight cap below counts it. A
-        // large jump needs nothing special any more: every on-screen tile outranks every
-        // speculative one, so the destination of a Home/End or scrollbar drag is already first.
+        // Retarget first so dropped entries release `loading_indices` before the in-flight cap
+        // counts them. On-screen tiles already outrank speculative ones; jumps need no special case.
         if screen.retarget {
             self.retarget_pending(screen);
         }
 
-        // Update scroll direction based on visible index change
+        // Scroll direction from anchor movement; an equal anchor keeps the previous direction.
         let prev_visible_index = self.last_visible_index;
         if visible_index > prev_visible_index {
             self.scroll_direction = 1; // Scrolling down
@@ -276,10 +285,9 @@ impl MangaLoader {
         }
         self.last_visible_index = visible_index;
 
-        // Apply scroll direction bias to the counts set by `demand`
+        // Direction bias: scrolling up swaps the counts so the 2x lookahead extends toward lower indices.
         let (base_ahead, base_behind) = self.effective_preload_counts();
 
-        // Apply scroll direction bias
         let ahead = if self.scroll_direction > 0 {
             base_ahead
         } else {
@@ -298,10 +306,9 @@ impl MangaLoader {
             .min(image_list.len());
 
         let visible_rank = screen.visible_rank();
-        // A video that scrolled out of the window gets a fresh probe chance on the way back:
-        // both its gate cooldown and (for videos only) the download budget spent on blocked
-        // probes are dropped once the index leaves the window (never dropping currently visible
-        // Masonry tiles that sit outside `start_idx..end_idx`).
+        // Indices outside the window (and not visible in Masonry) start fresh: cooldown and
+        // `probe_blocked` drop, and videos (spent budget = gate misses, not a bad file) re-arm;
+        // images keep their spent budget (real decode failure).
         clear_probe_cooldowns_outside_visible(start_idx, end_idx, &visible_rank);
         let mut reentered: Vec<usize> = Vec::new();
         if !self.probe_blocked.is_empty() {
@@ -316,23 +323,18 @@ impl MangaLoader {
                 .collect();
             self.probe_blocked.retain(|&index, _| in_window(index));
         }
-        // An image with a spent budget is genuinely broken (corrupt header), so only videos are
-        // revived here: their budget was burnt by gate timeouts rather than by the file.
         reentered.retain(|index| {
             image_list
                 .get(*index)
                 .is_some_and(|path| is_supported_video(path))
         });
         self.rearm_indices(reentered);
-        // A video tile inside the window (or currently visible in Masonry) whose budget is spent
-        // waits for its revive window; the ceiling has to pace re-attempts here or nothing would
-        // ever re-request it again.
+        // Revive spent-budget videos in window/visible set once the widening revive delay elapses.
         self.revive_spent_video_thumbnails(image_list, screen.visible, start_idx, end_idx);
 
-        // Collect indices that need loading, with the priority they should be served at.
-        // CRITICAL: Iterate `screen.visible` directly FIRST so non-contiguous Masonry tiles
-        // (e.g., shorter columns visible after pressing `End`) are NEVER skipped when they fall
-        // outside `start_idx..end_idx`, then iterate the off-screen lookahead/behind window.
+        // Collect indices needing a load with priority. Iterate `screen.visible` first so
+        // non-contiguous Masonry tiles (e.g. shorter columns still visible after `End`) survive even
+        // outside `start_idx..end_idx`; `seen` dedups against the off-screen window iterated next.
         let mut requests: Vec<(i32, LoadRequest)> = Vec::new();
         let generation = self.current_generation;
         let now = Instant::now();
@@ -359,7 +361,6 @@ impl MangaLoader {
                     max_texture_side,
                 );
 
-                // Check if file is a supported media type (image or video)
                 let is_image = is_supported_image(&image_list[idx]);
                 let is_video = is_supported_video(&image_list[idx]);
                 if !is_image && !is_video {
@@ -370,8 +371,8 @@ impl MangaLoader {
                 // them); the rest is speculative and ordered by distance from the viewport.
                 let priority = screen.priority_for(idx, &visible_rank);
 
-                // Skip if already loading or loaded at sufficient LOD. If an on-screen tile is
-                // already queued in `scheduler` at a lower (off-screen) priority, promote it now.
+                // Loading for this generation: promote a queued on-screen tile via `touch`
+                // (no-op for an already-running decode), then skip. Loaded at >= target: skip.
                 if loading.get(&idx).copied() == Some(generation) {
                     if priority < PRIORITY_OFF_SCREEN_BASE && self.scheduler.touch(&idx, priority) {
                         self.scheduler.wake();
@@ -426,14 +427,11 @@ impl MangaLoader {
             }
         }
 
-        // Submit through the shared scheduler. It never refuses work (a bounded channel did,
-        // which is what wedged visible tiles behind a scroll burst): the queue is ordered by
-        // priority, so enqueuing a visible tile is what makes it start next.
-        //
-        // In-flight cap: a window that slides every frame used to accumulate one extra decode per
-        // step (`loads:57` in the crash log). Bound the in-flight set to the prefetch window or
-        // two decodes per worker, whichever is larger. Priorities put the visible band first and
-        // those are exempt, so the cap can only cut speculative work.
+        // WorkQueue never refuses a submit (an old bounded channel wedged visible tiles behind
+        // scroll bursts); it orders by priority, so enqueuing a visible tile schedules it next.
+        // In-flight cap: `loading_indices` <= max(prefetch window, 2 × decode threads), so a
+        // sliding window cannot accumulate a decode per step (`loads:57` in the crash log).
+        // Visible-band entries (`priority < PRIORITY_OFF_SCREEN_BASE`, jump targets too) are exempt.
         let window = end_idx.saturating_sub(start_idx);
         let max_inflight = window.max(decode_worker_thread_count().saturating_mul(2));
         let mut inflight = self.loading_indices.read().len();
@@ -450,21 +448,19 @@ impl MangaLoader {
             }
         }
 
-        // The keep window bounds the queue in practice; the cap is insurance against a layout
-        // that keeps re-requesting far work. Whatever it cuts is the furthest, most speculative
-        // tail, which is re-requested if the viewport ever comes back to it.
+        // `trim_pending_loads` is the hard 512-entry insurance behind the keep window: drops the
+        // lowest-urgency (highest numeric priority) tail first, re-requested if the viewport returns.
         self.trim_pending_loads();
 
         self.stats.images_pending = self.loading_indices.read().len();
     }
 
-    /// Queue one decode. A re-request for an index that is already pending merges into the
-    /// queued entry (keeping the sharper target) instead of queueing a second decode of the same
-    /// file; only a genuinely new entry marks the index as loading.
+    /// Queue one decode for `request.index`; returns `true` when the queue gained a new entry (a
+    /// re-request merges into the queued entry via `merge_load_request`, never a second decode).
     ///
-    /// `loading_indices` is populated *before* `scheduler.submit()` wakes the coordinator so a
-    /// fast worker completion can never race ahead of the insert and leave `index` stranded in
-    /// `loading_indices` forever.
+    /// `loading_indices[index]` is written to `req.generation` *before* `scheduler.submit()` wakes
+    /// the coordinator, so a fast completion cannot race the insert and strand `index` as loading;
+    /// a stale generation returns `false` without touching either structure.
     pub(crate) fn enqueue_load(&self, priority: i32, request: LoadRequest) -> bool {
         let index = request.index;
         let req_generation = request.generation;
@@ -479,7 +475,9 @@ impl MangaLoader {
             .submit(index, priority, request, Self::merge_load_request)
     }
 
-    /// Merge a re-request into the entry that is already queued for the same index.
+    /// Merge a re-request into the queued entry for the same index: updates generation, LOD sides,
+    /// filters and tiling; keeps the larger `target_texture_side` and earlier `queued_at` (traces
+    /// measure from first enqueue). `path` and `metadata_options` keep the queued values.
     fn merge_load_request(existing: &mut LoadRequest, new: LoadRequest) {
         existing.generation = new.generation;
         existing.max_texture_side = new.max_texture_side;
@@ -493,20 +491,17 @@ impl MangaLoader {
         existing.queued_at = existing.queued_at.min(new.queued_at);
     }
 
-    /// Re-key the queued decodes from the current screen and drop what is too far away.
-    ///
-    /// This is the heartbeat behind "what is on screen always wins": the frame loop calls it
-    /// whenever the visible set changes, so a tile that just scrolled into view jumps every
-    /// speculative request still waiting, and a tile the viewport left behind is demoted below
-    /// anything the screen shows. Returns how many entries were re-keyed.
+    /// Re-key queued decodes from `screen` and drop entries outside its keep window (the
+    /// "what is on screen always wins" heartbeat): freshly visible tiles jump speculative work,
+    /// left-behind tiles are demoted below anything on screen (`<= PRIORITY_URGENT_RETRY` entries
+    /// keep their priority). Returns how many entries changed priority.
     pub fn retarget_pending(&mut self, screen: &ScreenView<'_>) -> usize {
         if !screen.retarget {
             return 0;
         }
 
-        // `effective_preload_counts` answers `(ahead, behind)`; the keep window takes them the
-        // other way round. The keep window is always a superset of the prefetch window, so a pass
-        // can never drop what the same pass just queued.
+        // `effective_preload_counts` returns `(ahead, behind)`; `keep_window` takes `(behind, ahead)`.
+        // Keep window is a superset of the prefetch window, so retarget cannot drop this pass's work.
         let (ahead, behind) = self.effective_preload_counts();
         let (keep_start, keep_end) = screen.keep_window(behind, ahead);
         let rank = screen.visible_rank();
@@ -516,7 +511,7 @@ impl MangaLoader {
             if !on_screen && !(*index >= keep_start && *index < keep_end) {
                 return None;
             }
-            // An explicit visible-repair request is already as urgent as the queue gets.
+            // Already at or beyond PRIORITY_URGENT_RETRY (visible repair): keep, never downgrade.
             if priority <= PRIORITY_URGENT_RETRY {
                 return Some(priority);
             }
@@ -525,8 +520,7 @@ impl MangaLoader {
 
         let dropped = outcome.dropped.len();
         for index in outcome.dropped {
-            // The index is no longer queued, so it must stop reading as in-flight or no later
-            // pass could ever re-request it.
+            // Dropped: clear its matching-generation in-flight marker or no later pass could re-request it.
             Self::clear_loading_if_generation(
                 &self.loading_indices,
                 index,

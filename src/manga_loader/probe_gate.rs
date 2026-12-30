@@ -1,4 +1,5 @@
-//! The video-probe permit gate: how many first-frame probes run at once, and the per-index cooldown that keeps a failing probe from being retried.
+//! Video-probe permit gate (bounds concurrent gstreamer first-frame probes) + cooldown table;
+//! cooldown is test-armed only today — production pacing is `ProbeBlockedState` (backoff.rs).
 
 #![allow(unused_imports)]
 
@@ -32,10 +33,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Caps concurrent gstreamer first-frame probes. Each probe opens the video, drives a pipeline
-/// to `Paused` and waits up to 1.5s on the bus; several at once saturate the disk and starve
-/// every other read, which is what froze the gallery/masonry/long-strip modes. Scaled off the
-/// core count because the old fixed 2 serialized a whole gallery behind two pipelines.
+/// Caps concurrent gstreamer first-frame probes. Each probe opens the video, drives the pipeline
+/// to `Paused` and waits up to 1.5s on the bus; several at once saturate disk and starve other
+/// reads. `video_probe_permit_count`: cores / 4 clamped 2..=8 (fixed 2 serialized galleries).
 pub(crate) const MIN_CONCURRENT_VIDEO_PROBES: usize = 2;
 
 pub(crate) const MAX_CONCURRENT_VIDEO_PROBES: usize = 8;
@@ -43,14 +43,14 @@ pub(crate) const MAX_CONCURRENT_VIDEO_PROBES: usize = 8;
 /// Bounded wait: a rayon worker must never park indefinitely behind the gate.
 pub(crate) const VIDEO_PROBE_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(400);
 
-/// Cooldown after a gate timeout: the index keeps its cheap dimensions and no gated probe is
-/// retried until this elapses. Retrying on the next pass saturated the gate and re-ran a
-/// masonry/strip relayout every pass (20 timeouts in one session).
+/// Cooldown from a gate timeout: the index keeps cheap dims and skips gated probes. Test-armed
+/// only today (`start_probe_cooldown` dead_code outside tests); production uses `ProbeBlockedState`
+/// (250ms base / 2.5s cap); a 5s cooldown on normal contention left tiles blank for 5s.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VIDEO_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Index -> cooldown deadline. Global because the decode workers and the single dimension worker
-/// probe the same indices; cleared wholesale when the media list changes.
+/// Index -> cooldown deadline, global (decode + dimension workers probe the same indices); cleared
+/// wholesale on media-list changes (`cancel_all`/`clear_with_dimension_policy`). Test-armed only.
 pub(crate) static VIDEO_PROBE_COOLDOWN_UNTIL: std::sync::OnceLock<
     parking_lot::Mutex<HashMap<usize, Instant>>,
 > = std::sync::OnceLock::new();
@@ -88,8 +88,8 @@ pub(crate) fn clear_probe_cooldown(index: usize) {
     probe_cooldown_map().lock().remove(&index);
 }
 
-/// Drop cooldowns for indices outside the prefetch window: a video scrolled back into view gets a
-/// fresh chance at a real probe even though the cooldown has not expired yet.
+/// Drop cooldowns outside `[start, end)` so a re-entered video gets a fresh probe chance. Test
+/// seam today (dead_code); production uses `clear_probe_cooldowns_outside_visible` (keeps visible Masonry).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn clear_probe_cooldowns_outside(start: usize, end: usize) {
     let mut map = probe_cooldown_map().lock();
@@ -99,7 +99,7 @@ pub(crate) fn clear_probe_cooldowns_outside(start: usize, end: usize) {
     map.retain(|index, _| *index >= start && *index < end);
 }
 
-/// Drop cooldowns for indices outside both `[start, end)` and the currently visible set.
+/// Drop cooldowns for indices outside both `[start, end)` and the visible set (`visible_rank` keys).
 pub(crate) fn clear_probe_cooldowns_outside_visible(
     start: usize,
     end: usize,
@@ -122,7 +122,7 @@ pub(crate) fn video_probe_permit_count() -> usize {
         .clamp(MIN_CONCURRENT_VIDEO_PROBES, MAX_CONCURRENT_VIDEO_PROBES)
 }
 
-// Probe permits held by the calling thread; the single-permit-per-tile rule means 1.
+// Video-probe permits held by this thread (diag depth); nested `probe_permit` reuse keeps it at 1.
 thread_local! {
     pub(crate) static PROBE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -133,8 +133,9 @@ pub(crate) struct VideoProbeGate {
 }
 
 impl VideoProbeGate {
-    /// Parks on a condvar instead of the old `try_acquire` + 4ms sleep loop. `None` (gate still
-    /// busy after the bounded wait) makes the caller degrade to cheap dimensions, never block.
+    /// Block on the condvar until a permit frees or `timeout` elapses. `None` = gate stayed busy past
+    /// the bounded wait (callers degrade to cheap dims / no probe, never block longer). Counts
+    /// `ProbeWaits` on success and `ProbeTimeouts` on failure; both log a diag line when enabled.
     pub(crate) fn acquire_timeout(
         self: &std::sync::Arc<Self>,
         timeout: Duration,
@@ -176,9 +177,8 @@ impl VideoProbeGate {
         }
     }
 
-    /// Non-blocking permit acquisition for background/dimension probes that reserves at least
-    /// `reserve_permits` slots for visible thumbnail decodes. Never blocks and never starves
-    /// visible video thumbnail extraction.
+    /// Non-blocking permit for background/dimension probes: succeeds only when
+    /// `available > reserve_permits`, keeping slots free for visible thumbnail decodes; never arms cooldown.
     pub(crate) fn try_acquire_reserving(
         self: &std::sync::Arc<Self>,
         reserve_permits: usize,
@@ -200,9 +200,8 @@ impl VideoProbeGate {
     }
 }
 
-/// A held video-probe permit. Deliberately lifetime-free: one tile hands the same permit down
-/// `probe_video_dimensions` -> `extract_video_first_frame` instead of queueing twice.
-/// Holds its own gate handle so a test gate gets its permits back, not the global one.
+/// A held video-probe permit. Lifetime-free: callers keep it in a local and pass `Some(&permit)`
+/// down (`extract_video_first_frame` reuses it via `probe_permit`). Own gate `Arc` (test gates recover permits).
 pub(crate) struct VideoProbePermit {
     pub(crate) gate: std::sync::Arc<VideoProbeGate>,
 }
@@ -234,19 +233,15 @@ pub(crate) fn probe_permit<'a>(
     owned.as_ref()
 }
 
-/// Non-blocking permit for dimension probes: reserves at least 1 permit for visible thumbnail
-/// decodes so background/dimension probing can never saturate `VIDEO_PROBE_GATE`.
+/// Non-blocking dimension-probe permit reserving >= 1 slot for visible thumbnail decodes (`try_acquire_reserving(1)`).
 pub(crate) fn acquire_dim_probe_permit() -> Option<VideoProbePermit> {
     video_probe_gate().try_acquire_reserving(1)
 }
 
-/// Gate permit for one tile, guarded by `generation` so a cancelled old-generation worker never
-/// touches probe state for the new generation.
-///
-/// Normal concurrency contention (e.g. 20 visible videos competing for 2-4 permits after an `End`
-/// jump) returns `None` WITHOUT banishing the tile to the 5-second global cooldown: the tile's
-/// `deferred` payload paces retry via `ProbeBlockedState` (short 250ms backoff) so it picks up
-/// the very next freed permit instead of sitting blank for 5 seconds.
+/// Gate permit for one tile: refuses if `generation` moved (stale worker must not touch new-gen
+/// probe state) or cooldown is active, else waits up to `VIDEO_PROBE_ACQUIRE_TIMEOUT`. Contention
+/// returns `None` WITHOUT arming the 5s cooldown: the `deferred` payload is paced by
+/// `ProbeBlockedState` (250ms base, 2.5s cap), picking up the next freed permit.
 pub(crate) fn probe_permit_for_index_if_current(
     index: usize,
     generation: &AtomicUsize,
@@ -262,11 +257,9 @@ pub(crate) fn probe_permit_for_index_if_current(
     acquire_probe_permit()
 }
 
-/// Runs `probe` under the shared video-probe gate. `None` when the gate stayed busy past the
-/// bounded wait, so an off-frame caller degrades instead of adding more disk load.
-///
-/// Worker threads only: the wait is bounded but not short, so never call this from the frame
-/// loop — a UI-thread caller must schedule the probe instead.
+/// Run `probe` under the shared video-probe gate; `None` when no permit freed within
+/// `VIDEO_PROBE_ACQUIRE_TIMEOUT` (400ms). Worker threads only (placeholder/solo probe workers):
+/// never call from the frame loop — UI-thread callers must schedule the probe.
 pub fn with_video_probe_gate<T>(probe: impl FnOnce() -> T) -> Option<T> {
     let _permit = acquire_probe_permit()?;
     Some(probe())

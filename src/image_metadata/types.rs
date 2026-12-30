@@ -1,8 +1,11 @@
 //! Metadata option flags, structured summaries and the effective visual result.
+//!
+//! Also owns the cache-key bit encodings ([`MetadataOptions::options_mask`] and
+//! [`probe_flags`]) and the View Metadata card / clipboard rendering in [`ImageMetadataSummary`].
 
 use crate::config::Config;
 
-/// Which metadata standards to probe. Disabled standards are never extracted or parsed.
+/// Which metadata standards to probe. Disabled standards are never parsed or included in a summary.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MetadataOptions {
     pub exif: bool,
@@ -31,7 +34,6 @@ impl Default for MetadataOptions {
 }
 
 impl MetadataOptions {
-    /// Every standard enabled (useful for tests).
     pub fn all_enabled() -> Self {
         Self {
             exif: true,
@@ -45,7 +47,6 @@ impl MetadataOptions {
         }
     }
 
-    /// Every standard disabled.
     pub fn none() -> Self {
         Self {
             exif: false,
@@ -74,7 +75,8 @@ impl MetadataOptions {
         }
     }
 
-    /// Deterministic bitmask of the enabled flags.
+    /// Bitmask of the enabled flags: declaration order maps EXIF = bit 0 ... MakerNotes = bit 7.
+    /// Embedded in summary/dimension cache keys, so never renumber existing bits.
     pub fn options_mask(&self) -> u16 {
         let mut mask = 0u16;
         mask |= u16::from(self.exif);
@@ -88,8 +90,9 @@ impl MetadataOptions {
         mask
     }
 
-    /// The subset needed to learn display dimensions. XMP is only kept when one of its
-    /// sub-flags is on, because plain XMP does not change dimensions.
+    /// The subset a dimension probe reads: EXIF, MakerNotes (kept although today's dimension
+    /// math ignores `vendor_orientation`; it still drives the `MAKERNOTES` cache flag), and
+    /// XMP only when a sub-flag is on. IPTC, C2PA and ICC never affect layout size.
     pub fn for_dimension_probe(&self) -> MetadataOptions {
         MetadataOptions {
             exif: self.exif,
@@ -129,7 +132,8 @@ impl MetadataOptions {
 }
 
 /// Bits stored in the metadata cache recording which standards a dimension probe consulted.
-/// A lookup only trusts a record whose bits satisfy its own [`MetadataOptions`].
+/// A lookup requires a superset: `probed_flags & opts.dimension_probe_flags() == required`.
+/// A record probed with EXIF off therefore cannot serve an EXIF-on lookup.
 pub mod probe_flags {
     pub const EXIF_ORIENTATION: u8 = 1 << 0;
     pub const XMP_ORIENTATION: u8 = 1 << 1;
@@ -143,9 +147,12 @@ pub mod probe_flags {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MakerNoteBlob {
     pub bytes: Vec<u8>,
-    /// Offset of `bytes[0]` relative to the start of the TIFF header. Maker note value
-    /// offsets are either TIFF-absolute or relative to the maker note itself.
+    /// Offset of `bytes[0]` relative to the start of the TIFF header (inline notes report the
+    /// 4-byte value slot in the entry). Value offsets inside the note are TIFF-absolute,
+    /// note-relative, or embedded-TIFF/Nikon adjustments (+10/-6); consumers try each.
     pub tiff_offset: u64,
+    /// Byte order of the maker-note IFD; inherited from the outer TIFF except CR3 `CMT3`,
+    /// whose standalone IFD has its endianness detected directly.
     pub little_endian: bool,
 }
 
@@ -237,7 +244,9 @@ pub struct IccSummary {
     pub pcs: Option<String>,
     pub profile_class: Option<String>,
     pub rendering_intent: Option<String>,
+    /// `profile_bytes.len()`; kept separate for the metadata card.
     pub size_bytes: usize,
+    /// Original ICC blob, byte-identical to the file; re-parsed by the pixel pipeline.
     pub profile_bytes: Vec<u8>,
     pub fields: Vec<(String, String)>,
 }
@@ -254,9 +263,11 @@ pub struct MakerNotesSummary {
 /// The metadata that actually changes how an image is displayed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectiveVisualMetadata {
-    /// EXIF-style orientation, always in `1..=8`.
+    /// EXIF-style orientation, always in `1..=8` (clamped by the summarizer).
     pub orientation: u8,
+    /// Only set when the `xmp_adjustments` option is on and XMP carried adjustments.
     pub xmp_adjustments: Option<XmpAdjustments>,
+    /// Raw ICC blob; only set when the `icc` option is on and a profile was found.
     pub icc_profile: Option<Vec<u8>>,
 }
 
@@ -290,7 +301,8 @@ impl ImageMetadataSummary {
             || self.makernotes.is_some()
     }
 
-    /// Plain-text rendering of every present standard, for copying.
+    /// Clipboard text: every [`Self::sections`] card rendered as `[Title]\nbody` and
+    /// concatenated with no separator (non-empty bodies end in `\n`).
     pub fn to_formatted_text(&self) -> String {
         self.sections()
             .into_iter()
@@ -298,8 +310,9 @@ impl ImageMetadataSummary {
             .collect()
     }
 
-    /// One card per present standard: the title the View Metadata dialog shows and the
-    /// plain-text body of key/value lines.
+    /// One card per present standard, in fixed order EXIF, IPTC, XMP, C2PA, ICC, MakerNotes:
+    /// the title the View Metadata dialog shows verbatim, and the plain-text body of
+    /// `Name: value` lines (absent/empty values are skipped via `push_opt`).
     pub fn sections(&self) -> Vec<(&'static str, String)> {
         let mut sections: Vec<(&'static str, String)> = Vec::new();
         if let Some(exif) = &self.exif {
@@ -434,6 +447,7 @@ impl ImageMetadataSummary {
     }
 }
 
+/// Appends `Name: value\n` unless the value is absent or empty.
 fn push_opt(out: &mut String, name: &str, value: Option<String>) {
     if let Some(value) = value {
         if !value.is_empty() {

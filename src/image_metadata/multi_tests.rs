@@ -1,10 +1,11 @@
 //! Multi-standard metadata fixtures (EXIF + IPTC + XMP + C2PA + ICC + MakerNotes in one
 //! image) and the option-matrix audits built on them.
 //!
-//! Every container embeds every standard it can carry: JPEG carries all six, PNG and WebP
-//! carry five (no IPTC extraction exists for them), TIFF carries five (no C2PA tag). The
-//! builders are `pub(crate)` so the decode-side audits in `image_loader` use the exact same
-//! bytes.
+//! Embedded chunks per container: JPEG carries all six standards; PNG/WebP carry EXIF (incl.
+//! MakerNotes), XMP, ICC and C2PA, but no IPTC chunk - their `iptc` summary appears only via
+//! XMP IPTC-Core when both `iptc` and `xmp` are enabled; TIFF carries EXIF, IPTC, XMP, ICC and
+//! MakerNotes, with no C2PA tag. Builders are `pub(crate)` so the decode-side audits in
+//! `image_loader` (and the app tests) use the exact same bytes.
 
 use super::extract::{serialize_tiff, LoadedEntry};
 use super::*;
@@ -48,6 +49,11 @@ fn undefined_entry(tag: u16, data: Vec<u8>) -> LoadedEntry {
 // MakerNotes
 // ---------------------------------------------------------------------------
 
+/// Little-endian IFD blob: `[count][12-byte entries][u32 next=0][data area]`. Entries with
+/// >4-byte payloads store offsets relative to the IFD start; note `resolve_entry_data`
+/// interprets offsets as blob-relative, so once this IFD follows an 8-byte vendor header
+/// (Nikon fixture) only inline values resolve as intended - the out-of-line "ISO 4\0" bytes
+/// are never asserted.
 fn ifd_le(entries: &[(u16, u16, u32, Vec<u8>)]) -> Vec<u8> {
     let count = entries.len() as u16;
     let ifd_size = 2 + entries.len() * 12 + 4;
@@ -131,6 +137,8 @@ pub(crate) fn multi_exif_tiff_with(orientation: u16, makernote: Vec<u8>) -> Vec<
     )
 }
 
+/// RDF/XML packet with each prop as an attribute on `rdf:Description`; values are
+/// interpolated without XML escaping, so fixture values must stay free of `"`, `&` and `<`.
 pub(crate) fn xmp_packet(props: &[(&str, &str)]) -> Vec<u8> {
     let mut text = String::from(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"",
@@ -142,8 +150,11 @@ pub(crate) fn xmp_packet(props: &[(&str, &str)]) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// The XMP every multi-standard fixture carries: Orientation 8 overrides EXIF 6 only when
-/// XMP orientation is enabled; the crop and tonal block only when adjustments are.
+/// The XMP every multi-standard fixture carries: `tiff:Orientation` 8 (overrides EXIF 6 only
+/// when `xmp && xmp_orientation`), a `crs:*` crop (left 0.2, top 0.1, right 0.8, bottom 0.9)
+/// and tonal block (`Exposure2012` 0.5, `Saturation` 20) exposed only when `xmp_adjustments`,
+/// rating 4, label Blue, `dc:title`, `dc:subject` (a keyword) and `photoshop:Headline` (feeds
+/// XMP IPTC Core).
 pub(crate) fn multi_xmp() -> Vec<u8> {
     xmp_packet(&[
         ("tiff:Orientation", "8"),
@@ -162,6 +173,8 @@ pub(crate) fn multi_xmp() -> Vec<u8> {
     ])
 }
 
+/// UTF-8-declared IIM stream (`1:90 = "ESC % G"`) with nine record-2 datasets: headline,
+/// caption, keyword, creator, copyright, credit, city, country and date created.
 pub(crate) fn multi_iim() -> Vec<u8> {
     let mut out = vec![0x1C, 1, 90, 0, 7];
     out.extend(b"ESC % G");
@@ -184,12 +197,14 @@ pub(crate) fn multi_iim() -> Vec<u8> {
     out
 }
 
+/// Display P3 (RGB) profile encoded by moxcms; the ICC every container fixture embeds.
 pub(crate) fn multi_icc() -> Vec<u8> {
     moxcms::ColorProfile::new_display_p3()
         .encode()
         .expect("encode Display P3 profile")
 }
 
+// ISO BMFF box: u32 BE size (including the 8-byte header) + 4-byte type + payload.
 fn data_box(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = ((8 + data.len()) as u32).to_be_bytes().to_vec();
     out.extend(ty);
@@ -197,6 +212,8 @@ fn data_box(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out
 }
 
+// JUMBF description: 16-byte UUID, toggle byte 0x03 (requestable + label present), then the
+// NUL-terminated label.
 fn jumd_box(label: &str) -> Vec<u8> {
     let mut content = vec![0x11u8; 16]; // UUID
     content.push(0x03); // requestable + has label
@@ -205,6 +222,7 @@ fn jumd_box(label: &str) -> Vec<u8> {
     data_box(b"jumd", &content)
 }
 
+// JUMBF superbox: jumd description followed by the child boxes.
 fn jumb_box(label: &str, children: Vec<Vec<u8>>) -> Vec<u8> {
     let mut content = jumd_box(label);
     for child in children {
@@ -219,6 +237,9 @@ fn cbor_bytes(value: &ciborium::value::Value) -> Vec<u8> {
     out
 }
 
+/// C2PA JUMBF with one `urn:uuid:` manifest: `c2pa.claim` (`claim_generator` "MultiCam 2.0",
+/// `dc:title` "Multi Manifest"), `c2pa.actions` (`c2pa.created` + trainedAlgorithmicMedia),
+/// `c2pa.signature` and `c2pa.hash.data`. Shared by every container fixture.
 pub(crate) fn multi_c2pa_jumbf() -> Vec<u8> {
     use ciborium::value::Value as Cbor;
     let claim = Cbor::Map(vec![
@@ -291,6 +312,7 @@ fn encode_jpeg(width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+// JPEG marker segment: FF + marker, u16 BE length (includes the 2 length bytes), payload.
 fn app_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![0xFF, marker];
     out.extend(((payload.len() + 2) as u16).to_be_bytes());
@@ -298,18 +320,22 @@ fn app_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+// APP1 with the `Exif\0\0` magic followed by the TIFF stream the extractor stores.
 fn exif_segment(tiff: &[u8]) -> Vec<u8> {
     let mut payload = b"Exif\0\0".to_vec();
     payload.extend_from_slice(tiff);
     app_segment(0xE1, &payload)
 }
 
+// APP1 with the XMP namespace NUL terminator, matching `extract`'s prefix strip.
 fn xmp_segment(xmp: &[u8]) -> Vec<u8> {
     let mut payload = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
     payload.extend_from_slice(xmp);
     app_segment(0xE1, &payload)
 }
 
+// APP13 Photoshop 3.0 resource: "8BIM", resource id 0x0404 (IPTC-NAA), empty Pascal name
+// padded to even ([0, 0]), u32 BE size, IIM bytes padded to even.
 fn iptc_segment(iim: &[u8]) -> Vec<u8> {
     let mut payload = b"Photoshop 3.0\0".to_vec();
     payload.extend_from_slice(b"8BIM");
@@ -323,6 +349,7 @@ fn iptc_segment(iim: &[u8]) -> Vec<u8> {
     app_segment(0xED, &payload)
 }
 
+// APP2 ICC chunk: "ICC_PROFILE\0", sequence 1, total 1, raw profile bytes.
 fn icc_segment(icc: &[u8]) -> Vec<u8> {
     let mut payload = b"ICC_PROFILE\0".to_vec();
     payload.extend([1u8, 1u8]);
@@ -330,10 +357,13 @@ fn icc_segment(icc: &[u8]) -> Vec<u8> {
     app_segment(0xE2, &payload)
 }
 
+// Single-fragment APP11 JUMBF segment.
 fn c2pa_segment(jumbf: &[u8]) -> Vec<u8> {
     c2pa_fragment(1, jumbf)
 }
 
+// APP11 JUMBF fragment: "JP", box instance 0x0211, u32 BE sequence, payload; `assemble_jumbf`
+// sorts fragments by (instance, sequence).
 fn c2pa_fragment(sequence: u32, data: &[u8]) -> Vec<u8> {
     let mut payload = b"JP".to_vec();
     payload.extend(0x0211u16.to_be_bytes()); // box instance
@@ -342,6 +372,7 @@ fn c2pa_fragment(sequence: u32, data: &[u8]) -> Vec<u8> {
     app_segment(0xEB, &payload)
 }
 
+// Splices segments directly after the encoder's SOI marker (FF D8).
 fn jpeg_with(width: u32, height: u32, segments: &[Vec<u8>]) -> Vec<u8> {
     let jpeg = encode_jpeg(width, height);
     let mut out = jpeg[..2].to_vec();
@@ -373,7 +404,8 @@ pub(crate) fn multi_jpeg() -> Vec<u8> {
     )
 }
 
-/// The same JPEG with the C2PA stream split over two APP11 segments stored out of order.
+/// EXIF plus the C2PA JUMBF split over two APP11 fragments stored out of order (sequence 2
+/// before 1), proving the extractor reassembles by sequence.
 pub(crate) fn multi_jpeg_with_split_c2pa() -> Vec<u8> {
     let jumbf = multi_c2pa_jumbf();
     let split = jumbf.len() / 2;
@@ -388,7 +420,8 @@ pub(crate) fn multi_jpeg_with_split_c2pa() -> Vec<u8> {
     )
 }
 
-/// A wide JPEG that Orientation 6 turns into a tall page (for vertical tiling).
+/// A 480x64 JPEG whose Orientation (EXIF 6, or XMP 8 when enabled) makes it a 64x480 tall
+/// page for vertical tiling.
 pub(crate) fn multi_wide_jpeg() -> Vec<u8> {
     jpeg_with(
         480,
@@ -424,7 +457,8 @@ pub(crate) fn corrupt_multi_jpeg() -> Vec<u8> {
 }
 
 /// Valid pixels and metadata, except the XMP crop/tonal values are NaN/infinite/out of
-/// bounds. The parsers keep the finite ones and the appliers must clamp or ignore.
+/// bounds. `f32_prop` drops the non-finite ones; finite out-of-range values are kept and the
+/// appliers must clamp or ignore them.
 pub(crate) fn hostile_xmp_jpeg() -> Vec<u8> {
     let xmp = xmp_packet(&[
         ("tiff:Orientation", "6"),
@@ -449,6 +483,7 @@ pub(crate) fn hostile_xmp_jpeg() -> Vec<u8> {
     )
 }
 
+// PNG chunk: u32 BE data length, 4CC type, data, 4-byte CRC (written as zeros).
 fn png_chunk(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = (data.len() as u32).to_be_bytes().to_vec();
     out.extend(ty);
@@ -485,7 +520,7 @@ fn encode_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn insert_png_chunks(png: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
-    // 8-byte signature + IHDR (8 header + 13 data + 4 CRC).
+    // 33 = 8-byte PNG signature + IHDR chunk (4 len + 4 type + 13 data + 4 CRC).
     let mut out = png[..33].to_vec();
     for chunk in chunks {
         out.extend_from_slice(chunk);
@@ -494,7 +529,8 @@ fn insert_png_chunks(png: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// PNG with EXIF (incl. MakerNotes), XMP, ICC and C2PA. PNG has no IPTC extraction path.
+/// PNG with EXIF (incl. MakerNotes), XMP, ICC and C2PA; no IPTC chunk (an `iptc` summary can
+/// still appear from XMP IPTC-Core when both toggles are on).
 pub(crate) fn multi_png() -> Vec<u8> {
     let mut iccp = b"sRGB\0".to_vec();
     iccp.push(0);
@@ -513,6 +549,7 @@ pub(crate) fn multi_png() -> Vec<u8> {
     )
 }
 
+// RIFF chunk: 4CC + u32 LE size + data + pad byte when the data length is odd.
 fn riff_chunk(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = ty.to_vec();
     out.extend((data.len() as u32).to_le_bytes());
@@ -538,7 +575,8 @@ fn encode_webp(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn insert_webp_chunks(webp: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
-    // RIFF header (12 bytes) then the image chunk(s): metadata chunks go right after it.
+    // RIFF header is 12 bytes ("RIFF" + u32 LE size covering payload + "WEBP"); metadata
+    // chunks are inserted right after it, before the existing image chunk(s).
     let body: Vec<u8> = chunks.concat();
     let existing = &webp[12..];
     let mut payload = body;
@@ -550,7 +588,8 @@ fn insert_webp_chunks(webp: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// WebP with EXIF (incl. MakerNotes), XMP, ICC and C2PA. WebP has no IPTC extraction path.
+/// WebP with EXIF (incl. MakerNotes), XMP, ICC and C2PA; no IPTC chunk (an `iptc` summary
+/// can still appear from XMP IPTC-Core when both toggles are on).
 pub(crate) fn multi_webp() -> Vec<u8> {
     let mut exif = b"Exif\0\0".to_vec();
     exif.extend(multi_exif_tiff());
@@ -571,7 +610,8 @@ pub(crate) fn multi_webp() -> Vec<u8> {
     )
 }
 
-/// TIFF carrying EXIF, IPTC, XMP, ICC and MakerNotes in its IFD tags. C2PA has no TIFF tag.
+/// Little-endian TIFF carrying EXIF/IFD0 (64x48, Orientation 8), XMP (700), IPTC (33723),
+/// ICC (34675) and MakerNotes (ExifIFD 0x927C). C2PA has no TIFF tag.
 pub(crate) fn multi_tiff() -> Vec<u8> {
     serialize_tiff(
         true,
@@ -592,7 +632,9 @@ pub(crate) fn multi_tiff() -> Vec<u8> {
 // Option matrix
 // ---------------------------------------------------------------------------
 
-/// All 256 combinations of the eight metadata booleans.
+/// All 256 combinations of the eight metadata booleans; bit order is exif, iptc, xmp,
+/// xmp_orientation, xmp_adjustments, c2pa, icc, makernotes (same order as `options_mask`).
+/// Update this if `MetadataOptions` gains or reorders a field.
 pub(crate) fn all_option_combinations() -> Vec<MetadataOptions> {
     (0u16..256)
         .map(|mask| MetadataOptions {
@@ -882,12 +924,13 @@ fn icc_apply_is_safe_across_color_models_and_corrupt_profiles() {
     );
     assert_eq!(untouched, original);
 
-    // Truncated / garbage / valid-but-mismatched profiles never panic.
+    // Truncated / garbage / header-only profiles never panic.
     for bad in [vec![0u8; 128], vec![0xAB; 4096], cmyk[..40].to_vec()] {
         let mut untouched = original.clone();
         assert!(apply_icc_to_srgb_rgba8(&mut untouched, 2, 1, &bad).is_err());
         assert_eq!(untouched, original);
     }
+    // Buffer-size and dimension validation runs before profile parsing.
     let mut short = vec![0u8; 3];
     assert!(apply_icc_to_srgb_rgba8(&mut short, 1, 1, &multi_icc()).is_err());
     let mut empty = Vec::new();
@@ -933,6 +976,8 @@ fn corrupt_multi_metadata_never_panics_and_keeps_good_standards() {
     let hostile = probe_metadata_from_bytes(&hostile_xmp_jpeg(), &all);
     let adjustments = hostile.xmp.as_ref().and_then(|xmp| xmp.adjustments.clone());
     assert!(adjustments.is_some(), "finite XMP fields still parse");
+    // CropTop was NaN so has_crop ended up false; the NaN crop angle is skipped and the
+    // finite out-of-range Saturation is clamped, leaving a 1x1 buffer.
     let (pixels, width, height) =
         apply_xmp_adjustments_rgba8(vec![10u8; 4], 1, 1, adjustments.as_ref().unwrap());
     assert_eq!((width, height, pixels.len()), (1, 1, 4));

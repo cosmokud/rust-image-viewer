@@ -1,13 +1,17 @@
 //! Pixel-level application of orientation, ICC profiles and XMP adjustments.
+//!
+//! XMP order is fixed: crop first (fractions of the *oriented* frame, so callers orient
+//! before cropping), then tonal grading, then the small-angle rotation.
 
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 
 use super::types::{EffectiveVisualMetadata, XmpAdjustments};
 
-/// Largest RGBA buffer (in pixels) the rotation path will allocate for.
+/// Pixel cap for the rotation output, checked before allocating (128M px = 512 MiB as RGBA8).
 const MAX_ROTATED_PIXELS: u64 = 128 * 1024 * 1024;
 
-/// Width/height after applying EXIF orientation (5..=8 swap the axes).
+/// Width/height after applying EXIF orientation (5..=8 swap the axes; other values pass
+/// through unchanged).
 pub fn apply_orientation_dims(w: u32, h: u32, orientation: u8) -> (u32, u32) {
     if (5..=8).contains(&orientation) {
         (h, w)
@@ -16,7 +20,8 @@ pub fn apply_orientation_dims(w: u32, h: u32, orientation: u8) -> (u32, u32) {
     }
 }
 
-/// Display dimensions after orientation and a finite, clamped XMP crop rectangle.
+/// Display dimensions after orientation, then a usable XMP crop. Invalid crops (non-finite,
+/// outside 0..=1, inverted) are ignored rather than clamped; zero dims collapse to (1, 1).
 pub fn effective_display_dims(
     raw_w: u32,
     raw_h: u32,
@@ -36,6 +41,10 @@ pub fn effective_display_dims(
 
 /// Final display dimensions for an orientation plus a valid XMP crop, or `None` when the
 /// adjustments carry no usable crop.
+///
+/// Computes `round(dim * (right - left))`, while `crop_rgba` uses
+/// `ceil(right * dim) - floor(left * dim)`; the two can differ by a few pixels on fractional
+/// edges (64 px at 0.2..0.8 -> 38 vs 40), so keep them in sync when touching either.
 pub fn xmp_crop_display_dims(
     raw_w: u32,
     raw_h: u32,
@@ -55,7 +64,9 @@ pub fn xmp_crop_display_dims(
     Some((cw.min(w), ch.min(h)))
 }
 
-/// Applies orientation 1..=8 to an RGBA8 buffer, returning `(pixels, width, height)`.
+/// Applies EXIF orientation 1..=8 to an RGBA8 buffer, returning `(pixels, width, height)`.
+/// Out-of-range orientation, zero dims or a buffer not exactly `w * h * 4` pass through
+/// untouched; 5..=8 swap the dimensions.
 ///
 /// The one implementation of the EXIF transform: the thumbnail fast-path and the static
 /// decoders all go through it.
@@ -101,8 +112,11 @@ pub fn apply_orientation_rgba8(
 
 /// Transforms RGBA8 pixels from an embedded ICC profile into sRGB.
 ///
-/// Returns `Ok(false)` when the profile is valid but its colour model cannot be
-/// applied to RGBA data (e.g. CMYK); pixels are then left untouched.
+/// Returns `Ok(false)` when the profile is valid but its colour model cannot be applied to
+/// RGBA data (e.g. CMYK); pixels are then left untouched. Invalid profiles, invalid dims or a
+/// buffer-size mismatch return `Err`, also leaving pixels untouched. Gray profiles are fed the
+/// BT.709 luma of each pixel's RGB plus its alpha and only write back RGB; alpha survives both
+/// paths.
 pub fn apply_icc_to_srgb_rgba8(
     pixels: &mut [u8],
     width: u32,
@@ -170,7 +184,8 @@ pub fn apply_icc_to_srgb_rgba8(
     }
 }
 
-/// Best-effort XMP crop/rotation/tonal adjustments. Never panics and never emits NaN.
+/// Best-effort XMP crop -> tonal -> small-angle rotation. Never panics and never emits NaN;
+/// non-finite fields are treated as neutral and a mismatched buffer is returned unchanged.
 pub fn apply_xmp_adjustments_rgba8(
     pixels: Vec<u8>,
     w: u32,
@@ -181,8 +196,9 @@ pub fn apply_xmp_adjustments_rgba8(
     apply_xmp_tonal_rgba8(pixels, w, h, adj)
 }
 
-/// The crop half of the XMP adjustments, meant to run on full-resolution pixels so the kept
-/// region keeps its detail before any downscale.
+/// The crop half of the XMP adjustments, meant to run on full-resolution pixels after
+/// orientation (fractions are relative to the oriented frame, mirroring
+/// `xmp_crop_display_dims`) so the kept region keeps its detail before any downscale.
 pub fn apply_xmp_crop_rgba8(
     pixels: Vec<u8>,
     w: u32,
@@ -202,7 +218,8 @@ pub fn apply_xmp_crop_rgba8(
 }
 
 /// The tonal (and small-angle rotation) half of the XMP adjustments. Cheap enough to run after
-/// a downscale, where it touches far fewer pixels.
+/// a downscale, where it touches far fewer pixels. Grading runs before rotation; rotation is
+/// skipped when the angle is non-finite or `<= 0.01` degrees and clamped to +/-45 degrees.
 pub fn apply_xmp_tonal_rgba8(
     pixels: Vec<u8>,
     w: u32,
@@ -229,6 +246,8 @@ pub fn apply_xmp_tonal_rgba8(
     (out, width, height)
 }
 
+// Invariant: all four bounds finite, within 0..=1, non-empty (right > left, bottom > top);
+// anything else returns None and callers skip the crop.
 fn normalized_crop(adj: &XmpAdjustments) -> Option<(f32, f32, f32, f32)> {
     let left = finite(adj.crop_left)?;
     let top = finite(adj.crop_top)?;
@@ -251,6 +270,7 @@ fn finite(value: Option<f32>) -> Option<f32> {
     value.filter(|v| v.is_finite())
 }
 
+// Non-finite -> 0; clamps to 0..=1 before rounding so NaN/out-of-range never escape.
 fn unit_to_u8(value: f32) -> u8 {
     if !value.is_finite() {
         return 0;
@@ -258,6 +278,10 @@ fn unit_to_u8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+// Units: exposure in stops (2^exposure, clamped +/-5); contrast/highlights/shadows/saturation/
+// vibrance/tint are percent / 100 clamped to +/-1; temperature is Kelvin relative to 6500 K
+// (scaled /6500); tint is scaled /150. Non-finite fields fall back to neutral. Luma weights
+// are BT.709 (0.2126/0.7152/0.0722); grayscale runs last using the post-temperature luma.
 fn apply_tonal_adjustments(pixels: &mut [u8], adj: &XmpAdjustments) {
     let exposure = finite(adj.exposure)
         .map(|v| v.clamp(-5.0, 5.0))
@@ -353,6 +377,9 @@ fn apply_tonal_adjustments(pixels: &mut [u8], adj: &XmpAdjustments) {
     }
 }
 
+// Pixel bounds: x0 = floor(left * w), x1 = ceil(right * w) (clamped to at least x0 + 1 and at
+// most w), likewise y. `xmp_crop_display_dims` rounds the width fraction instead, so the two
+// can disagree by a few pixels on fractional edges.
 fn crop_rgba(
     pixels: &[u8],
     w: u32,
@@ -383,6 +410,9 @@ fn crop_rgba(
     (out, cw, ch)
 }
 
+// Inverse-maps destination pixels around the center with bilinear sampling of straight
+// (non-premultiplied) RGBA; samples outside the source stay transparent black. Returns None
+// when the output would exceed MAX_ROTATED_PIXELS so the caller keeps the unrotated buffer.
 fn rotate_rgba(pixels: &[u8], w: u32, h: u32, angle_deg: f32) -> Option<(Vec<u8>, u32, u32)> {
     let angle = angle_deg.to_radians();
     let cos = angle.cos();
