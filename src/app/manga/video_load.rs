@@ -1,4 +1,5 @@
-//! Focused manga video-tile load start/gate/poll.
+//! Focused manga video-tile load lifecycle: start/queue request, failure/stale gates, result
+//! poll + apply on the UI thread, plus the tiny `start_async_image_load` wrapper.
 
 #![allow(unused_imports)]
 
@@ -75,9 +76,9 @@ impl ImageViewer {
             })
     }
 
-    /// "Stuck" = no cached texture while the loader either refuses every request
-    /// (`retry_blocked`), is pacing on the video probe gate (`is_probe_blocked`), or has waited
-    /// out `MANGA_PLACEHOLDER_STALL_RETRY_MS` on this tile without a texture.
+    /// "Stuck" = the loader exhausted retries (`retry_blocked`), is gated by the video probe
+    /// backoff (`is_probe_blocked`), or the tile's placeholder has been pending longer than
+    /// `MANGA_PLACEHOLDER_STALL_RETRY_MS` (900 ms). Does not check the texture cache; callers do.
     pub(crate) fn manga_placeholder_is_stuck(&self, index: usize) -> bool {
         let Some(loader) = self.manga_loader.as_ref() else {
             return false;
@@ -87,14 +88,10 @@ impl ImageViewer {
             || self.manga_should_heal_placeholder_retry(index)
     }
 
-    /// Hover demand on a video tile whose loader gave up on its thumbnail: drop the pacing so the
-    /// next preload pass re-opens the budget, and clear the probe backoff so the probe is not
-    /// refused.
-    ///
-    /// Deliberately schedules instead of probing. A first-frame decode costs seconds of GStreamer
-    /// pipeline work, and the shared probe gate waits up to `VIDEO_PROBE_ACQUIRE_TIMEOUT` before
-    /// refusing: doing that on the frame path froze the window for as long as one tile took to
-    /// resolve, and the decode loop that follows a spin only made it worse.
+    /// Hover demand on a video tile whose loader gave up: re-open the spent revive budget and clear
+    /// the probe backoff (schedules via `accelerate_video_thumbnail_revive`, never probes inline).
+    /// A first-frame decode costs seconds of GStreamer work and the probe gate waits up to
+    /// `VIDEO_PROBE_ACQUIRE_TIMEOUT` (400 ms), so probing on the frame path froze the window.
     pub(crate) fn manga_hover_accelerate_video_thumbnail(&mut self, index: usize) -> bool {
         if self.mode().is_solo() || self.manga_media_is_unloadable(index) {
             return false;
@@ -122,6 +119,9 @@ impl ImageViewer {
         true
     }
 
+    /// Queue an async focused-video load for `index`/`path`, replacing `pending_manga_video_load` with
+    /// a new monotonic `request_id`. Missing GStreamer fails the tile immediately. Output bounds: grid
+    /// hover -> tile bounds, strip with wgpu -> `max_video_output_side`, else unbounded source.
     pub(crate) fn start_async_manga_focused_video_load(
         &mut self,
         index: usize,
@@ -232,6 +232,9 @@ impl ImageViewer {
             });
     }
 
+    /// Drain finished focused-video load results; stale (id/index/path mismatch or unfocused) results
+    /// count `MangaVideoAsyncStale`/`hover-stale`. Success applies the player and queues its dims in
+    /// unlocked Masonry; failure records the memo. Repaints if anything applied.
     pub(crate) fn poll_pending_manga_video_load(&mut self, ctx: &egui::Context) {
         let mut applied_any = false;
         let mut pending_dimension_updates = Vec::new();
@@ -378,12 +381,7 @@ impl ImageViewer {
         }
     }
 
-    /// Apply a completed focused-video load on the UI thread.
-    ///
-    /// Uploads the prerolled initial frame in all manga modes (LongStrip, Masonry, Gallery)
-    /// while the player is still paused, then transitions it to `play_async()` so playback
-    /// starts from `t = 0` (or the resume timestamp) without skipping early frames.
-    /// Returns `true` when video dimensions updated and need a Masonry layout flush.
+    /// Test-facing wrapper for `apply_loaded_manga_focused_video_with_timing` (no timing data).
     #[cfg(test)]
     pub(crate) fn apply_loaded_manga_focused_video(
         &mut self,
@@ -405,6 +403,12 @@ impl ImageViewer {
         )
     }
 
+    /// Apply a completed focused-video load on the UI thread: seamless LOD refresh migrates state
+    /// (position, play/pause, mute/volume, tracks), else audio overrides + autoplay; pulls the
+    /// prerolled frame while paused (re-checks/seek resume), records preview resume, updates loader
+    /// dims unless Masonry's authoritative lock is on, uploads the initial frame. If playback should
+    /// start, pauses other players and arms `manga_video_pending_play_after_paint` for the next
+    /// frame (`video_visibility.rs`). Returns true when video dims changed for a Masonry flush.
     #[allow(clippy::too_many_arguments)]
     fn apply_loaded_manga_focused_video_with_timing(
         &mut self,
@@ -536,7 +540,8 @@ impl ImageViewer {
             }
             // Defer `play_async()` until the next UI frame (after Frame 0 has been imported,
             // painted, and presented on screen) so GStreamer's live clock cannot advance past
-            // early frames during first-frame GPU upload / VSync.
+            // early frames during first-frame GPU upload / VSync. Consumed by
+            // `manga_update_video_focus` (`video_visibility.rs`).
             self.manga_video_pending_play_after_paint = Some(index);
             ctx.request_repaint();
         } else if self.manga_video_pending_play_after_paint == Some(index) {

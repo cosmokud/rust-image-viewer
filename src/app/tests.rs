@@ -1,4 +1,4 @@
-//! Unit tests for the state machines above.
+//! Unit/headless tests for app state machines, media/layout modes, and UI helpers.
 
 #![allow(unused_imports)]
 
@@ -44,7 +44,6 @@ pub(crate) fn stale_pending_manga_video_load_expires_and_reopens_the_submit_gate
         "an expired load must allow a fresh submit"
     );
 
-    // A fresh request is not stale.
     assert!(!ImageViewer::manga_video_load_expired(
         std::time::Instant::now(),
         std::time::Instant::now()
@@ -125,7 +124,7 @@ pub(crate) fn masonry_hover_playback_gate_blocks_failed_and_over_budget_tiles() 
 #[test]
 pub(crate) fn mailbox_byte_budget_prunes_speculative_entries_only() {
     let mib = 1024 * 1024;
-    // Band-sorted: visible first, then speculative, farthest last.
+    // Caller-sorted contract: visible first, speculative farthest last; the budget trim only cuts the tail.
     let entries: Vec<(usize, usize)> = (0..10).map(|i| (i, 100 * mib)).collect();
     let visible: HashSet<usize> = [0usize].into_iter().collect();
 
@@ -216,7 +215,7 @@ pub(crate) fn startup_image_waits_for_decoded_texture_then_falls_back() {
     assert!(!viewer.startup_ready_to_show(&ctx));
     viewer.pending_media_layout = false;
 
-    // A slow or corrupt decode still reveals after the safety timeout.
+    // Slow/corrupt decode: past the 2s warmup budget (startup_hide_started_at) the window reveals anyway.
     viewer.image = None;
     viewer.texture = None;
     viewer.startup_hide_started_at = Instant::now() - Duration::from_secs(3);
@@ -231,7 +230,7 @@ fn startup_draw_scaling_mode_matches_the_drawn_filter_regime() {
     viewer.current_media_type = Some(MediaType::Image);
     assert_eq!(viewer.startup_draw_scaling_mode(&ctx), None);
 
-    // 1:1 texture at zoom 1: egui's own quad is pixel-exact, so no scaling shader is needed.
+    // 1:1 texture at zoom 1 (ppp 1): Exact1To1 (pixel-exact egui quad, so reveal skips the fast-shader wait).
     viewer.image = Some(LoadedImage::from_single_frame(
         path,
         ImageFrame::from_rgba(vec![255, 255, 255, 255], 2, 2, 0),
@@ -308,15 +307,15 @@ pub(crate) fn parked_reopen_reveal_uses_live_physical_client_size_with_timeout_s
     let mut reveal = super::parked_reopen_reveal_state(Some(target), 1.25, t0);
     assert!(!reveal.ready_to_uncloak(t0));
 
-    // The lagging point size still looks like the target, but the live physical client rect is
-    // the old parked size: it must not count as the fresh target-sized frame.
+    // Physical target is 1280x720 (ppp 1.25); the live client rect is the old parked 800x600.
+    // Once a physical target exists, the live rect decides and the fallback point size is ignored.
     reveal.note_painted_frame_live(Some((800, 600)), egui::vec2(1280.0, 720.0));
     assert!(!reveal.ready_to_uncloak(t0 + Duration::from_millis(16)));
 
     reveal.note_painted_frame_live(Some((1281, 719)), egui::vec2(0.0, 0.0));
     assert!(reveal.ready_to_uncloak(t0 + Duration::from_millis(32)));
 
-    // Timeout safety: a window that never reaches the target still reveals (never stuck cloaked).
+    // Frame-cap fallback: 3 mismatched painted frames reveal even though the live rect never matches.
     let mut mismatched = super::parked_reopen_reveal_state(Some(target), 1.25, t0);
     for _ in 0..3 {
         mismatched.note_painted_frame_live(Some((800, 600)), egui::Vec2::ZERO);
@@ -755,8 +754,8 @@ pub(crate) fn floating_solo_preloads_both_lookback_and_lookfront_neighbors() {
         "immediate lookback and lookfront neighbors must also have ready GPU textures"
     );
 
-    // The promise of the preload window: next_image swaps synchronously from the prepared
-    // decoded frame + texture with no async load and no loading overlay.
+    // Preload promise: next_image swaps synchronously from the prepared decoded frame + texture
+    // with no pending media load, no directory scan, and the texture already resident.
     viewer.next_image();
     assert_eq!(viewer.current_index, 3);
     assert!(
@@ -885,7 +884,7 @@ pub(crate) fn fullscreen_solo_lod_display_size_uses_live_zoom_target_for_refresh
     );
 }
 
-/// Test-only: place the viewer in a mode directly, the way the frame ladder does.
+/// Test-only: sets mode directly, bypassing `mode_state.transition` latches; production uses `mode_transition`.
 pub(crate) fn set_test_mode(viewer: &mut ImageViewer, mode: Mode) {
     viewer.mode_state.set_mode(mode);
 }
@@ -1245,7 +1244,7 @@ pub(crate) fn retained_placeholder_uses_source_display_dims_over_lod_texture_dim
         "placeholder must carry the source display dimensions the solo camera zoom is based on, not the LOD texel size"
     );
 
-    // First swap installs the display-sized placeholder while the next image loads.
+    // First swap installs the retained placeholder with source display dims (4000x3000), not LOD texels.
     viewer.set_current_index_clamped(1);
     viewer.load_media_internal(&image_b, true);
     assert!(viewer.retained_media_placeholder_visible);
@@ -1966,8 +1965,8 @@ pub(crate) fn solo_fullscreen_entry_arms_transition_until_final_fullscreen_frame
     set_test_mode(&mut viewer, floating_mode);
     viewer.pending_viewer_rect = Some(crate::window_geometry::Rect::new(0, 0, 1920, 1080));
     viewer.set_pending_fullscreen_layout(false);
-    // The covered transition applies to every floating entry, including titlebar reentry where
-    // no deferred fullscreen layout is pending.
+    // Entry cloak is for floating modes only and must not require pending_fullscreen_layout:
+    // pending_viewer_rect is the cover target with that flag false or true.
     assert_eq!(
         viewer.entry_transition_cloak_target(floating_mode),
         viewer.pending_viewer_rect
@@ -2027,8 +2026,8 @@ pub(crate) fn strip_and_non_solo_fullscreen_toggles_use_the_covered_transition_p
         );
     }
 
-    // Every floating solo layout's entry is covered, including titlebar strip entry where no
-    // fullscreen layout is deferred and empty/no-media views where pending layout is cleared.
+    // Every FloatingSolo layout is covered with no pending fullscreen layout set; the cloak
+    // target does not depend on image_list (floating_media_viewer leaves it empty).
     for layout in [
         MangaLayoutMode::LongStrip,
         MangaLayoutMode::Masonry,
@@ -2665,7 +2664,7 @@ pub(crate) fn parking_viewer_cancels_covered_transition_and_clears_posted_placem
     assert!(crate::windows_env::transition_cloak_active());
     assert!(crate::windows_env::test_posted_window_rect_pending());
 
-    // The cleanup hide_viewer_window runs before parking the viewer.
+    // hide_viewer_window calls this cleanup after capturing the parked rect and before park_window_offscreen.
     viewer.cancel_viewer_placements_for_park();
 
     assert!(viewer.pending_viewer_rect.is_none());
@@ -2836,7 +2835,7 @@ pub(crate) fn settings_search_results_are_registry_ordered_and_real() {
 pub(crate) fn title_bar_gives_the_file_name_what_the_metadata_leaves_it() {
     use super::{title_bar_left_layout, TITLE_BAR_FILENAME_DETAILS_GAP};
 
-    // resolution, file size, zoom, [i/n] -- file size has the highest priority.
+    // widths/priorities order: resolution(4), file size(5), zoom(2), [i/n](3); higher priority survives longer.
     let widths = [70.0, 60.0, 40.0, 45.0];
     let priorities = [4, 5, 2, 3];
     let spacing = 8.0;
@@ -2913,8 +2912,7 @@ pub(crate) fn title_bar_button_zone_covers_the_cluster_and_stops_at_the_drag_han
     let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
     set_test_mode(&mut viewer, Mode::FloatingSolo(MangaLayoutMode::LongStrip));
 
-    // The zone ends where the bar starts reserving the cluster, so the empty bar left of it
-    // is a drag handle instead of a strip where a press moves nothing.
+    // Zone is only the button cluster/update chip; the bar left of it stays a drag handle, not a dead strip.
     let ctx = egui::Context::default();
     let zone = viewer.title_bar_buttons_pointer_zone(&ctx, screen_rect);
     assert!(zone.min.x > screen_rect.width() - 200.0, "{zone:?}");
@@ -3037,7 +3035,7 @@ pub(crate) fn placeholder_spinner_waits_for_age_and_skips_settled_tiles() {
     let budget = ImageViewer::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME;
     let after = std::time::Duration::from_millis;
 
-    // No pending timestamp at all: nothing is loading for this tile.
+    // None (no missing-since age tracked for this tile): no spinner.
     assert!(!due(None, false, budget));
     // Below the 300ms threshold the tile may still resolve without a spinner flash.
     assert!(!due(Some(after(299)), false, budget));
@@ -3058,13 +3056,13 @@ pub(crate) fn manga_missing_texture_repair_is_bounded_per_window() {
     let now = std::time::Instant::now();
     let after = |ms: u64| std::time::Duration::from_millis(ms);
 
-    // Below the miss threshold: keep pumping, do not reset loader state yet.
+    // Below the 1500ms miss threshold: keep pumping, repair_now=false, budget starts at (0 spent, now).
     let (pumping, repair_now, budget) = step(after(200), None, now);
     assert!(pumping);
     assert!(!repair_now);
     assert_eq!(budget.0, 0);
 
-    // Missing past the threshold: repair once.
+    // Past the threshold: each call repairs once and charges the budget up to MANGA_TEXTURE_HEAL_MAX.
     let mut budget = budget;
     let mut repairs = 0u32;
     for _ in 0..ImageViewer::MANGA_TEXTURE_HEAL_MAX {
@@ -3115,7 +3113,7 @@ pub(crate) fn manga_stale_inflight_is_evicted_once_and_forgotten() {
 
 #[test]
 pub(crate) fn manga_fully_loaded_visible_set_keeps_the_pump_idle() {
-    // Every visible tile has a texture and no retry is blocked: no miss, no pump, no watchdog.
+    // (supported, has_texture, retry_blocked) all settled: no miss, no pump, no watchdog.
     let tiles = [
         (true, true, false),
         (true, true, false),
@@ -3284,10 +3282,8 @@ pub(crate) fn solo_anim_handoff_installs_frames_and_starts_upgrade() {
 
 #[test]
 pub(crate) fn anim_prep_spawns_instantly_while_wheel_scrolling() {
-    // Mouse input carries no guard for animations: prep spawns the moment focus
-    // lands on a tile, even with wheel navigation still active (wheel grace,
-    // glide). The delayed-until-settled behavior read as a frozen placeholder
-    // long after the wheel had stopped.
+    // Mouse input has no navigation guard: prep spawns as soon as focus lands,
+    // even during wheel grace/glide (delaying until settled read as a frozen placeholder).
     let mut viewer = ImageViewer::default();
     viewer.screen_size = egui::vec2(1920.0, 1080.0);
     viewer.set_image_list_raw(vec![std::path::PathBuf::from("anim.gif")]);
@@ -3547,9 +3543,8 @@ pub(crate) fn clearing_the_runtime_cache_parks_resident_anim_frames() {
 
 #[test]
 pub(crate) fn clearing_the_runtime_cache_records_video_positions() {
-    // Video counterpart of the anim park above: player clearing recorded nothing,
-    // so a runtime-cache clear (list refresh, settings reload) dropped a playing
-    // tile's position while anim placeholders kept theirs.
+    // Video counterpart of the anim park above: clearing players recorded no position, so a
+    // runtime-cache clear (list refresh, settings reload) lost a playing tile's resume time.
     let Some(player) =
         VideoPlayer::new_test_stub((1280, 720), true, false, Some(Duration::from_secs(33)))
     else {
@@ -3573,9 +3568,8 @@ pub(crate) fn clearing_the_runtime_cache_records_video_positions() {
 
 #[test]
 pub(crate) fn solo_to_solo_navigation_records_the_outgoing_video_position_without_a_strip_cache() {
-    // The outgoing-position sync used to require a resident strip cache; a
-    // session opened straight into Solo lost the position on navigate-away/back
-    // (the animation sync in the same function never had the gate).
+    // Outgoing-position sync must not require a resident strip cache: a session opened straight
+    // into Solo otherwise lost the position on navigate-away/back (the anim sync never had the gate).
     let Some(player) =
         VideoPlayer::new_test_stub((1920, 1080), false, true, Some(Duration::from_secs(21)))
     else {
@@ -3765,7 +3759,7 @@ pub(crate) fn returning_to_masonry_restores_the_grid_and_the_camera() {
     viewer.mode_transition(ModeEvent::EnterStrip);
 
     assert!(viewer.try_restore_masonry_mode_session_snapshot(path));
-    // Same follow-up the strip-entry caller makes after a successful restore.
+    // toggle_manga_mode runs the same hydrate follow-up after a successful restore.
     viewer.hydrate_masonry_dimensions_from_session_snapshot();
     assert_eq!(masonry_rects(&viewer), before);
     assert_eq!(viewer.manga_scroll_offset, 220.0);
@@ -3792,7 +3786,7 @@ pub(crate) fn returning_to_a_narrower_window_relays_the_grid_without_re_probing(
     viewer.screen_size = egui::vec2(960.0, 1080.0);
 
     assert!(viewer.try_restore_masonry_mode_session_snapshot(path));
-    // Same follow-up the strip-entry caller makes after a successful restore.
+    // toggle_manga_mode runs the same hydrate follow-up after a successful restore.
     viewer.hydrate_masonry_dimensions_from_session_snapshot();
     assert!(viewer.masonry_layout_valid);
     assert_eq!(viewer.masonry_layout_items.len(), 8);

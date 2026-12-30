@@ -1,4 +1,5 @@
-//! Returning to strip mode from solo fullscreen.
+//! Solo-fullscreen handoff from the strip/masonry grid: suspend runtime work on entry,
+//! reuse the resident masonry cache and scroll position on return.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,10 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// True when the grid being returned to can keep the masonry runtime cache that solo
+    /// fullscreen kept alive: the list is non-empty, `strip_return_preserve_masonry_cache` is
+    /// armed, the loader still exists, and `state.list_signature` matches the entry list snapshot
+    /// (or the live list's signature when no snapshot was kept).
     pub(crate) fn should_reuse_masonry_cache_on_return(&self, state: MasonryReturnState) -> bool {
         let current_signature = self
             .strip_return_masonry_list_snapshot
@@ -22,6 +27,9 @@ impl ImageViewer {
             )
     }
 
+    /// Jump the viewport to `current_index`: centered on that item in masonry when the layout
+    /// can place it, else its page top clamped to the scroll range; clears scroll velocity and
+    /// any wheel inertia.
     pub(crate) fn scroll_strip_to_current_index(&mut self) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
@@ -49,15 +57,19 @@ impl ImageViewer {
         self.stop_manga_wheel_scroll();
     }
 
+    /// Solo-fullscreen entry from the strip/grid: cancel loader work while keeping dimension +
+    /// texture caches, hold metadata preload (paused for masonry, reset for strip), sync video
+    /// resume positions, park animations, and hand a fully decoded focused animation to Solo
+    /// before dropping strip runtime workloads.
     pub(crate) fn manga_suspend_runtime_for_solo_fullscreen(&mut self) {
         if let Some(ref mut loader) = self.manga_loader {
             loader.cancel_all();
         }
 
-        // Keep texture/dimension caches alive for fast strip restore,
-        // but stop active runtime workloads while in solo fullscreen.
-        // Record that the kept cache belongs to this exact folder list: the strip re-entry
-        // keeps it as-is when the folder has not changed instead of clearing and re-probing.
+        // Keep dimension/texture caches resident for fast strip return but stop active runtime
+        // work. Stamping the current list signature is what lets return re-entry detect that the
+        // kept cache still belongs to this exact folder list instead of clearing and re-probing
+        // (`mark_masonry_runtime_cache_resident` no-ops on an empty list).
         self.mark_masonry_runtime_cache_resident();
         if self.mode().layout() == MangaLayoutMode::Masonry {
             self.pause_masonry_metadata_preload();
@@ -65,15 +77,16 @@ impl ImageViewer {
             self.reset_masonry_metadata_preload();
         }
         self.sync_all_manga_video_positions_to_resume();
-        // Park every resident animation at its current frame (the focused one's resume
-        // entry is what Solo picks up); resume frames themselves survive the suspend.
+        // Park every resident animation at its current frame so refocus/Solo resumes there;
+        // `manga_anim_resume_by_path` survives the suspend.
         let anim_indices: Vec<usize> = self.manga_animated_images.keys().copied().collect();
         for idx in anim_indices {
             self.manga_park_anim(idx);
         }
-        // Capture the focused animation for Solo handoff (like extracting the strip video
-        // player): frames + live stream move over untouched instead of being dropped and
-        // re-decoded from frame 0 at Solo size. Windowed GIFs keep the cold-load path.
+        // Hand the focused fully-decoded animation to Solo (same idea as the strip video player
+        // extraction): frames + live stream receiver move untouched instead of re-decoding from
+        // frame 0. `GifWindow` storage is reinserted and then dropped by the clear below, so
+        // windowed GIFs take Solo's cold-load path.
         self.pending_solo_anim_handoff = None;
         if let Some(idx) = self.manga_focused_anim_index {
             if let Some(img) = self.manga_animated_images.remove(&idx) {

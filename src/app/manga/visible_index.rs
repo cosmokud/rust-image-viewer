@@ -1,4 +1,5 @@
-//! Visible-index bookkeeping for the manga loader.
+//! Manga navigation/settle timing predicates, the FPS overlay, and visible-placeholder TTV
+//! tracking for the loader.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Manga navigation active: scrollbar/autoscroll motion within 90 ms, wheel within
+    /// `MANGA_WHEEL_NAV_GRACE_MS` (150 ms), panning, zoom +/- held, wheel inertia, target/offset
+    /// delta > 0.25 px, velocity > 0.25, video seek/volume drag, or GIF seeking.
     pub(crate) fn manga_navigation_active_for_heavy_work(&self) -> bool {
         let recent_navigation_window = Duration::from_millis(90);
         let scrollbar_recently_moving = self.manga_scrollbar_dragging
@@ -44,6 +48,8 @@ impl ImageViewer {
         self.manga_navigation_active_for_heavy_work()
     }
 
+    /// Per-frame bookkeeping: while navigation is active, stamp the settle clock and clear any
+    /// armed deferred-mipmap wake so a parked repaint loop does not spin.
     pub(crate) fn manga_note_navigation_state(&mut self) {
         if self.manga_navigation_active_for_heavy_work() {
             self.last_manga_nav_active_at = Some(Instant::now());
@@ -51,6 +57,7 @@ impl ImageViewer {
         }
     }
 
+    /// `Some(MANGA_SETTLE_DEBOUNCE_MS)` while navigating, else remaining cooldown, or `None` after 600 ms.
     pub(crate) fn manga_settle_debounce_remaining(&self) -> Option<Duration> {
         let debounce = Duration::from_millis(Self::MANGA_SETTLE_DEBOUNCE_MS);
         if self.manga_navigation_active_for_heavy_work() {
@@ -61,6 +68,8 @@ impl ImageViewer {
         (elapsed < debounce).then(|| debounce.saturating_sub(elapsed))
     }
 
+    /// Shortest armed wake delay (None outside manga): scrollbar/autoscroll 90 ms, wheel grace,
+    /// settle debounce (600 ms), masonry quality-refine, deferred-mipmap wake; past due -> Some(0).
     pub(crate) fn manga_settle_upgrade_wake(&self) -> Option<Duration> {
         if !self.mode().is_manga() {
             return None;
@@ -114,6 +123,9 @@ impl ImageViewer {
         .min()
     }
 
+    /// Draw the optional FPS/diagnostics overlay (`config.show_fps`, foreground right-top below
+    /// title/breadcrumb): FPS/frame ms, decode preference, media/dimension index stats, and in
+    /// manga mode TTV, upload backlog, screen-priority queue, p95 timings, target-side buckets.
     pub(crate) fn draw_fps_overlay(&self, ctx: &egui::Context) {
         if !self.config.show_fps {
             return;
@@ -317,7 +329,7 @@ impl ImageViewer {
             }
         }
 
-        // Keep it below the title/breadcrumb bars when visible.
+        // Clear the title/breadcrumb bars when controls are visible.
         let y_offset = if self.show_controls {
             self.top_controls_visible_height() + 8.0
         } else {
@@ -364,13 +376,13 @@ impl ImageViewer {
             });
     }
 
+    /// Start TTV tracking for a visible placeholder tile (first timestamp wins); no-op in solo/unloadable/retry-blocked.
     pub(crate) fn manga_mark_placeholder_visible(&mut self, index: usize) {
         if self.mode().is_solo() {
             return;
         }
-        // A tile nothing will ever load is not "pending work". Keeping it here drove the 16ms
-        // background poll (and thus a full-frame repaint) for as long as the corrupt file was
-        // on screen, which is where the sustained 100% CPU came from.
+        // Dead tiles are not pending work: keeping them here drove the 16 ms poll (and full-frame
+        // repaint) for as long as a corrupt file was on screen — the sustained 100% CPU bug.
         if self.manga_media_is_unloadable(index)
             || self
                 .manga_loader

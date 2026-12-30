@@ -1,4 +1,5 @@
-//! Hit testing inside strip and masonry layouts.
+//! Manga tile activation (`open_strip_item_in_solo_fullscreen`) and the solo <-> strip/masonry
+//! mode toggle (`toggle_manga_mode`). The name is historical: no hit-test helpers live here.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Open tile `index` in solo fullscreen from a strip/grid layout. `button_only_return` latches
+    /// the strip-return state: `true` (layout-toggle click) lets only the strip button re-enter
+    /// strip; `false` (tile/address-path open) also lets generic fullscreen toggles return.
     pub(crate) fn open_strip_item_in_solo_fullscreen(
         &mut self,
         index: usize,
@@ -57,20 +61,20 @@ impl ImageViewer {
             button_only: button_only_return,
         });
         set_metadata_cache_enabled(false);
-        // Preserve strip runtime caches for fast return from solo fullscreen.
-        // Active workloads are still suspended to avoid hidden playback work.
+        // Keep caches resident for fast strip return; cancel loader work, pause/reset metadata preload,
+        // sync video resume positions, park animations and clear runtime workloads (`strip_return.rs`).
         self.manga_suspend_runtime_for_solo_fullscreen();
         self.load_image(&path);
     }
 
-    /// Toggle manga reading mode on/off
+    /// Toggle manga reading mode: solo -> strip/grid layout, or strip/grid -> solo fullscreen.
     pub(crate) fn toggle_manga_mode(&mut self) {
         if self.mode().is_solo() {
             self.pending_masonry_solo_reentry = None;
             self.sync_current_index_to_visible_media();
             self.sync_solo_video_position_to_manga_resume();
-            // Captured now, installed after the strip-entry refresh below (which clears
-            // runtime caches), mirroring the video texture/player capture-install pair.
+            // Captured before the strip-entry refresh below (it clears runtime caches) and
+            // installed after it, mirroring the video texture/player capture-install pair.
             let return_anim_capture = self.capture_solo_anim_for_manga_return();
             // A Solo pause must not leak into strip/masonry (see enter.rs).
             self.gif_paused = false;
@@ -80,6 +84,7 @@ impl ImageViewer {
             } else {
                 None
             };
+            // Restored snapshot parked on another item: follow the item we enter with, not its scroll anchor.
             let follow_current_viewed_item_on_restore = if entering_grid {
                 self.masonry_mode_session_snapshot
                     .as_ref()
@@ -152,15 +157,15 @@ impl ImageViewer {
             let reuse_preserved_masonry_layout =
                 restored_masonry_session || self.can_reuse_preserved_masonry_layout();
 
-            // Manga layout cache must be rebuilt for the new mode.
+            // Geometry belongs to the previous mode unless a preserved/restored Masonry layout is reused.
             if !reuse_preserved_masonry_layout {
                 self.invalidate_manga_layout_cache();
             }
 
-            // Warm the active list from in-memory state or persistent metadata cache before
-            // falling back to background probes for the remaining misses. A preserved strip
-            // cache already carries exact dimensions; re-probing synchronously froze Long Strip
-            // on every floating round-trip before its first frame could paint.
+            // prime_dimension_cache clears the loader dimension cache, batch-loads persistent
+            // metadata, then sync-probes the first 30 non-WebP misses; the rest fill in from
+            // background probes. Skipped when a preserved cache already carries exact dims:
+            // re-probing synchronously froze Long Strip on every round-trip before first paint.
             if let Some(ref mut loader) = self.manga_loader {
                 if !reuse_preserved_masonry_layout && !kept_preserved_strip_cache {
                     loader.prime_dimension_cache(&self.image_list);
@@ -175,16 +180,15 @@ impl ImageViewer {
             }
             self.mark_manga_dimension_cache_current_if_complete();
 
-            // Ensure the currently viewed item has accurate dimensions immediately.
-            // This prevents stretched/overlap artifacts while entering strip mode,
-            // especially when the current index is outside the initial cached range.
+            // Seed the current item's exact dims right away (avoids stretched/overlapping tiles
+            // when its index fell outside the probe/cache window); returns whether dims changed.
             let current_dims_changed = self.cache_current_media_dimensions_for_manga(
                 current_media_dims,
                 current_media_type,
                 current_image_is_animated,
             );
 
-            // Dimensions may have changed; rebuild height cache.
+            // Invalidate geometry when heights may have changed, except for a restored locked Masonry session.
             if !reuse_preserved_masonry_layout
                 || (current_dims_changed
                     && !(restored_masonry_session && masonry_authoritative_ready))
@@ -200,9 +204,9 @@ impl ImageViewer {
                     self.zoom_velocity = 0.0;
                 }
             } else {
-                // Enter long-strip mode: start in a "fit-to-screen by height" zoom (like fullscreen fit).
-                // In long-strip mode we apply a per-image `base_scale` (fit tall pages down) and then
-                // multiply by `self.zoom`. We want total scale to be `screen_h / img_h`.
+                // Long Strip entry: choose `self.zoom` so total scale `base_scale * zoom` equals
+                // `screen_h / img_h` (per-image `base_scale` fits tall pages down), i.e. fit to
+                // viewport height like fullscreen fit; short pages get zoom > 1 to fill it.
                 let screen_h = self.screen_size.y.max(1.0);
                 if let Some((_w, h)) = self.media_display_dimensions() {
                     let img_h = h as f32;
@@ -222,7 +226,7 @@ impl ImageViewer {
             }
 
             if !restored_masonry_session {
-                // Reset offset (horizontal pan) and scroll to current image position
+                // Reset horizontal pan and snap scroll to the current item (centered in grids).
                 self.offset = egui::Vec2::ZERO;
                 let target_index = self
                     .current_index
@@ -250,6 +254,7 @@ impl ImageViewer {
                 self.stop_manga_wheel_scroll();
             }
 
+            // Warm only on a fresh/unlocked Masonry entry; a restored locked session has final dims.
             let allow_startup_preload = self.mode().layout() == MangaLayoutMode::Masonry
                 && (!restored_masonry_session || !masonry_authoritative_ready);
             self.maybe_begin_masonry_metadata_preload(allow_startup_preload);
@@ -306,7 +311,6 @@ impl ImageViewer {
         self.manga_suspend_runtime_for_solo_fullscreen();
 
         if let Some(path) = target_path {
-            // Load the selected page into normal fullscreen mode.
             self.load_image(&path);
         }
         if self.pending_viewer_rect.is_none() {

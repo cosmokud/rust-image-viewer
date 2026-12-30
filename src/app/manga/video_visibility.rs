@@ -1,4 +1,5 @@
-//! Preview-tracked visibility and hidden video pruning.
+//! Manga video focus and playback policy: resume-seek predicate, preview-tracked visibility
+//! pruning, pause/resume position saving, and focus-driven spawn/seek/play gating.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Whether a player at `current` must seek to `target`: false for non-finite or
+    /// <= `VIDEO_RESUME_MIN_SECONDS` targets; true when `current` is unknown/non-finite; else
+    /// true only when the difference exceeds `VIDEO_RESUME_SEEK_EPSILON_SECONDS`.
     pub(crate) fn video_resume_seek_needed(current: Option<Duration>, target: Duration) -> bool {
         let target_secs = target.as_secs_f64();
         if !target_secs.is_finite() || target_secs <= Self::VIDEO_RESUME_MIN_SECONDS {
@@ -22,6 +26,7 @@ impl ImageViewer {
         (current_secs - target_secs).abs() > Self::VIDEO_RESUME_SEEK_EPSILON_SECONDS
     }
 
+    /// True only in strip mode with a focused player that is currently playing.
     pub(crate) fn manga_strip_focused_video_playing(&self) -> bool {
         if self.mode().is_solo() || self.mode().is_masonry() {
             return false;
@@ -36,9 +41,8 @@ impl ImageViewer {
             .is_some_and(|player| player.is_playing())
     }
 
-    /// Pause active manga video players (optionally excluding `exclude_index`) and record their
-    /// exact resume positions while keeping their players and last-frame surfaces alive until they
-    /// scroll out of view.
+    /// Pause every manga video player except `exclude_index` and record latest positions for
+    /// path-matching players (paused or playing), keeping players and last-frame surfaces alive.
     fn pause_manga_video_players_and_record_resume(&mut self, exclude_index: Option<usize>) {
         let indices: Vec<usize> = self
             .manga_video_players
@@ -63,13 +67,12 @@ impl ImageViewer {
         }
     }
 
-    /// Update manga video playback based on current scroll position.
-    /// Ensures only one video plays at a time (the focused one).
-    ///
-    /// Input policy, shared with animations: mouse scrolling/hovering triggers
-    /// the focused tile's load/play instantly (no navigation-activity guard),
-    /// while a physically held keyboard scroll key defers the trigger — spawn,
-    /// resume seek and play — until the release frame.
+    /// Per-frame focus/playback driver. Focus source: masonry = hovered tile (none -> pause all,
+    /// record resume, clear focus); strip = focused media at viewport center. Ensures only the
+    /// focused video plays. Mouse input triggers load/play immediately; a held keyboard scroll key
+    /// defers spawn, resume seek and play via `manga_video_pending_play_after_paint` until release,
+    /// matching animations. A refused play keeps focus unlatched so the next frame retries. No
+    /// GStreamer runtime -> pause, clear focus, and expose `video_playback_unavailable_reason`.
     pub(crate) fn manga_update_video_focus(&mut self, ctx: &egui::Context) {
         self.manga_poll_video_control_errors();
         if self.mode().is_solo() || self.image_list.is_empty() {
@@ -96,6 +99,9 @@ impl ImageViewer {
             return;
         }
 
+        // Masonry prunes failed-video memos even when preview visibility is unavailable
+        // (`manga_prune_hidden_video_preview_state` returns None during navigation); the second
+        // call then also drops memos outside the visible set when it exists.
         if self.mode().is_masonry() {
             self.prune_manga_video_failed(None);
         }
@@ -103,13 +109,12 @@ impl ImageViewer {
         let visible_indices_for_preview = self.manga_prune_hidden_video_preview_state();
         self.prune_manga_video_failed(visible_indices_for_preview.as_ref());
 
-        // Masonry hover autoplay follows the cursor; strip follows the focused tile.
         let focused_idx = if self.mode().is_masonry() {
             if let Some(hovered_idx) = self.manga_hovered_media_index {
                 hovered_idx
             } else {
-                // Nothing hovered: pause whatever was playing, record exact resume positions,
-                // and keep players + last-frame surfaces alive for instant resume on re-hover.
+                // Nothing hovered: pause/record resume and keep players + last-frame surfaces
+                // for instant re-hover.
                 if self.manga_focused_video_index.is_some() {
                     self.pause_manga_video_players_and_record_resume(None);
                     self.manga_focused_video_index = None;
@@ -122,15 +127,14 @@ impl ImageViewer {
             self.manga_get_focused_media_index()
         };
 
-        // Check if the focused item is a video
         let focused_is_video = self
             .manga_loader
             .as_ref()
             .and_then(|loader| loader.get_media_type(focused_idx))
             .map_or(false, |mt| mt == MangaMediaType::Video);
 
-        // Also check by file extension as a fallback. Skip videos already marked unloadable so
-        // hovering/focusing a broken file does not loop-spawn failed players.
+        // Extension fallback for un-probed items; skip unloadable media so hovering/focusing a
+        // broken file never loop-spawns failed players.
         let focused_is_video = !self.manga_media_is_unloadable(focused_idx)
             && (focused_is_video
                 || self
@@ -203,9 +207,8 @@ impl ImageViewer {
             let mut play_refused = false;
             if let Some(player) = self.manga_video_players.get_mut(&focused_idx) {
                 if keyboard_held && (focus_changed || pending_play_after_paint) {
-                    // Held-key hold: focus keeps churning while the key is down, so
-                    // neither the resume seek nor play fires yet. The trigger is
-                    // deferred through pending_play_after_paint to the release frame
+                    // Held-key hold: focus keeps churning while the key is down, so defer the
+                    // resume seek + play via pending_play_after_paint to the release frame
                     // (focus stays latched below, so the seek/play run then).
                     self.manga_video_pending_play_after_paint = Some(focused_idx);
                 } else if !keyboard_held {
@@ -304,8 +307,9 @@ impl ImageViewer {
             };
 
             // Stale gate: a coordinator/gst wedge can leave the request pending forever, so an
-            // expired one is abandoned here and resubmitted in the same frame. The late result is
-            // discarded by the request_id/index/path check in poll_pending_manga_video_load.
+            // expired one is abandoned here and resubmitted below in the same frame (unless
+            // keyboard-held). The late result is discarded by the request_id/index/path check in
+            // `poll_pending_manga_video_load`.
             if self
                 .pending_manga_video_load
                 .as_ref()
@@ -339,9 +343,7 @@ impl ImageViewer {
 
             return;
         } else {
-            // Focused item is not a video - pause all active videos and record their exact
-            // resume positions while keeping their players and last-frame surfaces alive until
-            // they scroll out of the viewport.
+            // Non-video focus: pause all, record exact resume positions, keep players + surfaces.
             self.pause_manga_video_players_and_record_resume(None);
             self.manga_focused_video_index = None;
             self.manga_video_pending_play_after_paint = None;

@@ -1,4 +1,5 @@
-//! Focused video tile selection, LOD refresh and eviction.
+//! Focused manga video: frame upload (shared GPU surface or RGBA fallback), per-frame playback
+//! tick (loop, dimensions, resume position, diag), and distant-player eviction.
 
 #![allow(unused_imports)]
 
@@ -6,15 +7,20 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// No-op in every mode: solo/masonry return early, and strip keeps focused playback at
+    /// source quality (no decoder restart for zoom-driven LOD swaps).
     pub(crate) fn manga_maybe_refresh_focused_video_lod(&mut self) {
         if self.mode().is_solo() || self.mode().is_masonry() {
             return;
         }
-        // Long-strip policy: keep focused playback at source quality and do not
-        // restart the decoder for zoom-driven LOD swaps.
     }
 
-    /// Evict video players that are far from the current view to conserve resources.
+    /// Evict players beyond `manga_max_video_players`: pass 1 drops the farthest non-visible
+    /// players (visible previewed players stay resident for seamless resume when possible); pass
+    /// 2, if the visible set alone exceeds the cap, drops the farthest non-focused player. Never
+    /// evicts the focused player. Removal records latest position into resume-by-path when the
+    /// tracked path matches (stale index guard) and pauses async; last-frame textures/GPU
+    /// surfaces are kept so tiles stay painted until they scroll offscreen.
     pub(crate) fn manga_evict_distant_video_players(
         &mut self,
         focused_idx: usize,
@@ -33,7 +39,6 @@ impl ImageViewer {
             .or(computed_visible_indices.as_ref())
             .expect("visible indices must be available");
 
-        // Calculate distances and sort by distance from focused.
         let mut hidden_distances: Vec<(usize, usize)> = self
             .manga_video_players
             .keys()
@@ -48,8 +53,6 @@ impl ImageViewer {
 
         hidden_distances.sort_by_key(|&(_, dist)| dist);
 
-        // Pass 1: Remove the furthest *non-visible* players until we're under the limit.
-        // Visible previewed videos stay alive in RAM for seamless resume whenever possible.
         while self.manga_video_players.len() > self.manga_max_video_players {
             if let Some((idx, _)) = hidden_distances.pop() {
                 let record_position = self.manga_video_player_matches(idx);
@@ -69,9 +72,6 @@ impl ImageViewer {
             }
         }
 
-        // Pass 2 (all strip/grid layouts): If the viewport still has more visible players than
-        // `manga_max_video_players`, evict the furthest non-focused player while keeping its
-        // last-frame texture/GPU surface visible until it scrolls offscreen.
         if self.manga_video_players.len() > self.manga_max_video_players {
             let mut visible_distances: Vec<(usize, usize)> = self
                 .manga_video_players
@@ -116,6 +116,14 @@ impl ImageViewer {
         }
     }
 
+    /// Upload one video frame into tile `index`. Frames within `max_texture_side` first try the
+    /// shared GPU surface path (`VideoSurfaceKey::Manga(index)`); otherwise the GPU surface is
+    /// removed and a downscaled RGBA texture is uploaded with the `VideoFrame` policy (mipmaps
+    /// never). The texture slot stores display dimensions (or uploaded size when display == frame
+    /// size); on GPU success the CPU texture is removed. Focused uploads record frame PTS as the
+    /// subtitle clock; texture path + LRU touch are updated, and missing static posters are seeded
+    /// from CPU-readable frames (<=512 px) into `manga_texture_cache`. Returns true when the GPU
+    /// surface path succeeded.
     pub(crate) fn upload_manga_video_frame(
         &mut self,
         ctx: &egui::Context,
@@ -151,8 +159,7 @@ impl ImageViewer {
                 );
             }
 
-            // Live video textures are updated every frame; the module's VideoFrame policy keeps
-            // mipmaps off because the shader scales on the GPU.
+            // VideoFrame policy: mipmaps never (shader scales on GPU); live tiles re-upload each frame.
             let policy = base_upload_policy_inputs(self)
                 .policy(crate::texture_upload::UploadKind::VideoFrame);
             let (handle, w, h) = upload_video_frame_rgba_fallback(
@@ -190,9 +197,8 @@ impl ImageViewer {
             self.manga_video_texture_paths.insert(index, path.clone());
             self.touch_manga_video_texture(index);
 
-            // If this video has no static poster in `manga_texture_cache` yet and we already have
-            // CPU-readable frame pixels from live playback, seed the static thumbnail cache now so
-            // unhovering never drops the tile back to a grey placeholder.
+            // No static poster yet + CPU-readable frame: seed the thumbnail cache so unhovering
+            // never drops the tile back to a grey placeholder.
             if !self
                 .manga_texture_cache
                 .contains_for_path(index, path.as_path())
@@ -233,7 +239,11 @@ impl ImageViewer {
         uploaded_gpu.is_some()
     }
 
-    /// Poll video frames for manga mode and update textures.
+    /// Per-frame focused-video tick: drops the subtitle PTS clock when focus/player is gone, then
+    /// only for `manga_focused_video_index`: wedged-decoder detection, duration update, EOS loop
+    /// restart (`video_loop`), frame poll, source-dimension layout updates (unless masonry
+    /// authoritative lock), frame upload, resume position recording, and layout invalidation or
+    /// deferred dimension flush. Non-focused players are not polled; solo returns immediately.
     pub(crate) fn manga_update_video_textures(&mut self, ctx: &egui::Context) {
         if self.mode().is_solo() {
             return;
@@ -249,7 +259,6 @@ impl ImageViewer {
             }
         }
 
-        // Only update the focused video's texture (to save resources)
         if let Some(focused_idx) = self.manga_focused_video_index {
             let upload_side = if self.mode().is_masonry() {
                 self.manga_target_texture_side_for_dynamic_media(focused_idx, MangaMediaType::Video)
@@ -267,10 +276,8 @@ impl ImageViewer {
                 // the next load starts without a state-change timeout delay.
                 player.mark_wedged_if_stalled();
 
-                // Update duration cache
                 player.update_duration();
 
-                // Check for video end and handle looping
                 if player.is_eos() {
                     if self.config.video_loop {
                         // Enqueues only: a wedged decoder used to block this frame for 5 s.
@@ -278,7 +285,6 @@ impl ImageViewer {
                     }
                 }
 
-                // Get new frame if available
                 if let Some(frame) = player.get_frame() {
                     focused_position_to_record = frame.pts.or_else(|| player.position());
                     if crate::diag::enabled() {

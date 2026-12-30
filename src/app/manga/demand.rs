@@ -1,4 +1,5 @@
-//! Demand accounting: revive wake, miss heal, unloadable, repair.
+//! Strip/masonry demand accounting: parked wake-ups (revive, probe gate, heal, spinner),
+//! missing-texture repair, unloadable marks, and the preload pass that calls loader `demand()`.
 
 #![allow(unused_imports)]
 
@@ -46,8 +47,10 @@ impl ImageViewer {
             .and_then(|loader| loader.probe_blocked_visible_wake(&visible, now))
     }
 
-    /// A visible tile needs repair when it renders from no cached texture and the loader has not
-    /// exhausted its retry budget. Videos and folder entries own separate textures.
+    /// Pure repair predicate: the media kind has a drawable texture path, the tile currently has
+    /// none, and the loader has not permanently settled its retries. `manga_visible_texture_missed`
+    /// folds video surface/texture matches into `has_texture`; folder entries are not
+    /// image/video (`is_supported_*` false), so they pass `supported = false`.
     pub(crate) fn manga_tile_needs_texture(
         supported: bool,
         has_texture: bool,
@@ -56,9 +59,10 @@ impl ImageViewer {
         supported && !has_texture && !retry_blocked
     }
 
-    /// One bounded repair step for a tile that has been missing a texture for `missing_for`.
-    /// Returns `(keep_pumping, repair_now, budget)`; once `MANGA_TEXTURE_HEAL_MAX` repairs are
-    /// spent in the window the tile stops pumping so a broken file cannot spin.
+    /// One bounded heal step for a tile missing a texture for `missing_for`.
+    /// Returns `(keep_pumping, repair_now, budget)`; after `MANGA_TEXTURE_HEAL_MAX` repairs in
+    /// `MANGA_TEXTURE_HEAL_WINDOW` it returns `keep_pumping = false` so a broken file settles
+    /// instead of spinning the pump.
     pub(crate) fn manga_miss_heal_step(
         missing_for: Duration,
         budget: Option<(u32, Instant)>,
@@ -98,13 +102,14 @@ impl ImageViewer {
             && pending_for.is_some_and(|age| age >= Self::MANGA_PLACEHOLDER_SPINNER_AFTER)
     }
 
-    /// Index of a media tile whose file could not be decoded into a texture.
+    /// True when `index` is marked unloadable (decode failed; the tile paints the X card).
     pub(crate) fn manga_media_is_unloadable(&self, index: usize) -> bool {
         self.manga_unloadable_media.contains_key(&index)
     }
 
-    /// Record that `index` cannot be decoded. The tile paints an X from now on and no loader
-    /// request is issued for it, so a corrupt file cannot keep a decode chain alive.
+    /// Mark `index` unloadable: the tile paints the X card and no loader request is issued for
+    /// it, so a corrupt file cannot keep a decode chain alive. Pins the loader's retry ceiling,
+    /// inserts the (path, stamp) mark and clears pending/spinner/heal timers.
     pub(crate) fn manga_mark_media_unloadable(&mut self, index: usize) {
         if self.manga_unloadable_media.contains_key(&index) {
             return;
@@ -199,9 +204,11 @@ impl ImageViewer {
 
     /// Indeterminate spinner on a placeholder tile still waiting for its texture.
     ///
-    /// Records `manga_texture_missing_since` immediately on draw so placeholder spinner timing
-    /// and demand-repair never depend on `manga_repair_visible_textures()` running later.
-    /// Returns true when painted, so play glyphs can yield to it (spinner takes priority).
+    /// Records `manga_texture_missing_since` immediately on draw (after the retry-settled gate,
+    /// before the config/due gates) so spinner timing and demand repair never depend on
+    /// `manga_repair_visible_textures()` running later. Returns true only when painted, so play
+    /// glyphs can yield to it; consumes one slot of the per-frame
+    /// `manga_placeholder_spinners_left` budget.
     pub(crate) fn manga_paint_placeholder_spinner(
         &mut self,
         ui: &egui::Ui,
@@ -324,10 +331,13 @@ impl ImageViewer {
         Self::manga_tile_needs_texture(is_image || is_video, has_texture, retry_settled)
     }
 
-    /// Self-healing containment for visible tiles the loader believes are done: repair them,
-    /// reclaim hung loader work, and report whether anything repairable is still missing.
-    /// Called once per frame from `manga_refresh_demand_outstanding`; every action inside is
-    /// throttled by its own timer, so a healthy view costs one cache lookup per visible tile.
+    /// Self-healing pass for visible tiles the loader may believe are done: reclaim hung loader
+    /// work (500 ms scan), mark settled + textureless media unloadable, prune stale timers, and
+    /// repair missing-texture tiles after `MANGA_TEXTURE_MISS_HEAL_AFTER` within the per-index
+    /// `MANGA_TEXTURE_HEAL_MAX` / `MANGA_TEXTURE_HEAL_WINDOW` budget. Returns whether any
+    /// repairable tile is still missing. Called from
+    /// `manga_refresh_demand_outstanding_with_hints` on every non-cached recompute (visible set,
+    /// list signature, layout, target side or its 50 ms window changed).
     pub(crate) fn manga_repair_visible_textures(&mut self, visible: &[usize]) -> bool {
         let now = Instant::now();
 
@@ -481,7 +491,8 @@ impl ImageViewer {
                 .as_ref()
                 .is_some_and(|loader| loader.loaded_level_for(index).is_some());
             if let Some(loader) = self.manga_loader.as_mut() {
-                // Clears level/loading/retry so the next prefetch re-requests the tile.
+                // Clears level/loading/retry/probe-block so the next prefetch re-requests the
+                // tile; `claimed` only picks the trace rule (loader thought a level was loaded).
                 loader.reset_index_state_for(index);
             }
             self.manga_texture_missing_since.insert(index, now);
@@ -494,11 +505,11 @@ impl ImageViewer {
         still_missing
     }
 
-    /// Force-clear loader work that has been in flight far too long: a hung decode or a
-    /// generation-dropped dimension probe otherwise blocks its index for the session.
+    /// Force-clear loader work stuck in flight too long: a hung decode or a generation-dropped
+    /// dimension probe otherwise blocks its index for the session. Only work a worker started is
+    /// tracked (`decoding_index_snapshot`); queued work is excluded on purpose because the
+    /// scheduler serving the screen first is not a hung decode.
     pub(crate) fn manga_evict_stale_work(&mut self, now: Instant) {
-        // Only work a worker has started can be stuck. Queued work is waiting for the screen to
-        // be served first, which is the scheduler doing its job, not a hung decode.
         let Some((inflight, pending_probes)) = self
             .manga_loader
             .as_ref()
@@ -565,8 +576,9 @@ impl ImageViewer {
         stale
     }
 
-    /// Bypass preload cooldown/throttle and immediately kick off a preload pass (used on
-    /// mode switches and Home/End jumps).
+    /// Bypass preload cooldown/throttle and run a preload pass now: clears the visible-set
+    /// cache + cooldown and backdates the last-update stamp so the throttle check passes. Used
+    /// on mode switches, Home/End jumps, and solo -> strip return.
     pub(crate) fn manga_force_immediate_preload_update(&mut self) {
         self.manga_demand_last_visible.clear();
         self.manga_preload_cooldown = 0;
@@ -574,21 +586,23 @@ impl ImageViewer {
         self.manga_update_preload_queue();
     }
 
-    /// Update the preload queue based on current scroll position
+    /// Throttled preload demand pass: sample the visible set / viewport equivalent, compute
+    /// serve order + priority signature, then call `loader.demand()` and apply the returned
+    /// cache capacity and pinned indices.
     pub(crate) fn manga_update_preload_queue(&mut self) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
         }
 
-        // Respect cooldown after large jumps (Home/End keys)
+        // Frame-count cooldown gate, ticked down in `manga_tick_scroll_cooldown` (only tests
+        // currently arm it; `manga_force_immediate_preload_update` clears it).
         if self.manga_preload_cooldown > 0 {
             return;
         }
 
-        // Throttle updates to prevent cache churn while the viewport is still.
-        // While a long-strip video is actively playing, reduce placeholder churn; while the
-        // viewport moves, run per frame so a tile entering the window is queued on the frame it
-        // appears (the screen-priority queue is what keeps the order correct).
+        // Pacing: 120 ms while a strip video plays (cut placeholder churn), 16 ms while the
+        // viewport moves (a tile entering the window is queued the frame it appears; the
+        // screen-priority queue preserves order), else 50 ms while still.
         let min_update_interval = if self.manga_strip_focused_video_playing() {
             Duration::from_millis(Self::MANGA_STRIP_PLAYBACK_PRELOAD_INTERVAL_MS)
         } else if self.manga_navigation_active_for_heavy_work() {
@@ -602,15 +616,12 @@ impl ImageViewer {
         let prev_scroll_pos = self.manga_last_scroll_position;
         self.manga_last_preload_update = Instant::now();
 
-        // Determine which image is currently at the viewport top.
         let current_visible_index = self.manga_index_at_y(self.manga_scroll_offset.max(0.0));
 
-        // Sample how many items are on screen now.
-        // Long strip also derives a fractional viewport-coverage estimate from this set so
-        // partial pages do not trigger oversized forward/backward probe windows.
+        // Visible set is the source of truth for count and (Long Strip only) the fractional
+        // viewport-coverage estimate; partial tall pages must not inflate probe windows.
         let visible_indices = self.manga_collect_visible_indices();
         let visible_indices_count = visible_indices.len().max(1);
-        // Whole-page count for the viewport: the collected visible set is the truth here.
         let visible_page_count = visible_indices_count;
         let viewport_top = self.manga_scroll_offset.max(0.0);
         let viewport_bottom = viewport_top + self.screen_size.y.max(1.0);
@@ -638,9 +649,9 @@ impl ImageViewer {
         let scrolling_up = self.manga_scroll_offset < prev_scroll_pos - 0.5;
         let moving_up = scrolling_up || self.manga_scroll_velocity < -0.5;
         let navigation_active_for_screen = self.manga_navigation_active_for_heavy_work();
-        // Serve the on-screen band in viewport order: the tile the viewport is about to need
-        // first. The loader turns that order into priorities, so a visible tile always outranks
-        // every speculative request still queued.
+        // Serve order = on-screen band, top-to-bottom unless navigating downward (then reversed
+        // to leading-edge first; see `manga_visible_serve_order`). The loader maps that order
+        // to decode priorities, so visible tiles outrank every speculative queued request.
         let serve_order = self.manga_visible_serve_order(
             &visible_indices,
             moving_up,
@@ -702,11 +713,13 @@ impl ImageViewer {
         self.manga_texture_cache
             .set_pinned_indices(plan.pinned_indices);
 
-        // Now that layout is stabilized, update the last scroll position.
+        // Record the post-scroll offset only after the demand plan: the next pass's
+        // `scrolling_up` check diffs against it.
         self.manga_last_scroll_position = self.manga_scroll_offset;
     }
 
-    /// Visible-set signature the decode queue was last re-keyed from.
+    /// Signature of the visible set last handed to the loader (preload pass or
+    /// `manga_retarget_pending_loads`); equal signatures skip redundant queue re-keys.
     ///
     /// Hashes ALL visible indices (not just first/last/len) so Masonry column subset changes
     /// with the same endpoints always trigger `retarget_pending()`.
@@ -723,14 +736,13 @@ impl ImageViewer {
         (hash, visible.len(), moving_up, navigation_active)
     }
 
-    /// Frame-path screen sync for the decode queue.
-    ///
-    /// The preload pass above is throttled (16 ms while the viewport moves, 50 ms when it is
-    /// still) because it does real window maths; the queue's order cannot wait for it. This
-    /// re-keys the pending decodes from the visible set the draw pass just collected — a tile that
-    /// scrolled into view jumps every speculative request, and work the viewport left behind is
-    /// demoted or dropped — so "what is on screen wins" holds on the very frame the viewport
-    /// moves, not on the next preload tick.
+    /// Frame-path screen sync for the decode queue: called from
+    /// `manga_refresh_demand_outstanding_with_hints` with the visible set the draw pass just
+    /// collected, independent of the throttled preload pass (16 ms navigating / 50 ms still /
+    /// 120 ms strip video playing). When the visible-set signature changed and queued decodes
+    /// exist, re-key the scheduler with `ScreenView { retarget: true }` — a tile that scrolled
+    /// into view jumps every speculative request and work left behind is demoted or dropped —
+    /// so "what is on screen wins" on the frame the viewport moves.
     pub(crate) fn manga_retarget_pending_loads(&mut self, visible: &[usize]) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;

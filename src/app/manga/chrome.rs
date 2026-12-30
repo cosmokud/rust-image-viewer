@@ -1,4 +1,5 @@
-//! Manga HUD chrome: toggle button and zoom bar.
+//! Manga HUD zoom bar (bottom-right zoom panel + Masonry "Cols" panel above it) and the step-zoom
+//! helper for +/- clicks and keyboard actions. The layout toggle stack lives in `scroll_input.rs`.
 
 #![allow(unused_imports)]
 
@@ -6,17 +7,18 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Draw zoom HUD (bottom-right in fullscreen)
+    /// Fullscreen bottom-right zoom HUD; hides and clears hold state when not fullscreen, hidden,
+    /// or solo isn't viewing Image/Video. Masonry draws a "Cols" panel
+    /// (`MANGA_HUD_PANEL_VERTICAL_STEP`) above it.
     pub(crate) fn draw_manga_zoom_bar(&mut self, ctx: &egui::Context) {
         if !self.mode().is_fullscreen() || !self.show_manga_zoom_bar {
             self.show_manga_zoom_bar = false;
-            // Reset hold states when bar is hidden
             self.manga_zoom_plus_held = false;
             self.manga_zoom_minus_held = false;
             return;
         }
 
-        // Only show for viewable media (including manga mode)
+        // Solo hides the bar unless current media is an Image or Video; manga layouts keep it.
         if self.mode().is_solo()
             && !matches!(
                 self.current_media_type,
@@ -24,7 +26,6 @@ impl ImageViewer {
             )
         {
             self.show_manga_zoom_bar = false;
-            // Reset hold states when bar is hidden
             self.manga_zoom_plus_held = false;
             self.manga_zoom_minus_held = false;
             return;
@@ -36,34 +37,33 @@ impl ImageViewer {
 
         let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
 
-        // If the primary button is no longer held, stop any latched zoom-repeat.
-        // Important: don't rely on `is_pointer_button_down_on()` to clear the hold state,
-        // because the HUD can shift during zooming (e.g. scrollbar appearing), causing
-        // the pointer to no longer be considered "on" the widget even though the user
-        // is still holding the mouse button.
+        // Clear the hold latch from physical button state, not `is_pointer_button_down_on()`: the HUD
+        // can shift during zoom (e.g. scrollbar appears) so the pointer stops counting as "on" it.
         if !primary_down {
             self.manga_zoom_plus_held = false;
             self.manga_zoom_minus_held = false;
         }
 
-        // Don't auto-hide while buttons are being held
+        // Hold flags also pin the HUD visible (`interacting_manga_zoom`, video/tracks.rs);
+        // here they gate repeat zoom.
         let is_holding_button = self.manga_zoom_plus_held || self.manga_zoom_minus_held;
 
-        // If video controls are visible, lift the zoom HUD above them.
+        // Lift above the 56 px video-control bar + 8 px gap while controls are visible
+        // (same lift as `draw_manga_toggle_button` in `scroll_input.rs`).
         let video_controls_offset = if self.show_video_controls {
             56.0 + 8.0
         } else {
             0.0
         };
 
-        // Calculate zoom change from held buttons BEFORE drawing UI
+        // Apply hold-repeat zoom before drawing so the panel reads the updated zoom this frame.
         let mut zoom_delta_from_hold: f32 = 0.0;
 
         if is_holding_button && primary_down {
-            // Calculate acceleration based on hold duration
             let hold_duration = self.manga_zoom_hold_start.elapsed().as_secs_f32();
 
-            // Slower zoom: starts at 0.5% per frame, increases to 2% after 1 second
+            // Per-frame (not dt-scaled) hold zoom: 0.5%/frame base, accel +2/s capped at 3x
+            // -> 2%/frame at 1.5 s.
             let base_speed = 0.005; // 0.5% per frame at 60fps = 30% per second
             let acceleration = (hold_duration * 2.0).min(3.0); // Up to 3x acceleration
             let speed = base_speed * (1.0 + acceleration);
@@ -75,7 +75,6 @@ impl ImageViewer {
             }
         }
 
-        // Apply zoom from hold before drawing
         if zoom_delta_from_hold != 0.0 {
             let old_zoom = self.zoom.max(0.0001);
             let factor = if zoom_delta_from_hold > 0.0 {
@@ -103,7 +102,7 @@ impl ImageViewer {
                         }
                     }
                 } else {
-                    // Non-manga mode: simple ratio-based offset adjustment
+                    // Solo fullscreen: ratio-scale the pan offset, persist view state, refresh solo LOD.
                     self.zoom = new_zoom;
                     self.zoom_target = new_zoom;
                     self.zoom_velocity = 0.0;
@@ -405,7 +404,8 @@ impl ImageViewer {
             });
     }
 
-    /// Apply a single zoom step for manga mode (used for initial click)
+    /// One `config.zoom_step` multiply/divide about the screen center for the active manga layout;
+    /// initial +/- press (hold-repeat is integrated in `draw_manga_zoom_bar`) and keyboard zoom actions.
     pub(crate) fn apply_manga_zoom_step(&mut self, zoom_in: bool) {
         let step = self.config.zoom_step;
         let old_zoom = self.zoom.max(0.0001);

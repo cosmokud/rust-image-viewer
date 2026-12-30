@@ -1,4 +1,5 @@
-//! Manga runtime reset/cleanup and placeholder plumbing.
+//! Runtime teardown/cleanup (fullscreen anim stream, GIF seek, loader options, video players +
+//! textures), strip-entry placeholder matching, and solo->manga media-type mapping.
 
 #![allow(unused_imports)]
 
@@ -37,6 +38,9 @@ impl ImageViewer {
         self.manga_video_user_volume = None;
     }
 
+    /// Record the strip-entry placeholder from Solo only for media Solo is actually drawing
+    /// (image with live `texture`, video with live solo surface). Stores resolved path + index;
+    /// match helpers re-validate the path against the index.
     pub(crate) fn set_strip_entry_placeholder_from_current_media(
         &mut self,
         current_media_type: Option<MediaType>,
@@ -62,6 +66,7 @@ impl ImageViewer {
         self.strip_entry_placeholder_path = placeholder_path;
     }
 
+    /// True when `index` still holds the recorded placeholder path (guards list changes).
     pub(crate) fn strip_entry_placeholder_matches(&self, index: usize) -> bool {
         self.strip_entry_placeholder_index == Some(index)
             && self
@@ -92,18 +97,21 @@ impl ImageViewer {
             .unwrap_or(false)
     }
 
+    /// Path-guarded lookup: tracked texture path must equal `image_list[index]` (stale-index guard).
     pub(crate) fn manga_video_texture_matches(&self, index: usize) -> bool {
         self.manga_video_texture_paths
             .get(&index)
             .is_some_and(|path| self.image_list.get(index) == Some(path))
     }
 
+    /// Path-guarded lookup for the video player map (same stale-index protection).
     pub(crate) fn manga_video_player_matches(&self, index: usize) -> bool {
         self.manga_video_player_paths
             .get(&index)
             .is_some_and(|path| self.image_list.get(index) == Some(path))
     }
 
+    /// Remove player + path guard; clears pending play-after-paint if it targeted `index`.
     pub(crate) fn remove_manga_video_player(&mut self, index: usize) -> Option<VideoPlayer> {
         if self.manga_video_pending_play_after_paint == Some(index) {
             self.manga_video_pending_play_after_paint = None;
@@ -112,12 +120,11 @@ impl ImageViewer {
         self.manga_video_players.remove(&index)
     }
 
+    /// Save resume positions for all players then clear players + path guards (textures/GPU
+    /// surfaces stay; `clear_manga_video_textures` drops those separately).
     pub(crate) fn clear_manga_video_players(&mut self) {
-        // Record every player's position first (the suspend path already syncs all
-        // explicitly; harmless to repeat): clearing through the runtime-cache path
-        // (list refresh, settings reload) used to drop players leaving only a
-        // stale-or-missing resume timestamp, so playback restarted at 0 — the
-        // placeholder texture and the resume position must be saved together.
+        // Save position before dropping: runtime-cache clears (list refresh, settings reload)
+        // used to restart playback at 0 with no/stale resume — save position with the placeholder.
         let indices: Vec<usize> = self.manga_video_players.keys().copied().collect();
         for idx in indices {
             self.sync_manga_video_position_to_resume(idx);
@@ -133,6 +140,8 @@ impl ImageViewer {
             .insert(index, self.manga_video_texture_use_clock);
     }
 
+    /// Drop tile CPU texture, GPU surface, path/LRU entry, cached ASS subtitle overlay, wgpu
+    /// `Manga(index)` surface.
     pub(crate) fn remove_manga_video_texture(&mut self, index: usize) {
         self.manga_video_textures.remove(&index);
         self.manga_video_gpu_surfaces.remove(&index);
@@ -147,6 +156,7 @@ impl ImageViewer {
         }
     }
 
+    /// Drop all manga video textures/surfaces/paths/LRU stamps, ASS overlay, and wgpu `Manga` surfaces.
     pub(crate) fn clear_manga_video_textures(&mut self) {
         self.manga_video_textures.clear();
         self.manga_video_gpu_surfaces.clear();

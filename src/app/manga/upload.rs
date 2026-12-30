@@ -1,4 +1,5 @@
-//! Upload policy, page/source dimension lookups.
+//! Manga upload pass: drain decoded payloads into the texture cache under time/byte budgets,
+//! upload-policy selection, source/display dimension lookup, deferred strip dimension flush.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Source dimensions for layout/display scaling: folder navigation entries report 512x512,
+    /// then loader metadata, matched video surface/texture dims, and finally cached texture dims.
     pub(crate) fn manga_get_image_source_dimensions(&self, index: usize) -> Option<(f32, f32)> {
         if self
             .image_list
@@ -50,10 +53,9 @@ impl ImageViewer {
             })
     }
 
-    /// Get the display height of an image at a given index (scaled to fit screen height)
+    /// Display height in points: `min(source_h, screen_height) * zoom`; falls back to one
+    /// screen height at `zoom` when dimensions are unknown.
     pub(crate) fn manga_get_image_display_height(&self, index: usize) -> f32 {
-        // Prefer metadata dimensions for layout stability; when they are temporarily
-        // unavailable, fall back to cached texture dimensions so visible pages never stretch.
         let img_h = self
             .manga_get_image_source_dimensions(index)
             .map(|(_, h)| h);
@@ -70,11 +72,12 @@ impl ImageViewer {
             }
         }
 
-        // Fallback: estimate based on screen size (assume 100% screen height at zoom 1.0)
+        // Assume one full screen height at zoom 1.0 when dims are unknown.
         self.screen_size.y * self.zoom
     }
 
-    /// Get the display width of an image at a given index (scaled to fit screen height)
+    /// Display width in points under the same fit-to-screen-height scale as
+    /// `manga_get_image_display_height`; falls back to a 2:3 portrait aspect (0.67 * height).
     pub(crate) fn manga_get_image_display_width(&self, index: usize) -> f32 {
         let dims = self.manga_get_image_source_dimensions(index);
 
@@ -90,7 +93,7 @@ impl ImageViewer {
             }
         }
 
-        // Fallback: estimate based on screen size (assume 2:3 aspect for manga)
+        // Assume 2:3 portrait (manga) when dims are unknown.
         self.screen_size.y * 0.67 * self.zoom
     }
 
@@ -101,9 +104,10 @@ impl ImageViewer {
         )
     }
 
-    /// Manga/masonry upload policy: static pages and video thumbnails may use mipmaps,
-    /// animated frames never do, and active scroll/navigation vetoes the rest across all
-    /// vertical-scroll views (Masonry, Gallery, and Long Strip).
+    /// Upload policy for strip/masonry: `MangaPage` (static pages) and `MangaVideoThumbnail`
+    /// may use mipmaps, `MangaAnimatedFrame` never does; `navigation_active` vetoes mipmaps
+    /// for the two mipmap-capable kinds across Long Strip, Masonry and Gallery. Display min
+    /// side is gathered only for kinds whose mipmap decision reads it.
     pub(crate) fn manga_upload_policy_with_nav(
         &mut self,
         index: usize,
@@ -130,7 +134,7 @@ impl ImageViewer {
         inputs.policy(kind)
     }
 
-    /// Manga/masonry upload policy for the current navigation state.
+    /// Upload policy using the current heavy-work navigation state.
     pub(crate) fn manga_upload_policy(
         &mut self,
         index: usize,
@@ -141,6 +145,11 @@ impl ImageViewer {
         self.manga_upload_policy_with_nav(index, media_type, size, navigation_active)
     }
 
+    /// True when a replacement payload should rebuild a deferred mipmap: navigation quiet,
+    /// decoded dims not smaller than the cached entry on either axis, the cache entry has
+    /// `mipmap_deferred` set, and the settled policy (navigation off) enables mipmaps at the
+    /// decoded size. If the settled policy still refuses, the deferred flag is cleared so the
+    /// tile is not re-requested forever.
     pub(crate) fn manga_decoded_fulfills_deferred_mipmap(
         &mut self,
         index: usize,
@@ -199,6 +208,8 @@ impl ImageViewer {
         false
     }
 
+    /// Oversized-payload path: trace, spend one upload failure (marks the tile unloadable once
+    /// the retry budget settles), and clear the TTV timer. Never uploads.
     fn manga_record_oversized_upload_skip(
         &mut self,
         index: usize,
@@ -234,8 +245,10 @@ impl ImageViewer {
         self.manga_ttv_pending.remove(&index);
     }
 
-    /// Process decoded images from the parallel loader and upload them as GPU textures.
-    /// This is called every frame and uploads a limited batch to prevent stutters.
+    /// Drain the loader into the decoded mailbox, flush dimension updates, and upload a
+    /// time/RGBA-byte bounded batch to GPU textures. Called per frame from `draw_manga_mode`
+    /// unless a playing strip video throttles background ticks. Returns `dims_updated` so the
+    /// caller can re-anchor scroll after page-height changes; solo returns false.
     pub(crate) fn manga_process_pending_loads(&mut self, ctx: &egui::Context) -> bool {
         if self.mode().is_solo() {
             return false;
@@ -301,8 +314,10 @@ impl ImageViewer {
         let mut dims_updated = false;
 
         // Dimension updates can change page heights; invalidate cached layout/prefix sums.
-        // During active Long Strip scroll, only rebuild immediately if an item at/above/inside
-        // the viewport changed; far-below updates are deferred until scroll settles or nears them.
+        // Masonry queues them and flushes when navigation settles (`force_flush` when metadata
+        // preload is inactive). During active Long Strip scroll, only rebuild immediately if an
+        // item at/above/inside the viewport changed; far-below updates are deferred until scroll
+        // settles or nears them.
         if layout_dims_changed {
             crate::diag::note_stage("dim_flush");
             if self.mode().is_masonry() {
@@ -356,8 +371,10 @@ impl ImageViewer {
         crate::diag::note_stage("mailbox_prune");
         let _near_radius =
             self.manga_prune_decoded_mailbox(&visible_set, upload_anchor_index, navigation_active);
-        // During active scrolling, only upload blank currently visible (band 0) items; leave
-        // offscreen prefetch items and upgrades for already-cached textures queued in the mailbox.
+        // During active scrolling only upload blank currently visible (band 0) items. The
+        // mailbox sort key (band, upgrade_penalty, distance, ...) makes those a prefix, so
+        // `take_while` counts exactly that prefix and leaves offscreen prefetch + upgrades for
+        // already-cached textures for the next idle pass.
         let eligible_uploads = if self.manga_should_backoff_uploads() {
             0
         } else if navigation_active {
@@ -443,6 +460,10 @@ impl ImageViewer {
                 break;
             };
 
+            // Per-pass caps (only after the first upload): navigating refuses a large payload
+            // and stops after a large upload; at rest stop at the RGBA byte budget, after one
+            // mipmap-only upgrade, and after one large mipmapped upload (mipmap builds spike
+            // wall time).
             if uploaded_textures > 0 {
                 if navigation_active
                     && (had_large_upload || front_bytes > Self::MANGA_LARGE_TEXTURE_BYTES)
@@ -621,23 +642,18 @@ impl ImageViewer {
                 continue;
             }
 
-            // Skip if no pixel data (failed to extract frame or empty placeholder).
-            // Bookkeeping first: the loader already set `loaded_levels` for this decode, and a
-            // level left set without a texture makes every re-request path treat the tile as
-            // satisfied forever. `register_upload_failure` also keeps the retry backoff bounded.
+            // No pixel data (failed frame extraction or empty placeholder). The decode worker's
+            // coordinator already recorded the outcome before enqueueing: an empty non-deferred
+            // payload spent one retry attempt and cleared `loaded_levels`; a `deferred` payload
+            // (gated probe could not run) spent none and also stays unloaded. Only the gate miss
+            // is counted here via `note_probe_blocked` so its backoff aligns with the gate
+            // cooldown; counting a genuine decode failure again here would halve the retry
+            // budget toward a permanent placeholder.
             let Some(color_image) = decoded.color_image.as_ref() else {
-                // The loader already accounted for this empty payload in `publish_one`: a
-                // genuine decode failure spent one attempt there, and a gated-probe miss spent
-                // none. Counting it again here halved the budget towards a permanent
-                // placeholder, so the upload-side count is only kept for payloads the loader
-                // handled as failures itself.
                 let settled = self
                     .manga_loader
                     .as_mut()
                     .map(|loader| {
-                        // Only the gate miss is counted here: `publish_one` already spent the
-                        // attempt of a payload the decode genuinely failed to produce, so
-                        // counting again cut the budget to under two real failures.
                         if decoded.deferred {
                             loader.note_probe_blocked(decoded.index);
                         }
@@ -701,8 +717,6 @@ impl ImageViewer {
                 continue;
             }
 
-            // Static images + video thumbnails can use mipmaps for faster minification
-            // in manga strip and masonry layouts.
             let policy = self.manga_upload_policy(
                 decoded.index,
                 decoded.media_type,
@@ -743,7 +757,8 @@ impl ImageViewer {
                 });
             }
 
-            // Insert into cache with media type (this may evict old entries, deferred mid-scroll)
+            // Insert into cache (LRU-evicts unpinned entries over its byte budget) and record
+            // full-resolution state; evicted indices are forgotten from the loader after the pass.
             crate::diag::note_stage("cache_insert");
             let video_thumbnail_capped = decoded.media_type == MangaMediaType::Video
                 && decoded.width > 0

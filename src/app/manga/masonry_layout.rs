@@ -1,4 +1,5 @@
-//! Masonry layout maths and layout-cache construction.
+//! Masonry layout math and cache construction. Slot rects are in unscaled layout space
+//! (`x`/`y`/`width`/`height`); screen placement multiplies by `zoom` and applies pan/scroll.
 
 #![allow(unused_imports)]
 
@@ -73,6 +74,12 @@ impl ImageViewer {
         egui::Rect::from_center_size(slot_rect.center(), display_size)
     }
 
+    /// Rebuild on invalid/key change (gallery flag, rounded screen width within 1e-6, clamped
+    /// items-per-row, length, list signature). Columns are shortest-first (ties keep lowest index);
+    /// gallery height = max(column_width, 20) with source dims zeroed, masonry =
+    /// (column_width * aspect(0.2..5.0, default 1.4)).max(20). Unscaled layout space; rebuild
+    /// clears spatial index; non-masonry early-returns without touching cache; empty clears cache
+    /// flags; total = tallest column - trailing gutter + bottom padding (>= top padding if non-empty).
     pub(crate) fn masonry_ensure_layout_cache(&mut self) {
         if self.image_list.is_empty() {
             self.masonry_layout_items.clear();
@@ -193,6 +200,8 @@ impl ImageViewer {
             .map(|slot_rect| self.masonry_item_display_rect(index, slot_rect))
     }
 
+    /// True when any pending dimension update touches visible indices +/- `clamp(items_per_row,
+    /// 2, cap) * 4`; non-masonry/solo, invalid/empty layout, or empty visible set allow any update.
     pub(crate) fn masonry_should_apply_dimension_updates_now(
         &mut self,
         updated_indices: &[usize],
@@ -226,6 +235,7 @@ impl ImageViewer {
             .any(|idx| *idx >= start && *idx <= end)
     }
 
+    /// Queue reflow indices + set invalidation deferred; gallery or an authoritative lock drops the queue.
     pub(crate) fn masonry_queue_dimension_updates<I>(&mut self, updated_indices: I)
     where
         I: IntoIterator<Item = usize>,
@@ -245,6 +255,9 @@ impl ImageViewer {
         }
     }
 
+    /// Commit queued dimension updates: authoritative lock clears and returns false; otherwise
+    /// defers unless `force` or near the viewport. Commit clears the queue, invalidates the layout,
+    /// records visible/idle metrics, and a forced commit outside metadata preload restores scroll.
     pub(crate) fn masonry_flush_pending_dimension_updates(&mut self, force: bool) -> bool {
         crate::diag::note_stage("dimension_flush");
         if self.masonry_authoritative_dimension_lock_active() {
@@ -292,6 +305,8 @@ impl ImageViewer {
         true
     }
 
+    /// Hit-test viewport-relative `pos` against the fullscreen strip layout (masonry display rects
+    /// via rtree layout query or linear scan; strip centered page rect).
     pub(crate) fn manga_index_at_screen_pos(&mut self, pos: egui::Pos2) -> Option<usize> {
         if self.mode().is_solo() || !self.mode().is_fullscreen() || self.image_list.is_empty() {
             return None;

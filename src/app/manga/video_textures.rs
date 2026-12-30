@@ -1,4 +1,6 @@
-//! Uploading video frames into tile textures.
+//! Focused animated-image (GIF/WebP/APNG) playback in manga mode: focus debounce + keyboard-hold
+//! gating, async prep/stream, frame upload, park/resume, and offscreen eviction. Video frame
+//! upload lives in `video_focus.rs`.
 
 #![allow(unused_imports)]
 
@@ -6,11 +8,10 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Update animated GIF/WebP textures in manga mode.
-    /// Only the focused animated image is updated to save resources.
-    /// Loading of the full animation is done on a background thread to avoid
-    /// blocking the UI — the manga texture cache already has a first-frame
-    /// thumbnail from the normal manga loader pipeline.
+    /// Drive animated-image playback in manga mode: debounce/keyboard-hold gating, one stream at
+    /// a time, async prep + frame drain (max 8 frames/tick), focused frame upload, parked-resume
+    /// application, and +/-5 index eviction around the visible range. Only the focused animation is
+    /// advanced/uploaded; the texture cache already holds a first-frame thumbnail from the loader.
     pub(crate) fn manga_update_animated_textures(&mut self, ctx: &egui::Context) -> bool {
         crate::diag::note_stage("anim_stream");
         self.manga_anim_updated_this_frame.clear();
@@ -18,13 +19,10 @@ impl ImageViewer {
             return false;
         }
 
-        // No navigation gate here: preparation is fully async (worker-thread prep +
-        // stream threads), so a tile scrolling under a stationary cursor starts loading
-        // the moment it becomes hovered — exactly like a manual cursor move. Loader
-        // demand/retry work stays deferred during navigation elsewhere; animation
-        // prep used to clear streams and return early for the whole scroll (+ wheel
-        // grace), which read as a frozen placeholder until the scroll fully settled.
-        // The one remaining hold is keyboard-specific (below).
+        // No navigation gate: prep/stream are fully async, so a tile whose focus lands mid-scroll
+        // starts immediately (like a manual hover). Focus debounce and keyboard-hold are the only
+        // prep holds; loader demand/retry stays deferred during navigation elsewhere. (Clearing
+        // streams during scroll used to freeze the placeholder until the scroll settled.)
 
         let mut needs_repaint = false;
         let mut anim_render_failed: Vec<usize> = Vec::new();
@@ -40,15 +38,14 @@ impl ImageViewer {
         };
 
         let prev_focused = self.manga_focused_anim_index;
-        // Determine which animated image should be active (center of viewport).
+        // Focused animated index: masonry hovered tile (hover-autoplay cooldown gate), strip
+        // viewport-center media; unloadable excluded (failed only filters the extension fallback).
         let focused_anim_idx = self.manga_get_focused_animated_index();
         self.manga_focused_anim_index = focused_anim_idx;
 
-        // Focus-stability debounce for starting work (anim_hover_delay_ms, default 0 =
-        // instant on any hover/center change). Every scroll source — wheel, scrollbar,
-        // PageUp/PageDown, Home/End, arrow keys, autoscroll, programmatic jumps — moves
-        // the viewport and therefore churns the focused index, resetting this timer;
-        // no per-input tracking is needed for coverage.
+        // Focus-stability debounce for starting work (`anim_hover_delay_ms`, default 0 = instant
+        // on any focus change). Every scroll source moves the viewport and churns the focused
+        // index, resetting this timer, so no per-input tracking is needed for coverage.
         match focused_anim_idx {
             Some(idx) => {
                 let stable = matches!(self.manga_anim_focus_since, Some((i, _)) if i == idx);
@@ -63,11 +60,10 @@ impl ImageViewer {
             || focused_anim_idx.is_some_and(|idx| {
                 matches!(self.manga_anim_focus_since, Some((i, since)) if i == idx && since.elapsed() >= anim_delay)
             });
-        // Input hold, animations only: mouse input (wheel, cursor movement, scrollbar,
-        // pan) never delays prep — the moment focus lands on a tile its prep/stream
-        // starts, even mid-glide. Held keyboard scroll keys are the exception: while
-        // the user still holds one, focus keeps churning through tiles, so prep waits
-        // for the release and then fires on the next tick (16 ms repaint while held).
+        // Input hold: mouse input (wheel, cursor, scrollbar, pan) never delays prep; only a held
+        // keyboard scroll key does, because focus keeps churning through tiles while it is down.
+        // Schedules repaint at the debounce deadline, then 16 ms repaints while held; prep fires
+        // on the release frame.
         let keyboard_held = self.manga_keyboard_navigation_held(ctx);
         self.manga_anim_keyboard_nav_held = keyboard_held;
         let prep_allowed = focus_settled && !keyboard_held;
@@ -81,10 +77,9 @@ impl ImageViewer {
             }
         }
 
-        // Ensure only one animated-image stream is active at a time.
-        // Any non-focused stream is dropped and its animation parked at the current
-        // frame (the tile texture already shows it); a later refocus restarts the
-        // stream past the frames already resident.
+        // Only one animation stream stays active: drop non-focused streams and park them at
+        // their current frame (tile texture already shows it); a later refocus restarts the
+        // stream past frames already resident.
         let focused = focused_anim_idx;
         let streams_to_drop: Vec<usize> = self
             .manga_anim_streams
@@ -120,14 +115,13 @@ impl ImageViewer {
             }
         }
 
-        // ── Determine visible animated-image indices ──
         let viewport_top = self.manga_scroll_offset.max(0.0);
         let viewport_h = self.screen_size.y.max(1.0);
         let viewport_bottom = viewport_top + viewport_h;
         let vis_start = self.manga_index_at_y(viewport_top);
         let vis_end = self.manga_index_at_y(viewport_bottom);
-        // Land background preparations and parked placeholder uploads first: neither ever
-        // blocks scrolling, and both must settle before the focused item updates below.
+        // Land background preps + parked placeholder uploads first: neither blocks scrolling,
+        // and both must settle before the focused upload below.
         if self.manga_drain_anim_preps() {
             needs_repaint = true;
         }
@@ -135,21 +129,18 @@ impl ImageViewer {
             needs_repaint = true;
         }
 
-        // \u2500\u2500 Start/prepare animation source for the focused animated item only \u2500\u2500
-        // Preparation runs on a worker thread (like video players start in the background):
-        // while it is in flight the tile keeps showing its decoded thumbnail texture.
+        // Start/prep only the focused animation; prep is async (worker thread), so the tile keeps
+        // its decoded thumbnail texture while it is in flight.
         if let Some(idx) = focused_anim_idx.filter(|&idx| !self.manga_media_is_unloadable(idx)) {
-            // Already have the full animation?
+            // Complete only when the entry exists AND its stream finished; skip if busy/failed.
             let already_complete = self.manga_animated_images.contains_key(&idx)
                 && self
                     .manga_anim_stream_done
                     .get(&idx)
                     .copied()
                     .unwrap_or(true);
-            // Already streaming or preparing?
             let busy = self.manga_anim_streams.contains_key(&idx)
                 || self.manga_anim_preps.contains_key(&idx);
-            // Already tried and failed?
             let failed = self.manga_anim_failed.contains(&idx);
             if !already_complete && !busy && !failed && prep_allowed {
                 if let Some(path) = self.image_list.get(idx).cloned() {
@@ -199,7 +190,7 @@ impl ImageViewer {
             }
         }
 
-        // ── Drain frames from active streams ──
+        // Drain up to 8 frames per stream per tick; disconnected streams finalize the resume.
         let stream_indices: Vec<usize> = self.manga_anim_streams.keys().copied().collect();
         for idx in stream_indices {
             const MAX_MANGA_STREAM_FRAMES_PER_TICK: usize = 8;
@@ -244,7 +235,8 @@ impl ImageViewer {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        // ── Update animation frames for the focused animated image only ──
+        // Focused animation only. NOTE: target-side floor mirrors `manga_anim_target_side`;
+        // keep in sync when the animated LOD policy changes.
         let anim_upload_policy = base_upload_policy_inputs(self)
             .policy(crate::texture_upload::UploadKind::MangaAnimatedFrame);
         for &idx in focused_anim_idx.iter() {
@@ -286,9 +278,8 @@ impl ImageViewer {
                 None
             };
 
-            // A resume frame still streaming in holds playback/upload still: the tile
-            // texture keeps showing the parked placeholder frame instead of flashing
-            // frames 0..n (same hold Solo applies via `anim_resume_pending`).
+            // Resume frame still streaming holds playback/upload so the parked placeholder stays
+            // on screen instead of flashing frames 0..n (Solo's `anim_resume_pending` hold).
             let resume_awaiting = self.manga_anim_resume_awaiting_stream(idx);
             if let Some(img) = self.manga_animated_images.get_mut(&idx) {
                 let frame_changed = if resume_awaiting {
@@ -333,7 +324,7 @@ impl ImageViewer {
                         &anim_upload_policy,
                     );
                     if uploaded.used_placeholder {
-                        // The GPU refused the frame; every later frame will be refused too.
+                        // GPU refused the frame; later frames will be too.
                         anim_render_failed.push(idx);
                     }
                     let was_existing_slot = slot.is_some();
@@ -379,13 +370,13 @@ impl ImageViewer {
             }
         }
 
-        // A focused animation that decoded but will not go to the GPU is a file that cannot be
-        // shown at all: mark it so its tile becomes the X card instead of a spinner loop.
+        // GPU-refused focused animation: mark unloadable so the tile shows the X card, not a
+        // spinner loop.
         for idx in anim_render_failed {
             self.manga_mark_media_unloadable(idx);
         }
 
-        // ── Evict animated images that are far from the viewport ──
+        // Evict decoded animations outside the visible range padded by 5 indices.
         let keep_start = vis_start.saturating_sub(5);
         let keep_end = vis_end.saturating_add(5);
 
@@ -397,10 +388,8 @@ impl ImageViewer {
             .collect();
 
         for idx in indices_to_remove {
-            // Park before dropping the decoded frames: saving the frame is one map
-            // insert, and without it a far jump (Home/End, a long scroll away) resets
-            // the placeholder to frame 0 on return even though the tile texture and
-            // its parked frame survived.
+            // Park before dropping decoded frames: otherwise a far jump (Home/End, long scroll)
+            // resets the placeholder to frame 0 on return even though the tile texture survived.
             self.manga_park_anim(idx);
             self.manga_animated_images.remove(&idx);
             self.manga_anim_preps.remove(&idx);
