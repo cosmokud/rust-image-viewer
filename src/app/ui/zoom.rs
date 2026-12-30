@@ -1,4 +1,5 @@
-//! Zoom clamps, fit maths and background colours.
+//! Zoom clamps/fit math, startup scaling-mode prediction + reveal gate, background clear color,
+//! zoom-at, and mode-transition / strip-return context bookkeeping.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,7 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Interactive zoom range: 0.1x..=max_zoom_factor() (fits may go below 0.1).
     pub(crate) fn clamp_zoom(&self, zoom: f32) -> f32 {
         zoom.clamp(0.1, self.max_zoom_factor())
     }
@@ -15,8 +17,7 @@ impl ImageViewer {
             return 1.0;
         }
 
-        // Layout fit must support very tall media where the correct fit can be < 0.1x.
-        // Keep the interactive zoom floor at 0.1x, but allow fit calculations to go lower.
+        // Fits may go below the 0.1x interactive floor for very tall media; floor 0.0001.
         (target_height / media_height)
             .max(0.0001)
             .min(self.max_zoom_factor())
@@ -38,17 +39,17 @@ impl ImageViewer {
         let fit_x = target_size.x / media_size.x;
         let fit_y = target_size.y / media_size.y;
 
-        // Fit to whichever axis is limiting first.
+        // Limiting (smaller) axis wins; floor 0.0001 like height fit, ceiling max_zoom_factor.
         fit_x.min(fit_y).max(0.0001).min(self.max_zoom_factor())
     }
 
-    /// The filter mode the next solo image frame will be drawn with, from the loaded display
-    /// dimensions, the decoded texture size, the current zoom and the window DPI scale.
-    ///
-    /// Mirrors what [`crate::wgpu_shaders::scaling::ScalingPaintCallback::prepare`] resolves
-    /// (`dst_size_px = draw_size_pt * pixels_per_point`, single-mip egui texture, no user
-    /// rotation at startup). `None` when there is no decoded frame or the draw is not a
-    /// cardinal rotation (rotated mesh fallback).
+    /// Predicts the next solo image frame's filter mode from `display_dimensions`, decoded
+    /// `current_frame_data` size, zoom, ppp, precise rotation (`exact_rotation_steps_from_degrees`
+    /// -> `None` = mesh fallback), and the static/animated filter config: calls
+    /// `select_scaling_filter_mode` with `dst_size_px = (img_w, img_h) * zoom * ppp` (>= 1),
+    /// frame texels and `has_mipmaps = false` (single-mip egui texture).
+    /// NOTE: odd cardinal rotations draw a swapped bounding `final_rect`, so this unswapped
+    /// prediction can disagree; `None` if no image/frame or zero dims.
     pub(crate) fn startup_draw_scaling_mode(
         &self,
         ctx: &egui::Context,
@@ -88,6 +89,9 @@ impl ImageViewer {
         ))
     }
 
+    /// Startup reveal gate: errors and playback-unavailable media reveal at once; inside the 2 s
+    /// `startup_hide_started_at` budget, images need decode+texture+layout and shader readiness
+    /// and videos need dims+layout+solo video surface+fast tier; past the budget always true.
     pub(crate) fn startup_ready_to_show(&self, ctx: &egui::Context) -> bool {
         if self.error_message.is_some() || self.is_video_playback_unavailable_active() {
             return true;
@@ -98,10 +102,9 @@ impl ImageViewer {
         match self.current_media_type {
             None => true,
             Some(MediaType::Image) => {
-                // Images must have decoded content, an uploaded texture and settled layout
-                // before the cloaked window is shown; 2s fallback keeps slow/corrupt images
-                // from staying hidden forever. A fullscreen entry also waits for its deferred
-                // layout so the window is never revealed at the floating zoom.
+                // Image reveal needs decoded image + uploaded texture + settled solo/fullscreen
+                // layout (a fullscreen entry waits for its deferred layout so the window never
+                // reveals at the floating zoom); the 2s fallback bounds slow/corrupt images.
                 let ready = self.image.is_some()
                     && self.texture.is_some()
                     && !self.pending_media_layout
@@ -109,15 +112,11 @@ impl ImageViewer {
                 if !ready {
                     return !within_warmup_budget;
                 }
-                // Images paint through the custom scaling pipeline: keep the startup window
-                // hidden (and the reveal unarmed) while the shader it needs is still compiling
-                // on a warm-up thread, instead of revealing a fallback frame or blocking FXC on
-                // the UI thread. An Exact1To1 draw is pixel-exact through egui's own textured
-                // quad too (each texel is sampled at its center), so it does not wait for the
-                // fast-tier shader; paint_scaled_image swaps to the shader path on a later
-                // frame. A heavy (Lanczos) draw also waits for the background heavy warm-up
-                // so the image never pops from bilinear to Lanczos after reveal. The 2s
-                // fallback above bounds every wait.
+                // Custom scaling pipeline: hold the reveal while the needed shader compiles on
+                // the warm-up thread (no FXC block). Exact1To1 is pixel-exact via egui's textured
+                // quad and skips the fast-tier wait; `paint_scaled_image` swaps later. Heavy draws
+                // (Lanczos3 / unmipmapped ExtremeMinify) also wait for heavy warm-up; `None` mode
+                // (non-cardinal rotation) still waits for fast. The 2s fallback bounds every wait.
                 if within_warmup_budget {
                     let mode = self.startup_draw_scaling_mode(ctx);
                     let exact_1to1 =
@@ -134,17 +133,13 @@ impl ImageViewer {
                 true
             }
             Some(MediaType::Video) => {
-                // Keep the startup reveal behind the fast-tier shader compile (bounded by the
-                // 2s fallback), as before.
+                // Fast-tier shader wait while inside the 2s budget.
                 if !crate::wgpu_shaders::scaling::fast_scaling_ready() && within_warmup_budget {
                     return false;
                 }
-                // For videos, we need ALL of these conditions to show the window:
-                // 1. Video dimensions are known (first frame decoded)
-                // 2. Layout has been applied (pending_media_layout is false)
-                // 3. Video texture exists (first frame is ready to display)
-                // This ensures the window appears with the correct size AND the first frame visible.
-                // Safety fallback: don't stay hidden forever.
+                // Video ready: dims known (`media_display_dimensions`), no pending solo or
+                // fullscreen layout, and a solo video surface (`has_solo_video_surface`: texture
+                // or GPU surface); `!within_warmup_budget` is the 2s safety fallback.
                 let ready = self.media_display_dimensions().is_some()
                     && !self.pending_media_layout
                     && !self.mode_state.pending_fullscreen_layout()
@@ -154,18 +149,21 @@ impl ImageViewer {
         }
     }
 
+    /// Config background RGB as 0..=1 floats with alpha 1.0 (`eframe::App::clear_color`).
     pub(crate) fn background_clear_color(&self) -> [f32; 4] {
         let [r, g, b] = self.config.background_rgb;
         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
     }
 
-    /// Zoom at a specific point
+    /// Clamped multiplicative zoom about screen point `center`: fullscreen scales offset by the
+    /// zoom ratio then corrects by `(center - available_rect.center()) * (ratio - 1)` so the point
+    /// under the cursor stays fixed and saves view state; floating zeroes offset. Refreshes solo
+    /// LOD. Fullscreen wheel callers latch `zoom_target = zoom` and `zoom_velocity = 0` after.
     pub(crate) fn zoom_at(&mut self, center: egui::Pos2, factor: f32, available_rect: egui::Rect) {
         let old_zoom = self.zoom;
         self.zoom = self.clamp_zoom(self.zoom * factor);
 
-        // In fullscreen we allow panning and cursor-follow zoom.
-        // In floating mode we keep the image centered and let the window autosize instead.
+        // Fullscreen: pan + cursor-follow zoom; floating: zeroed offset (window autosizes).
         if self.mode().is_fullscreen() {
             let rect_center = available_rect.center();
             let cursor_offset = center - rect_center;
@@ -192,8 +190,8 @@ impl ImageViewer {
             // A pending folder jump belongs to the grid layout it was started in; leaving
             // that mode supersedes the scan so its stale result cannot land in another view.
             self.cancel_pending_folder_navigation();
-            // Each mode lays the window out for itself, and the resize that does it is a
-            // transition like any other: the frame being left stands over it.
+            // Mode change resizes; cover_next_placement makes apply_pending_viewer_rect hold the
+            // outgoing frame as transition cover (cleared after placement).
             self.cover_next_placement = true;
             // A deferred floating layout belongs to the mode being left.
             self.pending_floating_layout = None;
@@ -203,6 +201,9 @@ impl ImageViewer {
         after
     }
 
+    /// Clears the strip-return context (layout, masonry return state/list snapshot, preserve
+    /// flag). When the preserve flag is set in solo but `has_resident_masonry_runtime_cache()`
+    /// is false, also drops manga runtime state (`clear_manga_runtime_cache(true)`).
     pub(crate) fn clear_strip_return_context(&mut self) {
         let should_clear_preserved_masonry_cache =
             self.strip_return_preserve_masonry_cache && self.mode().is_solo();
@@ -217,6 +218,9 @@ impl ImageViewer {
         }
     }
 
+    /// Arms the strip-return context before `mode_transition` (solo fullscreen from strip): sets
+    /// `strip_return_layout`; grid layouts in manga mode also preserve the masonry cache, snapshot
+    /// `image_list` and capture `MasonryReturnState` (cameras/scroll, clamped index, signature).
     pub(crate) fn activate_strip_return_context(
         &mut self,
         layout_mode: MangaLayoutMode,

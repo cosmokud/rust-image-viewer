@@ -1,4 +1,5 @@
-//! First-frame readiness, window showing, no-file startup window.
+//! Startup reveal state (DWM-cloaked window uncloaks after a target-size frame paints), window
+//! showing/placement, startup window geometry and CJK text detection.
 
 #![allow(unused_imports)]
 
@@ -97,6 +98,7 @@ impl StartupRevealState {
         self.record_painted(matches);
     }
 
+    /// Uncloak on the first matched frame, or after 3 painted frames / 150 ms fallback.
     pub(crate) fn ready_to_uncloak(&self, now: Instant) -> bool {
         self.matched_frames >= 1
             || self.painted_frames >= STARTUP_REVEAL_MAX_MISMATCHED_FRAMES
@@ -197,6 +199,7 @@ impl ImageViewer {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
         self.startup_window_shown = true;
+        // Cloaked startup: arm reveal; otherwise the deferred solo probe can run now.
         if self.startup_window_cloaked {
             let ppp = ctx.pixels_per_point();
             let target_physical_size = target_inner_size.and_then(|size| {
@@ -232,6 +235,8 @@ impl ImageViewer {
         {
             let hwnd = self.resolved_main_hwnd();
             if !hwnd.is_null() {
+                // SAFETY: `DwmFlush` takes no arguments and only blocks until pending DWM
+                // composition completes; its HRESULT is ignored, so no invariants to uphold.
                 unsafe { winapi::um::dwmapi::DwmFlush() };
                 crate::windows_env::set_window_cloaked(hwnd, false);
             }
@@ -261,6 +266,7 @@ impl ImageViewer {
         }
     }
 
+    /// True when `text` contains a common CJK character (Han/Hiragana/Katakana/Hangul).
     pub(crate) fn text_needs_cjk_fonts(text: &str) -> bool {
         // Check common CJK Unicode blocks (Han, Hiragana, Katakana, Hangul).
         text.chars().any(|ch| {
@@ -277,6 +283,7 @@ impl ImageViewer {
     }
 }
 
+/// No-file launch geometry: 500x500 points centred on `screen_size` (clamped >= 0), visible.
 pub(crate) fn startup_window_for_no_file(
     screen_size: egui::Vec2,
 ) -> (egui::Vec2, egui::Pos2, bool) {
@@ -288,6 +295,8 @@ pub(crate) fn startup_window_for_no_file(
     (size, pos, true)
 }
 
+/// Video launch geometry: 800x600 points centred; starts hidden until the first frame when
+/// GStreamer is available, otherwise visible (no frame would ever arrive).
 pub(crate) fn startup_window_for_video(
     screen_size: egui::Vec2,
     gstreamer_available: bool,
@@ -297,6 +306,6 @@ pub(crate) fn startup_window_for_video(
         ((screen_size.x - size.x) * 0.5).max(0.0),
         ((screen_size.y - size.y) * 0.5).max(0.0),
     );
-    // Keep window hidden via WS_VISIBLE=false until first frame; stay on-screen so OS/egui rects stay valid.
+    // `!gstreamer_available`: visible immediately when no first frame can ever arrive.
     (size, pos, !gstreamer_available)
 }

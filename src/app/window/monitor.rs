@@ -5,11 +5,13 @@
 use crate::app::*;
 use crate::prelude::*;
 
-/// Get primary monitor size on Windows
+/// Primary monitor size in physical pixels (`GetSystemMetrics`; non-Windows stub 1920x1080).
 #[cfg(target_os = "windows")]
 pub(crate) fn get_primary_monitor_size() -> egui::Vec2 {
     use winapi::um::winuser::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
+    // SAFETY: `GetSystemMetrics` is a pure index query with no pointers;
+    // SM_CXSCREEN/SM_CYSCREEN return the primary screen dimensions in pixels.
     unsafe {
         let width = GetSystemMetrics(SM_CXSCREEN) as f32;
         let height = GetSystemMetrics(SM_CYSCREEN) as f32;
@@ -25,12 +27,15 @@ pub(crate) fn get_primary_monitor_size() -> egui::Vec2 {
 /// Windows reports monitor metrics and cursor positions in physical pixels, while every egui
 /// window coordinate is a logical point. Divide physical metrics by this factor before using
 /// them as window geometry, or the floating window ends up oversized on a 125%/150%/200%
-/// display and its title-bar buttons (including Close) land off screen.
+/// display and its title-bar buttons (including Close) land off screen. Returns 1.0 when the
+/// screen DC or DPI query fails; clamps to 0.5..=4.0.
 #[cfg(target_os = "windows")]
 pub(crate) fn system_dpi_scale_factor() -> f32 {
     use winapi::um::wingdi::{GetDeviceCaps, LOGPIXELSY};
     use winapi::um::winuser::{GetDC, ReleaseDC};
 
+    // SAFETY: `GetDC(null)` borrows the screen DC (null-checked below) and every non-null path
+    // releases it with `ReleaseDC(null, hdc)`; `GetDeviceCaps` only reads the DC's LOGPIXELSY.
     unsafe {
         let hdc = GetDC(std::ptr::null_mut());
         if hdc.is_null() {
@@ -66,7 +71,7 @@ pub(crate) fn get_primary_monitor_size_points() -> egui::Vec2 {
 }
 
 /// Work area (desktop minus taskbar) of the monitor containing `anchor`, in logical points.
-/// `anchor` is in egui viewport points and `scale` is `Context::pixels_per_point`.
+/// `anchor` is in egui viewport points; `scale` is `Context::pixels_per_point` (invalid -> 1.0).
 #[cfg(target_os = "windows")]
 pub(crate) fn monitor_work_area_points_at(anchor: egui::Pos2, scale: f32) -> Option<egui::Rect> {
     use winapi::shared::windef::POINT;
@@ -80,6 +85,9 @@ pub(crate) fn monitor_work_area_points_at(anchor: egui::Pos2, scale: f32) -> Opt
         1.0
     };
 
+    // SAFETY: `MonitorFromPoint` takes the POINT by value; `GetMonitorInfoW` writes into the
+    // zeroed `MONITORINFO` whose `cbSize` is set to `size_of::<MONITORINFO>()`, and both the
+    // non-null monitor handle and the call result are checked before reading `rcWork`.
     unsafe {
         let point = POINT {
             x: (anchor.x * scale).round() as i32,
@@ -110,6 +118,7 @@ pub(crate) fn monitor_work_area_points_at(_anchor: egui::Pos2, _scale: f32) -> O
     None
 }
 
+/// Refresh rate (Hz) of the current display device, or `None` on failure or outside 24..=1000 Hz.
 #[cfg(target_os = "windows")]
 pub(crate) fn get_primary_monitor_refresh_hz() -> Option<f32> {
     use std::mem::{size_of, zeroed};
@@ -117,6 +126,9 @@ pub(crate) fn get_primary_monitor_refresh_hz() -> Option<f32> {
     use winapi::um::wingdi::DEVMODEW;
     use winapi::um::winuser::{EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS};
 
+    // SAFETY: `dev_mode` is a zeroed DEVMODEW with `dmSize` set; `EnumDisplaySettingsW` writes
+    // into that caller-owned struct (a null device name selects the current display device) and
+    // its return value is checked before reading `dmDisplayFrequency`.
     unsafe {
         let mut dev_mode: DEVMODEW = zeroed();
         dev_mode.dmSize = size_of::<DEVMODEW>() as u16;
@@ -152,6 +164,10 @@ pub(crate) fn get_monitor_refresh_hz_for_hwnd(hwnd: isize) -> Option<f32> {
 
     let hwnd = hwnd as HWND;
     if !hwnd.is_null() {
+        // SAFETY: `IsWindow` validates the handle before `MonitorFromWindow`; `info` is a zeroed
+        // `MONITORINFOEXW` with `cbSize` set to its full size (the cast to `*mut MONITORINFO` is
+        // the documented prefix layout), `szDevice` is NUL-terminated by the API, and `dev_mode`
+        // has `dmSize` set before `EnumDisplaySettingsW` writes into it.
         unsafe {
             if IsWindow(hwnd) != 0 {
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -190,13 +206,15 @@ pub(crate) fn get_monitor_refresh_hz_for_hwnd(_hwnd: isize) -> Option<f32> {
     get_primary_monitor_refresh_hz()
 }
 
-/// Get the global cursor position in screen coordinates using Windows API.
-/// This is completely independent of window position and has no frame delay.
+/// Global cursor position in physical screen pixels (`GetCursorPos`), independent of window
+/// position and egui's frame delay; `None` on failure.
 #[cfg(target_os = "windows")]
 pub(crate) fn get_global_cursor_pos() -> Option<egui::Pos2> {
     use winapi::shared::windef::POINT;
     use winapi::um::winuser::GetCursorPos;
 
+    // SAFETY: `GetCursorPos` writes at most one POINT into the live stack `point`; the return
+    // value is checked before reading x/y.
     unsafe {
         let mut point = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut point) != 0 {
@@ -209,10 +227,11 @@ pub(crate) fn get_global_cursor_pos() -> Option<egui::Pos2> {
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn get_global_cursor_pos() -> Option<egui::Pos2> {
-    // Fallback for non-Windows: return None and let the caller handle it
+    // Non-Windows: None lets callers take their fallback path (egui pointer / StartDrag).
     None
 }
 
+/// Win32 virtual-key codes (`VK_LBUTTON`..=`VK_XBUTTON2`) accepted by `global_mouse_button_down`.
 pub(crate) const GLOBAL_MOUSE_LEFT: u32 = 0x01;
 
 pub(crate) const GLOBAL_MOUSE_RIGHT: u32 = 0x02;
@@ -223,18 +242,20 @@ pub(crate) const GLOBAL_MOUSE_EXTRA1: u32 = 0x05;
 
 pub(crate) const GLOBAL_MOUSE_EXTRA2: u32 = 0x06;
 
-/// Is `button` (a Windows mouse-button `VK_*` code, `GLOBAL_MOUSE_*` above) still
-/// physically held? Unlike egui's pointer state this survives the cursor leaving
-/// the window, which is what a window drag does when the window lags behind.
+/// Is `button` (a Win32 virtual-key code: `GLOBAL_MOUSE_*`, or VK_F13..VK_F24 for the settings
+/// macro-key probe) still physically held? High bit 0x8000; unlike egui's pointer state it
+/// survives the cursor leaving the window and sees macro input winit drops.
 #[cfg(target_os = "windows")]
 pub(crate) fn global_mouse_button_down(button: u32) -> bool {
     use winapi::um::winuser::GetAsyncKeyState;
 
+    // SAFETY: `GetAsyncKeyState` takes the virtual-key code by value and returns a status SHORT;
+    // it has no pointer or handle preconditions.
     unsafe { (GetAsyncKeyState(button as i32) as u16 & 0x8000) != 0 }
 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn global_mouse_button_down(_button: u32) -> bool {
-    // Unknown: callers fall back to egui's own pointer state (see the `||` at the call sites).
+    // Non-Windows: false, so callers OR with egui's pointer state (see `input/bindings.rs`).
     false
 }

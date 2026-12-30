@@ -1,4 +1,5 @@
-//! Menu rows and the in-view file action buttons.
+//! Viewer pointer-menu geometry/close rules, file-menu row dispatch, bottom-seekbar occupancy,
+//! and the title-bar shortcut-focus gate.
 
 #![allow(unused_imports)]
 
@@ -12,11 +13,10 @@ impl ImageViewer {
         self.file_action_menu.is_some() || self.chrome_text_menu.is_some()
     }
 
-    /// Height the bottom seekbar currently takes from the window's usable height: the bar
-    /// itself, only while it is on screen. A video, an unplayable-video preview and an
-    /// animated image all draw it in floating solo, and the manga strip draws its own twin
-    /// fullscreen-only, so both modes read the same `show_video_controls` latch. With no
-    /// controllable media the flag is never set, so the menu keeps the whole window.
+    /// Height the bottom seekbar takes from the window while `show_video_controls` is set (else
+    /// 0). Solo (`controls.rs`) draws it for video, playback-unavailable preview or animated
+    /// image; Strip draws its twin (`media/gif_seekbar.rs`) fullscreen LongStrip only. With no
+    /// controllable media the latch stays false, so menus keep the whole window.
     pub(crate) fn bottom_seekbar_occupancy(&self) -> f32 {
         if self.show_video_controls {
             Self::VIDEO_CONTROLS_BAR_HEIGHT
@@ -25,10 +25,8 @@ impl ImageViewer {
         }
     }
 
-    /// The rect a viewer menu may occupy: the window less the seekbar strip at the bottom.
-    /// Constraining an `Area` to it (rather than to the whole window) is what keeps a menu
-    /// from sliding under the bar when it is clicked near the bottom edge, in floating and
-    /// fullscreen alike.
+    /// The rect a viewer menu may occupy: the window minus the bottom seekbar strip (floored at
+    /// `screen.min.y`); `pointer_menu` constrains its `Area` to this shrunk by 8 pt.
     pub(crate) fn menu_available_rect(screen: egui::Rect, seekbar_height: f32) -> egui::Rect {
         egui::Rect::from_min_max(
             screen.min,
@@ -39,34 +37,32 @@ impl ImageViewer {
         )
     }
 
-    /// The tallest menu content that fits on `available`: the rect less the menu frame and a
-    /// margin on each edge.
+    /// Tallest menu content fitting on `available`: height minus `frame_height` and 16 pt
+    /// (8 pt margin per edge), floored at 0.
     pub(crate) fn menu_max_height(available: egui::Rect, frame_height: f32) -> f32 {
         (available.height() - frame_height - 16.0).max(0.0)
     }
 
-    /// A vertical scroll area for menu rows. The caller caps the height with
-    /// `menu_max_height`, so the scroll bar appears exactly when the window has no room for the
-    /// whole menu.
+    /// Vertical scroll area capped at `max_height` (callers pass `menu_max_height`).
+    /// `ui.set_max_height` first: the enclosing `Area` lays out from its previous/default size,
+    /// which would clamp the scroll area to that stale rect and scroll when the window has room.
     pub(crate) fn menu_scroll_area<R>(
         ui: &mut egui::Ui,
         max_height: f32,
         content: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::scroll_area::ScrollAreaOutput<R> {
-        // The enclosing Area is laid out from its previous (or default) size, which can be
-        // smaller than the room the window actually has. Widen the layout to the full cap so
-        // the scroll area is not silently clamped to that stale rect and scrolls for no reason.
         ui.set_max_height(max_height);
         egui::ScrollArea::vertical()
             .max_height(max_height)
             .show(ui, content)
     }
 
-    /// One pointer-anchored menu: the frame, the width clamp and the click-outside rules the
-    /// file-action menu and the chrome text menu both obey. `content` returns `true` to close.
-    ///
-    /// Takes the seekbar height as a parameter rather than reading it off `self`: the callers'
-    /// content closures borrow `self` themselves, so a `&mut self` receiver would not compile.
+    /// One pointer-anchored menu shared by the file-action and chrome-text menus: fixed at
+    /// `screen_pos` but `Area`-constrained to `menu_available_rect(...).shrink(8.0)` (egui
+    /// translates it back on-screen, not shrinks), content width `content_width`, 10 pt margin
+    /// frame, height capped by `menu_max_height(available, 20.0)` + `menu_scroll_area`. Returns
+    /// true to close on `content` returning true, Escape, or a primary/secondary click outside
+    /// the menu rect. Takes `seekbar_height` instead of `&self` so closures can borrow `self`.
     pub(crate) fn pointer_menu(
         ctx: &egui::Context,
         id: &str,
@@ -76,9 +72,6 @@ impl ImageViewer {
         content: impl FnOnce(&mut egui::Ui) -> bool,
     ) -> bool {
         let available_rect = Self::menu_available_rect(ctx.content_rect(), seekbar_height);
-        // The menu may use everything above the seekbar: the area is constrained to that rect,
-        // so a click near an edge moves the menu instead of shrinking it. The scroll bar then
-        // appears only when the rows cannot fit anywhere above the bar.
         let max_height = Self::menu_max_height(available_rect, 20.0);
 
         let menu_response = egui::Area::new(egui::Id::unique(id))
@@ -117,8 +110,9 @@ impl ImageViewer {
             || ctx.input(|input| input.key_pressed(egui::Key::Escape))
     }
 
-    /// Draws `rows` in order and runs the chosen action. Returns `true` when an action ran,
-    /// which is the caller's signal to close the menu.
+    /// Draws `rows` in order and dispatches the clicked row's action. Returns true when any
+    /// non-separator row was clicked (caller's close signal); `Single`/`Open`/`ViewMetadata` run
+    /// only with `Some(target_index)`; `Marked`/`PasteMarkedIntoFolder`/`Stash`/`Settings` always.
     pub(crate) fn render_file_menu_rows(
         &mut self,
         ui: &mut egui::Ui,
@@ -241,6 +235,7 @@ impl ImageViewer {
         }
     }
 
+    /// True when the viewer viewport is focused (missing flag counts as focused) and not minimized.
     pub(crate) fn window_allows_keyboard_shortcuts(&self, ctx: &egui::Context) -> bool {
         ctx.input(|input| {
             let viewport = input.raw.viewport();

@@ -613,9 +613,11 @@ pub(crate) struct ImageViewer {
     pub(crate) mouse_over_window_buttons: bool,
     /// Pointer is over selectable title-bar text; suppresses drag/pan/double-click gestures while selecting/copying.
     pub(crate) mouse_over_title_text: bool,
-    /// Pointer is over the chrome bar itself (not title text/buttons) in a mode where the bar drags
-    /// the window. Filled by `draw_controls`, which runs before the input pass, so a bar press
-    /// starts a window drag like a native title bar.
+    /// Pointer is over the chrome bar's drag region (bar rect minus the button zone, outside
+    /// fullscreen; title labels are not excluded here; `drag_can_start` rejects them separately
+    /// via `mouse_over_title_text`). Filled by `draw_controls` while the bar draws, which runs
+    /// after `handle_input` and before `draw_image`, so `draw_image`'s drag-start reads the
+    /// current frame's value and a bar press starts a window drag like a native title bar.
     pub(crate) mouse_over_title_bar_drag_handle: bool,
     /// Title-bar FAB menu button or popup is active: keeps the title bar visible and blocks click-through into the view.
     pub(crate) title_bar_menu_active: bool,

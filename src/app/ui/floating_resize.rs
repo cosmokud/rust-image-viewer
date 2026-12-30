@@ -1,14 +1,15 @@
-//! Floating-window resize handling.
+//! Floating-window manual resize: aspect-preserving size math and native/viewport placement.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// Converts a manual floating-resize target into one physical outer rectangle, keeping the
-/// opposite edge anchored to the physical start rectangle so repeated drag frames cannot drift.
-/// Borderless floating windows have outer == client, matching the placement convention used by
-/// `apply_pending_viewer_rect` / `display.rs`.
+/// Converts a manual floating-resize target into one physical outer rect, anchoring the edge
+/// opposite `direction` to the rounded physical start rect (`start_outer_pos` +
+/// `start_inner_size`) so repeated drag frames cannot drift. Left/Right re-centre y from
+/// `new_pos`, Top/Bottom re-centre x; `None` for bad ppp, non-positive rounded size, or `None`
+/// direction. Borderless floating windows have outer == client (`apply_pending_viewer_rect`).
 pub(crate) fn floating_resize_physical_rect(
     start_outer_pos: egui::Pos2,
     start_inner_size: egui::Vec2,
@@ -58,7 +59,7 @@ pub(crate) fn floating_resize_physical_rect(
 }
 
 impl ImageViewer {
-    /// Get cursor icon for resize direction
+    /// Cursor icon for a resize edge/corner (`None` -> `Default`).
     pub(crate) fn get_resize_cursor(&self, direction: ResizeDirection) -> egui::CursorIcon {
         match direction {
             ResizeDirection::Left | ResizeDirection::Right => egui::CursorIcon::ResizeHorizontal,
@@ -69,6 +70,10 @@ impl ImageViewer {
         }
     }
 
+    /// Manual floating resize for `direction` preserving aspect: first call latches
+    /// `resize_start_*` and returns, later calls apply physical-px delta in points. 200x150 min /
+    /// 16000 cap, corners pick the closer candidate, opposite edge anchored. No-op in fullscreen,
+    /// natively maximized, or without dims; Windows `set_window_rect`, else viewport commands.
     pub(crate) fn resize_floating_keep_aspect(
         &mut self,
         ctx: &egui::Context,
@@ -231,6 +236,7 @@ impl ImageViewer {
         let new_size = egui::Vec2::new(new_w, new_h);
         let new_pos = egui::pos2(new_x, new_y);
         let ppp = ctx.pixels_per_point();
+        // Zoomed-inside-window: keep zoom and lock; else refit zoom to new size and reset pan.
         let keep_zoom_inside_window_mode = self
             .image_display_size_at_zoom()
             .and_then(|display_size| {

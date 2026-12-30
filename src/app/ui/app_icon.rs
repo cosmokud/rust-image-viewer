@@ -1,4 +1,6 @@
-//! Window/app icon generation.
+//! App icon: Windows MSVC reads the 256 px frame from the exe resource (`winres::set_icon`,
+//! id 1); non-Windows targets decode `assets/icon.ico` via `include_bytes!`. Unavailable or
+//! undecodable icons fall back to a 64x64 procedural photo-frame glyph.
 
 #![allow(unused_imports)]
 
@@ -7,10 +9,8 @@ use crate::prelude::*;
 
 #[cfg(not(windows))]
 pub(crate) fn build_app_icon() -> egui::IconData {
-    // Embed the icon at compile time so it's always available
     pub(crate) static ICON_ICO: &[u8] = include_bytes!("../../../assets/icon.ico");
 
-    // Decode the embedded ICO
     if let Ok(img) = image::load_from_memory(ICON_ICO) {
         let rgba_img = img.to_rgba8();
         let (width, height) = rgba_img.dimensions();
@@ -21,13 +21,12 @@ pub(crate) fn build_app_icon() -> egui::IconData {
         };
     }
 
-    // Fallback: generate a simple procedural icon if decode fails
     build_fallback_icon()
 }
 
-/// On Windows the executable already carries the whole multi-size `.ico` in its resource
-/// section (`build.rs` embeds `assets/icon.ico` under resource id 1), so read the 256 px frame
-/// back from there instead of embedding a second copy of the file in `.rdata`.
+/// On Windows MSVC builds the exe's `.rsrc` already carries the whole multi-size `.ico`
+/// (`build.rs` `winres::set_icon`, resource id 1), so read the 256 px frame back instead of
+/// embedding a second copy in `.rdata`; non-MSVC Windows builds have no resource -> fallback.
 #[cfg(windows)]
 pub(crate) fn build_app_icon() -> egui::IconData {
     load_embedded_app_icon(256).unwrap_or_else(build_fallback_icon)
@@ -47,11 +46,16 @@ fn load_embedded_app_icon(size: u32) -> Option<egui::IconData> {
         MAKEINTRESOURCEW,
     };
 
-    // The resource id `build.rs` embeds the application icon as (winres `set_icon`).
+    // Resource id embedded by build.rs (winres::set_icon; MSVC builds only).
     const APP_ICON_RESOURCE: u16 = 1;
 
     let size = i32::try_from(size).ok().filter(|&side| side > 0)?;
 
+    // SAFETY: Win32 FFI on validated values: `GetModuleHandleW(NULL)` returns the current exe
+    // module (null checked); `MAKEINTRESOURCEW(1)` is an integer resource atom passed to
+    // `LoadImageW` (never dereferenced), HICON null-checked; `GetIconInfo` gets zeroed stack
+    // `ICONINFO` and creates `hbmColor`/`hbmMask` owned here, deleted (null-checked) after the
+    // pixel copy; `DestroyIcon` gets the same non-null HICON. `size` was validated positive above.
     unsafe {
         let module = GetModuleHandleW(std::ptr::null());
         if module.is_null() {
@@ -70,7 +74,6 @@ fn load_embedded_app_icon(size: u32) -> Option<egui::IconData> {
             return None;
         }
 
-        // `GetIconInfo` creates both bitmaps for the caller; they must be deleted.
         let mut info: ICONINFO = std::mem::zeroed();
         let have_info = GetIconInfo(hicon as HICON, &mut info) != 0;
         let icon = if have_info {
@@ -91,6 +94,10 @@ fn load_embedded_app_icon(size: u32) -> Option<egui::IconData> {
     }
 }
 
+// SAFETY: `hbm_color` must be null or a live HBITMAP not selected into any DC (GetDIBits rule)
+// for the duration of the call. Synchronous queries only (`GetObjectW`/`GetDIBits`); sizes come
+// from checked-positive `BITMAP` dims -> `w*h*4` buffer matches 32bpp BI_RGB top-down rows
+// (DWORD-aligned); `BITMAPINFO` is zeroed on the stack; no pointers are retained past the call.
 #[cfg(windows)]
 unsafe fn color_bitmap_to_icon_data(
     hbm_color: winapi::shared::windef::HBITMAP,
@@ -172,7 +179,7 @@ pub(crate) fn build_fallback_icon() -> egui::IconData {
     let h: usize = 64;
     let mut rgba = vec![0u8; w * h * 4];
 
-    // Simple "photo frame" glyph: crisp white lines on transparent background.
+    // "Photo frame" glyph: white (alpha 235) strokes on a transparent 64x64 canvas.
     let set_px = |rgba: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
         let idx = (y * w + x) * 4;
         rgba[idx] = r;
@@ -181,7 +188,6 @@ pub(crate) fn build_fallback_icon() -> egui::IconData {
         rgba[idx + 3] = a;
     };
 
-    // Draw a rounded-ish rectangle border + a small sun circle.
     for y in 0..h {
         for x in 0..w {
             let fx = x as f32 + 0.5;
@@ -202,7 +208,6 @@ pub(crate) fn build_fallback_icon() -> egui::IconData {
             let d2 = (fx - sun_cx) * (fx - sun_cx) + (fy - sun_cy) * (fy - sun_cy);
             let on_sun = d2 <= 5.5 * 5.5;
 
-            // A diagonal "mountain" line.
             let line_y = bottom - (fx - left) * 0.55;
             let on_mountain = fx >= left + 4.0
                 && fx <= right - 6.0
@@ -226,7 +231,7 @@ pub(crate) fn build_fallback_icon() -> egui::IconData {
 mod tests {
     use super::*;
 
-    /// On Windows the icon comes from the embedded `.rsrc` frame, not an `include_bytes!`
+    /// On Windows MSVC the icon comes from the embedded `.rsrc` frame, not an `include_bytes!`
     /// copy. Assert it is that 256 px RGBA frame, with real alpha and the right way up.
     #[test]
     fn windows_app_icon_is_loaded_from_the_embedded_resource() {

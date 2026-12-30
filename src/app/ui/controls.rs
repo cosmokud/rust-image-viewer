@@ -1,4 +1,5 @@
-//! The main control overlays (bottom bar, sliders).
+//! Solo bottom control bar (`draw_video_controls`): video seekbar, playback-unavailable preview
+//! row, or animated-image seekbar. Strip draws its own twin in `media/gif_seekbar.rs`.
 
 #![allow(unused_imports)]
 
@@ -6,14 +7,14 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Draw video controls bar at the bottom of the screen
+    /// Solo bottom control bar: full-width 56 pt strip at `(0, content_rect.height() - 56)`
+    /// (assumes `content_rect.min == (0, 0)`), raising `mouse_over_video_controls` while hovered.
+    /// Bails in strip mode, without video/animated media, and while `show_video_controls` false.
     pub(crate) fn draw_video_controls(&mut self, ctx: &egui::Context) {
-        // Skip if we're in manga mode (manga has its own controls)
         if self.mode().is_strip() {
             return;
         }
 
-        // Check if we have a video or animated GIF
         let has_video = self.video_player.is_some() || self.is_video_playback_preview_mode();
         let has_animated_gif = self.image.as_ref().map_or(false, |img| img.is_animated());
 
@@ -27,10 +28,10 @@ impl ImageViewer {
         }
 
         let screen_rect = ctx.content_rect();
+        // 56 pt mirrors VIDEO_CONTROLS_BAR_HEIGHT; inner rect insets 8 side, 6 top, 12 bottom.
         let bar_height = 56.0; // Increased height for bottom padding
         let bottom_padding = 8.0; // Gap at the bottom so buttons don't look cramped
 
-        // Draw control bar
         let bar_rect = egui::Rect::from_min_size(
             egui::pos2(0.0, screen_rect.height() - bar_height),
             egui::Vec2::new(screen_rect.width(), bar_height),
@@ -43,7 +44,6 @@ impl ImageViewer {
             .show(ctx, |ui| {
                 let painter = ui.painter();
 
-                // Semi-transparent background
                 painter.rect_filled(bar_rect, 0.0, chrome.media_bar_bg);
                 if chrome.media_bar_border.a() > 0 {
                     painter.rect_filled(
@@ -56,11 +56,9 @@ impl ImageViewer {
                     );
                 }
 
-                // Check if mouse is over this bar
                 self.mouse_over_video_controls =
                     self.mouse_over_video_controls || ui.rect_contains_pointer(bar_rect);
 
-                // Create inner rect with padding (more on bottom for visual breathing room)
                 let inner_rect = egui::Rect::from_min_max(
                     egui::pos2(bar_rect.min.x + 8.0, bar_rect.min.y + 6.0),
                     egui::pos2(bar_rect.max.x - 8.0, bar_rect.max.y - bottom_padding - 4.0),

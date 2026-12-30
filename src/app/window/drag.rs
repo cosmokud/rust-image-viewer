@@ -1,4 +1,4 @@
-//! Floating window dragging and window moves.
+//! Floating-window drag/move handling and manga keyboard-pan stepping.
 
 #![allow(unused_imports)]
 
@@ -40,12 +40,12 @@ impl ImageViewer {
         (start_outer_physical + (current_cursor_physical - start_cursor_physical)) / ppp
     }
 
-    /// Drives an app-managed floating-window drag. Returns `true` when the drag has been handed
-    /// to the OS native move loop (the caller must drop its own drag state and must not ask for
-    /// more repaints); `false` while the app still drives the window itself.
+    /// Drives a floating-window drag. Returns `true` only when the Windows native move loop owns
+    /// the move (caller drops drag state, no more repaints); `false` while the app drives it, or
+    /// after the non-Windows one-shot `ViewportCommand::StartDrag`.
     pub(crate) fn drag_floating_window_without_native_snap(&mut self, ctx: &egui::Context) -> bool {
-        // While Windows' modal move loop is running, the OS owns the window: do not fall back
-        // into the manual per-frame drag, which would fight it and keep the render loop hot.
+        // While Windows' modal move/size loop runs, the OS owns the window: return true so the
+        // manual per-frame drag does not fight it and the render loop stays idle.
         #[cfg(target_os = "windows")]
         if crate::windows_env::is_native_size_move_active() {
             return true;
@@ -91,6 +91,7 @@ impl ImageViewer {
         };
 
         let ppp = ctx.pixels_per_point().max(0.01);
+        // Deadzone: 4 pt at current DPI (never below 4 physical px), so a title-bar click neither moves nor hands off.
         if !self.floating_drag_threshold_crossed {
             let deadzone_px = (4.0 * ppp).max(4.0);
             if (current_cursor_physical - start_cursor_physical).length() < deadzone_px {
@@ -104,8 +105,8 @@ impl ImageViewer {
         if self.pan_drag_button == Some(egui::PointerButton::Primary)
             && crate::windows_env::start_native_window_drag(self.resolved_main_hwnd())
         {
-            // Windows' modal move loop owns the move from here: the compositor moves the window
-            // at the display's refresh rate and the app stays idle until the drop.
+            // Windows' modal move loop owns the move from here (compositor-paced, app idle until
+            // drop). Only a primary-button drag hands off; other buttons stay on the manual path.
             return true;
         }
 
@@ -123,6 +124,8 @@ impl ImageViewer {
         false
     }
 
+    /// One vertical manga keyboard-pan step: `direction` +1 scrolls down / -1 up, `multiplier`
+    /// scales base speed, `dt` clamped to 1/30 s; refreshes preload queue only if target moved.
     pub(crate) fn apply_manga_pan_step_with_dt(
         &mut self,
         direction: f32,
@@ -141,8 +144,8 @@ impl ImageViewer {
         self.apply_manga_pan_step_with_dt(direction, multiplier, dt);
     }
 
-    /// Horizontal twin of `apply_manga_pan_step`: direction +1 pans the viewport left
-    /// (content right, `offset.x` grows), -1 pans right.
+    /// Horizontal twin of `apply_manga_pan_step`: +1 pans viewport left (`offset.x` grows),
+    /// -1 right; clears shift-wheel pan velocity; fixed 1x multiplier, dt clamped to 1/30 s.
     pub(crate) fn apply_manga_horizontal_pan_step(&mut self, direction: f32) {
         let dt = self.manga_frame_scroll_dt().clamp(0.0, 1.0 / 30.0);
         let amount = self.config.manga_arrow_scroll_speed * 0.5 * (dt * 60.0);

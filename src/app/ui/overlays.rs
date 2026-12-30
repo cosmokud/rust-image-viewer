@@ -1,4 +1,5 @@
-//! Overlay visibility, pointer-over-UI tests and the wheel guard.
+//! Shortcut-blocking pointer tests, bottom-overlay reveal latch, title-bar button hit zone, and
+//! the media-slider wheel guard; overlay visibility itself lives in `video/tracks.rs`.
 
 #![allow(unused_imports)]
 
@@ -6,12 +7,16 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Clears the playback-unavailable reason, popup deadline and video notice.
     pub(crate) fn clear_video_playback_unavailable_state(&mut self) {
         self.video_playback_unavailable_reason = None;
         self.video_playback_popup_until = None;
         self.video_notice = None;
     }
 
+    /// True when the pointer is over UI that must swallow canvas gestures/shortcuts/wheel:
+    /// title-bar UI, video-controls hover/track popup, open menus/modals, solo error card,
+    /// visible video-bar strip, and in fullscreen the manga zoom HUD / layout-toggle rects.
     pub(crate) fn pointer_over_shortcut_blocking_ui(
         &self,
         pointer_pos: Option<egui::Pos2>,
@@ -20,9 +25,8 @@ impl ImageViewer {
         self.pointer_over_shortcut_blocking_ui_inner(pointer_pos, screen_rect, true)
     }
 
-    /// Like `pointer_over_shortcut_blocking_ui`, but allows right-clicks (fullscreen/back toggle,
-    /// side-zone prev/next, Ctrl+Right-click file menu) through the solo error panel card while
-    /// keeping left-click selection, drag, Copy button, and wheel scroll guarded on the card.
+    /// Like `pointer_over_shortcut_blocking_ui`, but right-clicks pass through the solo error card
+    /// (toggle, side-zone prev/next, Ctrl+right-click); left-click/drag/Copy/wheel stay guarded.
     pub(crate) fn pointer_over_secondary_click_blocking_ui(
         &self,
         pointer_pos: Option<egui::Pos2>,
@@ -31,6 +35,7 @@ impl ImageViewer {
         self.pointer_over_shortcut_blocking_ui_inner(pointer_pos, screen_rect, false)
     }
 
+    /// Shared impl; `block_solo_error_panel = false` lets secondary clicks through the error card.
     fn pointer_over_shortcut_blocking_ui_inner(
         &self,
         pointer_pos: Option<egui::Pos2>,
@@ -70,10 +75,13 @@ impl ImageViewer {
             return true;
         }
 
+        // Manga zoom HUD / layout-toggle rects exist in fullscreen only.
         if !self.mode().is_fullscreen() {
             return false;
         }
 
+        // Mirrors `draw_manga_zoom_bar` (Masonry Cols row one VERTICAL_STEP above); toggle layout
+        // is approximate (see KNOWN MISMATCH), both lifted by video bar + 8.
         let scrollbar_padding = Self::BOTTOM_RIGHT_OVERLAY_SCROLLBAR_PADDING;
         let margin = Self::BOTTOM_RIGHT_OVERLAY_MARGIN;
         let video_controls_offset = if self.show_video_controls {
@@ -110,6 +118,8 @@ impl ImageViewer {
             }
         }
 
+        // KNOWN MISMATCH: toggle stacks three 130x32 rows (112 pt), but this uses the old
+        // two-row stack (72 pt), so only Masonry/Long Strip rows block; Gallery row is unblocked.
         if self.show_manga_toggle {
             let button_size = egui::Vec2::new(130.0, 32.0);
             let button_spacing = 8.0;
@@ -140,6 +150,7 @@ impl ImageViewer {
         false
     }
 
+    /// True for 500 ms after the wheel stepped the WebP FPS slider or video volume.
     pub(crate) fn media_slider_wheel_guard_active(&self) -> bool {
         self.media_slider_wheel_guard_until
             .is_some_and(|until| Instant::now() < until)
@@ -150,16 +161,12 @@ impl ImageViewer {
             Some(Instant::now() + Self::MEDIA_SLIDER_WHEEL_GUARD_DURATION);
     }
 
-    /// Right-hand strip of the title bar that holds the window buttons.
-    ///
-    /// The drawn cluster is four 32pt buttons and three gaps; this zone is exactly that area (same
-    /// button size and spacing the bar lays the cluster out with), full bar height and out to the
-    /// very right edge, so every pixel of a button is inside it. A press in here must never start
-    /// a window drag or resize - both move the window under the cursor and the button click is
-    /// lost (the window-drag branch is the one that shows the four-arrow move cursor).
-    ///
-    /// It must not be wider than the cluster: the title bar left of it is the drag handle, and
-    /// widening the zone turns that empty bar back into a stretch where the press moves nothing.
+    /// Right-hand title-bar strip covering the button cluster + update chip (when live) +
+    /// `TITLE_BAR_BUTTON_TRAILING_GAP` + 1 pt slack, capped to screen width: cluster = 4 buttons
+    /// + 3 `item_spacing.x` gaps, plus `update_chip_w + item_spacing.x` when present; full
+    /// `TITLE_BAR_HEIGHT` out to `screen_rect.max.x` (covers floating's 2 pt edge inset too).
+    /// Presses here must never start a window drag/resize (they move the window and lose the
+    /// click); do not widen past the cluster+chip or the drag handle left of it becomes dead.
     pub(crate) fn title_bar_buttons_pointer_zone(
         &self,
         ctx: &egui::Context,
@@ -170,8 +177,6 @@ impl ImageViewer {
         let button_size_x = Self::TITLE_BAR_BUTTON_SIZE.x;
         let gap = ctx.global_style().spacing.item_spacing.x;
         let cluster_w = (button_size_x * BUTTON_COUNT) + (gap * (BUTTON_COUNT - 1.0));
-        // An update chip lives just left of the buttons; it is part of the zone
-        // so a press on it never starts a window drag.
         let update_chip_w = self.update_chip_width(ctx);
         let update_chip_extra = if update_chip_w > 0.0 {
             update_chip_w + gap
@@ -189,6 +194,7 @@ impl ImageViewer {
         )
     }
 
+    /// Refreshes the auto-hide timers for the video bar, manga toggle and zoom HUD.
     pub(crate) fn touch_bottom_overlays(&mut self) {
         let now = Instant::now();
         self.video_controls_show_time = now;
@@ -202,7 +208,8 @@ impl ImageViewer {
         self.bottom_overlays_reveal_anchor = self.last_pointer_hover_pos;
     }
 
-    /// Clears the latch once the pointer moves, then reports whether the overlays are still held down.
+    /// Clears the latch when `pointer` is > 1.0 pt from the anchor (`None` keeps it latched),
+    /// then reports whether the overlays are still held down.
     pub(crate) fn bottom_overlays_reveal_blocked(&mut self, pointer: Option<egui::Pos2>) -> bool {
         if let Some(anchor) = self.bottom_overlays_reveal_anchor {
             if pointer.is_some_and(|pos| (pos - anchor).length() > 1.0) {

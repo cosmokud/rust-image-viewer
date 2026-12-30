@@ -1,4 +1,4 @@
-//! Layout bounds, monitor bounds and scale tracking.
+//! Monitor bounds fallbacks, floating-window reachability clamp and display scale re-basing.
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Monitor bounds in points for layout: viewport-reported monitor -> last known monitor ->
+    /// current viewport size (each must be finite and positive), else 1x1.
     pub(crate) fn floating_monitor_bounds_for_layout(
         viewport_monitor: Option<egui::Vec2>,
         current_viewport: egui::Vec2,
@@ -18,6 +20,7 @@ impl ImageViewer {
             .unwrap_or(egui::vec2(1.0, 1.0))
     }
 
+    /// Caches the viewport-reported monitor size (points) when valid.
     pub(crate) fn refresh_last_known_monitor_size(&mut self, ctx: &egui::Context) {
         if let Some(monitor) = ctx
             .input(|i| i.raw.viewport().monitor_size)
@@ -27,11 +30,11 @@ impl ImageViewer {
         }
     }
 
-    /// Keep the floating window reachable when it ends up entirely off its display.
-    ///
-    /// A window may overhang any screen border while dragged or zoomed; only one that lies
-    /// completely outside the work area is pulled back. Only the position is corrected, never the
-    /// size.
+    /// Keeps the floating window reachable when it ends up entirely off its display: clamps
+    /// position only (never size) into `clamp_into(display.work)` on Windows, or the work area at
+    /// the window centre elsewhere; overhang past any edge is kept. Skipped while fullscreen/strip,
+    /// resizing/panning/zooming, resize/layout/drag pending, startup hidden/cloaked, parked,
+    /// maximized, scale restore in flight, native move loop active, or the shell owns the rect.
     pub(crate) fn enforce_floating_window_buttons_on_display(&mut self, ctx: &egui::Context) {
         if self.mode().is_fullscreen()
             || self.is_resizing
@@ -42,8 +45,7 @@ impl ImageViewer {
             || self.floating_drag_start_outer_pos.is_some()
             || !self.startup_window_shown
             || self.startup_window_cloaked
-            // A parked viewer stands outside the desktop on purpose; pulling it back would undo
-            // the close.
+            // A parked viewer stands off-desktop on purpose; pulling it back would undo the close.
             || self.viewer_window_hidden
             || self.current_window_is_maximized(ctx)
         {
@@ -52,21 +54,21 @@ impl ImageViewer {
 
         #[cfg(target_os = "windows")]
         {
-            // The work area and the window rect are both physical, so a stale or mid-change
-            // `pixels_per_point` cannot put the correction in the wrong place. The guard's own
-            // restore is the authority while it is writing the window's size.
+            // Work area and window rect are both physical, so the clamp decision does not depend
+            // on `pixels_per_point`. Stand down while the scale guard's restore (or our own flag)
+            // is writing the window size: that restore is the authority for this geometry.
             if self.scale_restore_in_flight || crate::windows_env::is_scale_restore_in_flight() {
                 return;
             }
 
-            // The OS's modal move loop owns the window while it runs: clamping would fight it.
+            // OS modal move/size loop or an app-started native drag owns the rect; do not fight it.
             if crate::windows_env::is_native_size_move_active() {
                 return;
             }
 
-            // A Win chord moves the window from outside the app. Mid-move the display holding
-            // its centre is still the one it is leaving, so this clamp would drag it straight
-            // back: Win+Shift+Left/Right would never arrive anywhere.
+            // A Win chord moves the window outside the app: mid-move, the display under its centre
+            // is still the one it is leaving, so clamping would drag it straight back and
+            // Win+Shift+arrows would never arrive (`shell_owns_window_rect` = Win/recent chord).
             if crate::windows_env::shell_owns_window_rect() {
                 return;
             }
@@ -134,8 +136,8 @@ impl ImageViewer {
         self.last_ppp = ppp;
         let zoom_before = self.zoom;
 
-        // The flag is read only on a scale change: the guard may have fired a frame before the
-        // scale factor reached egui, and a pending flag must survive until the two meet.
+        // Read only on a scale change: the guard may fire a frame before the new ppp reaches egui,
+        // and the pending flag must survive until both meet.
         let restored = {
             #[cfg(target_os = "windows")]
             {
@@ -146,12 +148,10 @@ impl ImageViewer {
                 false
             }
         };
-        // A point changed size, so the media measured in points must change its measurement by the
-        // same ratio or the image lands at another physical size. Rescaled on every reported
-        // change, not only the ones the guard recorded: the OS reports the scale several times
-        // while a window crosses the seam, and rescaling a subset of those multiplies part of the
-        // move in and leaves the rest out, so a move there and back does not return the zoom it
-        // started with. A plain ratio telescopes, so any path between two scales ends the same.
+        // A point changed size, so media measured in points must scale by the same ratio or it
+        // lands at a different physical size. Rescale on every reported change, not only guard
+        // events: the OS reports several values across a seam and rescaling a subset leaves a
+        // move there-and-back at a different zoom; the plain ratio telescopes back exactly.
         let inverse_scale = previous / ppp;
         self.zoom *= inverse_scale;
         self.zoom_target *= inverse_scale;
@@ -159,9 +159,9 @@ impl ImageViewer {
         if let Some(cap) = self.floating_size_cap.as_mut() {
             *cap *= inverse_scale;
         }
-        // A deferred floating placement targets a physical rectangle: a scale change before it
-        // lands must move its logical target with the window's new point size, and the deferred
-        // snapshot view must follow so a cross-monitor exit restores the same physical camera.
+        // Deferred floating placements target a logical size/zoom for a physical rect, and the
+        // snapshot view restores a physical camera: rescale target_inner_size/target_zoom and
+        // restore_view so both survive a DPI change before they land.
         if let Some(pending) = self.pending_floating_layout.as_mut() {
             pending.target_inner_size *= inverse_scale;
             pending.target_zoom *= inverse_scale;
@@ -186,20 +186,18 @@ impl ImageViewer {
         if restored {
             self.scale_restore_in_flight = true;
 
-            // The locked in-window zoom was measured against the old point size.
+            // The in-window zoom lock was measured in the old point size.
             self.floating_zoom_inside_window_locked = false;
             self.pending_media_layout = false;
         } else {
-            // The window's own size was not restored by the guard (maximized, or a size the app
-            // asked for), so nothing of the window geometry is re-based.
+            // No guard restore in flight (maximized window, or a size the app chose): clear the
+            // flag. The zoom/offset rescale above still applies to every reported scale change.
             self.scale_restore_in_flight = false;
         }
 
-        // A scale change while borderless fullscreen re-targets the display that now holds the
-        // window centre: the old rect is in the old display's pixels and would leave a gap or
-        // overflow on the new one. Even when the DPI handler already placed the destination rect,
-        // or when it could not restore one, the rect on screen is checked against the current
-        // display's target rather than trusted.
+        // Borderless fullscreen scale change: the old rect is in the old display's pixels and
+        // would leave a gap or overshoot on the new one. Check the live rect against the current
+        // display's target (not the DPI handler's placement) and re-request it when off target.
         #[cfg(target_os = "windows")]
         if self.mode().is_fullscreen()
             && crate::windows_env::fullscreen_target_active()

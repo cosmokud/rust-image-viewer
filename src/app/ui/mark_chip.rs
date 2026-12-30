@@ -1,10 +1,12 @@
-//! The mark-count chip painted over marked tiles.
+//! Status chip (`READY`/`MARKED`/`COPIED`/`CUT`) painted at the top-left of a file tile.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
+/// Chip at `rect.min + (10, 10)`: 11.5 pt text + 18x10 pad, radius-10 fill+stroke, centered.
+/// Mirrored by `pointer.rs::mark_chip_rect_for_cursor_autohide` over `shrink(1.5)`; update both.
 pub(crate) fn paint_mark_chip(
     painter: &egui::Painter,
     rect: egui::Rect,

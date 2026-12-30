@@ -1,4 +1,5 @@
-//! Seek gesture mode selection.
+//! Seek-gesture throttling/mode helpers (shared with the manga video controls) and the solo
+//! video seekbar/transport row: scrub bar, play/pause, prev/next, time, mute, volume and tracks.
 
 #![allow(unused_imports)]
 
@@ -18,6 +19,7 @@ impl ImageViewer {
         })
     }
 
+    /// Absolute seek distance: fraction delta * duration seconds, or raw fraction delta when duration is unknown.
     pub(crate) fn drag_seek_delta_seconds(
         duration: Option<Duration>,
         current_fraction: f32,
@@ -28,6 +30,8 @@ impl ImageViewer {
             .unwrap_or_else(|| (current_fraction - last_fraction).abs() as f64)
     }
 
+    /// Drag-seek throttle: first request emits; later ones need >= 0.001 fraction delta and
+    /// (>= 24 ms since last send or >= 2 s distance).
     pub(crate) fn should_emit_drag_seek(
         duration: Option<Duration>,
         current_fraction: f32,
@@ -52,6 +56,8 @@ impl ImageViewer {
                 >= FORCE_DRAG_SEEK_DELTA_SECONDS
     }
 
+    /// Drag-sample mode: explicit policies pass through; Adaptive picks Accurate within 1 s of
+    /// the last request, else Keyframe (the first sample has no previous fraction -> Keyframe).
     pub(crate) fn adaptive_drag_seek_mode_for_fraction(
         video_seek_policy: VideoSeekPolicy,
         duration: Option<Duration>,
@@ -77,7 +83,8 @@ impl ImageViewer {
         }
     }
 
-    /// Draw video seekbar and controls (called from draw_video_controls)
+    /// Draw the solo video seekbar/transport row (`draw_video_controls`), collecting actions in
+    /// locals applied after the `video_player` borrow ends.
     pub(crate) fn draw_video_seekbar_inner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let chrome = chrome_palette_for_ui(ui);
         let video_seek_policy = self.config.video_seek_policy;
@@ -91,7 +98,6 @@ impl ImageViewer {
         let resume_error: Option<String> = None;
 
         ui.vertical(|ui| {
-            // === Seek bar (top row) ===
             let current_video_path = self.image_list.get(self.current_index).cloned();
             let Some(player) = self.video_player.as_mut() else {
                 return;
@@ -111,7 +117,6 @@ impl ImageViewer {
                 &embedded_subtitle_tracks,
             );
 
-            // Seek bar
             let seek_bar_height = 6.0;
             let available_width = ui.available_width();
             let (seek_rect, seek_response) = ui.allocate_exact_size(
@@ -127,11 +132,10 @@ impl ImageViewer {
                 egui::Vec2::new(seek_rect.width(), seek_bar_height),
             );
 
-            // Background bar
             ui.painter()
                 .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
-            // Progress bar (freeze display while dragging to avoid flicker)
+            // While scrubbing, paint the preview fraction so the bar follows the pointer, not lagging player position.
             let display_fraction = if self.is_seeking {
                 self.seek_preview_fraction.unwrap_or(position_fraction)
             } else {
@@ -147,7 +151,6 @@ impl ImageViewer {
                     .rect_filled(progress_rect, 3.0, chrome.video_progress);
             }
 
-            // Seek handle
             let handle_x = bar_inner.min.x + progress_width;
             let handle_center = egui::pos2(handle_x, bar_inner.center().y);
             let handle_radius = if seek_response.hovered() || seek_response.dragged() {
@@ -158,13 +161,11 @@ impl ImageViewer {
             ui.painter()
                 .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
-            // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
             let primary_released =
                 ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
 
-            // If the pointer is held down on the seek bar, enter seeking mode immediately.
-            // This ensures "click-and-hold without moving" pauses playback.
+            // Press-and-hold enters seeking on the press frame (`clicked()` fires on release): holding still pauses and seeks.
             if seek_response.is_pointer_button_down_on() && !self.is_seeking {
                 self.is_seeking = true;
                 self.seek_was_playing = player.is_playing();
@@ -172,11 +173,11 @@ impl ImageViewer {
                     player.pause_async();
                 }
                 self.seek_last_requested_fraction = None;
-                // Allow an immediate seek on the first frame of interaction.
+                // Backdate the last-send stamp so the 24 ms throttle cannot delay this first sample.
                 self.last_seek_sent_at = Instant::now() - Duration::from_millis(1000);
             }
 
-            // While the button is held and we're in seeking mode, update preview and seek.
+            // While held: update the preview fraction and emit throttled adaptive-mode seeks.
             if self.is_seeking && primary_down {
                 if let Some(seek_fraction) = Self::active_seek_pointer_fraction(ctx, bar_inner) {
                     self.seek_preview_fraction = Some(seek_fraction);
@@ -206,7 +207,7 @@ impl ImageViewer {
                 ctx.request_repaint();
             }
 
-            // Single-click seek (no hold): seek immediately, don't change play state.
+            // Click that never armed `is_seeking` (press+release in one frame, or synthetic): commit mode, no pause/resume.
             if seek_response.clicked() && !self.is_seeking {
                 if let Some(pos) = seek_response.interact_pointer_pos() {
                     let seek_fraction =
@@ -220,7 +221,7 @@ impl ImageViewer {
                 }
             }
 
-            // On mouse release, finalize seek and restore prior play state.
+            // Release (or lost button state): commit final pointer/preview fraction, clear scrub state, resume only if paused.
             if self.is_seeking && (primary_released || !primary_down) {
                 let final_fraction = Self::active_seek_pointer_fraction(ctx, bar_inner)
                     .or(self.seek_preview_fraction)
@@ -246,13 +247,11 @@ impl ImageViewer {
 
             ui.add_space(4.0);
 
-            // === Bottom row: controls ===
             ui.horizontal(|ui| {
                 let Some(player) = self.video_player.as_mut() else {
                     return;
                 };
 
-                // Play/Pause button
                 let is_playing = player.is_playing();
                 let play_btn = Self::video_control_icon_button(
                     ui,
@@ -295,7 +294,6 @@ impl ImageViewer {
 
                 ui.add_space(8.0);
 
-                // Time display
                 let pos_str = position
                     .map(format_duration)
                     .unwrap_or_else(|| "0:00".to_string());
@@ -308,13 +306,11 @@ impl ImageViewer {
                         .size(12.0),
                 );
 
-                // Spacer
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let Some(player) = self.video_player.as_mut() else {
                         return;
                     };
 
-                    // Mute button
                     let is_muted = player.is_muted();
                     let mute_btn = Self::video_control_icon_button(
                         ui,
@@ -334,7 +330,6 @@ impl ImageViewer {
                         self.pending_idle_config_sync = true;
                     }
 
-                    // Volume slider
                     let vol_slider_width = 80.0;
                     let vol_slider_height = 4.0;
                     let (vol_rect, vol_response) = ui.allocate_exact_size(
@@ -350,11 +345,11 @@ impl ImageViewer {
                         egui::Vec2::new(vol_slider_width, vol_slider_height),
                     );
 
-                    // Apply volume before painting so the thumb tracks the cursor
-                    // in the same frame, and gate on button-down rather than
-                    // dragged(): egui withholds dragged() from click_and_drag
-                    // widgets until the pointer moves past max_click_dist (6px)
-                    // or is held 0.8s, so the thumb sat still then jumped.
+                    // Apply volume before painting so the thumb tracks the cursor this frame.
+                    // Gate on button-down rather than dragged(): egui withholds dragged() from
+                    // click_and_drag widgets until the pointer moves past max_click_dist (the
+                    // app pins 12 px; egui's default is 6) or is held 0.8 s, so the thumb sat
+                    // still then jumped.
                     if (vol_response.is_pointer_button_down_on() && primary_down)
                         || vol_response.clicked()
                         || vol_response.drag_stopped()
@@ -362,7 +357,6 @@ impl ImageViewer {
                         self.is_volume_dragging = true;
                         if let Some(new_vol) = Self::active_seek_pointer_fraction(ctx, vol_bar) {
                             player.set_volume(new_vol as f64);
-                            // Unmute when adjusting volume
                             if player.is_muted() && new_vol > 0.0 {
                                 player.set_muted(false);
                             }
@@ -391,10 +385,8 @@ impl ImageViewer {
                     }
                     let volume_visual = self.volume_slider_visual.clamp(0.0, 1.0);
 
-                    // Volume background
                     ui.painter().rect_filled(vol_bar, 2.0, chrome.slider_track);
 
-                    // Volume level
                     let vol_width = vol_bar.width() * volume_visual;
                     if vol_width > 0.0 {
                         let vol_progress = egui::Rect::from_min_size(
@@ -405,12 +397,12 @@ impl ImageViewer {
                             .rect_filled(vol_progress, 2.0, chrome.slider_fill_neutral);
                     }
 
-                    // Volume handle
                     let vol_handle_x = vol_bar.min.x + vol_width;
                     let vol_handle_center = egui::pos2(vol_handle_x, vol_bar.center().y);
                     ui.painter()
                         .circle_filled(vol_handle_center, 5.0, chrome.slider_handle);
 
+                    // Wheel: Line = delta.y, Page = 3x, Point = points/50; clamp +-3 steps/event, 5% per step, unmute above 0.
                     if vol_response.hovered() {
                         const VOLUME_WHEEL_POINTS_PER_STEP: f32 = 50.0;
                         const VOLUME_WHEEL_MAX_STEPS_PER_EVENT: f32 = 3.0;
@@ -457,6 +449,8 @@ impl ImageViewer {
                             }
                         }
                     }
+                    // Clear the drag latch on drag_stopped, or on any frame with no primary
+                    // button (a click or a release egui did not report as a drag stop).
                     if vol_response.drag_stopped() || (self.is_volume_dragging && !primary_down) {
                         self.is_volume_dragging = false;
                     }
@@ -521,7 +515,7 @@ impl ImageViewer {
         if let Some(selection) = subtitle_selection_requested {
             if let Some(player) = self.video_player.as_mut() {
                 match apply_video_subtitle_selection(player, selection) {
-                    // A paused player paints nothing on its own: the new text needs a frame.
+                    // A paused player schedules no repaint: request one so the new text is painted.
                     Ok(()) => ctx.request_repaint(),
                     Err(err) => self.queue_video_notice("Subtitle track unavailable", err),
                 }

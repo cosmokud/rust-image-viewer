@@ -1,12 +1,13 @@
-//! Video playback availability state and its popup.
+//! Video playback availability, transient notices, deferred control polling and frame-upload fallback.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// Uploads an RGBA (or CPU-converted NV12 / SharedGpu fallback) video frame into an `egui::TextureHandle`,
-/// downscaling to `target_side` only when needed.
+/// Upload a solo video frame into an `egui::TextureHandle`, downscaling only when a side
+/// exceeds `target_side` (RGBA frames fitting the limit take the `OpaqueBytes` fast path;
+/// NV12/SharedGpu is CPU-converted first). Returns the handle and uploaded `(w, h)`.
 pub(crate) fn upload_video_frame_rgba_fallback(
     ctx: &egui::Context,
     slot_name: &str,
@@ -74,6 +75,8 @@ impl ImageViewer {
         self.is_video_playback_unavailable_active() && self.has_solo_video_surface()
     }
 
+    /// Drop any player for `path` (saving its position for resume), record/normalize the
+    /// unavailable reason, extract a first-frame placeholder if needed, and raise the popup if displayed.
     pub(crate) fn set_video_playback_unavailable_for_path(
         &mut self,
         path: &PathBuf,
@@ -130,7 +133,7 @@ impl ImageViewer {
         } else {
             if let Some(player) = &mut self.video_player {
                 if let Some(path) = &self.current_video_path {
-                    // Grab the exact frame as a Duration, then convert to f64 seconds
+                    // Persist the playback position for preview-mode resume (Duration -> f64 seconds).
                     if let Some(current_pos) = player.position() {
                         self.manga_video_preview_resume_by_path
                             .insert(path.clone(), current_pos.as_secs_f64());
@@ -167,8 +170,8 @@ impl ImageViewer {
         Some(until.saturating_duration_since(now).as_secs_f32())
     }
 
-    /// Show a failed track switch or a runtime bus error for a few seconds instead of losing it
-    /// to the log. Logged as well: the notice is gone after four seconds, the line is not.
+    /// Queue a transient notice (track switch/seek failure, runtime bus error) for
+    /// `VIDEO_NOTICE_DURATION` (4 s) and log it; only the cut first line (160 chars + `...`) is shown.
     pub(crate) fn queue_video_notice(&mut self, title: &str, detail: String) {
         tracing::warn!("{title}: {detail}");
         self.video_notice = Some((
@@ -251,6 +254,8 @@ impl ImageViewer {
         );
     }
 
+    /// Shared notice panel centered in `frame_rect` (16 px inset, width 82% clamped 340..=760):
+    /// `remaining_seconds` fades it out over its last 0.35 s; footer adds its height + 10 px gap.
     pub(crate) fn paint_video_notice_panel(
         painter: &egui::Painter,
         frame_rect: egui::Rect,
@@ -259,10 +264,11 @@ impl ImageViewer {
         detail_text: &str,
         footer_text: Option<&str>,
     ) {
+        // Fade out over the last 0.35 s of the remaining lifetime.
         let fade = (remaining_seconds / 0.35).clamp(0.0, 1.0);
         let max_rect = frame_rect.shrink2(egui::vec2(16.0, 16.0));
-        // A viewport smaller than the inset leaves no room at all: `clamp(min, max)` panics
-        // when min > max, so nothing is painted instead.
+        // `max_rect` shrinks 16 px per side; skip zero-size layouts (frame <= 32 px on either
+        // axis). Both `clamp` lower bounds are capped to `max_size`, so `clamp` cannot panic.
         let max_size = max_rect.size().max(egui::Vec2::ZERO);
         if max_size.x <= 0.0 || max_size.y <= 0.0 {
             return;
@@ -301,7 +307,7 @@ impl ImageViewer {
 
         let title_height = title_galley.rect.height();
         let detail_height = detail_galley.rect.height();
-        // The footer's own gap only exists when there is a footer.
+        // Footer height includes the 10 px gap above it; the trailing 14 px bottom padding is always present.
         let footer_height = footer_galley
             .as_ref()
             .map(|galley| galley.rect.height() + 10.0);
@@ -340,8 +346,8 @@ impl ImageViewer {
     }
 
     pub(crate) fn try_toggle_solo_video_play_pause(&mut self) {
-        // Enqueues only: a wedged decoder used to freeze this click for the full 5 s timeout.
-        // A real failure arrives through `take_control_error` and still raises the popup.
+        // Enqueues only: a wedged decoder used to freeze this click for the full 5 s timeout;
+        // failures return via `take_control_error` (drained in `update_texture`) and raise the popup.
         if let Some(player) = self.video_player.as_mut() {
             player.toggle_play_pause_async();
             return;
@@ -368,8 +374,8 @@ impl ImageViewer {
         }
     }
 
-    /// Async state changes report failures on the control thread. Apply the recovery the
-    /// synchronous path used to (drop the player, name the reason) once per frame.
+    /// Per-frame recovery for async manga commands: failed players are dropped (texture, resume
+    /// entry, focus) and recorded as unavailable; runtime bus errors become transient notices.
     pub(crate) fn manga_poll_video_control_errors(&mut self) {
         let failed: Vec<(usize, String)> = self
             .manga_video_players
@@ -400,10 +406,9 @@ impl ImageViewer {
         }
     }
 
-    /// Swap in the replacements background sidecar rebuilds finished, in both modes.
-    ///
-    /// A rebuild runs off the UI thread and the live picture keeps playing, so its swap and its
-    /// failures are only ever seen here, next to the other per-frame player polling.
+    /// Swap in replacements from background embedded-subtitle rebuilds (external sidecars never
+    /// rebuild: parsed cues swap in memory) for solo and manga players. Swapped -> repaint;
+    /// pending -> 50 ms wakeup; a paused player needs that explicit repaint for the new frame.
     pub(crate) fn poll_pending_subtitle_rebuilds(&mut self, ctx: &egui::Context) {
         let mut errors = Vec::new();
         let mut pending = false;
@@ -434,6 +439,8 @@ impl ImageViewer {
         }
     }
 
+    /// Defer a solo audio switch by `AUDIO_TRACK_SWITCH_DELAY` (90 ms), stamped with `current_index`
+    /// so navigation drops it.
     pub(crate) fn queue_solo_audio_track_switch(
         &mut self,
         ctx: &egui::Context,
@@ -447,6 +454,7 @@ impl ImageViewer {
         ctx.request_repaint_after(Self::AUDIO_TRACK_SWITCH_DELAY);
     }
 
+    /// Defer a manga audio switch by the same delay, keyed by video index (no navigation check).
     pub(crate) fn queue_manga_audio_track_switch(
         &mut self,
         ctx: &egui::Context,
@@ -460,6 +468,7 @@ impl ImageViewer {
         ctx.request_repaint_after(Self::AUDIO_TRACK_SWITCH_DELAY);
     }
 
+    /// Apply due deferred audio switches and schedule a repaint for the earliest remaining one.
     pub(crate) fn poll_pending_audio_track_switches(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let mut next_repaint_after: Option<Duration> = None;

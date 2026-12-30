@@ -1,4 +1,4 @@
-//! Vector icon painters (menu, volume, breadcrumb).
+//! SVG/vector icon painters (Lucide menu/transport icons, breadcrumb toggle) and shared menu row.
 
 #![allow(unused_imports)]
 
@@ -6,8 +6,7 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Paint a Lucide SVG at `rect`, snapped to whole device pixels, so the
-    /// rasterised texture is sampled 1:1 instead of being resampled (which blurs).
+    /// Paint a Lucide SVG at `rect`, snapped to whole device pixels with NEAREST (1:1, no blur).
     pub(crate) fn paint_lucide_icon(
         ui: &egui::Ui,
         rect: egui::Rect,
@@ -30,8 +29,7 @@ impl ImageViewer {
             .paint_at(ui, snapped);
     }
 
-    /// Lucide artwork for a transport-volume state, carrying the same tint and
-    /// stroked outline as the drawn transport glyphs next to it.
+    /// Lucide volume-x / volume-2 (`muted`) tinted like the drawn transport glyphs beside it.
     pub(crate) fn paint_volume_lucide_icon(
         ui: &egui::Ui,
         rect: egui::Rect,
@@ -67,7 +65,6 @@ impl ImageViewer {
         icon: MenuActionIcon,
         color: egui::Color32,
     ) {
-        // Lucide artwork, tinted to the row colour.
         let source = match icon {
             MenuActionIcon::Mark => egui::include_image!("../../../assets/lucide/square-check.svg"),
             MenuActionIcon::MarkAll => {
@@ -114,6 +111,7 @@ impl ImageViewer {
         Self::paint_lucide_icon(ui, rect, source, color);
     }
 
+    /// Paint the breadcrumb folder-toggle SVG fitted to `rect` and tinted.
     pub(crate) fn paint_breadcrumb_toggle_folder_icon(
         ui: &egui::Ui,
         rect: egui::Rect,
@@ -127,6 +125,8 @@ impl ImageViewer {
         .paint_at(ui, rect);
     }
 
+    /// Shared 32 pt menu row: 15 pt icon at left+17, label at left+34 (`Body`), 8 pt radius
+    /// hover/pressed fill + 1 pt Middle outline; only `Delete` uses `danger_*`, others `menu_*`.
     pub(crate) fn menu_action_row(
         &self,
         ui: &mut egui::Ui,

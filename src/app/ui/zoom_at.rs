@@ -1,4 +1,5 @@
-//! Zoom-at-pointer for strip and masonry.
+//! Manga grid pointer-anchored zoom (`apply_masonry_zoom_at_screen_pos`) and the visible-item
+//! retry/upgrade/heal request path for manga modes (`manga_request_retry_for_visible_item`).
 
 #![allow(unused_imports)]
 
@@ -6,8 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Apply pointer-anchored zoom for masonry mode using screen-space cursor position.
-    /// Keeps the content point under the cursor stable while zooming.
+    /// Pointer-anchored zoom for manga grid layouts (Strip Masonry and Gallery both satisfy
+    /// `Mode::is_masonry`): keeps the content point under `anchor_screen` fixed (scroll clamp
+    /// at strip edges can pin it). False unless in a grid layout and zoom changes (> 0.0001).
     pub(crate) fn apply_masonry_zoom_at_screen_pos(
         &mut self,
         new_zoom: f32,
@@ -23,7 +25,7 @@ impl ImageViewer {
             return false;
         }
 
-        // Convert the anchor screen point to masonry content-space coordinates before zoom.
+        // Anchor to grid content space: x offset-shifted, y adds manga_scroll_offset, / old_zoom.
         let content_x = (anchor_screen.x - self.offset.x) / old_zoom;
         let content_y = (anchor_screen.y + self.manga_scroll_offset) / old_zoom;
 
@@ -32,7 +34,8 @@ impl ImageViewer {
         self.zoom_velocity = 0.0;
         self.invalidate_manga_layout_cache_for_zoom();
 
-        // Rebuild transforms so the same content-space point maps back to the same screen point.
+        // Invalidate cached layout before reading new-zoom heights (total height etc.); the
+        // same content point then maps back to the same screen point, subject to scroll clamp.
         self.offset.x = anchor_screen.x - content_x * new_zoom;
 
         let max_scroll = (self.manga_total_height() - self.screen_size.y).max(0.0);
@@ -44,6 +47,11 @@ impl ImageViewer {
         true
     }
 
+    /// Visible-item retry used by `manga/draw_item.rs`: false in solo, unloadable-marked, empty
+    /// list, or deferred quality upgrades (navigation/settle debounce; autoscroll exempts only
+    /// the caller's flag; strip focused-video defers non-focused upgrades). Target side =
+    /// `display_target_side` clamped to source/max_side and masonry fill/nav or strip LOD caps.
+    /// Retry -> `ForceReload` (needed upgrade) -> `ResetState` (stall heal); records retry metrics.
     pub(crate) fn manga_request_retry_for_visible_item(
         &mut self,
         index: usize,
@@ -56,8 +64,9 @@ impl ImageViewer {
             return false;
         }
 
-        // A file already known to be undrawable never gets another decode request. The mark is
-        // cleared only when the file itself changes (see `manga_refresh_unloadable_media`).
+        // Unloadable-marked files never get another decode request; the mark drops only when the
+        // file at that index changes or the index disappears (`manga_refresh_unloadable_media`,
+        // paced by `UNLOADABLE_STAMP_RECHECK`); the loader index is pinned at its retry ceiling.
         if self.manga_media_is_unloadable(index) {
             return false;
         }
@@ -113,9 +122,9 @@ impl ImageViewer {
             self.manga_target_texture_side.min(max_side)
         };
 
-        // During masonry fill (and active masonry navigation), keep initial visible tiles
-        // bounded by the grid density/navigation cap (even for `StaticImage`) instead of
-        // jumping straight to full 24 MP targets mid-scroll.
+        // Grid fill/nav non-upgrade: desired clamped into [min_target_side, upper], upper =
+        // max(min_target_side, min(fill/nav cap, max(manga_target_texture_side, min_target_side))),
+        // even for StaticImage, so mid-scroll stays bounded; counts MangaRetryLowLodNav/Fill.
         let target_texture_side = if is_masonry && !quality_upgrade {
             let fill_cap = masonry_fill_cap
                 .min(self.manga_target_texture_side.max(min_target_side))

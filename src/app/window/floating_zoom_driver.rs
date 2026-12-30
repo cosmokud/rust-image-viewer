@@ -1,4 +1,5 @@
-//! Per-frame Win32 layered zoom stage driver for `ImageViewer`.
+//! Per-frame Win32 layered floating-zoom stage driver: wheel entry/capture,
+//! Travelling/Settling/Reveal state machine, and post-reveal mouse handoff.
 
 #![allow(unused_imports)]
 
@@ -7,9 +8,9 @@ use crate::prelude::*;
 
 // ── Floating zoom trace (`RIV_ZOOM_TRACE=1`) ────────────────────────────────
 //
-// State transitions of the layered zoom stage are appended to
-// `<exe dir>/.tmp/zoom-trace/state.log` only when the switch is set. The log
-// carries numeric rects/counters and phase names: never paths or names.
+// Stage state transitions append to `<exe dir>/.tmp/zoom-trace/state.log` when `RIV_ZOOM_TRACE`
+// is set (non-empty, not `0`). Log lines carry numeric rects/counters and fixed identifiers only:
+// never paths or names.
 
 #[cfg(target_os = "windows")]
 fn zoom_trace_enabled() -> bool {
@@ -78,10 +79,9 @@ fn zoom_trace_prefix(
     )
 }
 
-/// True when cancelling a zoom session while the main window is cloaked must wait for DWM to
-/// compose the uncloaked main window before the stage is removed. Exiting or minimizing skips the
-/// wait: the window is about to be hidden or minimized by the OS, so a composition pause would
-/// only delay teardown.
+/// True when cancelling a zoom session while main_hwnd is cloaked must wait for DWM to compose
+/// the uncloaked window before the stage is removed. Exiting, minimizing or hiding the viewer
+/// skips the wait (the OS hides it anyway, so a flush would only delay teardown).
 #[cfg(target_os = "windows")]
 pub(crate) fn zoom_stage_cancel_needs_compose_flush(
     main_cloaked: bool,
@@ -90,48 +90,60 @@ pub(crate) fn zoom_stage_cancel_needs_compose_flush(
     main_cloaked && !exiting_or_minimizing
 }
 
+/// Travelling commits spring frames while main_hwnd is cloaked; Settling moves/uncloaks
+/// main_hwnd under the opaque stage and counts frames until Reveal hides the stage.
 pub(crate) enum FloatingZoomPhase {
     Travelling {
         last_tick: Instant,
         last_committed_c_refresh: Option<u64>,
+        /// End-of-update instant for the 2 ms non-VSynced SwapBuffers fallback.
         last_update_exit: Option<Instant>,
+        /// When the spring first settled with no pending wheel delta (starts 60 ms quiet grace).
         settled_since: Option<Instant>,
     },
     Settling {
         target_rect: PhysicalRect,
+        /// Whether main_hwnd was placed on `target_rect` (false re-runs the placement).
         resized_main: bool,
         started_at: Instant,
         painted_frames: u8,
         uncloaked_under_stage: bool,
+        /// Uncloaked frames presented; armed frames count at update exit, >= 2 reveals.
         uncloaked_frames_presented: u8,
+        /// `cRefresh` at the start of the frame after the first uncloaked frame presented.
         first_uncloaked_c_refresh: Option<u64>,
+        /// This frame armed an uncloaked present for the update-exit counter.
         uncloaked_paint_armed_this_frame: bool,
+        /// Keyboard-interrupted settle: reveal uses `key_interrupt_reveal_ready`.
         key_interrupt_pending_paint: bool,
     },
 }
 
+/// Active layered zoom stage session; dropped on cancel or reveal.
 #[cfg(target_os = "windows")]
 pub(crate) struct FloatingZoomSession {
+    /// Physical-px zoom spring/pan state, synced to eframe via `to_eframe_state` on settle.
     pub(crate) state: FloatingZoomState,
+    /// Current phase (see `FloatingZoomPhase` field notes).
     pub(crate) phase: FloatingZoomPhase,
+    /// Whether this session currently has `main_hwnd` DWM-cloaked.
     pub(crate) main_cloaked: bool,
-    /// Whether `main_hwnd` had focus when this zoom gesture started.
-    /// Prevents unfocused hover-scrolling from triggering a false `focus_lost` handbrake.
+    /// Whether `main_hwnd` had focus at session start (prevents unfocused hover-scroll aborts).
     pub(crate) started_focused: bool,
+    /// Whether ctrl+wheel is captured as zoom for this session (caller/binding config).
     pub(crate) allow_ctrl_wheel: bool,
+    /// Mouse events captured on `zoom_hwnd` while covered, handed off on reveal.
     pub(crate) pending_inputs: PendingZoomStageInputs,
-    /// Snapshot of `(zoom_target, offset)` synced before `handle_input` when a key interrupt
-    /// arrived, so `drive_floating_zoom_stage` never overwrites keyboard actions (`ResetZoom`,
-    /// `ZoomIn`, `ZoomOut`, etc.).
+    /// `(zoom_target, offset)` synced before `handle_input` on a key interrupt, so
+    /// `drive_floating_zoom_stage` never overwrites keyboard actions (`ResetZoom`, `F11`, ...).
     pub(crate) key_interrupt_synced_view: Option<(f32, egui::Vec2)>,
     /// Whether the once-per-session `first_travelling_media_paint` trace was logged.
     pub(crate) travelling_media_paint_logged: bool,
 }
 
-/// Ready to reveal a keyboard-interrupted zoom settle once `main_hwnd` matches the frozen
-/// target rect, the media can actually paint, and the post-interrupt frames have retired.
-/// Soft/hard settle timeouts bound the wait when the key action changed the window size so
-/// `target_rect` can no longer match.
+/// Reveal readiness for a keyboard-interrupted settle: hard timeout always reveals; soft timeout
+/// needs >= 1 painted frame; else needs >= 2 painted frames, a matching client rect and
+/// renderable media. Timeouts bound the case where the key action resized off `target_rect`.
 #[cfg(target_os = "windows")]
 fn key_interrupt_reveal_ready(
     painted_frames: u8,
@@ -292,6 +304,8 @@ impl ImageViewer {
         }
     }
 
+    /// End-of-update hook (after draw and `apply_pending_viewer_rect`): Travelling records
+    /// `last_update_exit`; Settling counts `painted_frames` and an armed uncloaked present.
     #[cfg(target_os = "windows")]
     pub(crate) fn note_floating_zoom_update_exit(&mut self) {
         if let Some(session) = self.floating_zoom_session.as_mut() {
@@ -374,6 +388,8 @@ impl ImageViewer {
         crate::windows_env::clear_main_primary_mouse_events();
     }
 
+    /// Tears down any stage session immediately: clears stage/click state, uncloaks main_hwnd
+    /// under the stage and hides it. Exiting leaves the cloak to the exit path.
     pub(crate) fn cancel_floating_zoom_stage_immediately(&mut self) {
         #[cfg(target_os = "windows")]
         {
@@ -431,9 +447,8 @@ impl ImageViewer {
                     session.main_cloaked,
                     exiting || self.viewer_window_hidden || minimizing,
                 );
-                // The exit path owns the cloaks: never uncloak the viewer back into a visible
-                // desktop while it is being hidden for exit. Otherwise uncloak underneath the
-                // still-covering zoom stage, flush, then hide the stage.
+                // Exit owns the cloak: never uncloak into a visible desktop while exiting.
+                // Otherwise uncloak beneath the covering stage, flush when needed, then hide it.
                 if session.main_cloaked && !main_hwnd.is_null() && !exiting {
                     crate::windows_env::set_window_cloaked(main_hwnd, false);
                 }
@@ -454,12 +469,11 @@ impl ImageViewer {
     }
 
     /// Runs right BEFORE `handle_input(ctx)`:
-    /// 1. Polls any split secondary press (`WM_RBUTTONDOWN` on `zoom_hwnd`, release on `main_hwnd`)
-    ///    and dispatches the exact solo right-click handler at the exact cursor position.
-    /// 2. If a keyboard shortcut/key press arrives while the layered zoom stage is active,
-    ///    freezes and syncs `(zoom, offset)` into `self` BEFORE `handle_input(ctx)` runs so
-    ///    keyboard actions (`ResetZoom`, `ZoomIn`, `ZoomOut`, `Delete`, `NextImage`, `F11`, etc.)
-    ///    execute on top of the exact zoomed state and are never overwritten or dropped.
+    /// 1. Polls a split secondary press (down on `zoom_hwnd`, release on `main_hwnd`) and
+    ///    dispatches `handle_solo_secondary_click` at the mapped cursor position.
+    /// 2. On any key/Copy/Cut/Paste event during a session, freezes `(zoom, offset)` into `self`
+    ///    and snapshots `(zoom_target, offset)` so keyboard actions (`ResetZoom`, `F11`, ...) run
+    ///    on the exact stage view and are not overwritten by `drive_floating_zoom_stage`.
     #[cfg(target_os = "windows")]
     pub(crate) fn prepare_floating_zoom_stage_for_input(&mut self, ctx: &egui::Context) {
         self.poll_pending_zoom_stage_secondary_press(ctx);
@@ -686,10 +700,10 @@ impl ImageViewer {
         let cursor = explicit_cursor.or_else(crate::windows_zoom_stage::cursor_screen_point);
         state.add_notches_at(notches, cursor);
         let entry_frame = if notches < 0.0 {
-            // Zoom-out entry: commit frame 0 covering main_hwnd before cloaking so main_hwnd never peeks behind shrinking stage.
+            // Zoom-out entry: commit frame 0 at drawn size before cloaking (covers main_hwnd).
             state.current_frame()
         } else {
-            // Zoom-in entry: start smoothly without a 1/60s lurch; rect1 >= rect0 already covers main_hwnd.
+            // Zoom-in entry: step 1/120 s for a smooth start; grown rect already covers main_hwnd.
             state.step(1.0 / 120.0)
         };
 
@@ -700,12 +714,11 @@ impl ImageViewer {
             self.zoom_trace_entry_fail("commit");
             return false;
         }
-        // Wait one DWM composition before cloaking main_hwnd so zoom_hwnd is on screen (0px vanish flash on both zoom-in and zoom-out).
+        // Flush one DWM composition before cloaking main_hwnd so zoom_hwnd is on screen first.
         crate::windows_zoom_stage::dwm_flush();
         let last_committed_c_refresh = crate::windows_zoom_stage::dwm_composition_refresh_count();
-        // The zoom stage takes over the cloak: any covered transition's ghost is hidden and a
-        // cloak it owned is released underneath the already-flushed opaque stage frame, then the
-        // zoom cloak is applied on the next line.
+        // Stage takes over the cloak: cancel any covered transition (uncloak + flush + hide its
+        // ghost behind the flushed opaque stage), drop queued native state, then cloak main_hwnd.
         crate::windows_env::cancel_covered_transition_uncloak(main_hwnd, false);
         crate::windows_env::clear_posted_native_window_state();
         let cloaked = crate::windows_env::set_window_cloaked(main_hwnd, true);
@@ -768,6 +781,8 @@ impl ImageViewer {
         true
     }
 
+    /// Per-frame stage driver: no session arms idle wheel capture and consumes a queued wheel delta
+    /// to enter; a session aborts on invalid states and advances Travelling -> Settling -> Reveal.
     #[cfg(target_os = "windows")]
     pub(crate) fn drive_floating_zoom_stage(&mut self, ctx: &egui::Context) {
         if self.floating_zoom_session.is_none() {
@@ -794,6 +809,7 @@ impl ImageViewer {
         }
 
         let is_minimized = ctx.input(|i| i.raw.viewport().minimized.unwrap_or(false));
+        // Session-invalidating states: cancel at once instead of settling/revealing.
         let hard_abort = self.should_exit
             || self.viewer_window_hidden
             || is_minimized
@@ -841,12 +857,9 @@ impl ImageViewer {
             None => return,
         };
 
-        // If a keyboard action (`ResetZoom`, `ZoomIn`, `ZoomOut`, etc.) mutated `(zoom_target, offset)`
-        // after `prepare_floating_zoom_stage_for_input` synced the frozen zoom state, keep `main_hwnd`
-        // cloaked until the target rect, the media and the post-`Travelling` paint are all ready
-        // (bounded by the settle timeouts when the action changed the window size), so we never
-        // expose the blank `Travelling` swapchain, missing media or a mismatched-rect `main_hwnd`
-        // behind `zoom_hwnd`, then reveal cleanly.
+        // A keyboard action may have mutated `(zoom_target, offset)` after
+        // `prepare_floating_zoom_stage_for_input` froze the stage view; keep main_hwnd cloaked
+        // until rect, media and post-Travelling paints are ready (bounded by settle timeouts).
         let key_interrupt_active = matches!(
             session.phase,
             FloatingZoomPhase::Settling {
@@ -977,7 +990,7 @@ impl ImageViewer {
             || key_pressed
             || session.key_interrupt_synced_view.is_some();
 
-        // If new wheel input arrives during Settling (and not interrupted), immediately resume Travelling.
+        // New wheel input during Settling (no soft interrupt) resumes Travelling immediately.
         if !soft_interrupt
             && matches!(session.phase, FloatingZoomPhase::Settling { .. })
             && crate::windows_zoom_stage::peek_wheel_delta() != 0
@@ -1002,8 +1015,8 @@ impl ImageViewer {
                 mut settled_since,
             } => {
                 if soft_interrupt {
-                    // Bypass quiet settle grace immediately (0ms delay): freeze right where the
-                    // user interrupted/grabbed it and start settling `main_hwnd` in this frame.
+                    // Soft interrupt bypasses the quiet grace (0 ms): freeze at the drawn size and
+                    // start settling main_hwnd in this frame.
                     let frame = session.state.freeze_for_interrupt();
                     let target_rect = frame.window_rect;
                     session.phase = self.begin_settling_main_window(
@@ -1038,9 +1051,9 @@ impl ImageViewer {
                     session.state.add_notches_at(notches, cursor);
                 }
 
-                // Quiet settle grace after the spring reaches rest: stay in Travelling for 60ms
-                // so rapid scroll bursts never pay cloak/uncloak `DwmFlush` stalls, while skipping
-                // redundant CPU resamples for static images until the grace expires or new input arrives.
+                // Quiet grace: stay in Travelling 60 ms after the spring settles so rapid wheel
+                // bursts avoid cloak/uncloak DwmFlush stalls; static images skip redundant CPU
+                // resamples during the grace and resume on grace deadline or new input.
                 if let Some(since) = settled_since {
                     let check_now = Instant::now();
                     if should_enter_settling_from_travelling(Some(since), check_now, false, false) {
@@ -1081,9 +1094,9 @@ impl ImageViewer {
                     }
                 }
 
-                // Exact 1x DWM VSync pacing via `DwmGetCompositionTimingInfo().cRefresh`
-                // (with `last_update_exit` fallback if DWM timing is unavailable):
-                // never floods `UpdateLayeredWindow` above monitor refresh, never halves FPS.
+                // 1x DWM VSync pacing via DwmGetCompositionTimingInfo().cRefresh (fallback:
+                // last_update_exit < 2 ms for non-VSynced SwapBuffers): never floods
+                // UpdateLayeredWindow above monitor refresh, never halves FPS.
                 let current_c_refresh = crate::windows_zoom_stage::dwm_composition_refresh_count();
                 if needs_dwm_flush_before_commit(
                     current_c_refresh,
@@ -1159,9 +1172,9 @@ impl ImageViewer {
                     let has_renderable_media = self.has_renderable_solo_media();
                     let current_c_refresh =
                         crate::windows_zoom_stage::dwm_composition_refresh_count();
-                    // Sample `first_uncloaked_c_refresh` strictly AFTER uncloaked Frame 1's wgpu
-                    // render pass & `Present()` have completed (start of Frame 2), so a VBlank
-                    // between `App::ui()` exit and `Present()` can never falsely skip `dwm_flush()`.
+                    // Sampled at the start of Frame 2 (after uncloaked Frame 1's render pass and
+                    // Present completed), so a VBlank between App::ui() exit and Present can never
+                    // falsely skip the DwmFlush before hiding the stage.
                     if uncloaked_under_stage
                         && uncloaked_frames_presented >= 1
                         && first_uncloaked_c_refresh.is_none()
@@ -1196,9 +1209,9 @@ impl ImageViewer {
                             ctx.request_repaint();
                         }
                         FloatingZoomSettleAction::UncloakUnderStage => {
-                            // Re-assert z-order so `zoom_hwnd` stays directly above `main_hwnd`
-                            // at the exact same `target_rect`, then uncloak `main_hwnd` underneath
-                            // so DWM actively composites its post-resize swapchain before hide.
+                            // Re-assert zoom_hwnd directly above main_hwnd at the same target_rect,
+                            // then uncloak main_hwnd underneath so DWM composites its post-resize
+                            // swapchain before the stage hides.
                             if let Some(stage) = self.zoom_stage_window.as_ref() {
                                 stage.place_above(main_hwnd);
                             }
@@ -1249,7 +1262,7 @@ impl ImageViewer {
                         }
                         FloatingZoomSettleAction::Reveal { needs_dwm_flush } => {
                             let elapsed = started_at.elapsed();
-                            // 1) Ensure `main_hwnd` is uncloaked and DWM has composited it.
+                            // 1) Uncloak main_hwnd and make DWM composite it.
                             let mut did_flush = false;
                             if session.main_cloaked {
                                 crate::windows_env::set_window_cloaked(main_hwnd, false);
@@ -1260,7 +1273,7 @@ impl ImageViewer {
                                 crate::windows_zoom_stage::dwm_flush();
                                 did_flush = true;
                             }
-                            // 2) Drain any mouse events that arrived before/during flush.
+                            // 2) Drain mouse events that arrived before/during the flush.
                             let reveal_now = Instant::now();
                             for event in crate::windows_zoom_stage::drain_mouse_events() {
                                 session.pending_inputs.record_event(
@@ -1274,9 +1287,8 @@ impl ImageViewer {
                             let had_mouse_inputs = session.pending_inputs.has_any();
                             let (capture_allowed, allow_ctrl_wheel) =
                                 self.idle_wheel_capture_allowed(ctx);
-                            // 3) Zero-flicker wheel re-entry BEFORE hiding `zoom_hwnd`: if more
-                            //    wheel ticks arrived, re-cloak `main_hwnd` and jump straight back
-                            //    to `Travelling` without ever hiding/re-showing `zoom_hwnd`.
+                            // 3) Zero-flicker wheel re-entry before hiding zoom_hwnd: re-cloak
+                            //    main_hwnd and return to Travelling without hiding/re-showing it.
                             if should_reenter_travelling_before_hide(
                                 had_mouse_inputs,
                                 soft_interrupt,
@@ -1317,20 +1329,20 @@ impl ImageViewer {
                                     return;
                                 }
                             }
-                            // 4) Hide `zoom_hwnd` now that `main_hwnd` is composited underneath.
+                            // 4) Latch settled zoom and hide zoom_hwnd.
                             self.floating_zoom_settled_zoom = Some(self.zoom);
                             if let Some(stage) = self.zoom_stage_window.as_mut() {
                                 stage.hide();
                             }
-                            // 5) Mark session inactive and keep wheel capture armed if still eligible
-                            //    WITHOUT discarding queued mouse events or `ZOOM_WHEEL_DELTA`.
+                            // 5) Mark session inactive and keep wheel capture armed if still
+                            //    eligible without discarding queued mouse events/ZOOM_WHEEL_DELTA.
                             crate::windows_zoom_stage::set_zoom_session_active(false);
                             let _ = crate::windows_zoom_stage::take_interrupt();
                             crate::windows_zoom_stage::set_zoom_capture_armed_preserving_queues(
                                 capture_allowed,
                                 allow_ctrl_wheel,
                             );
-                            // 6) Drain any mouse events that arrived during `hide()`.
+                            // 6) Drain mouse events that arrived during hide().
                             let post_hide_now = Instant::now();
                             for event in crate::windows_zoom_stage::drain_mouse_events() {
                                 session.pending_inputs.record_event(
@@ -1341,9 +1353,9 @@ impl ImageViewer {
                                     dbl_tol,
                                 );
                             }
-                            // 7) Resync `main_hwnd` cursor pos so stationary clicks never see PointerGone.
+                            // 7) Resync main_hwnd cursor pos (avoids PointerGone).
                             crate::windows_env::sync_main_window_cursor_pos(main_hwnd);
-                            // 8) Hand off all drained mouse events cleanly.
+                            // 8) Hand off drained mouse events.
                             self.handoff_zoom_stage_inputs(
                                 ctx,
                                 main_hwnd,
@@ -1442,6 +1454,8 @@ impl ImageViewer {
         }
     }
 
+    /// Hands mouse events captured on the zoom stage to the revealed viewer: double-click,
+    /// direct/split right-click, side/middle buttons, then primary click/press.
     #[cfg(target_os = "windows")]
     fn handoff_zoom_stage_inputs(
         &mut self,
@@ -1595,6 +1609,8 @@ impl ImageViewer {
         }
     }
 
+    /// Takes over a primary press still held at reveal: resize edge first, else window move when
+    /// the image fits, else image pan when it exceeds the window.
     #[cfg(target_os = "windows")]
     fn handoff_pending_primary_drag(
         &mut self,
@@ -1696,6 +1712,9 @@ impl ImageViewer {
         false
     }
 
+    /// Renders one stage frame: image path repositions without resampling on a matching pan key
+    /// and uses the L3 proxy while the picture fits, else full source; video converts NV12/shared-
+    /// GPU frames to RGBA. False when no source/stage or `stage.commit` fails.
     #[cfg(target_os = "windows")]
     fn commit_floating_zoom_frame(&mut self, frame: FloatingZoomFrame) -> bool {
         let win_w = frame.window_rect.width().max(1) as u32;
@@ -1717,8 +1736,8 @@ impl ImageViewer {
                 flip_v,
                 bg_rgb,
             };
-            // Pure pan: same DIB size, same picture, only the window moved. Reposition
-            // the layered window without re-running the CPU resampler at all.
+            // Pure pan: identical key (size, picture rect, source ptr/dims, flips, background),
+            // only window position changed - reposition without re-running the CPU resampler.
             if self.floating_zoom_last_pan_key == Some(pan_key) {
                 if let Some(stage) = self.zoom_stage_window.as_mut() {
                     if stage.reposition(frame.window_rect.left, frame.window_rect.top, win_w, win_h)
@@ -1727,10 +1746,9 @@ impl ImageViewer {
                     }
                 }
             }
-            // Build the L3-resident proxy once per source buffer (rebuilt only when the
-            // buffer identity changes), then serve every travel frame from it while the
-            // drawn picture fits the proxy resolution. Past that the zoom target exceeds
-            // the proxy and the full source is resampled.
+            // L3-resident proxy: built per source buffer identity (pointer + dims) at 2x the
+            // window's longer side (max 2560 px), then serves travel frames while the drawn
+            // picture fits; beyond the proxy resolution the full source is resampled.
             let proxy_matches = self
                 .floating_zoom_source_proxy
                 .as_ref()
@@ -1858,8 +1876,8 @@ mod tests {
 
     #[test]
     fn key_interrupt_reveal_waits_for_client_match_and_media_until_timeout() {
-        // Early frames stay hidden even with two painted frames until the client matches and
-        // renderable media exists.
+        // Two painted frames are still hidden while the client rect does not match or media is
+        // not renderable; one painted frame is hidden even when both hold.
         assert!(!key_interrupt_reveal_ready(
             2,
             false,

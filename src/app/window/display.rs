@@ -1,22 +1,22 @@
-//! Display lookup for the main window.
+//! Main-window display lookup, whole-rect placement and covered transition/cover waits.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// Frames a covered placement waits for the transition screenshot it asked for.
-///
-/// `eframe` captures the screenshot on the paint after the request, and `wgpu-core` returns the
-/// read-back on a following queue submission, so a delivery needs a few frames to land. The cap
-/// keeps a screenshot that never arrives from stalling the resize forever.
+/// Frames a covered placement waits for the requested transition screenshot (`u8` cap).
+/// `eframe` captures on the paint after the request and `wgpu-core` returns the read-back on a
+/// later submission, so delivery needs a few frames; the cap stops a missing shot from stalling
+/// the resize forever.
 #[cfg(target_os = "windows")]
 const TRANSITION_COVER_WAIT_FRAMES: u8 = 6;
 
 impl ImageViewer {
+    /// Monitor size in points for layout: current display's monitor / ppp on Windows (never the
+    /// primary: a window on monitor 2 sized against monitor 1 resized on every layout pass); else
+    /// the viewport-reported monitor size (points) -> last known -> screen size fallback.
     pub(crate) fn monitor_size_points(&self, ctx: &egui::Context) -> egui::Vec2 {
-        // The display the window is on, never the primary: a window moved to monitor 2 that still
-        // sized itself against monitor 1 is what resized it on every layout pass.
         #[cfg(target_os = "windows")]
         if let Some(display) = self.current_display(ctx) {
             let ppp = ctx.pixels_per_point();
@@ -47,8 +47,9 @@ impl ImageViewer {
             return display_for_window_centre(rect);
         }
 
-        // No usable window rect: fall back to the monitor size the viewport reports, which is
-        // physical pixels, and ask the display nearest its centre.
+        // No usable window rect: the viewport-reported monitor size is in egui points; scale it
+        // by ppp and ask for the display nearest that physical point — which is the monitor's
+        // (w,h) from origin 0, not its centre.
         let monitor = Self::floating_monitor_bounds_for_layout(
             ctx.input(|i| i.raw.viewport().monitor_size),
             self.screen_size,
@@ -61,8 +62,7 @@ impl ImageViewer {
         crate::window_geometry::display_at(((monitor.x * ppp) as i32, (monitor.y * ppp) as i32))
     }
 
-    /// The display owning the window, without an egui context: the window rect is the only
-    /// question, and the OS answers it synchronously.
+    /// Display owning the window from the native window rect alone (OS query, no egui context).
     #[cfg(target_os = "windows")]
     pub(crate) fn current_display_from_window_rect(
         &self,
@@ -84,7 +84,8 @@ impl ImageViewer {
         None
     }
 
-    /// The main window's outer rectangle in physical pixels.
+    /// Main window's outer rectangle in physical px: native `GetWindowRect` when available, else
+    /// egui viewport `outer_rect` (points) x ppp.
     #[cfg(target_os = "windows")]
     pub(crate) fn main_window_rect_physical(
         &self,
@@ -111,10 +112,9 @@ impl ImageViewer {
         ))
     }
 
-    /// Where to settle the window before maximizing: `None` when it already overlaps the work
-    /// area of the display it belongs to, otherwise the same size clamped into that work area.
-    /// Executed inside the covered native maximize call so `WM_GETMINMAXINFO` picks the right
-    /// display.
+    /// Where to settle the window before maximizing: the same size clamped into its display's work
+    /// area, or `None` when `clamp_into` leaves it in place (already overlaps its work area). Runs
+    /// inside the covered native maximize so `WM_GETMINMAXINFO` sees the right display.
     #[cfg(target_os = "windows")]
     pub(crate) fn maximize_park_rect(
         &self,
@@ -136,9 +136,9 @@ impl ImageViewer {
         ))
     }
 
-    /// The restored floating rectangle for a native restore: the pre-maximize anchor clamped into
-    /// its display's work area, at the anchor's own size. The covered restore lands the window on
-    /// this rectangle behind its cover instead of sending an async `OuterPosition` reassert.
+    /// Floating rectangle for a native restore: the pre-maximize anchor clamped into its display's
+    /// work area at the anchor's own size. The covered restore lands the window here behind its
+    /// cover instead of sending an async `OuterPosition` reassert.
     #[cfg(target_os = "windows")]
     pub(crate) fn restored_window_target_rect(
         &self,
@@ -166,10 +166,8 @@ impl ImageViewer {
         crate::windows_env::active_window_handle()
     }
 
-    /// Physical outer rectangle of the floating window.
-    ///
-    /// Uses the live native window when the main handle is known and falls back to egui's
-    /// viewport outer rectangle (headless tests, where `main_hwnd == 0`).
+    /// Physical outer rectangle of the floating window: `main_window_rect_physical` when
+    /// `main_hwnd != 0` on Windows, else egui viewport `outer_rect` x ppp (headless/non-Windows).
     pub(crate) fn floating_outer_rect_physical(
         &self,
         ctx: &egui::Context,
@@ -194,9 +192,10 @@ impl ImageViewer {
         ))
     }
 
-    /// Records where the floating window stands, so a next/previous layout can keep it there
-    /// and a fullscreen exit can come back to it. Skipped while fullscreen, maximized or in the
-    /// middle of a transition, when the rectangle on screen is not the floating one.
+    /// Records the floating window's top-left (points) and outer centre (physical px) for
+    /// next/previous layout and fullscreen exits. Skipped while fullscreen or strip mode,
+    /// maximized, resizing, zoom stage active, a transition/drag/placement is pending,
+    /// not yet shown, hidden/parked, or the shell owns the rect (Win chord / native move loop).
     pub(crate) fn remember_floating_window_position(&mut self, ctx: &egui::Context) {
         if self.mode().is_fullscreen()
             || self.current_window_is_maximized(ctx)
@@ -212,9 +211,8 @@ impl ImageViewer {
         {
             return;
         }
-        // A Win chord moves the window from outside the app, and egui's cached rectangle is the
-        // one from before that move: remembering it would send the next file layout back to the
-        // display the window just left.
+        // Win chords and native move/size loops move the window outside the app; egui's cached
+        // rect predates that move, so remembering it would route the next layout to the old screen.
         #[cfg(target_os = "windows")]
         if crate::windows_env::shell_owns_window_rect()
             || crate::windows_env::is_native_size_move_active()
@@ -236,7 +234,7 @@ impl ImageViewer {
         }
     }
 
-    /// Outer position in points of an inner size whose outer box is centred on
+    /// Outer position in points that centres an inner size's outer box (chrome included) on
     /// `outer_centre_physical`, clamped by `floating_position_for_inner`.
     pub(crate) fn floating_position_for_outer_centre(
         &self,
@@ -258,8 +256,8 @@ impl ImageViewer {
         self.floating_position_for_inner(ctx, position, inner_size)
     }
 
-    /// Where a reopened floating window of `inner_size` goes, using the remembered outer centre
-    /// when one is known and the remembered top-left corner otherwise.
+    /// Where a reopened floating window of `inner_size` goes: centre-anchored via the remembered
+    /// outer centre when both centre and inner size are known, else raw `floating_window_position`.
     pub(crate) fn remembered_floating_outer_position(
         &self,
         ctx: &egui::Context,
@@ -273,8 +271,8 @@ impl ImageViewer {
         }
     }
 
-    /// The remembered outer centre (in points) for a wanted inner size, or the remembered
-    /// top-left corner when no centre is known.
+    /// Target position for `inner_size`: remembered outer centre (physical px) -> remembered
+    /// top-left corner clamped by `floating_position_for_inner` -> centred on the display.
     pub(crate) fn floating_target_position_for_inner(
         &self,
         ctx: &egui::Context,
@@ -289,8 +287,9 @@ impl ImageViewer {
         }
     }
 
-    /// A remembered corner for a wanted inner size: partial overhang is kept, and it is pulled
-    /// back onto the display's work area only when it would otherwise lie entirely off screen.
+    /// Clamps a remembered corner for `inner_size` onto the work area of the display at its
+    /// physical top-left (or the current display) only when it lies entirely outside; partial
+    /// overhang is kept. Windows only: other targets return `position` unchanged.
     pub(crate) fn floating_position_for_inner(
         &self,
         ctx: &egui::Context,
@@ -326,7 +325,8 @@ impl ImageViewer {
         self.send_outer_position(ctx, position);
     }
 
-    /// Where a floating window of `inner_size` stands when it is centred on its display.
+    /// Centres a floating window of `inner_size` (outer box incl. chrome) in its display's work
+    /// area on Windows; fallback centres in monitor points with x clamped to >= 0.
     pub(crate) fn floating_centred_position(
         &self,
         ctx: &egui::Context,
@@ -352,13 +352,12 @@ impl ImageViewer {
         egui::pos2(x.max(0.0), y)
     }
 
-    /// Moves and sizes the viewer in one window placement.
-    ///
-    /// A move and a resize asked for separately reach the compositor as two rectangles, and the
-    /// first one is on screen for a frame with the old content clipped into it: floating leaves
-    /// its corner for the display's origin before it grows, and fullscreen shrinks in that origin
-    /// before it moves back. Either way the desktop shows through for a frame. Writing the whole
-    /// rectangle in one `SetWindowPos` leaves no intermediate rectangle to see.
+    /// Moves and sizes the viewer in one placement. Separate move/resize requests reach the
+    /// compositor as two rects with old content clipped into the first one (floating leaves its
+    /// corner before growing; fullscreen shrinks in the origin before moving back), showing
+    /// desktop for a frame. On Windows the whole physical rect is staged in `pending_viewer_rect`
+    /// and posted at frame end, landing as one `SetWindowPos` after present; other targets fall
+    /// back to `InnerSize` + `OuterPosition` commands. No-op for an inner size below 1x1.
     pub(crate) fn place_viewer_window(
         &mut self,
         ctx: &egui::Context,
@@ -379,9 +378,8 @@ impl ImageViewer {
                 let left = (outer_pos.x * ppp).round() as i32;
                 let top = (outer_pos.y * ppp).round() as i32;
                 let rect = crate::window_geometry::Rect::new(left, top, left + width, top + height);
-                // Identical placement already pending: re-posting it would only re-arm
-                // the cover wait and repaint for a surface reconfigure that changes
-                // nothing (the end-of-frame apply still runs and requests its repaint).
+                // Same placement already pending — re-posting would re-arm the cover wait and
+                // repaint for a surface reconfigure that changes nothing (apply still requests it).
                 if self.pending_viewer_rect == Some(rect) {
                     return;
                 }
@@ -395,9 +393,9 @@ impl ImageViewer {
         self.send_outer_position(ctx, outer_pos);
     }
 
-    /// Whether `target_client_size` has the media's own aspect shape within sub-pixel rounding:
-    /// the floating layout sizes the client as `media * zoom`, so the compositor scale from the
-    /// old client lands on the media's aspect exactly only when this holds.
+    /// Whether `target_client_size` has the media's aspect within 0.5% (relative): the floating
+    /// layout sizes the client as media x zoom, so the compositor scale from the old client lands
+    /// on the media aspect only when this holds. False for non-positive/non-finite dims or aspects.
     pub(crate) fn floating_pre_distort_target_matches_media(
         target_client_size: egui::Vec2,
         media_w: u32,
@@ -417,10 +415,9 @@ impl ImageViewer {
             && (target_aspect / media_aspect - 1.0).abs() <= 0.005
     }
 
-    /// The outer position that gives a floating window a new inner size while keeping its
-    /// current centre: resizing next/previous files expands/contracts around the window's
-    /// centre, not its top-left corner, and a window that was never moved stays centred on the
-    /// display. `old_inner`/`old_outer` are the current viewport rects in points.
+    /// Outer position (points) giving a floating window a new inner size while keeping its current
+    /// centre (chrome offset derived from the `old_inner`/`old_outer` viewport rects in points):
+    /// next/previous grow and shrink around the centre; an unmoved window stays centred.
     pub(crate) fn floating_center_stable_outer_pos(
         old_inner: egui::Rect,
         old_outer: egui::Rect,
@@ -431,13 +428,12 @@ impl ImageViewer {
         target_inner_min - inner_to_outer_offset
     }
 
-    /// Arms the single pre-distort frame for a floating media swap when the new client is a
-    /// different size and its aspect is the media's own shape (the normal floating layout).
-    ///
-    /// Drawing that frame full-client in the old surface makes the compositor's scale into the
-    /// new client land on the target aspect, so the swap never appears stretched and no frame is
-    /// resampled on the CPU. Non-media placements (fullscreen exits, mode changes, drags,
-    /// manual resizes) keep their existing placement/cover paths.
+    /// Arms the one-frame pre-distort for a floating media swap whose target client differs from
+    /// the live one by > 0.5 pt and has the media's aspect; fullscreen/mode/drag/resize
+    /// placements never call it. The full-client frame is drawn in the old surface so the
+    /// compositor's scale into the new client lands on the media aspect (no CPU resample).
+    /// Key guards: floating solo, unrotated, no resize/zoom-stage/transition/drag, pending rect,
+    /// window shown, visible and not cloaked, live client within 2 pt of the old client size.
     pub(crate) fn arm_floating_resize_pre_distort(
         &mut self,
         ctx: &egui::Context,
@@ -477,8 +473,7 @@ impl ImageViewer {
             if media_w == 0 || media_h == 0 {
                 return;
             }
-            // Only the untouched navigation view: rotation can make the layout rectangle a
-            // different shape than the media's own aspect.
+            // Only an unrotated view — rotation changes the layout rect's shape relative to media.
             if self.current_precise_rotation_angle_degrees().abs() >= 0.01
                 || self.precise_rotation_target_degrees.abs() >= 0.01
             {
@@ -502,9 +497,8 @@ impl ImageViewer {
             {
                 return;
             }
-            // The surface this frame paints into is the one the live client has; if the window
-            // moved under the app (a Win chord is excluded above, but be defensive) the old
-            // client we would compensate for is not the one on screen.
+            // The frame paints into the live client's surface; if the window moved under the app
+            // (a shell chord etc.), the old client is not on screen (live must match old +/-2 pt).
             let ppp = ctx.pixels_per_point();
             if !ppp.is_finite() || ppp <= 0.01 {
                 return;
@@ -518,9 +512,8 @@ impl ImageViewer {
             if rect.width() <= 0 || rect.height() <= 0 {
                 return;
             }
-            // Match the final placement `request_floating_autosize` would have made on this
-            // frame (it is skipped on the pre-distort frame): the window keeps its current
-            // centre instead of anchoring the new size at the old top-left corner.
+            // Match `request_floating_autosize` placement here (skipped on pre-distort):
+            // keep the current centre instead of anchoring the new size at the old top-left.
             let old_outer_rect = ctx.input(|i| i.raw.viewport().outer_rect);
             if let Some(old_outer_rect) = old_outer_rect {
                 let outer_pos = Self::floating_center_stable_outer_pos(
@@ -553,14 +546,12 @@ impl ImageViewer {
         }
     }
 
-    /// Hands the placement this frame asked for to the window, to be applied once the frame is
-    /// painted.
-    ///
-    /// Placing it here, inside the frame, is what showed the desktop through the window while it
-    /// grew: the frame still being painted holds the old surface size, so only the part of it the
-    /// old rectangle covers was written and the rest was the desktop. The placement is posted
-    /// instead and lands after that frame is presented; the redraw that follows paints the whole
-    /// new rectangle.
+    /// Hands this frame's placement to the window after the frame is painted (called last in
+    /// `update`). Applying it inside the frame showed desktop through the window: the frame being
+    /// painted still has the old surface size, so only the old rect was written. The rect is posted
+    /// instead and lands after that frame is presented; the following redraw paints it whole.
+    /// Pre-distort frames write `set_window_rect` synchronously before Present; covered placements
+    /// wait up to `TRANSITION_COVER_WAIT_FRAMES` for a matching screenshot cover.
     pub(crate) fn apply_pending_viewer_rect(&mut self, ctx: &egui::Context) {
         let pre_distort = self.floating_resize_pre_distort_frame.take();
         #[cfg(target_os = "windows")]
@@ -572,10 +563,9 @@ impl ImageViewer {
                     && crate::windows_env::is_window_visible(hwnd)
                     && !crate::windows_env::is_window_cloaked(hwnd);
                 if window_visible {
-                    // The frame painted for the old client is in the old-size surface and was laid
-                    // out to be scaled into this rectangle; writing the native placement before
-                    // Present makes the compositor show it already at the new client, and the
-                    // next frame's surface reconfigure matches it exactly.
+                    // The frame painted for the old client lives in the old-size surface and was
+                    // laid out to be scaled into this rect; writing the native placement before
+                    // Present shows it at the new client, and the next surface reconfigure fits.
                     crate::windows_env::clear_posted_window_rect();
                     crate::windows_env::strip_thick_frame(hwnd);
                     self.cancel_transition_cover_wait();
@@ -605,17 +595,14 @@ impl ImageViewer {
                 }
                 self.pending_viewer_rect = Some(rect);
             }
-            // A resize over a display is covered with the frame the app painted last, which egui
-            // hands over the frame after it is asked for. A resize that cannot be covered — one
-            // that stays inside the window's own area, or one whose frame never arrives — goes
-            // ahead regardless.
-            // The picture has to be of the frame the window is showing now. One taken before the
-            // window last changed size is of the wrong rectangle — it was the size the window had
-            // before it went fullscreen — and standing it over the resize looks worse than the
-            // hole it stands in for.
+            // A placement that covers a display, or is flagged by `cover_next_placement` (mode
+            // transitions), is covered with the last painted frame; one inside the window's own
+            // area without the flag, or whose screenshot never arrives (timeout), goes without.
+            // Only a cover/request matching this rect and current frame pixel size is used: a shot
+            // taken before a resize is the wrong rectangle, worse than the hole it stands in for.
             let hwnd = self.resolved_main_hwnd();
-            // Already at the wanted rectangle: posting it again would resize the wgpu
-            // surface to the size it already has. Nothing to cover, nothing to move.
+            // Already at the wanted rectangle: cancel the cover wait and return; re-posting would
+            // only reconfigure the wgpu surface at the size it already has.
             if self
                 .main_window_rect_physical(ctx)
                 .is_some_and(|current| current == rect)
@@ -632,9 +619,8 @@ impl ImageViewer {
                 && crate::windows_env::is_window_visible(hwnd)
                 && !crate::windows_env::is_window_cloaked(hwnd);
             if !window_visible {
-                // The window is hidden or cloaked by another owner (startup/exit/zoom stage):
-                // place without waiting for a screenshot cover, and let any required solid
-                // fallback run in the handler if it becomes visible there.
+                // Hidden or cloaked by another owner (startup/exit/zoom stage): place without a
+                // screenshot cover wait; the window proc applies its solid fallback when visible.
                 self.cancel_transition_cover_wait();
                 self.cover_next_placement = false;
                 if crate::windows_env::post_window_rect(hwnd, rect, cover_wanted) {
@@ -663,11 +649,9 @@ impl ImageViewer {
                 && self.transition_cover_waits < TRANSITION_COVER_WAIT_FRAMES
             {
                 if request_in_flight {
-                    // Keep the request that is already in flight across wait frames: `eframe`
-                    // captures it on the paint after it was asked for and `wgpu-core` returns it
-                    // on a later submission. Replacing it every wait frame would discard each
-                    // delivery before it could be promoted, and waiting keeps the window at the
-                    // frame size the request was made for.
+                    // Keep an in-flight request across wait frames: `eframe` captures on the paint
+                    // after the ask and `wgpu-core` returns it on a later submission. Replacing it
+                    // every frame would discard deliveries; waiting holds the requested frame size.
                     self.transition_cover_waits += 1;
                     self.pending_viewer_rect = Some(rect);
                     ctx.request_repaint();
@@ -707,8 +691,7 @@ impl ImageViewer {
                 ctx.request_repaint();
                 return;
             }
-            // Waiting is over: apply the frame if it arrived; otherwise the solid background
-            // fallback covers the placement in the window procedure.
+            // Wait over: use the frame if it arrived, else the window procedure's solid fallback.
             let applied_cover = if cover_is_current {
                 self.transition_cover.take()
             } else {
@@ -719,7 +702,7 @@ impl ImageViewer {
             self.cover_next_placement = false;
             self.transition_cover_request = None;
             if applied_cover.is_none() {
-                // A wait that timed out must not let a late frame be promoted over a later one.
+                // Timeout — bump generation & clear slot so late frames cannot win over later ones.
                 self.transition_cover_generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 *self.pending_transition_screenshot.lock() = None;
@@ -733,9 +716,8 @@ impl ImageViewer {
                     &cover.pixels,
                 );
             }
-            // `cover_wanted` rides with the placement: if no screenshot arrived before the wait
-            // expired, the handler stands the solid background fallback over the rectangle and
-            // only cloaks the main window behind an opaque cover.
+            // `cover_wanted` rides with the placement: without a screenshot by the timeout the
+            // handler stands the solid background over the rect and cloaks only behind a cover.
             if crate::windows_env::post_window_rect(self.resolved_main_hwnd(), rect, cover_wanted) {
                 ctx.request_repaint();
             }
@@ -745,8 +727,8 @@ impl ImageViewer {
         let _ = ctx;
     }
 
-    /// Clears a transition cover wait and invalidates any screenshot still in flight for it, so
-    /// a late delivery can never be promoted onto a later placement.
+    /// Clears a cover wait and (Windows) invalidates the in-flight screenshot via a generation
+    /// bump and slot clear, so a late delivery can never be promoted onto a later placement.
     pub(crate) fn cancel_transition_cover_wait(&mut self) {
         self.transition_cover = None;
         self.transition_cover_waits = 0;
@@ -759,12 +741,11 @@ impl ImageViewer {
         }
     }
 
-    /// The region `(x, y, width, height)` of the current frame a Fullscreen → Floating cover
-    /// should show: the solo media quad in physical pixels, with the fullscreen background bars
-    /// around it left out so the floating cover holds pure image/video pixels edge to edge.
-    ///
-    /// `None` for every other placement, Floating → Fullscreen included, so those keep showing
-    /// the whole frame aspect-fit exactly as before.
+    /// `(x, y, width, height)` crop of the current frame for a Fullscreen → Floating cover: the
+    /// solo media quad in physical px, excluding fullscreen background bars so the cover is pure
+    /// image/video edge to edge. `None` for every other placement (Floating → Fullscreen, non-solo,
+    /// non-media, errors, no renderable/retained media), which keep the whole-frame aspect-fit
+    /// cover. Requires the live window to cover a display and the target rect not to.
     #[cfg(target_os = "windows")]
     fn transition_cover_source_crop(
         &self,
@@ -801,12 +782,10 @@ impl ImageViewer {
     }
 
     /// Physical-pixel crop `(x, y, width, height)` of a solo media quad inside a fullscreen
-    /// transition frame, clamped strictly to `(0, 0, frame_w, frame_h)`.
-    ///
-    /// `media_rect` and `content_rect` are in logical points with the content's top-left as the
-    /// origin. The quad's fractional edges round inward, so the crop never samples the fullscreen
-    /// background bars that surround it. `None` when the crop is empty or degenerate: the caller
-    /// then falls back to showing the whole frame.
+    /// transition frame, clamped to `(0, 0, frame_w, frame_h)`. `media_rect` and `content_rect`
+    /// are both logical points in the same space; `content_rect.min` is subtracted before scaling
+    /// by `ppp`. Edges round inward (ceil min, floor max) so background bars never leak into the
+    /// crop. `None` for degenerate/empty crops, non-finite rects or invalid ppp/frame size.
     #[cfg(target_os = "windows")]
     pub(crate) fn solo_media_source_crop(
         media_rect: egui::Rect,
@@ -851,7 +830,7 @@ impl ImageViewer {
         Some((left, top, width, height))
     }
 
-    /// The size of the frame the window is showing, in physical pixels.
+    /// Current frame size in physical px from viewport `inner_rect` x ppp (`(0, 0)` if absent).
     #[cfg(target_os = "windows")]
     fn frame_size_in_pixels(&self, ctx: &egui::Context) -> (usize, usize) {
         let ppp = ctx.pixels_per_point();
@@ -865,7 +844,8 @@ impl ImageViewer {
         }
     }
 
-    /// Outer size (inner plus decorations) for a wanted inner size, in points.
+    /// Outer size (inner + chrome delta from viewport inner/outer rects) in points; falls back to
+    /// `inner_size` when either rect is missing.
     pub(crate) fn outer_size_for_inner(
         &self,
         ctx: &egui::Context,
@@ -879,7 +859,8 @@ impl ImageViewer {
         }
     }
 
-    /// Refreshes `fps_display_refresh_hz` from the monitor hosting the main window.
+    /// Refreshes `fps_display_refresh_hz` from the monitor hosting the main window; throttled to
+    /// 500 ms unless `force` or the HWND changed. Keeps the old value when the query fails.
     pub(crate) fn refresh_display_refresh_hz(&mut self, force: bool) {
         #[cfg(target_os = "windows")]
         let hwnd = self.resolved_main_hwnd() as isize;
@@ -913,7 +894,7 @@ mod transition_cover_tests {
 
     #[test]
     fn fullscreen_to_floating_cover_crop_excludes_side_bars_for_wide_media() {
-        // 16:9 media fitted into a 21:9 fullscreen: 2560x1440 centred at x=440, red bars at
+        // 16:9 media fitted into a 21:9 fullscreen: 2560x1440 centred at x=440, background bars at
         // x=0..440 and x=3000..3440. The crop keeps only the media quad.
         let content = rect(0.0, 0.0, 3440.0, 1440.0);
         let media = rect(440.0, 0.0, 2560.0, 1440.0);

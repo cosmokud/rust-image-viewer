@@ -1,4 +1,6 @@
-//! Audio/subtitle track popups and labels.
+//! Audio/subtitle track selection (live switch vs split rebuild), external sidecar subtitle
+//! discovery + stem matching, button labels, the shared track popup UI, and the bottom
+//! video-overlay visibility/hover policy.
 
 use crate::app::*;
 use crate::prelude::*;
@@ -8,7 +10,8 @@ const SUPPORTED_EXTERNAL_SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", 
 /// Folder names (case-insensitive) that hold a video's sidecar subtitles.
 const EXTERNAL_SUBTITLE_SUBFOLDERS: [&str; 3] = ["subs", "subtitles", "sub"];
 
-/// Position of `path`'s extension in the supported list, lowest preferred first.
+/// Index of `path`'s lowercased extension in `SUPPORTED_EXTERNAL_SUBTITLE_EXTENSIONS` (lower =
+/// preferred by `preferred_external_subtitle_for_video`); `None` without an extension or match.
 fn external_subtitle_extension_rank(path: &Path) -> Option<usize> {
     let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
     SUPPORTED_EXTERNAL_SUBTITLE_EXTENSIONS
@@ -36,7 +39,8 @@ fn subtitle_files_in_dir(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Whether a sidecar stem's trailing token is `flag` (`movie.en.forced`).
+/// Whether any alphanumeric token of a sidecar stem equals `flag` case-insensitively
+/// (`movie.en.forced`); tokenizes on non-alphanumerics.
 fn sidecar_has_flag(stem: &str, flag: &str) -> bool {
     stem.split(|ch: char| !ch.is_alphanumeric())
         .any(|token| token.eq_ignore_ascii_case(flag))
@@ -48,11 +52,10 @@ fn stems_equal_ignore_case(left: &str, right: &str) -> bool {
 
 /// Apply a subtitle choice to a live player.
 ///
-/// An embedded pick that needs a text branch the legacy pipeline no longer has starts a
-/// background rebuild of the player (position, play state, volume, mute and the audio selection
-/// come along). External sidecars need none: they are parsed into memory and drawn by the app,
-/// so the pick is an instant in-memory swap. The live picture keeps playing until the
-/// replacement is ready, and a newer choice supersedes the rebuild still in flight.
+/// A `needs_subtitle_rebuild` embedded pick (bitmap/unsupported track with no live text branch
+/// on legacy `playbin`, e.g. after `Off`) starts a background rebuild carrying position, play
+/// state, volume, mute and audio selection while the live picture keeps playing; a newer pick
+/// supersedes it. External sidecars and app-overlay tracks are parsed cues swapped in memory.
 pub(crate) fn apply_video_subtitle_selection(
     player: &mut VideoPlayer,
     selection: VideoSubtitleSelection,
@@ -65,10 +68,10 @@ pub(crate) fn apply_video_subtitle_selection(
 
 /// Move the user's audio/subtitle choice onto a replacement player (LQ→HQ swap, resize reload).
 ///
-/// A selection the incoming player cannot reach with a live switch is carried by rebuilding it:
-/// an embedded pick after `Off` tore the text branch down needs a pipeline that has one again.
-/// External sidecars never do: they are parsed cues, carried onto the replacement in memory.
-/// That rebuild lands on a later frame (see [`VideoPlayer::poll_pending_subtitle_rebuild`]).
+/// When the incoming player's `needs_subtitle_rebuild` is true (bitmap/unsupported embedded
+/// track it cannot reach live), set the audio selection first so the rebuild snapshot carries it,
+/// then rebuild; the swap lands a frame later ([`VideoPlayer::poll_pending_subtitle_rebuild`]).
+/// External sidecars and app-overlay tracks go through `apply_track_selection_snapshot` in memory.
 pub(crate) fn migrate_video_track_selection(
     from: &VideoPlayer,
     to: &mut VideoPlayer,
@@ -125,7 +128,8 @@ pub(crate) struct VideoTrackControls {
 }
 
 impl ImageViewer {
-    /// Height of the video controls bar the track popups open above.
+    /// Height of the bottom video controls bar (56 px): the bottom hover/blocking band, popup
+    /// vertical reserve, and overlay layout.
     pub(crate) const VIDEO_CONTROLS_BAR_HEIGHT: f32 = 56.0;
 
     pub(crate) fn solo_video_audio_popup_id() -> egui::Id {
@@ -172,8 +176,8 @@ impl ImageViewer {
         text.get(end..)
     }
 
-    /// Whether `rest` starts a sidecar tag: nothing, or a separator between the video stem and
-    /// its language/quality tags.
+    /// Whether `rest` starts a sidecar tag: empty, or a separator between the video stem and
+    /// its language/quality tags (`.`, `_`, `-`, `[`, `(`; or space followed by `-`, `[`, `(`).
     fn subtitle_stem_suffix_is_boundary(rest: &str) -> bool {
         rest.is_empty()
             || rest.starts_with(['.', '_', '-', '[', '('])
@@ -620,16 +624,17 @@ impl ImageViewer {
         })
     }
 
-    /// Widest content the viewport leaves a track popup, frame margins included.
+    /// Max content width the viewport leaves a track popup: content width minus the frame's
+    /// side margins (`VIDEO_TRACK_POPUP_FRAME_H_MARGIN`) and 16 px outer slack, floored at 80.
     fn video_track_popup_viewport_width(ui: &egui::Ui) -> f32 {
         (ui.ctx().content_rect().width() - VIDEO_TRACK_POPUP_FRAME_H_MARGIN - 16.0).max(80.0)
     }
 
-    /// Content width a track popup needs: its longest row measured with the button font it is
-    /// drawn with, or a wider section header / empty-state line.
-    ///
-    /// egui keeps a popup area's width while it stays open, so the popup pins this on every
-    /// frame: a list that only holds `• Off` stays narrow and a long track name widens it.
+    /// Content width a track popup needs: the widest Row (button font, as drawn), or a wider
+    /// Section/Empty line (section font / body font). Recomputed and pinned every frame (egui's
+    /// popup Area remembers its size and forces a sizing pass on the first open frame), so a
+    /// list holding only `• Off` stays narrow and a long track name widens the popup. Clamped
+    /// to `video_track_popup_viewport_width`; `width >= viewport_width` means clamped.
     pub(crate) fn video_track_popup_width<T>(
         ui: &egui::Ui,
         entries: &[VideoTrackPopupEntry<T>],
@@ -654,7 +659,7 @@ impl ImageViewer {
             }
         }
 
-        // Row padding, plus a point of slack so subpixel text bounds never wrap or clip a label.
+        // Row padding + 4 px slack so subpixel text bounds never wrap or clip a label.
         let row_width = widest_row + ui.spacing().button_padding.x * 2.0 + 4.0;
         row_width
             .max(widest_line)
@@ -828,11 +833,9 @@ impl ImageViewer {
 
         let video_open = self.video_player.is_some() || self.is_video_playback_preview_mode();
 
-        // Check if we have an animated GIF in non-manga mode
         let has_animated_gif =
             self.mode().is_solo() && self.image.as_ref().is_some_and(|img| img.is_animated());
 
-        // Check if manga mode has active video/GIF content that needs controls
         let manga_has_video_or_anim = self.mode().is_strip() && {
             let focused_idx = self.manga_get_focused_media_index();
             let focused_type = self
@@ -845,7 +848,6 @@ impl ImageViewer {
             ) || self.manga_focused_video_index.is_some()
         };
 
-        // Any media that needs controls (video, animated GIF, or manga video/anim)
         let has_controllable_media = video_open || has_animated_gif || manga_has_video_or_anim;
 
         // Whether the zoom HUD is eligible to appear (even if it is currently hidden by auto-hide).
@@ -860,10 +862,11 @@ impl ImageViewer {
             0.0
         };
 
-        // One combined hover zone for the bottom-right overlays (zoom HUD + mode toggle stack).
-        // IMPORTANT: this must be based on *potential* overlay layout, not the current visibility flags.
-        // Otherwise, videos can get stuck where the manga button is drawn higher (above the video controls)
-        // but the hover zone is still computed as if the controls are hidden, preventing activation.
+        // One combined hover zone for the bottom-right overlays (zoom HUD, masonry rows bar,
+        // video controls when controllable, fullscreen mode-toggle stack).
+        // IMPORTANT: base this on *potential* overlay layout, not current visibility flags, or
+        // videos get stuck where the manga button is drawn higher (above the video controls)
+        // while the hover zone still assumes the controls are hidden, blocking activation.
         let mode_button_stack_height = if self.mode().is_fullscreen() {
             32.0 * 2.0 + 8.0
         } else {

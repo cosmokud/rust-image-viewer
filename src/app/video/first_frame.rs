@@ -1,4 +1,6 @@
-//! GStreamer first-frame extraction for video thumbnails.
+//! Video-thumbnail first-frame extraction: software GStreamer attempt (alpha-decodebin
+//! retry + memo), Windows shell thumbnailer, hardware-decode last resort, plus pure
+//! scale/color/NV12->RGBA helpers.
 
 #![allow(unused_imports)]
 
@@ -82,6 +84,7 @@ pub(crate) fn extract_video_first_frame_thumbnail(
 
     use gstreamer as gst;
 
+    // Decoder preference before `gst::init()`; AV1 stability ranks after a successful init. Cached.
     pub(crate) static GST_INIT: OnceLock<Result<(), ()>> = OnceLock::new();
     let init_result = GST_INIT.get_or_init(|| {
         crate::video_player::apply_pending_decoder_preference_before_gst_init();
@@ -103,8 +106,9 @@ pub(crate) fn extract_video_first_frame_thumbnail(
         return None;
     }
 
-    // VP8/VP9-alpha files fail on the alpha decodebin path; retried once opaque so the tile gets
-    // a thumbnail instead of a placeholder (the memo then skips the doomed attempt).
+    // VP8/VP9-alpha files fail on the alpha decodebin path (`alphacombine` errors on the first
+    // buffer). A failed alpha attempt is memoized (path+mtime) and retried once with the alpha
+    // decodebins demoted to opaque; a memo hit demotes before the first attempt instead.
     let fallback = crate::video_player::alpha_opaque_fallback_enabled();
     let memoized = crate::video_player::alpha_opaque_memoized(path);
     let mut alpha_error = None;
@@ -192,7 +196,8 @@ pub(crate) fn extract_video_first_frame_thumbnail(
     hw_frame
 }
 
-/// The first queued alpha-path bus error, if that is what the pipeline failed with.
+/// Drains queued bus messages up to the first `Error`; returns its alpha-path reason, or
+/// `None` when that error is not alpha-related (or no error is queued).
 pub(crate) fn alpha_bus_error(pipeline: &gstreamer::Pipeline) -> Option<String> {
     use gstreamer::prelude::*;
 
@@ -210,7 +215,8 @@ pub(crate) fn alpha_bus_error(pipeline: &gstreamer::Pipeline) -> Option<String> 
     None
 }
 
-/// Outcome of waiting for a preroll frame on the GStreamer bus.
+/// Outcome of `wait_for_frame`: the appsink preroll slot filled, the bus reported an error,
+/// PAUSED/EOS was reached with no frame, or the deadline expired.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WaitOutcome {
     FrameReady,
@@ -219,11 +225,11 @@ enum WaitOutcome {
     TimedOut,
 }
 
-/// Computes even, aspect-preserving downscaled square-pixel dimensions for `videoscale`
-/// when a video exceeds `max_texture_side` or has non-square pixel aspect ratio (PAR != 1:1).
-///
-/// Returns `None` when the coded frame is already square-pixel and fits within
-/// `max_texture_side` (avoiding upscaling or rounding small/odd frames).
+/// Even, aspect-preserving square-pixel dims for `videoscale` when the stream exceeds
+/// `max_texture_side` or has non-square PAR: `display_*` aspect, scale capped at 1.0,
+/// rounded to even and clamped to `max(2, max_texture_side & !1)`. `None` for zero dims or
+/// an already square-pixel frame (`display == coded`) that fits, so small/odd frames stay
+/// untouched (neither upscaled nor rounded).
 pub(crate) fn compute_first_frame_scale_target(
     coded_width: u32,
     coded_height: u32,
@@ -257,11 +263,12 @@ pub(crate) fn compute_first_frame_scale_target(
     Some((target_w, target_h))
 }
 
-/// Reconciles pre-`videoflip` display dimensions with post-`videoflip` frame dimensions.
+/// Reconciles pre-`videoflip` display dims with post-`videoflip` coded dims.
 ///
-/// If `videoflip` rotated the stream by 90° or 270°, the output frame's landscape/portrait
-/// orientation flips relative to the pre-flip display dimensions, so we swap `(display_w,
-/// display_h)` to match the rotated display dimensions reported by `VideoPlayer`.
+/// A 90°/270° `videoflip` rotation flips landscape/portrait orientation, so the pre-flip
+/// `(display_w, display_h)` is swapped to match the rotated dims `VideoPlayer` reports;
+/// otherwise pre-flip dims are kept. Missing/zero pre-flip dims fall back to
+/// `post_flip_display`; square pre- or post-flip dims never swap.
 pub(crate) fn resolve_original_display_dimensions(
     pre_flip_display: Option<(u32, u32)>,
     post_flip_coded: (u32, u32),
@@ -284,9 +291,10 @@ pub(crate) fn resolve_original_display_dimensions(
     }
 }
 
-/// Resolves the YUV->RGB color matrix for a first-frame thumbnail, using the pre-scale
-/// display dimensions for the HD (>=720p) BT.709 heuristic so downscaling to <=512px before
-/// `appsink` never demotes an untagged HD stream to BT.601.
+/// YUV->RGB matrix: explicit tags win (`Fcc`->BT.601, `Smpte240m`->BT.709, `Bt2020`
+/// stays); untagged streams use `width >= 1280 || height >= 720` -> BT.709 on the
+/// pre-scale display dims so downscaling before `appsink` never demotes an untagged HD
+/// stream to BT.601.
 pub(crate) fn resolve_first_frame_color_matrix(
     matrix: gstreamer_video::VideoColorMatrix,
     original_width: u32,
@@ -310,9 +318,11 @@ pub(crate) fn resolve_first_frame_color_matrix(
     }
 }
 
-/// Converts strided NV12 `Y` and interleaved `UV` planes to tightly packed full-range RGBA
-/// using the exact BT.601/BT.709/BT.2020 coefficients shared with `VideoPlayer`'s GPU NV12
-/// shader and `d3d12convert` (avoiding GStreamer CPU `videoconvert`'s BT.601 darkening bug).
+/// Strided NV12 `Y` + interleaved `UV` planes (odd dims OK; chroma nearest at `(col/2, row/2)`)
+/// to tightly packed RGBA8 with the `Kr`/`Kb` BT.601/BT.709/BT.2020 coefficients shared
+/// with `VideoPlayer`'s GPU NV12 shader and `d3d12convert` (bypassing CPU `videoconvert`'s
+/// BT.601 darkening). `range` selects Limited (16..235) / Full input scaling; alpha is 255.
+/// `None` on zero dims, bad strides or short planes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn nv12_planes_to_rgba(
     y_plane: &[u8],
@@ -382,8 +392,9 @@ pub(crate) fn nv12_planes_to_rgba(
     Some(out)
 }
 
-/// Applies the same limited-range (16-235 -> 0-255) RGBA expansion policy as
-/// `VideoPlayer` (`process_video_sample` in `video_player/labels.rs`).
+/// RGBA-only limited-range (16-235 -> 0-255) expansion mirroring `process_video_sample` in
+/// `video_player/labels.rs` (explicit range decides, else `guess_limited_range_rgba`);
+/// returns whether pixels were expanded.
 pub(crate) fn maybe_expand_limited_range_rgba(
     color_range: gstreamer_video::VideoColorRange,
     pixels: &mut [u8],
@@ -399,8 +410,9 @@ pub(crate) fn maybe_expand_limited_range_rgba(
     should_expand
 }
 
-/// One first-frame attempt on a fresh `uridecodebin` pipeline. `alpha_error` receives the
-/// alpha-path failure when that is what broke it.
+/// One first-frame attempt on a fresh `uridecodebin` pipeline. `force_sw` pins software
+/// decoders; `alpha_error` receives the alpha-path failure when that is what broke it;
+/// `diag` collects wait/seek outcomes for tracing.
 fn extract_first_frame_attempt(
     path: &Path,
     max_texture_side: u32,
@@ -424,10 +436,11 @@ fn extract_first_frame_attempt(
 
     let uri = gst::glib::filename_to_uri(path, None).ok()?.to_string();
 
-    // Scale in native decoded YUV/alpha BEFORE `videoconvert` so 4K frames shrink to
-    // thumbnail size before RGBA conversion, then auto-rotate with `videoflip` (if
-    // available) and convert to full-range RGBA without forcing `colorimetry=sRGB`
-    // (which makes `videoconvert` apply a BT.709->sRGB TRC crush vs NV12/D3D12 `1:1:5:1`).
+    // Chain: videoscale -> scale capsfilter -> videoconvert -> videoflip (optional, only when
+    // the element has `video-direction`; omitted otherwise) -> output capsfilter -> appsink.
+    // Scaling in native decoded YUV/alpha before `videoconvert` shrinks 4K frames before
+    // conversion; output caps omit `colorimetry=sRGB`, which would make `videoconvert` apply
+    // a BT.709->sRGB TRC crush vs NV12/D3D12 `1:1:5:1` parity.
     let pipeline = gst::Pipeline::new();
     let uridecodebin = gst::ElementFactory::make("uridecodebin")
         .name("dec")
@@ -493,6 +506,8 @@ fn extract_first_frame_attempt(
         if !structure.name().starts_with("video/") {
             return;
         }
+        // First video pad wins: later video pads return early so they cannot overwrite the
+        // scale caps or pre-flip display dims, and videoscale.sink links only once.
         if video_pad_linked.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -538,9 +553,9 @@ fn extract_first_frame_attempt(
         }
     });
 
-    // Pixels, final size, original size. When `pad-added` caps were unfixed, the fallback
-    // downscale still happens here on the streaming thread against the mapped buffer so a
-    // giant frame is never copied whole first.
+    // `(rgba, final_w, final_h, original_display_w, original_display_h)`. `pad-added` caps
+    // normally make videoscale deliver the final size; otherwise the fallback resize/downscale
+    // runs here on the streaming thread from the mapped preroll buffer.
     type ExtractedFrame = (Vec<u8>, u32, u32, u32, u32);
     let frame_data: Arc<Mutex<Option<ExtractedFrame>>> = Arc::new(Mutex::new(None));
     let frame_data_clone = Arc::clone(&frame_data);
@@ -651,8 +666,8 @@ fn extract_first_frame_attempt(
                                         if post_flip_display.0 != coded_width
                                             || post_flip_display.1 != coded_height
                                         {
-                                            // Fallback for anamorphic streams when `pad-added`
-                                            // caps were unfixed.
+                                            // Anamorphic fallback when `pad-added` did not pin
+                                            // square-pixel caps: resize coded pixels to display dims.
                                             let max_side = max_texture_side.max(1) as f64;
                                             let scale = (max_side
                                                 / post_flip_display.0.max(1) as f64)
@@ -727,7 +742,8 @@ fn extract_first_frame_attempt(
     })
     .map_or(true, |result| result.is_err())
     {
-        // A synchronous failure usually mirrors a queued bus error: keep it for the alpha retry.
+        // A synchronous failure or timeout usually mirrors a queued bus error: capture it for
+        // the alpha retry before tearing the pipeline down.
         *alpha_error = alpha_error.take().or_else(|| alpha_bus_error(&pipeline));
         let pipeline_null = pipeline.clone();
         let _ = run_gst_with_timeout("thumb-null", Duration::from_secs(1), move || {

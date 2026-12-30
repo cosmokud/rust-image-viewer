@@ -1,4 +1,5 @@
-//! Video playback, tracks, icons, resume and seek UI.
+//! Video UI helpers: controls, seekbar, track popups, subtitle overlay, first-frame thumbnails,
+//! resume positions, icons, navigation and playback-availability state.
 
 #![allow(unused_imports)]
 

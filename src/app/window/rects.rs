@@ -1,4 +1,4 @@
-//! Window rect conversion and requested window rects.
+//! Fullscreen target/placement rects, floating layout sizing, and window state helpers.
 
 #![allow(unused_imports)]
 
@@ -6,18 +6,17 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Whether the fullscreen viewer covers only the display's work area.
-    ///
-    /// `windowed` fullscreen covers the work area instead of the display, so a taskbar that is
-    /// not set to auto-hide keeps its strip visible. An auto-hide taskbar reserves nothing, which
-    /// makes the work area the whole display: the same rect as borderless.
+    /// Whether fullscreen covers only the display's work area: `Windowed` mode with a taskbar
+    /// that is not auto-hide keeps the taskbar strip visible; auto-hide reserves no work area,
+    /// making the work area the whole display (same as `Borderless`).
     #[cfg(target_os = "windows")]
     pub(crate) fn fullscreen_target_uses_work_area(&self) -> bool {
         self.config.fullscreen_mode == crate::config::FullscreenMode::Windowed
             && !crate::windows_env::taskbar_is_autohide()
     }
 
-    /// The rectangle the fullscreen viewer takes on `display`.
+    /// Fullscreen rect for `display` — work area or whole monitor per `fullscreen_mode` and
+    /// taskbar auto-hide; also syncs the DPI handler's work-area flag.
     #[cfg(target_os = "windows")]
     pub(crate) fn fullscreen_target_rect(
         &self,
@@ -30,7 +29,8 @@ impl ImageViewer {
         crate::window_geometry::fullscreen_target(display, uses_work_area)
     }
 
-    /// Is the fullscreen window already on the exact rectangle its current display asks for?
+    /// Whether the live window outer rect is within 2 px of its current display's fullscreen
+    /// target.
     #[cfg(target_os = "windows")]
     pub(crate) fn fullscreen_window_on_target(&self, ctx: &egui::Context) -> bool {
         let Some(display) = self.current_display(ctx) else {
@@ -46,22 +46,21 @@ impl ImageViewer {
             && (outer.height() - target.height()).abs() <= 2
     }
 
-    /// Borderless fullscreen: the whole display the window is on, in physical pixels, as one
-    /// placement written when the frame ends.
+    /// Borderless fullscreen: requests one physical rect for the current fullscreen target
+    /// (whole monitor, or work area in `Windowed` mode) as a single placement posted at frame end.
     #[cfg(target_os = "windows")]
     pub(crate) fn request_borderless_fullscreen_rect(&mut self, ctx: &egui::Context) {
-        // Armed first: a scale change on the way must not fight the rect written below.
+        // Guard first: a scale change on the way must not fight the rect requested below.
         crate::windows_env::set_fullscreen_guard(true);
 
         let Some(display) = self.current_display(ctx) else {
             return;
         };
 
-        // One placement for the whole rectangle, written as the frame ends. Two commands would
-        // be two rectangles at the compositor, and the display stands in the area the window
-        // gained until the frame it was placed in has been painted.
-        // Asked for every frame until the window is there, so only a changed target is a new
-        // transition: repeating the same one must not restart the frame it is covered with.
+        // One placement for the whole rect, written at frame end: two commands reach the
+        // compositor as two rects, and desktop shows in the area gained until the placed frame
+        // paints. Requested every frame until the window is there; only a changed target cancels
+        // the cover wait, so repeating the same rect never restarts the covered frame.
         let target = self.fullscreen_target_rect(display);
         if self.pending_viewer_rect != Some(target) {
             self.cancel_transition_cover_wait();
@@ -70,12 +69,10 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
-    /// Keeps the fullscreen viewer on the display it is on.
-    ///
-    /// Win+Shift+arrow carries the window to the neighbouring display, and the rectangle it was
-    /// given covers the one it left. Writing the target rect of the display that owns the window
-    /// now makes the fullscreen viewer follow the move instead of leaving it at the old size, and
-    /// fitting the media again is what keeps the image the same relative size on the new screen.
+    /// Keeps the fullscreen viewer on the display it is on — Win+Shift+arrow carries the window to
+    /// a neighbour and the shell's rect still covers the display it left; writing the current
+    /// display's target rect follows the move, and refitting keeps the same relative media size.
+    /// Non-fullscreen clears the pending refit and recorded display origin.
     #[cfg(target_os = "windows")]
     pub(crate) fn enforce_fullscreen_display(&mut self, ctx: &egui::Context) {
         if !self.mode().is_fullscreen() {
@@ -88,7 +85,7 @@ impl ImageViewer {
             || self.toggle_fullscreen
             || self.viewer_window_hidden
             || self.viewer_place_frames != 0
-            // A natively maximized window carries its own frame outside `rcWork`: nothing to fit.
+            // A natively maximized window is owned by the OS (its frame extends past `rcWork`).
             || self.current_window_is_maximized(ctx)
         {
             return;
@@ -104,14 +101,11 @@ impl ImageViewer {
             && (outer.top - target.top).abs() <= 2
             && (outer.width() - target.width()).abs() <= 2
             && (outer.height() - target.height()).abs() <= 2;
-        // Mid-chord the rectangle belongs to the shell, and the frame that comes with the keys
-        // held is too early to fit anything. A completed move owns no repaint of its own, so the
-        // pass has to come back by itself once the chord is over. A chord this app carried itself
-        // is already over — the shell writes nothing more for it — and holding the keys down
-        // there leaves the window at the old display's size for as long as they are held, so
-        // that one is fitted straight away. A transition cloak already standing on the
-        // destination target is the same case: refitting it now is what makes the first uncloaked
-        // frame on the new display fitted and centered instead of waiting out the chord.
+        // Mid-chord the shell owns the rect and its frames are too early to fit, and a completed
+        // shell move requests no repaint, so poll back in 80 ms. A chord this app carried itself is
+        // already over (the shell writes nothing more), so holding the keys down would otherwise
+        // leave the old display's size; fit at once. Same when a transition cloak already stands
+        // on the destination target: refitting now makes the first uncloaked frame fitted/centred.
         let cloak_on_destination = crate::windows_env::transition_cloak_active() && on_display;
         if crate::windows_env::shell_owns_window_rect()
             && !crate::windows_env::chord_carried_recently(700)
@@ -123,24 +117,23 @@ impl ImageViewer {
 
         let pending_titlebar_restore = self.mode_state.titlebar_pending_restore_layout().is_some();
 
-        // Carried to another display, and the camera belongs to the one it came from. The window
-        // can arrive already the right size there — a window too big for the display it left is
-        // resized on the way — so the resize being needed says nothing about whether the fit is.
+        // Carried to another display — the camera belongs to the old one. The window may arrive
+        // already at the right size (a too-big window is resized on the way), so needing a resize
+        // says nothing about whether the fit does.
         self.note_fullscreen_display_origin((display.monitor.left, display.monitor.top));
 
         if on_display {
             if pending_titlebar_restore {
-                // The titlebar strip restore applies its own layout once the target rect is
-                // ready; refitting the intermediate solo view here would invalidate the
-                // preserved grid layout before the strip restore reads it. A queued display
-                // refit stays pending for the strip mode the restore lands in.
+                // Titlebar strip restore applies its own layout once the target rect is ready;
+                // refitting the intermediate solo view here would invalidate the preserved grid
+                // layout before the restore reads it. `pending_display_refit` stays queued for the
+                // strip mode the restore lands in.
                 ctx.request_repaint();
                 return;
             }
-            // The window is where it belongs: fit the camera to the display it arrived on, now
-            // that the viewport really is that display's size.
+            // On target — fit the camera to this display now that the viewport really has this
+            // display's size (wait while `fullscreen_layout_ready` still reports the old size).
             if self.pending_display_refit {
-                // A frame that still has the old display's size would be fitted to that one.
                 if !self.fullscreen_layout_ready(ctx) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(40));
                     return;
@@ -174,9 +167,8 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
-    /// Records the display origin the fullscreen window is on and queues a display refit when
-    /// it moved to another display. The refit stays queued across a titlebar strip restore and
-    /// runs once the restored strip mode owns the window.
+    /// Records the fullscreen display origin and queues a display refit when it changes; the refit
+    /// stays queued across a titlebar strip restore and runs once the restored mode owns it.
     #[cfg(target_os = "windows")]
     pub(crate) fn note_fullscreen_display_origin(&mut self, origin: (i32, i32)) {
         match self.fullscreen_display_origin {
@@ -197,6 +189,8 @@ impl ImageViewer {
         self.send_viewer_viewport_cmd(ctx, egui::ViewportCommand::InnerSize(monitor));
     }
 
+    /// Fits media into `monitor` (zoom <= 1.0), then floors the inner size at 200x150 points per
+    /// axis (breaking aspect for tiny media); returns `(zoom, inner_size_in_points)`.
     pub(crate) fn floating_layout_size_for_media_bounds(
         media_w: f32,
         media_h: f32,
@@ -225,9 +219,10 @@ impl ImageViewer {
         Self::floating_layout_size_for_media_bounds(media_w, media_h, monitor)
     }
 
-    /// Floating layout with a size ceiling: a media item smaller than `cap` keeps its own size
-    /// (the window is never forced to grow), a larger one shrinks uniformly until it fits, and
-    /// the result is fitted into the display with the aspect ratio preserved.
+    /// Floating layout with a size ceiling: `cap_zoom = min(cap.x/w, cap.y/h, 1.0)` (1.0 when cap
+    /// is invalid), then bounds-fit into `monitor` with its 200x150 pt floor; media smaller than
+    /// `cap` keeps its own size, larger shrinks uniformly, and the returned zoom is
+    /// `fit_zoom * cap_zoom`.
     pub(crate) fn floating_layout_size_for_media_capped(
         media_w: f32,
         media_h: f32,
@@ -251,8 +246,8 @@ impl ImageViewer {
         Some((fit_zoom * cap_zoom, size))
     }
 
-    /// Whether a viewport inner size is within the deferred floating-layout tolerance of its
-    /// target inner size.
+    /// Whether an inner size is within `FLOATING_LAYOUT_SIZE_TOLERANCE_PT` of the deferred
+    /// floating target on both axes.
     pub(crate) fn floating_layout_size_matches_target(
         current_inner_size: egui::Vec2,
         target_inner_size: egui::Vec2,
@@ -262,6 +257,8 @@ impl ImageViewer {
                 <= FLOATING_LAYOUT_SIZE_TOLERANCE_PT
     }
 
+    /// Resets for a single-instance media handoff: leaves strip mode, clears strip/floating/
+    /// fullscreen transition state, disarms the fullscreen guard, queues native unmaximize.
     pub(crate) fn prepare_single_instance_media_handoff(&mut self, ctx: &egui::Context) {
         if self.mode().is_manga() {
             self.stop_manga_wheel_scroll();
@@ -307,9 +304,9 @@ impl ImageViewer {
 
         #[cfg(target_os = "windows")]
         {
-            // Ask the viewer's own native window: the foreground window can belong to another
-            // app or to the Stash/Settings side window. Only before the viewer HWND is known
-            // does the viewport flag serve as a fallback.
+            // Ask the viewer's own HWND (self.main_hwnd, else the installed main viewer HWND):
+            // the foreground window may belong to another app or the Stash/Settings side window.
+            // Only when neither HWND exists does the egui viewport maximized flag decide.
             let hwnd = if self.main_hwnd != 0 {
                 self.main_hwnd as winapi::shared::windef::HWND
             } else {
