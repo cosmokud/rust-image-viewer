@@ -1,4 +1,4 @@
-//! Cursor autohide tracking and pointer/UI hit tests.
+//! Pointer/cursor-autohide hit tests, right-click black-bar navigation, and floating autosize.
 
 #![allow(unused_imports)]
 
@@ -51,6 +51,7 @@ impl ImageViewer {
         }
     }
 
+    /// Mark-chip hit rect over `item_rect`; mirrors `paint_mark_chip` (mark_chip.rs), update both together.
     pub(crate) fn mark_chip_rect_for_cursor_autohide(
         &self,
         ctx: &egui::Context,
@@ -143,6 +144,7 @@ impl ImageViewer {
             return false;
         }
 
+        // Scrollbar/HUD pill geometry below mirrors manga/draw.rs; update both together.
         let screen_width = screen_rect.width();
         let screen_height = screen_rect.height();
         let total_height = self.manga_total_height();
@@ -292,8 +294,8 @@ impl ImageViewer {
         let _ = self.request_floating_autosize_inner(ctx);
     }
 
-    /// `request_floating_autosize`, also returning the inner size in points the window is sized
-    /// to (None when the autosize stands down). Deferred floating layouts wait for this size.
+    /// `request_floating_autosize`, also returning the desired inner size in points (`None` when
+    /// autosize stands down); fullscreen exit stores it as `PendingFloatingLayout.target_inner_size`.
     pub(crate) fn request_floating_autosize_inner(
         &mut self,
         ctx: &egui::Context,
@@ -311,7 +313,8 @@ impl ImageViewer {
         {
             return None;
         }
-        // Prevent autosize from fighting/shifting a rect just settled by the layered floating zoom stage.
+        // `floating_zoom_settled_zoom` is the zoom the layered floating zoom stage settled at:
+        // skip autosize while `self.zoom` still matches it; clear the latch once it differs.
         if let Some(settled_zoom) = self.floating_zoom_settled_zoom {
             if (settled_zoom - self.zoom).abs() < 1e-5 {
                 return None;
@@ -319,9 +322,9 @@ impl ImageViewer {
             self.floating_zoom_settled_zoom = None;
         }
 
-        // A Win chord or the OS's modal move loop moves the window from outside the app. The
-        // rectangle egui still holds is the one from before that move, so sizing the window
-        // from it here would undo the move one frame after the OS performed it.
+        // A Win chord (`shell_owns_window_rect`) or the OS modal move/size loop
+        // (`is_native_size_move_active`) moves the window outside the app: egui's cached rect
+        // predates that move, so sizing from it here would undo the move one frame later.
         #[cfg(target_os = "windows")]
         if crate::windows_env::shell_owns_window_rect()
             || crate::windows_env::is_native_size_move_active()
@@ -333,8 +336,8 @@ impl ImageViewer {
             return None;
         };
 
-        // Preserve aspect ratio at the minimum side floor so autosize never introduces black bars
-        // or fights a settled floating scroll-zoom below 200x150.
+        // Uniformly scale both sides up to the `MIN_FLOATING_ZOOM_SIDE_PT` floor so autosize
+        // keeps the aspect ratio and never shrinks the window below the floor.
         if desired.x > 0.0
             && desired.y > 0.0
             && (desired.x < MIN_FLOATING_ZOOM_SIDE_PT || desired.y < MIN_FLOATING_ZOOM_SIDE_PT)
@@ -347,8 +350,8 @@ impl ImageViewer {
         let (current_inner_rect, current_outer_rect) =
             ctx.input(|i| (i.raw.viewport().inner_rect, i.raw.viewport().outer_rect));
 
-        // While the zoomed media already exceeds the current floating viewport, keep this
-        // "zoom inside window" mode stable and do not autosize the native window.
+        // While `floating_zoom_inside_window_locked` is set and the desired size still exceeds
+        // the viewport, skip autosize; once it fits again, clear the lock so autosize resumes.
         let ppp = ctx.pixels_per_point();
         let zoom_inside_current_viewport = current_inner_rect
             .map(|rect| {
@@ -365,14 +368,13 @@ impl ImageViewer {
             self.floating_zoom_inside_window_locked = false;
         }
 
-        // Once the floating window reaches display bounds, keep zooming inside the viewport
-        // instead of continuing to grow the native window.
+        // Once the desired size exceeds the hosting display's bounds, fit it to those bounds
+        // in physical pixels so the native window stops growing at display size.
         let mut monitor_bounds = ctx.input(|i| i.raw.viewport().monitor_size);
         #[cfg(target_os = "windows")]
         {
-            // The display the window is actually on. The primary monitor's size used to be
-            // floored over this, which is what forced monitor 1's dimensions onto a window
-            // living on monitor 2.
+            // The display hosting the window, not the primary monitor: using the primary
+            // monitor's size bounded a window on monitor 2 by monitor 1's dimensions.
             if let Some(display) = self.current_display(ctx) {
                 let ppp = ctx.pixels_per_point();
                 if ppp.is_finite() && ppp > 0.01 {
@@ -389,8 +391,8 @@ impl ImageViewer {
                 && monitor_bounds.y > 0.0
                 && (desired.x > monitor_bounds.x || desired.y > monitor_bounds.y)
             {
-                // If the user has manually oversized the floating window beyond monitor bounds,
-                // keep that size and only continue zooming inside the current viewport.
+                // The live window already exceeds the display bounds (user resized it bigger):
+                // leave its size alone by returning `None`.
                 let current_window_exceeds_monitor = current_inner_rect
                     .map(|rect| {
                         let size = rect.size();
@@ -402,8 +404,8 @@ impl ImageViewer {
                     return None;
                 }
 
-                // Physical pixels on both sides: the wanted inner size is converted once and
-                // fitted against the display, so no scale can shrink it twice.
+                // Convert desired size and display bounds to physical px once, fit, convert back,
+                // so ppp is not applied twice (invalid ppp falls back to fit_size_preserving_aspect).
                 let ppp = ctx.pixels_per_point();
                 let fitted = if ppp.is_finite() && ppp > 0.01 {
                     let (w, h) = crate::window_geometry::fit_within(
@@ -431,8 +433,8 @@ impl ImageViewer {
             .unwrap_or(true);
 
         if should_send {
-            // The size and the re-centred corner go in one placement: as two commands the
-            // window is briefly at one of them with the old content clipped into it.
+            // Size and re-centred corner go in one `place_viewer_window` call: as two viewport
+            // commands the window is briefly at one of them with old content clipped into it.
             let outer_pos = match (current_inner_rect, current_outer_rect) {
                 (Some(inner_rect), Some(outer_rect)) => {
                     // Keep the window center stable while changing inner size so zoom-resize

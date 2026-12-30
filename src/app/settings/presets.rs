@@ -1,4 +1,4 @@
-//! Preset list panel.
+//! Preset list panel and settings tab strip.
 
 #![allow(unused_imports)]
 

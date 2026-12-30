@@ -1,11 +1,11 @@
-//! Right-click copy menus for the text on the chrome bar: the title bar's file name and
-//! metadata segments, and the breadcrumb trail.
+//! Right-click copy menus for chrome text (title-bar file name / metadata segments and the
+//! breadcrumb trail) and the title bar's own text selection.
 //!
-//! The title bar owns its text selection. egui's label highlight is dropped by the next press and
-//! its settled-selection report does not survive the right-click that opens the menu, so the bar
-//! draws its segment text as plain clickable labels, tracks the pointer itself (drag, double- and
-//! triple-click through egui's own gesture detection) and paints the highlight from the character
-//! ranges it keeps. Painted and copied text therefore always agree.
+//! The title bar owns its selection: egui's label highlight is dropped by the next press and its
+//! settled-selection report does not survive the right-click that opens the menu. Labels are
+//! non-selectable (`title_bar_text_label`); `track_title_bar_selection` tracks pointer drags,
+//! labels report egui's double/triple-clicks, and `ChromeTextSelection.ranges` is the single
+//! source for both the painted highlight and the copied text.
 
 #![allow(unused_imports)]
 
@@ -74,12 +74,14 @@ impl ChromeTextMenuAction {
     }
 }
 
-/// Pointer-anchored chrome text menu, open until a row is picked or the click lands outside.
+/// Pointer-anchored chrome text menu: a picked row runs its action and closes it; presses,
+/// keys, raw wheel turns and outside clicks dismiss it.
 #[derive(Clone, Debug)]
 pub(crate) struct ChromeTextMenuState {
     pub(crate) screen_pos: egui::Pos2,
     pub(crate) target: ChromeTextTarget,
-    /// What `Copy` writes: the text selection, else the whole text of the label.
+    /// What `Copy` writes (empty for `Folder`, which has no Copy row): the title-bar selection
+    /// when it touched this text, else the `full_text` passed to `open_chrome_text_menu`.
     pub(crate) copy_text: String,
     /// The click that opened the menu is still this frame's input when the press and the
     /// release land in one pass; it must not also dismiss the menu it just opened.
@@ -103,9 +105,8 @@ pub(crate) struct ChromeTextSelection {
 }
 
 impl ImageViewer {
-    /// The text styling the title bar uses for its selectable-looking text: clickable, so
-    /// double- and triple-clicks are reported, but not selectable — the highlight is this file's
-    /// own, so egui never paints a second, differently styled one.
+    /// Title-bar label style: clickable so double/triple-clicks report, never selectable — this
+    /// file paints the only highlight, so egui cannot draw a second, differently styled one.
     pub(crate) fn title_bar_text_label(text: impl Into<egui::WidgetText>) -> egui::Label {
         egui::Label::new(text)
             .selectable(false)
@@ -113,8 +114,8 @@ impl ImageViewer {
             .truncate()
     }
 
-    /// Opens the menu for right-clicked chrome text. `full_text` is the label's whole text, used
-    /// by `Copy` when the user has not selected part of it.
+    /// Opens the menu at the pointer for right-clicked chrome text. `full_text` is the
+    /// untruncated text `Copy` falls back to when the title-bar selection does not touch it.
     pub(crate) fn open_chrome_text_menu(
         &mut self,
         ctx: &egui::Context,
@@ -149,8 +150,8 @@ impl ImageViewer {
         }
     }
 
-    /// Did the selection cover this chrome text? Either string holding the other is the clean
-    /// case; a drag that starts or ends inside a label shares only a run of characters.
+    /// Whether the title-bar selection touches this chrome text: either string contains the
+    /// other, or they share a `SHARED_RUN`-char run (a drag starting or ending inside a label).
     fn selection_touched(selected: &str, full_text: &str) -> bool {
         const SHARED_RUN: usize = 4;
         let shares_a_run = |haystack: &str, needle: &str| {
@@ -165,10 +166,10 @@ impl ImageViewer {
             || shares_a_run(full_text, selected)
     }
 
-    /// Follows the primary button over the title bar and keeps the selection in step: a press
-    /// starts a gesture, every frame the button is held re-measures it, and the release ends it.
-    /// Clicks are egui's: the labels report their own double- and triple-clicks, so a word
-    /// selection means the same thing to the highlight, to `Copy`, and to egui.
+    /// Follows the primary button: a press clears the selection and arms a drag only on a
+    /// segment; held frames re-measure the drag ranges, and a release past `DRAG_THRESHOLD`
+    /// commits the final ranges and clears the press. Double/triple-click word/segment selection
+    /// comes from the labels' egui gesture reports (`select_title_bar_click`).
     pub(crate) fn track_title_bar_selection(&mut self, ctx: &egui::Context) {
         let (pressed, released, primary_down, position) = ctx.input(|input| {
             (
@@ -333,8 +334,8 @@ impl ImageViewer {
         (start.min(end), end)
     }
 
-    /// The text the ranges spell, joined the way egui joins adjacent labels: a space, unless the
-    /// next piece starts with punctuation — so `VIDEO` and `[3/12]` come back as `VIDEO[3/12]`.
+    /// Joins selected ranges into copied text in range order: each piece right-trimmed, a space
+    /// unless the next starts with whitespace/ASCII punctuation — `VIDEO`+`[3/12]` copies as `VIDEO[3/12]`.
     pub(crate) fn ranges_text(
         segments: &[ChromeTextSegment],
         ranges: &[(usize, usize, usize)],
@@ -362,8 +363,8 @@ impl ImageViewer {
         text
     }
 
-    /// Paints the selection under the title bar's text. The bar draws its own highlight, so this
-    /// is the only one there is, and it matches the text `Copy` will take.
+    /// Paints highlight rects under the title bar's text from `selection.ranges` (bounds via
+    /// `char_x`): the bar's only highlight, matching the text `Copy` will take.
     pub(crate) fn paint_title_bar_selection(&self, ui: &egui::Ui) {
         let (Some(selection), Some(font)) = (&self.title_bar_selection, &self.title_bar_font)
         else {
@@ -477,9 +478,9 @@ impl ImageViewer {
         }
     }
 
-    /// Any input other than a press on a row dismisses the menu: a click anywhere (the frame's
-    /// padding included), a right-click, a wheel turn, or a key. Returns `false` on the press
-    /// that a row already took, so the row can still be activated and picked.
+    /// Extra dismissal test on top of `pointer_menu`'s Escape/outside-click: any pointer press
+    /// (any button, right-click/frame padding included), any key press, or any non-zero raw
+    /// `MouseWheel` event. `false` while a row holds the press (`row_pressed`) so it activates.
     fn chrome_menu_dismissed(&self, ctx: &egui::Context, row_pressed: bool) -> bool {
         if row_pressed {
             return false;

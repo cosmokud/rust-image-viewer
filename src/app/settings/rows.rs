@@ -1,4 +1,4 @@
-//! A settings row and its groups.
+//! Settings group cards: subtitle header/reset, default-app card, label column, search results, preset pill.
 
 #![allow(unused_imports)]
 
@@ -43,8 +43,8 @@ impl ImageViewer {
             let mut changed = false;
             let mut write_now = false;
             let palette = ui_palette_for_ui(ui);
-            // Two stacked fills give the card a 1px border without a stroke (see
-            // `ui_paint_surface`): strokes are what made the old card edges look aliased.
+            // Two stacked fills give the card a 1px border without a stroke: 1px strokes
+            // alias on rounded corners (see `ui_paint_surface`).
             egui::Frame::NONE
                 .fill(palette.border)
                 .corner_radius(12.0)
@@ -133,7 +133,8 @@ impl ImageViewer {
         ui.add_space(6.0);
     }
 
-    /// Puts every subtitle appearance setting back to its default and saves at once.
+    /// Resets every Video-tab `Subtitles` setting to default and saves via `finish_settings_edit(true)`.
+    /// Skips `apply_app_consequences`: `SubtitleFont` (id 144) is re-synced every frame in `app_loop`.
     pub(crate) fn reset_subtitle_style(&mut self) {
         for setting in crate::settings_registry::SETTINGS.iter().filter(|setting| {
             setting.tab == crate::settings_registry::SettingsTab::Video
@@ -289,7 +290,7 @@ impl ImageViewer {
         let galley =
             ui.painter()
                 .layout_no_wrap(text.to_string(), egui::FontId::proportional(size), color);
-        // 8x4 of padding: the pill text used to sit right against the rounded edge.
+        // 8x4 padding keeps the text clear of the pill's rounded ends.
         let pad = egui::vec2(8.0, 4.0);
         let width = galley.size().x + pad.x * 2.0;
         let height = galley.size().y + pad.y * 2.0;

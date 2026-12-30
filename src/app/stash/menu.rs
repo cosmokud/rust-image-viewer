@@ -1,4 +1,5 @@
-//! Right-click menu inside the stash window. Rows are the chips' own actions.
+//! Right-click menu inside the stash window; rows come from `stash_menu_entries` (a
+//! superset of the chip actions) and dispatch through `stash_run_action` like the chips.
 
 #![allow(unused_imports)]
 

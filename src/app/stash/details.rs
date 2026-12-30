@@ -1,21 +1,19 @@
-//! The details-column image, decoded for the size the column actually paints.
-//!
-//! The tile thumbnail is a 192-point texture; stretched across a details column several hundred
-//! points wide it is visibly soft. This keeps one texture per shown file at the LOD bucket at or
-//! above the painted size, so the image is never a small thumbnail blown up and never a 6000px
-//! original held in memory: one decode at the size it is displayed, reused while the column
-//! stays within it.
+//! The details-column image: one texture per shown file, decoded at the LOD bucket at or above
+//! the painted device-pixel size (never the stretched 192-pt tile thumbnail, never the full
+//! original). Reused while the painted size stays within the decoded side; a larger column
+//! decodes again once the size settles.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// Below this the tile thumbnail is already the better texture, so no decode is spent.
+/// Floor for the decoded side: a smaller painted column still decodes at this bucket (the
+/// 192-pt tile thumbnail is the only alternative, and it is too soft for the details panel).
 pub(crate) const STASH_DETAILS_MIN_SIDE: u32 = 256;
 
-/// Ceiling for one details texture (2048² RGBA is 16 MiB): a details column that wide is not a
-/// real window, and the buckets above this cost memory for no visible sharpness.
+/// Ceiling for one details texture (2048² RGBA is 16 MiB); buckets above it cost memory for no
+/// visible sharpness.
 pub(crate) const STASH_DETAILS_MAX_SIDE: u32 = 2048;
 
 /// A decode starts this long after the size it serves stops changing: dragging the window across
@@ -23,12 +21,9 @@ pub(crate) const STASH_DETAILS_MAX_SIDE: u32 = 2048;
 pub(crate) const STASH_DETAILS_DECODE_DELAY: Duration = Duration::from_millis(90);
 
 impl ImageViewer {
-    /// A gallery thumbnail that never decodes on the UI thread.
-    ///
-    /// A cached texture paints immediately; anything else is queued on the thumbnail worker and
-    /// the tile keeps its extension label until the result is uploaded. Decoding inline here was
-    /// what made the first frames of a large stash stall: each fresh tile held the window for the
-    /// whole decode.
+    /// Cached thumbnail texture, or `None` after queueing/keeping a worker load (decoding inline
+    /// stalled the first frames of a large stash). At most `*new_loads` new worker requests start
+    /// per frame; the tile keeps its extension label until the upload lands.
     pub(crate) fn stash_thumbnail_texture(
         &mut self,
         path: &PathBuf,
@@ -52,8 +47,8 @@ impl ImageViewer {
         }
         None
     }
-    /// Texture for the details column, or `None` while a fresh decode is still pending — the
-    /// caller keeps painting the tile thumbnail until this returns something.
+    /// Details-column texture, or `None` while the decode is pending/settling — the caller keeps
+    /// painting the tile thumbnail until this returns something.
     pub(crate) fn ensure_stash_details_texture(
         &mut self,
         ctx: &egui::Context,
@@ -81,9 +76,8 @@ impl ImageViewer {
             ));
         }
 
-        // The size is still moving, or this exact size has not settled yet: rest the frame and
-        // come back once it has. The deadline is only armed when the request changes, so a
-        // window that repaints for other reasons still reaches it.
+        // Size still moving, or not yet held for STASH_DETAILS_DECODE_DELAY: rest the frame. The
+        // deadline is armed only when the request changes, so unrelated repaints still reach it.
         let pending = self
             .stash
             .details_preview_pending
@@ -102,6 +96,9 @@ impl ImageViewer {
         }
         self.stash.details_preview_pending = None;
 
+        // NOTE: a failed decode returns None without a failure memo, so the next frame re-arms
+        // `details_preview_pending` and retries about every STASH_DETAILS_DECODE_DELAY while the
+        // file stays selected (e.g. a frame over the cache-size skip limit).
         let decoded = load_solo_probe_image_with_options(
             path.as_path(),
             needed,

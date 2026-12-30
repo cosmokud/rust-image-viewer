@@ -1,4 +1,4 @@
-//! Settings window: values, widgets, presets.
+//! Settings dialog: values/text mirrors, widgets, rows/tabs/presets, actions, row menu and capture.
 
 #![allow(unused_imports)]
 

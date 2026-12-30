@@ -7636,7 +7636,7 @@ pub(crate) fn masonry_and_gallery_visible_player_eviction_bounds_players_while_p
         assert!(!viewer.manga_video_players.contains_key(&2));
         assert!(!viewer.manga_video_players.contains_key(&3));
 
-        // All 4 visible tiles must retain their last-frame surfaces and evicted tiles record resume.
+        // Cap 2, all 4 visible, focused 0: farthest 3 then 2 evicted (resume recorded); surfaces survive.
         for i in 0..4 {
             assert!(
                 viewer.manga_video_gpu_surfaces.contains_key(&i),
@@ -7726,7 +7726,6 @@ pub(crate) fn longstrip_scroll_past_video_to_image_retains_last_frame_until_offs
     viewer.manga_loader = Some(loader);
     viewer.invalidate_manga_layout_cache();
 
-    // Simulate an active video at index 0 with a rendered GPU surface.
     viewer.manga_focused_video_index = Some(0);
     viewer.manga_video_gpu_surfaces.insert(
         0,
@@ -7736,7 +7735,7 @@ pub(crate) fn longstrip_scroll_past_video_to_image_retains_last_frame_until_offs
         .manga_video_texture_paths
         .insert(0, video_path.clone());
 
-    // Scroll so index 1 (image) is focused while index 0 (video) is still visible in viewport.
+    // Offset 450 puts focus in image 1 while video 0 is still inside the 900 px viewport.
     viewer.manga_scroll_offset = 450.0;
     viewer.manga_scroll_target = 450.0;
     assert_eq!(viewer.manga_get_focused_media_index(), 1);
@@ -7750,8 +7749,7 @@ pub(crate) fn longstrip_scroll_past_video_to_image_retains_last_frame_until_offs
     );
     assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_path));
 
-    // Scroll index 0 completely offscreen: live player (if any) is pruned, while its paused
-    // last-frame surface stays resident within the bounded LRU cap so scrolling back never flashes frame 0.
+    // 0 offscreen: no live player; paused surface stays under the 24-entry LRU cap (no frame-0 flash).
     viewer.manga_scroll_offset = 1400.0;
     viewer.manga_scroll_target = 1400.0;
     let _ = viewer.manga_prune_hidden_video_preview_state();
@@ -7895,15 +7893,14 @@ pub(crate) fn manga_frame_clock_stays_locked_to_the_uploaded_texture() {
     viewer.manga_focused_video_index = Some(0);
     viewer.manga_focused_video_frame_pts = Some((0, Duration::from_secs(2)));
 
-    // No new frame this tick (a seek in flight, or paused): the overlay must keep reading the
-    // clock of the texture still on screen instead of the post-seek displayed position.
+    // No new frame this tick (seek in flight / paused): stored clock (0, 2s) must survive unchanged.
     viewer.manga_update_video_textures(&ctx);
     assert_eq!(
         viewer.manga_focused_video_frame_pts,
         Some((0, Duration::from_secs(2)))
     );
 
-    // Focus moved to another tile: the stored clock no longer belongs to anything on screen.
+    // Focus moves to tile 1: tile 0's clock clears even though player 0 stays in the map.
     viewer.manga_focused_video_index = Some(1);
     viewer.manga_update_video_textures(&ctx);
     assert_eq!(viewer.manga_focused_video_frame_pts, None);
@@ -7913,7 +7910,7 @@ pub(crate) fn manga_frame_clock_stays_locked_to_the_uploaded_texture() {
 pub(crate) fn deferred_manga_play_clears_on_unhover_and_resumes_on_solo_handoff() {
     let ctx = egui::Context::default();
 
-    // Case 1: unhovering on Frame N clears pending_play_after_paint without starting playback.
+    // Case 1: unhover on Frame N clears pending_play_after_paint without starting playback.
     {
         let Some(mut player) = VideoPlayer::new_test_stub((320, 180), true, false, None) else {
             return;
@@ -7943,8 +7940,7 @@ pub(crate) fn deferred_manga_play_clears_on_unhover_and_resumes_on_solo_handoff(
             .is_playing());
     }
 
-    // Case 2: clicking into Solo on Frame N (while pending_play_after_paint is set) hands off
-    // with should_resume_playing = true and clears pending_play_after_paint.
+    // Case 2: Solo handoff on Frame N clears pending_play_after_paint and sets should_resume_playing.
     {
         let Some(mut player) = VideoPlayer::new_test_stub((320, 180), true, false, None) else {
             return;
@@ -7990,7 +7986,7 @@ pub(crate) fn solo_fullscreen_roundtrip_on_video_b_preserves_video_a_paused_surf
         viewer.set_image_list_raw(vec![video_a.clone(), video_b.clone()]);
         viewer.mark_masonry_runtime_cache_resident();
 
-        // Video A is paused at frame 1000 (~33.3s) with a live player and paused GPU surface.
+        // Video A: paused stub at 33.0s (last_frame_pts), live player, D3d 640x360 GPU surface.
         let Some(player_a) =
             VideoPlayer::new_test_stub((1280, 720), true, false, Some(Duration::from_secs(33)))
         else {
@@ -8008,7 +8004,7 @@ pub(crate) fn solo_fullscreen_roundtrip_on_video_b_preserves_video_a_paused_surf
         viewer.prepare_mode_switch_placeholder_from_manga_index(1, Some(MediaType::Video));
         viewer.manga_suspend_runtime_for_solo_fullscreen();
 
-        // Players are cleared to save resources, but Video A's paused surface + resume MUST survive.
+        // Suspend clears players but must keep Video A's paused surface and 33.0s resume.
         assert!(viewer.manga_video_players.is_empty());
         assert!(
             viewer.manga_video_gpu_surfaces.contains_key(&0),
@@ -8021,13 +8017,13 @@ pub(crate) fn solo_fullscreen_roundtrip_on_video_b_preserves_video_a_paused_surf
             "Video A resume timestamp must be recorded before clearing players in {layout:?}"
         );
 
-        // User watches Video B to frame 500 (~16.0s) in Solo and returns to Masonry/Gallery.
+        // Video B returns from Solo at 16.0s with a 1920x1080 D3d surface installed at index 1.
         viewer.manga_record_video_preview_resume_secs(1, Duration::from_secs(16));
         viewer.solo_video_gpu_surface =
             Some((crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080));
         viewer.install_manga_video_texture_for_path(video_b.clone(), None, 1920, 1080);
 
-        // Both Video A (frame 1000) and Video B (frame 500) hold their exact surfaces and resume timestamps.
+        // Both hold exact surfaces and resume: A at index 0 (33.0s), B at index 1 (16.0s).
         assert!(viewer.manga_video_gpu_surfaces.contains_key(&0));
         assert_eq!(viewer.manga_video_texture_paths.get(&0), Some(&video_a));
         assert_eq!(
@@ -8096,7 +8092,6 @@ pub(crate) fn offscreen_scroll_prunes_player_but_retains_paused_surface_and_resu
     viewer.touch_manga_video_texture(0);
     viewer.manga_focused_video_index = Some(0);
 
-    // Scroll Video A offscreen.
     viewer.manga_scroll_offset = 1400.0;
     viewer.manga_scroll_target = 1400.0;
     let _ = viewer.manga_prune_hidden_video_preview_state();
@@ -8143,7 +8138,7 @@ pub(crate) fn offscreen_video_texture_lru_evicts_oldest_and_clears_resume_in_syn
     viewer.manga_loader = Some(loader);
     viewer.invalidate_manga_layout_cache();
 
-    // Populate cap + 3 paused video surfaces (indices 0..cap+3) in increasing recency order.
+    // Populate cap+3 (= populated) surfaces at indices 0..populated, touched oldest -> newest.
     let populated = cap + 3;
     for (i, path) in paths.iter().enumerate().take(populated) {
         viewer.manga_video_gpu_surfaces.insert(
@@ -8155,7 +8150,7 @@ pub(crate) fn offscreen_video_texture_lru_evicts_oldest_and_clears_resume_in_syn
         viewer.manga_record_video_preview_resume_secs(i, Duration::from_secs(10 + i as u64));
     }
 
-    // Scroll to the very bottom so indices 0..populated-1 are offscreen while the last item is visible.
+    // Scroll to bottom: all populated surfaces (0..populated) are offscreen; visible tail has none.
     let max_scroll = (viewer.manga_total_height() - viewer.screen_size.y).max(0.0);
     viewer.manga_scroll_offset = max_scroll;
     viewer.manga_scroll_target = max_scroll;
@@ -8167,7 +8162,7 @@ pub(crate) fn offscreen_video_texture_lru_evicts_oldest_and_clears_resume_in_syn
         "resident video surfaces must be capped at MANGA_MAX_RESIDENT_VIDEO_TEXTURES"
     );
 
-    // The 3 oldest offscreen entries (0, 1, 2) must be evicted AND have their resume timestamps cleared.
+    // 3 oldest (0,1,2) are LRU-evicted: surface, path, LRU clock and both resume maps cleared.
     for (i, path) in paths.iter().enumerate().take(3) {
         assert!(
             !viewer.manga_video_gpu_surfaces.contains_key(&i),
@@ -8209,14 +8204,14 @@ pub(crate) fn folder_reset_and_directory_change_clear_manga_video_surfaces() {
         .insert(0, folder_a_clip.clone());
     viewer.touch_manga_video_texture(0);
 
-    // Full runtime cache clear must wipe all video surfaces and LRU metadata.
+    // clear_manga_runtime_cache(false) wipes CPU/GPU video textures, texture paths and LRU clocks.
     viewer.clear_manga_runtime_cache(false);
     assert!(viewer.manga_video_gpu_surfaces.is_empty());
     assert!(viewer.manga_video_textures.is_empty());
     assert!(viewer.manga_video_texture_paths.is_empty());
     assert!(viewer.manga_video_texture_last_used.is_empty());
 
-    // Switching to another directory in Solo Fullscreen must also clear old-folder surfaces and resume state.
+    // Folder change via set_image_list_raw clears old-folder GPU surfaces, texture paths, LRU clocks and resume.
     viewer.manga_video_gpu_surfaces.insert(
         0,
         (crate::wgpu_shaders::GpuVideoSurfaceKind::D3d, 1920, 1080),
@@ -8249,7 +8244,6 @@ pub(crate) fn install_manga_video_texture_clears_opposite_storage_and_updates_lr
     let video_path = PathBuf::from("clip_0.mp4");
     viewer.set_image_list_raw(vec![video_path.clone()]);
 
-    // Start with a GPU surface at index 0.
     viewer.manga_video_gpu_surfaces.insert(
         0,
         (crate::wgpu_shaders::GpuVideoSurfaceKind::Nv12, 640, 360),
@@ -8313,7 +8307,6 @@ pub(crate) fn solo_to_solo_navigation_keeps_previous_video_playing_while_next_lo
         .set_strip_return_layout(MangaLayoutMode::Masonry);
     viewer.set_current_index_clamped(1);
 
-    // Solo is currently playing Video B with a GPU surface.
     let Some(player_b) =
         VideoPlayer::new_test_stub((1920, 1080), false, true, Some(Duration::from_secs(21)))
     else {
@@ -8327,8 +8320,7 @@ pub(crate) fn solo_to_solo_navigation_keeps_previous_video_playing_while_next_lo
     viewer.video_texture_source_path = Some(video_b.clone());
     viewer.video_texture_dims = Some((1920, 1080));
 
-    // Navigate Solo Video B -> Image C: Video B keeps playing on the Solo surface while the
-    // replacement loads, so the surface must NOT be stolen into the manga tile cache.
+    // B -> Image C: B stays live on Solo; its GPU surface must not be stolen into manga slot 1.
     viewer.load_media_internal(&image_c, true);
 
     assert_eq!(
@@ -8349,8 +8341,7 @@ pub(crate) fn solo_to_solo_navigation_keeps_previous_video_playing_while_next_lo
         "outgoing Video B resume position must be recorded on Solo->Solo navigation"
     );
 
-    // Now test Solo Video B -> Video A with retain_visible_media_until_ready=true (GPU placeholder pinned):
-    // VideoSurfaceKey::Solo MUST remain pinned for the retained previous video (not stolen).
+    // B -> Video A with retention pinned: surface stays on Solo, never stolen into manga slot 1.
     viewer.set_image_list_raw(vec![video_a.clone(), video_b.clone(), image_c]);
     viewer.set_current_index_clamped(1);
     viewer.clear_manga_video_textures();
@@ -8380,7 +8371,7 @@ pub(crate) fn mode_switch_holds_bottom_overlays_until_the_pointer_moves() {
     let pos = egui::pos2(420.0, 260.0);
     viewer.last_pointer_hover_pos = Some(pos);
 
-    // A layout switch with the pointer parked on the button that caused it.
+    // Mode switch anchors reveal-block at the parked pointer; >1 px movement releases, 0.5 px does not.
     viewer.mode_transition(ModeEvent::EnterFullscreen);
     viewer.mode_transition(ModeEvent::EnterStrip);
     assert!(
@@ -8412,7 +8403,7 @@ pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clob
     viewer.config.state_last_update_check_unix = Some(1_777_000_000);
     viewer.refresh_settings_presets();
 
-    // 1. Create updates active_preset immediately so subsequent edits save to the new preset.
+    // 1. Create makes alpha active + selected immediately so later edits save to it.
     let alpha = "phase3-alpha";
     let partial = "phase3-partial";
     let _ = crate::settings_registry::delete_preset(alpha);
@@ -8423,8 +8414,7 @@ pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clob
     assert_eq!(viewer.config.active_preset.as_deref(), Some(alpha));
     assert_eq!(viewer.settings.selected.as_deref(), Some(alpha));
 
-    // 2. Loading a partial preset resets omitted keys to defaults (no leak from alpha)
-    //    and preserves runtime state_* fields without rewriting the partial preset on disk.
+    // 2. Partial preset: omitted keys default (no alpha zoom_step leak), state_* preserved, file not rewritten.
     let partial_path = crate::settings_registry::preset_path(partial);
     std::fs::write(&partial_path, "[Settings]\ntheme = dark\n").unwrap();
     viewer.refresh_settings_presets();
@@ -8447,7 +8437,7 @@ pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clob
         "loading partial preset must not write leaked zoom_step back to disk"
     );
 
-    // 3. Deleting the active preset actually loads the fallback preset into self.config.
+    // 3. Deleting the active preset loads the fallback preset into config.
     viewer.apply_settings_preset_action(
         &ctx,
         SettingsPresetAction::ConfirmDelete(partial.to_string()),
@@ -8459,8 +8449,7 @@ pub(crate) fn settings_preset_lifecycle_create_load_delete_does_not_leak_or_clob
         "deleting active preset must load fallback preset settings into config"
     );
 
-    // 4. Loading an old preset through Settings migrates its legacy reset_zoom binding
-    //    and persists the rewritten preset (same helper as startup).
+    // 4. Loading a legacy preset migrates reset_zoom -> MouseLeftDouble and persists the rewritten file.
     use crate::config::{Action, InputBinding};
     let legacy = format!("phase3-legacy-reset-{}", std::process::id());
     let legacy_path = std::env::temp_dir().join(format!("{legacy}.ini"));
@@ -8667,7 +8656,7 @@ pub(crate) fn staged_solo_upgrade_swaps_only_after_live_hq_frames() {
         "a lead of zero must start HQ immediately"
     );
 
-    // Two advancing HQ frames are not enough: the swap must not show a still picture.
+    // Two advancing HQ frames (2050, 2100 ms) do not swap; the third proves live playback.
     for pts in [2050_u64, 2100] {
         if let Some(staged) = viewer.staged_solo_video_upgrade.as_ref() {
             staged
@@ -8758,7 +8747,7 @@ pub(crate) fn paused_solo_upgrade_swaps_at_matching_pts_without_starting_playbac
 pub(crate) fn leaving_solo_video_cancels_the_staged_upgrade() {
     let ctx = egui::Context::default();
 
-    // Navigation replaces the media: the staged player and its worker are both retired.
+    // stop_fullscreen_video_playback (leaving solo) retires staged player and cancels its worker.
     let Some((mut viewer, path, _lq_wake)) =
         solo_upgrade_test_viewer((640, 360), true, true, Duration::from_millis(1000))
     else {
@@ -8832,7 +8821,7 @@ pub(crate) fn draining_the_bus_while_paused_never_pauses_playback() {
     };
     let _wake_rx = player.attach_test_control_queue();
 
-    // A flush seek on the paused upgrade pipeline posts `BUFFERING < 100`.
+    // A flush seek on the paused pipeline can post BUFFERING < 100 (percent 40 here).
     let pipeline = player.pipeline().clone();
     let bus = pipeline.bus().expect("a test pipeline exposes a bus");
     bus.post(
@@ -8856,7 +8845,7 @@ pub(crate) fn draining_the_bus_while_paused_never_pauses_playback() {
         "draining a paused pipeline must never queue a state change"
     );
 
-    // The stale message is gone, so going live cannot be paused by it a frame later.
+    // play_async() goes live with buffering_paused false; the paused drain queued no Pause command.
     player.play_async();
     assert!(!player.is_eos());
     assert!(
@@ -8905,7 +8894,7 @@ pub(crate) fn late_deferred_upgrade_result_after_leaving_solo_is_discarded() {
     };
     viewer.pending_media_load = Some(pending_solo_upgrade_test_load(&path, 7));
 
-    // Leaving solo retires the upgrade worker along with the staged player.
+    // stop_fullscreen_video_playback clears pending_media_load and the upgrade request id.
     viewer.stop_fullscreen_video_playback();
     assert!(
         viewer.pending_media_load.is_none(),
@@ -8942,7 +8931,7 @@ pub(crate) fn deferred_upgrade_result_without_an_active_upgrade_is_dropped() {
     else {
         return;
     };
-    // The load is still pending, but its upgrade is no longer the one this view waits for.
+    // Load 7 still pending but pending_solo_video_upgrade_request_id is None: result dropped.
     viewer.pending_media_load = Some(pending_solo_upgrade_test_load(&path, 7));
     viewer.pending_solo_video_upgrade_request_id = None;
 
@@ -9003,7 +8992,7 @@ pub(crate) fn staged_solo_upgrade_parked_at_loop_start_goes_live_after_the_wrap(
         "a parked HQ must not play before LQ reaches the loop start"
     );
 
-    // LQ wraps back to the start of the loop: HQ is released there and goes live.
+    // LQ wraps (pts 120 ms): parked HQ is released to WarmingLive, not swapped yet.
     if let Some(lq) = viewer.video_player.as_mut() {
         lq.last_frame_pts = Some(Duration::from_millis(120));
     }
@@ -9023,14 +9012,14 @@ pub(crate) fn staged_solo_upgrade_parked_at_loop_start_goes_live_after_the_wrap(
 pub(crate) fn staged_solo_upgrade_loop_park_gives_up_instead_of_waiting_forever() {
     let ctx = egui::Context::default();
 
-    // A known playhead that never approaches EOF: the bounded wait must end the park.
+    // Known playhead (1s of 60s): 8s loop-length park bound expires (staged 10s ago).
     let Some((mut viewer, path, _lq_wake)) =
         solo_upgrade_test_viewer((640, 360), true, true, Duration::from_secs(1))
     else {
         return;
     };
     viewer.config.video_loop = true;
-    // At the re-dispatch cap the park falls back to LQ instead of loading again.
+    // At SOLO_UPGRADE_MAX_RESEEKS (3): reseek gives up and stays on LQ instead of re-dispatching.
     viewer.solo_video_upgrade_reseek_attempts = 3;
     let Some((hq, _hq_wake)) = solo_upgrade_test_player((1920, 1080), false, Duration::ZERO) else {
         return;
@@ -9044,7 +9033,7 @@ pub(crate) fn staged_solo_upgrade_loop_park_gives_up_instead_of_waiting_forever(
             wrapped_to_loop_start: true,
             target_pts: Some(Duration::ZERO),
         }),
-        // Staged long enough ago that the loop-length bound has expired.
+        // Staged 10s ago: the 8s bound (60s duration + 1.5s, clamped) has expired.
         Instant::now() - Duration::from_secs(10),
     );
 
@@ -9059,7 +9048,7 @@ pub(crate) fn staged_solo_upgrade_loop_park_gives_up_instead_of_waiting_forever(
     assert!(lq.is_playing());
     assert_eq!(lq.dimensions(), (640, 360));
 
-    // An unknown playhead is equally unbounded: it also gives up.
+    // Unknown playhead+duration: 600 ms park bound expires (staged 2s ago), same give-up.
     let Some((mut viewer, path, _lq_wake)) =
         solo_upgrade_test_viewer((640, 360), true, true, Duration::from_secs(1))
     else {
@@ -9131,7 +9120,7 @@ pub(crate) fn non_looping_eos_while_warming_keeps_lq_on_screen() {
         Some(SoloUpgradePhase::WarmingLive)
     );
 
-    // HQ runs off the end of the stream while LQ still has picture left to play.
+    // HQ hits EOS while WarmingLive with video_loop=false: HQ discarded, LQ stays on screen.
     let pipeline = viewer
         .staged_solo_video_upgrade
         .as_ref()
@@ -9163,8 +9152,7 @@ pub(crate) fn update_chip_is_centred_on_the_bar_and_sized_to_its_label() {
         .textures_delta
         .clear();
 
-    // The cluster lays its items out in a rect inset below the bar's top edge (the
-    // `button_edge_gap` in `draw_controls`), so a pill centred on its slot sits low.
+    // Cluster is inset below bar top by button_edge_gap (draw_controls), so update_chip_rect recentres y.
     let slot = egui::Rect::from_min_size(egui::pos2(700.0, 6.0), egui::vec2(96.0, 22.0));
     let rect = ImageViewer::update_chip_rect(slot, 0.0);
     assert_eq!(rect.center().y, ImageViewer::TITLE_BAR_HEIGHT * 0.5);
@@ -9174,8 +9162,7 @@ pub(crate) fn update_chip_is_centred_on_the_bar_and_sized_to_its_label() {
         "the pill keeps the place the row gave it"
     );
 
-    // As wide as its own text: the dot's inset, its gap, the label, and the same inset
-    // again on the right, so no fixed-width dead space is left over.
+    // Width = 11 px inset + 8 px dot gap + text + 11 px trailing inset (no fixed floor).
     let text = ctx.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
@@ -9252,7 +9239,7 @@ pub(crate) fn video_track_popup_width_follows_its_longest_row_and_only_the_viewp
         "the empty state is measured with the body font it is drawn with"
     );
 
-    // A clamped viewport is the only thing that stops the box from growing.
+    // Viewport clamp: 400 px screen caps content width at 400 - VIDEO_TRACK_POPUP_FRAME_H_MARGIN - 16.
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -9274,7 +9261,7 @@ pub(crate) fn video_track_popup_width_follows_its_longest_row_and_only_the_viewp
 
 #[test]
 pub(crate) fn subtitle_sidecar_matching_takes_tags_and_rejects_other_videos() {
-    // The same stem, with or without a separator and its own tags.
+    // Same stem with separator/tag suffixes still matches Movie.
     for candidate in [
         "Movie",
         "Movie.en",
@@ -9328,17 +9315,17 @@ pub(crate) fn subtitle_sidecar_matching_is_bidirectional_at_tag_boundaries() {
     assert!(ImageViewer::subtitle_candidate_matches_video_stem(
         tagged, "movie"
     ));
-    // Forward matching is unchanged.
+    // Forward: movie still matches movie.en.
     assert!(ImageViewer::subtitle_candidate_matches_video_stem(
         "movie", "movie.en"
     ));
-    // Unicode folding applies in both directions.
+    // Unicode folding also applies to the reverse (tagged video) match below.
     assert!(ImageViewer::subtitle_candidate_matches_video_stem(
         "\u{c9}T\u{c9}.2024",
         "\u{e9}t\u{e9}"
     ));
 
-    // A longer unrelated title is still another video, never a sidecar.
+    // No substring/prefix overlap matches in either direction for unrelated longer titles.
     for (video, candidate) in [
         ("movie", "movie 2"),
         ("movie", "movie behind the scenes"),
@@ -9395,8 +9382,7 @@ pub(crate) fn external_subtitle_discovery_scans_subs_folders() {
         .iter()
         .any(|option| option.label == "External / ASS / Subs / zh"));
 
-    // A second video makes the unlabelled file ambiguous: it is dropped, the matching
-    // sidecars are not.
+    // Second video makes Subtitles/2_English.vtt ambiguous (dropped); matching Subs/ sidecars stay.
     std::fs::write(dir.join("other.mkv"), b"placeholder").unwrap();
     let options = ImageViewer::external_subtitle_options_for_video(&video);
     let paths: Vec<&Path> = options.iter().map(|option| option.path.as_path()).collect();
@@ -9502,7 +9488,7 @@ pub(crate) fn cjk_font_trigger_checks_external_subtitle_text() {
     assert!(viewer.current_media_needs_cjk_fonts());
     viewer.image_list = vec![PathBuf::from("clip.mp4")];
 
-    // An ASCII-named video with a CJK sidecar triggers it through the subtitle track.
+    // A CJK sidecar selected as the external subtitle track triggers it via player text.
     let dir = unique_subtitle_test_dir("cjk_trigger");
     let sidecar = dir.join("clip.ja.srt");
     std::fs::write(
@@ -9633,12 +9619,12 @@ pub(crate) fn external_subtitle_cache_scans_only_when_the_popup_opens() {
     std::fs::write(&sidecar_path, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
 
     let mut cache = ExternalSubtitleCache::default();
-    // The scan runs on a helper thread: the first frames of an open popup serve the cached list.
+    // Scan runs on a helper thread; options(open=true) reports scanning=true until it lands.
     let scanned = wait_for_subtitle_scan(&mut cache, video_path.as_path());
     let cached: Vec<PathBuf> = scanned.iter().map(|option| option.path.clone()).collect();
     assert_eq!(cached, vec![sidecar_path.clone()]);
 
-    // The folder changed behind the open popup: the cached list is served, no scan happens.
+    // Sidecar deleted while popup open: cached list still served (len 1), no rescan.
     std::fs::remove_file(&sidecar_path).unwrap();
     assert_eq!(
         cache.options(Some(video_path.as_path()), true).0.len(),
@@ -9646,7 +9632,7 @@ pub(crate) fn external_subtitle_cache_scans_only_when_the_popup_opens() {
         "an open popup never rescans the folder"
     );
 
-    // Reopening (or a new video) scans again.
+    // Close then reopen rescans and drops the vanished sidecar.
     let _ = cache.options(Some(video_path.as_path()), false);
     assert!(
         wait_for_subtitle_scan(&mut cache, video_path.as_path()).is_empty(),
@@ -9678,10 +9664,10 @@ pub(crate) fn external_subtitle_cache_closed_popup_is_not_repainted_for_a_scan()
     std::fs::write(&sidecar_path, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
 
     let mut cache = ExternalSubtitleCache::default();
-    // An open popup waits for the folder scan and asks for the frame that lands it.
+    // First open starts the scan and returns scanning=true (caller must repaint until landed).
     let (_, scanning) = cache.options(Some(video_path.as_path()), true);
     assert!(scanning, "an open popup waits for its sidecar scan");
-    // Closed mid-scan, nothing waits on it: the caller must not keep repainting at 16 ms.
+    // Closed mid-scan: scanning=false so the caller stops 16 ms repaints; cached list is empty.
     let (options, scanning) = cache.options(Some(video_path.as_path()), false);
     assert!(!scanning, "a closed popup is not repainted for a scan");
     assert!(options.is_empty(), "a closed popup serves its cached list");
@@ -9715,8 +9701,7 @@ fn wait_for_subtitle_scan(
 #[test]
 pub(crate) fn video_notice_panel_survives_a_viewport_smaller_than_its_inset() {
     let ctx = egui::Context::default();
-    // A video rect this small is what a tiny window (or a thin manga tile) hands the panel; the
-    // `clamp(min, max)` it used to do panics as soon as `max` is under the panel's minimum.
+    // 30x30 / 0x0 leave no room after the 16 px inset -> no shapes (old clamp panicked); 120x80 paints.
     for (size, painted) in [
         (egui::vec2(30.0, 30.0), false),
         (egui::vec2(120.0, 80.0), true),
@@ -9829,7 +9814,7 @@ pub(crate) fn subtitle_style_scales_and_can_hide_the_pill() {
         font_size_percent: 50,
         ..Default::default()
     };
-    // Half of the 13 px floor is below the widened 9 px floor.
+    // 50% of the 13 px base floor (6.5) clamps up to the scaled 9 px floor.
     assert_eq!(tiny.font_size(100.0, false), 9.0);
 
     let hidden = SubtitleOverlayStyle {
@@ -9950,7 +9935,7 @@ pub(crate) fn subtitle_font_set_keeps_cjk_and_default_fallbacks() {
         bold_chain.first().map(String::as_str),
         Some("subtitle:arial:bold")
     );
-    // The proportional family keeps the CJK font first, exactly as before.
+    // Proportional family still starts with the cjk_test font.
     assert_eq!(
         fonts.families[&egui::FontFamily::Proportional]
             .first()
@@ -9958,7 +9943,7 @@ pub(crate) fn subtitle_font_set_keeps_cjk_and_default_fallbacks() {
         Some("cjk_test")
     );
 
-    // A rebuild without a subtitle family leaves the default set untouched.
+    // Rebuild with no subtitle family adds no extra families (count matches default).
     let plain = build_font_definitions(&[], None);
     assert_eq!(
         plain.families.len(),
@@ -10069,9 +10054,8 @@ fn metadata_toggles_are_live_in_every_viewing_mode() {
     let dir = unique_subtitle_test_dir("metadata_live_modes");
     let path = dir.join("multi.jpg");
     std::fs::write(&path, crate::image_metadata::multi_tests::multi_jpeg()).unwrap();
-    // The dimension cache is process-global; a record probed under other options must not
-    // answer this test's lookups. The guard serializes against parallel tests flipping
-    // the same switch and restores it afterwards.
+    // Process-global dimension cache: MetadataCacheEnabledGuard disables it (serializing
+    // parallel tests) so differently-probed records never answer these lookups; restores on drop.
     let _cache_guard = crate::metadata_cache::MetadataCacheEnabledGuard::disabled();
     set_metadata_cache_enabled(false);
 
@@ -10210,7 +10194,7 @@ fn solo_dim_memo_never_probes_disk_on_frame_paths() {
         "nothing was probed, so nothing may be memoized"
     );
 
-    // Once memoized (async probe / loaded image / metadata cache), lookups are pure RAM.
+    // Once memoized, frame-mode and path lookups hit pure RAM.
     viewer.solo_dim_memo_store(&path, mask, (7968, 5320));
     assert_eq!(
         viewer.solo_known_media_dimensions_cached(&path, MediaType::Image),
@@ -10220,7 +10204,7 @@ fn solo_dim_memo_never_probes_disk_on_frame_paths() {
         viewer.solo_known_media_dimensions(&path, MediaType::Image, false),
         Some((7968, 5320))
     );
-    // The dims-aware LOD path agrees with the path-based one (single fetch).
+    // Dims-aware LOD lookup matches path-based lookup for the memoized dims.
     assert_eq!(
         viewer.solo_target_texture_side_for_dims(Some((7968, 5320)), &path),
         viewer.solo_target_texture_side_for_path(&path, MediaType::Image, false)
@@ -10260,7 +10244,7 @@ fn zoom_lod_refresh_never_paints_the_navigation_loading_overlay() {
         "the loading spinner/text overlay must stay hidden while zooming"
     );
 
-    // A real open/next/previous image load still qualifies for the overlay (after its delay).
+    // A non-LOD image load keeps show_loading_overlay=true, so solo_pending_overlay_info is Some.
     viewer.pending_media_load = None;
     let filter = viewer.config.downscale_filter.to_image_filter();
     viewer.start_async_image_load_with_view_policy(path, 1024, filter, filter, true);
@@ -10294,7 +10278,7 @@ fn failed_decode_memo_stops_zoom_resubmission_until_cleared() {
         "known-failed RAW must never be resubmitted on zoom ticks"
     );
 
-    // An explicit reload clears the memo and submits one full-size decode.
+    // clear_solo_decode_failure lets the zoom tick submit one decode at max_texture_side.
     viewer.clear_solo_decode_failure(&path);
     viewer.maybe_refresh_current_solo_image_lod();
     let pending = viewer
@@ -10490,8 +10474,7 @@ pub(crate) fn strip_exit_deferred_floating_layout_keeps_fullscreen_fit_across_sa
     assert!(!viewer.pending_media_layout);
     assert!((viewer.zoom - expected_fit).abs() < 1e-5);
 
-    // Same-item completion with changed true dims updates the fullscreen fit while the window
-    // is still fullscreen-sized and asks for a floating refit after the pending layout lands.
+    // Changed dims (800x300): fullscreen fit updates now; pending_media_layout queues floating refit.
     viewer.image_texture_dims = Some((800, 300));
     viewer.image_changed = true;
     viewer.apply_image_changed_layout(&ctx, false);
@@ -10523,8 +10506,7 @@ pub(crate) fn strip_exit_deferred_floating_layout_keeps_fullscreen_fit_across_sa
     assert!(viewer.pending_media_layout);
     assert!((viewer.zoom - updated_fit).abs() < 1e-5);
 
-    // Drive the deferred layout through to landing: the final floating fit replaces the
-    // fullscreen fit and the pending state is cleared.
+    // Landing the deferred layout at 400x300: floating fit (target_zoom) replaces fullscreen fit; state clears.
     viewer.pending_media_layout = true;
     run_with_screen_size(&ctx, egui::vec2(400.0, 300.0), |ctx| {
         viewer.drive_pending_floating_layout(ctx);
@@ -10557,8 +10539,7 @@ pub(crate) fn strip_exit_media_load_preserves_snapshot_outer_centre_without_leak
         "snapshot centre must survive the swapping load's view reset"
     );
 
-    // The swapping load cleared the placeholder; restore the media state the deferred layout
-    // reads so the snapshot's outer centre can be checked through the real arming path.
+    // Swap cleared the placeholder; restore media state so arming reads the snapshot centre.
     viewer.current_media_type = Some(MediaType::Image);
     viewer.retained_media_placeholder_visible = true;
     viewer.image_texture_dims = Some((400, 300));
@@ -10591,9 +10572,8 @@ pub(crate) fn strip_exit_media_load_preserves_snapshot_outer_centre_without_leak
         Some(crate::window_geometry::Rect::new(700, 400, 1100, 700))
     );
 
-    // A same-item dimension update before landing queues the floating layout; driving the
-    // deferred placement to land and then applying that floating layout keeps the snapshot's
-    // outer centre instead of recentring on the display.
+    // Dims update before landing queues the floating layout; landing + applying it keeps the
+    // snapshot's (900,550) outer centre instead of recentring on the display.
     viewer.image_texture_dims = Some((800, 300));
     viewer.image_changed = true;
     viewer.apply_image_changed_layout(&ctx, false);

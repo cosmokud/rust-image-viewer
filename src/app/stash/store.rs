@@ -10,7 +10,8 @@ use crate::prelude::*;
 
 pub(crate) const STASH_FILE_NAME: &str = "stash.tsv";
 
-/// First line of the file. A version bump means "ignore the old records", not "migrate".
+/// First line of the file. The loader skips every `#` line, so an old record is ignored only if
+/// `StashEntry::decode` rejects its fields; format changes are not migrated.
 pub(crate) const STASH_FILE_HEADER: &str = "# rust-image-viewer stash v1";
 
 /// One stashed file: what the gallery and the details card need, without touching the file.
@@ -195,8 +196,8 @@ impl ImageViewer {
         }
     }
 
-    /// Silent counterpart of [`Self::remove_paths_from_stash`], for when the viewer unmarks a
-    /// file: an unmark empties the stash entry without becoming a stash action of its own.
+    /// Silent counterpart of [`Self::remove_paths_from_stash`], called when the viewer unmarks a
+    /// file: drops the entry without `forget_marks` or a history record.
     pub(crate) fn stash_forget_paths(&mut self, paths: &[PathBuf]) -> bool {
         let mut removed_any = false;
         for path in paths {
@@ -306,7 +307,8 @@ impl ImageViewer {
         self.save_stash();
     }
 
-    /// Keeps the stash entry across a rename, preserving dimensions already captured.
+    /// Keeps the stash entry across a rename, preserving dimensions already captured; the caller
+    /// calls `save_stash()` when this returns true.
     pub(crate) fn stash_rename_path(&mut self, original: &Path, new: &Path) -> bool {
         let Some(previous) = self.stash.entries.remove(original) else {
             return false;
@@ -341,9 +343,8 @@ impl ImageViewer {
             return self.delete_modal_item_info(path);
         };
 
-        // Everything the card shows is already in the entry: building it here avoids the
-        // metadata pass, and the dimension probe, that `delete_modal_item_info` would repeat on
-        // the first hover of every tile.
+        // The entry already holds what the card shows: avoids the metadata pass and dimension
+        // probe `delete_modal_item_info` would repeat on the first hover of every tile.
         let display_name = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())

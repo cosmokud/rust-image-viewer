@@ -43,9 +43,9 @@ impl ImageViewer {
         self.controls_show_time = Instant::now();
     }
 
-    /// Opens a stash file the way the current window already works: same folder means moving
-    /// the view (scroll the grid, jump the strip, swap the solo page) instead of reloading it,
-    /// and the current mode — solo, solo fullscreen, Long Strip, Masonry — is kept.
+    /// Opens a stash file in the viewer with the current `Mode` kept (solo/fullscreen/strip plus
+    /// its sticky layout). Same folder moves the current view instead of reloading (strip:
+    /// scroll/index jump; solo: `load_image_retaining_visible_media`).
     pub(crate) fn open_stash_path(&mut self, ctx: &egui::Context, path: &PathBuf) {
         if !path.exists() {
             self.remove_path_from_stash(path.as_path());
@@ -91,8 +91,8 @@ impl ImageViewer {
             }
         }
 
-        // Another folder: rebuild the list for that file, keeping the mode we are in. The strip
-        // and grid already own a "list changed" path; the solo view just opens the file.
+        // Another folder: strip modes (Long Strip/Masonry/Gallery) reuse the list-changed path;
+        // solo just loads the file.
         if self.mode().is_strip() {
             self.refresh_media_list_after_path_mutation(Some(path.clone()));
             self.scroll_strip_to_current_index();
@@ -197,19 +197,13 @@ impl ImageViewer {
         self.clear_stash_video_preview();
     }
 
-    /// Stashed files in one stable, sorted order, narrowed by the stash filter box.
+    /// Filtered gallery order: every stashed file that still exists, sorted case-insensitively
+    /// by full path (stable across sessions, folders and filters), then narrowed by the filter.
     ///
-    /// The gallery must not rearrange itself while it is open. Ordering the tiles by the
-    /// viewer's folder list did exactly that: opening a stashed file from another folder
-    /// replaces that list, so the group that had been shown in viewer order was rebuilt around
-    /// the new folder and every tile moved. Paths are sorted instead, which is the same order in
-    /// every session, every folder and every filter.
-    /// The gallery order: every stashed file that still exists, sorted, then filtered.
-    ///
-    /// Rebuilt only when the stash or the filter changes, and refreshed on a slow tick so a file
-    /// deleted outside the app still leaves the grid. It used to rebuild every frame, which cost
-    /// one `exists()` per entry plus a sort: a few hundred files turned that into the dominant
-    /// cost of scrolling the gallery.
+    /// Ordering by the viewer's folder list would rearrange the gallery whenever opening a
+    /// stashed file replaced that list. Cached until the stash or query changes, and refreshed on
+    /// `STASH_FILTERED_REFRESH` so files deleted outside the app leave the grid; a rebuild stats
+    /// every entry (`exists()`) plus a sort, which every frame dominated gallery scrolling.
     pub(crate) fn filtered_stash_paths(&mut self) -> std::sync::Arc<Vec<PathBuf>> {
         let query = self.stash.search.trim().to_lowercase();
         if let Some(cached) = self.stash.filtered.as_ref() {
