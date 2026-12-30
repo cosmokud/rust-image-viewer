@@ -1,4 +1,5 @@
-//! Spatial index maintenance and visibility queries.
+//! Manga spatial indices (masonry slot rects, strip page Y-ranges), visible-index queries,
+//! preload target-side sampling, and on-screen serve ordering.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Index over unscaled masonry slot rects (layout space). None outside masonry/empty. Length
+    /// check only is safe because every slot rebuild/invalidation clears `masonry_spatial_index`;
+    /// rebuild records `MasonrySpatialRebuildMs`.
     pub(crate) fn manga_ensure_masonry_spatial_index(&mut self) -> Option<&MangaSpatialIndex> {
         if !self.mode().is_masonry() || self.image_list.is_empty() {
             self.masonry_spatial_index = None;
@@ -44,6 +48,8 @@ impl ImageViewer {
         self.masonry_spatial_index.as_ref()
     }
 
+    /// Index over strip page Y-ranges (`offsets[idx]..=offsets[idx+1]`, min h 0.0001) with fixed
+    /// X half-width `STRIP_QUERY_HALF_WIDTH`; length-only rebuild backed by all offset rebuilds clearing it.
     pub(crate) fn manga_ensure_strip_spatial_index(&mut self) -> Option<&MangaSpatialIndex> {
         if self.mode().is_masonry() || self.mode().is_solo() || self.image_list.is_empty() {
             self.manga_strip_spatial_index = None;
@@ -82,6 +88,8 @@ impl ImageViewer {
         self.manga_strip_spatial_index.as_ref()
     }
 
+    /// Query vertical band `viewport_top..viewport_bottom` via the mode index (masonry divides
+    /// by zoom: unscaled rects; strip content Y); false when no index is available.
     pub(crate) fn manga_query_visible_indices_rtree_into(
         &mut self,
         viewport_top: f32,
@@ -181,6 +189,11 @@ impl ImageViewer {
         out
     }
 
+    /// Representative preload decode side. Solo/empty -> `max_texture_side`. Masonry: 75th
+    /// percentile (`[(n-1)*3]/4`) of <=96 visible capped display sides (1.0 if none), via
+    /// `masonry_target_texture_side_from_display_side`, capped by `max(screen)*1.25*max(zoom,1)`
+    /// (min `MANGA_MASONRY_DYNAMIC_TARGET_MIN_SIDE`) and nav cap. Strip: max of <=6 visible capped
+    /// sides (anchor fallback), same cap min `MANGA_DYNAMIC_TARGET_MIN_SIDE`, via strip helper + strip cap.
     pub(crate) fn manga_target_texture_side_for_preload(
         &mut self,
         anchor_index: usize,
@@ -247,13 +260,10 @@ impl ImageViewer {
             .min(self.manga_strip_lod_side_cap())
     }
 
-    /// On-screen indices in the order the decode scheduler should serve them.
-    ///
-    /// The visible set is collected per layout (rtree order, or index order for the strip), which
-    /// says nothing about where a tile is on screen. Ordering by the on-screen top puts the row
-    /// the viewport is moving towards first: while scrolling, that is the tile about to be
-    /// revealed, so it is ready before it can be seen empty. A still viewport serves top to
-    /// bottom, which keeps a settled screen filling in a predictable order.
+    /// On-screen indices in decode-serve order. Visible sets arrive in layout/index order,
+    /// which says nothing about screen position; sorting by layout top puts the leading edge
+    /// first (about-to-be-revealed rows while scrolling). `navigation_active && !moving_up`
+    /// reverses to bottom-first for downward scrolling; an idle viewport serves top to bottom.
     pub(crate) fn manga_visible_serve_order(
         &mut self,
         visible: &[usize],
@@ -287,7 +297,6 @@ impl ImageViewer {
             });
         }
 
-        // Scrolling down: the leading edge is the bottom of the viewport.
         if navigation_active && !moving_up {
             order.reverse();
         }

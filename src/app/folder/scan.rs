@@ -1,4 +1,5 @@
-//!
+//! Polls the single async media-directory scan: `InitialLoad` (open-file fallback) and
+//! `ExternalRefresh` (missing-entry rebuild) results.
 
 use crate::app::*;
 
@@ -42,10 +43,12 @@ impl ImageViewer {
 
         match scan_kind {
             PendingMediaDirectoryScanKind::InitialLoad => {
+                // Keep the opened file as the sole entry when the scan found no supported media.
                 if files.is_empty() {
                     files.push(target_path.clone());
                 }
 
+                // User moved elsewhere since the scan started: drop this result (don't clobber current).
                 let current_path = self.image_list.get(self.current_index).cloned();
                 if current_path.as_ref() != Some(&target_path) {
                     return;
@@ -57,6 +60,8 @@ impl ImageViewer {
                     .iter()
                     .position(|candidate| candidate == &target_path)
                     .unwrap_or(0);
+                // Replay next/prev/first/last queued while the scan was pending: resolve against
+                // the new list (wraps modulo len) and restore its preload momentum.
                 let pending_navigation = self.pending_solo_navigation.take();
                 let target_index = pending_navigation
                     .map(|navigation| navigation.resolve(resolved_index, self.image_list.len()))
@@ -68,6 +73,8 @@ impl ImageViewer {
                     self.set_solo_preload_momentum(momentum);
                 }
 
+                // Pending navigation moved the target off the opened file: save the current view
+                // and load the new target; else keep the opened file and re-probe it.
                 if target_after.as_ref() != Some(&target_path) {
                     self.save_current_fullscreen_view_state();
                     self.set_current_index_clamped(target_index);
@@ -93,10 +100,13 @@ impl ImageViewer {
                             .and_then(|path| path.parent().map(Path::to_path_buf))
                     });
 
+                // Scan is for the folder the app was viewing; drop it if the user moved on.
                 if current_directory.as_deref() != Some(scanned_directory.as_path()) {
                     return;
                 }
 
+                // Fast path: append new entries in place when the old list is fully contained
+                // (no view reset); marks/clipboard/modal-thumbnail caches are still pruned.
                 if self.try_append_new_entries_in_strip_mode(&files) {
                     self.clear_stale_marked_files();
                     self.clear_stale_prepared_clipboard_paths();
@@ -120,6 +130,8 @@ impl ImageViewer {
                     return;
                 }
 
+                // A previous folder-entry row cannot stay selected: prefer first real media entry,
+                // then same path, then clamped old index. Otherwise: same path, first media, clamped.
                 let previous_was_folder_entry = current_path_before
                     .as_ref()
                     .is_some_and(|path| self.is_folder_navigation_entry_path(path.as_path()));
@@ -148,6 +160,8 @@ impl ImageViewer {
                     self.pending_window_title = Some(self.compute_window_title_for_path(&path));
                 }
 
+                // Strip modes rebuild manga runtime; grid layouts restore the masonry metadata
+                // snapshot; refresh the preload queue.
                 if self.mode().is_manga() {
                     self.manga_clear_cache();
                     self.ensure_manga_loader();

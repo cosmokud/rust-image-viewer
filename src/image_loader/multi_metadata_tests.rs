@@ -56,10 +56,9 @@ fn load_request(path: &Path, opts: &MetadataOptions, max_texture_side: u32) -> L
 /// probe + decode and the cached View Metadata probe.
 #[test]
 fn multi_metadata_option_matrix_across_decode_entry_points() {
-    // Serialized against parallel tests flipping process-global state: the metadata
-    // cache switch (via manga mode entry) and the decode-limit atomics both change
-    // what a probe/decode here observes. Holding both guards and disabling the cache
-    // makes every combination below answer from the file alone, deterministically.
+    // Serialized against tests flipping process-global state: the metadata cache switch (via
+    // manga mode entry) and decode-limit atomics change what probes/decodes observe. Holding
+    // both guards with the cache off makes every combination deterministic from the file alone.
     let _cache_guard = crate::metadata_cache::MetadataCacheEnabledGuard::disabled();
     let _limit_guard = crate::image_loader::tests::decode_limit_guard();
     let dir = temp_dir("riv_multi_metadata_matrix");
@@ -121,7 +120,7 @@ fn multi_metadata_option_matrix_across_decode_entry_points() {
         .unwrap_or_else(|err| panic!("load failed for {opts:?}: {err}"));
         assert_eq!(loaded.display_dimensions(), expected_dims, "{opts:?}");
 
-        // Unbounded load (the fullscreen LOD path can ask for no limit).
+        // Unbounded load (`max_texture_side = None`): the transform must still apply.
         LoadedImage::load_with_max_texture_side_and_options(
             &path,
             None,
@@ -295,7 +294,7 @@ fn multi_metadata_containers_decode_with_all_toggles() {
         );
         match loaded {
             Ok(loaded) => assert!(loaded.frame_count() >= 1, "{name}"),
-            // A metadata-only TIFF has no pixel strips; the probe above is what it is for.
+            // The metadata-only TIFF fixture has no pixel data; the probe above is what it is for.
             Err(err) => assert!(name.ends_with(".tif"), "{name} must decode: {err}"),
         }
         let summary = probe_metadata_cached(&path, &all);
@@ -333,6 +332,7 @@ fn sample_label(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
+/// Aspect ratios within 10% of the larger ratio (true when either side is zero).
 fn aspect_close(a: (u32, u32), b: (u32, u32)) -> bool {
     if a.0 == 0 || a.1 == 0 || b.0 == 0 || b.1 == 0 {
         return true;
@@ -342,8 +342,8 @@ fn aspect_close(a: (u32, u32), b: (u32, u32)) -> bool {
     (lhs - rhs).abs() <= 0.1 * lhs.max(rhs)
 }
 
-/// Largest JPEG stream (SOI..EOI) embedded in a file: the cheapest possible preview
-/// extractor, timed here as the baseline a pure-Rust fast path would start from.
+/// `(count, largest_bytes)` of JPEG SOI..EOI streams found by a naive linear scan: the
+/// baseline the embedded-preview extractor is timed against.
 fn scan_embedded_jpegs(path: &Path) -> std::io::Result<(usize, usize)> {
     let bytes = fs::read(path)?;
     let mut count = 0;
@@ -367,9 +367,9 @@ fn scan_embedded_jpegs(path: &Path) -> std::io::Result<(usize, usize)> {
     Ok((count, largest))
 }
 
-/// Per-operation RAW decode cost over a corpus directory: dimension probe, WIC
-/// thumbnail, codec-scaled decodes at 1024/2048, a full demosaic, and the embedded
-/// JPEG scan. Files come from `RIV_RAW_CORPUS_DIR`; nothing runs in a normal sweep.
+/// Per-operation RAW cost over a corpus dir (`RIV_RAW_CORPUS_DIR`; nothing runs in a normal
+/// sweep): dimension/metadata probes, WIC thumbnail, 1024/2048 scaled decodes, full demosaic,
+/// embedded JPEG scan, preview extract/decode and the integrated `load_wic_raw_rgba(..., true)`.
 ///
 /// Run with: `RIV_RAW_CORPUS_DIR=<dir> cargo test --release bench_raw_corpus -- --ignored --nocapture`
 #[test]
@@ -413,8 +413,8 @@ fn bench_raw_corpus() {
         let probe_ms = started.elapsed().as_secs_f64() * 1000.0;
         println!("  probe_dims     {probe_ms:8.1} ms  {dimensions:?}");
 
-        // BEFORE: a dimension probe opened WIC, then a metadata probe for orientation
-        // opened it again. AFTER: one open answers both.
+        // Dims + orientation from one WIC open; the printed two-open figure is
+        // `probe_ms + metadata_ms`.
         let started = Instant::now();
         let metadata = probe_wic_raw_metadata(path, &MetadataOptions::default());
         let metadata_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -510,7 +510,7 @@ fn bench_raw_corpus() {
             Err(err) => println!("  preview_decode {preview_decode_ms:8.1} ms  ERR {err}"),
         }
 
-        // The integrated grid path: preview, then WIC thumbnail, then a full decode.
+        // The integrated grid path: embedded preview, then WIC thumbnail, then scaled/full decode.
         let started = Instant::now();
         let prefer = load_wic_raw_rgba(path, 1024, true);
         let prefer_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -639,7 +639,7 @@ fn real_samples_audit() {
             assert_eq!(dims.probed_flags, 0);
         }
 
-        // 2. Solo / floating loads at no limit and at a 1024 LOD, RAW previews allowed.
+        // 2. Solo / floating loads: no limit, 1024 LOD, and 1024 LOD with RAW previews/thumbnails preferred.
         for (max_side, prefer_raw) in [(None, false), (Some(1024), false), (Some(1024), true)] {
             match LoadedImage::load_with_max_texture_side_and_options(
                 path,

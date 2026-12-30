@@ -1,4 +1,4 @@
-//! Uploading the solo image texture.
+//! Solo input helpers (secondary-click router, zoom-stage mouse dispatch, live cursor) and `handle_input`.
 
 #![allow(unused_imports)]
 
@@ -6,8 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Handles a solo-mode secondary (right) click at window-local logical `pos` inside `screen_rect`.
-    /// Shared by normal egui `secondary_clicked` and lossless zoom-stage right-click handoff.
+    /// Routes a solo-mode right-click at window-local logical `pos` in `screen_rect` for the
+    /// zoom-stage direct/split handoffs; mirrors normal egui routing in `handle_input`/`draw_image`.
     pub(crate) fn handle_solo_secondary_click(
         &mut self,
         pos: egui::Pos2,
@@ -92,8 +92,9 @@ impl ImageViewer {
         false
     }
 
-    /// Dispatches any solo-mode discrete action bound to `binding` (`MouseMiddle`, `Mouse4`, `Mouse5`)
-    /// captured while the floating zoom stage covered `main_hwnd`.
+    /// Dispatches solo-mode discrete actions bound to `binding` (`MouseMiddle`/`Mouse4`/`Mouse5`)
+    /// captured while the floating zoom stage covered `main_hwnd`: video-navigation priority
+    /// prev/next/play-pause while playing, then all solo-discrete actions; false if none/captured/modal/menu.
     pub(crate) fn dispatch_zoom_stage_mouse_button_action(
         &mut self,
         binding: InputBinding,
@@ -174,8 +175,8 @@ impl ImageViewer {
         true
     }
 
-    /// Converts the live OS cursor position to window-local logical coordinates when egui's
-    /// pointer position is `None` (e.g., right after an overlay hides without mouse movement).
+    /// Live OS cursor position in window-local logical coordinates for frames where egui's
+    /// pointer position is `None`; uses the HWND rect on Windows, None when outside `screen_rect`.
     pub(crate) fn live_cursor_pos_in_window(
         &self,
         ctx: &egui::Context,
@@ -210,11 +211,11 @@ impl ImageViewer {
         screen_rect.contains(local).then_some(local)
     }
 
-    /// Handle keyboard and mouse input
+    /// Per-frame keyboard, mouse-button and wheel dispatch for all modes.
     pub(crate) fn handle_input(&mut self, ctx: &egui::Context) {
-        // A Settings → Shortcuts capture modal owns the keyboard/mouse: no viewer
-        // shortcut, mark toggle, history step, or wheel navigation may fire while the
-        // user is recording a binding.
+        // A Settings → "Capture Input" row capture (`settings.capture`) owns the
+        // keyboard/mouse: no viewer shortcut, mark toggle, history step, or wheel navigation
+        // may fire while a binding is being recorded.
         if self.input_capture_active() {
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
             self.solo_scroll_tick_accumulator = 0.0;
@@ -223,7 +224,7 @@ impl ImageViewer {
         }
 
         // Esc cancels a pending folder jump even before the delayed modal appears; once
-        // the modal is visible, Back/Esc are the only input that may cancel it.
+        // the modal is visible, only its Back button or Esc cancels it.
         if self.pending_folder_navigation.is_some()
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
         {
@@ -235,8 +236,8 @@ impl ImageViewer {
             return;
         }
 
-        // Once the modal is visible it owns all viewer input: only its Back button may
-        // cancel the pending jump.
+        // Once the modal is visible it owns all viewer input (return early); Esc above and the
+        // overlay's Back button are the only ways to cancel the pending jump.
         if self.folder_loading_overlay_visible() {
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
             self.solo_scroll_tick_accumulator = 0.0;
@@ -249,7 +250,7 @@ impl ImageViewer {
             return;
         }
 
-        // The address field owns the keyboard while it is being edited.
+        // The breadcrumb address field owns the keyboard while it is being edited.
         if self.breadcrumb_edit_active {
             self.paste_shortcut_ctrl_v_was_down = windows_ctrl_v_shortcut_down();
             return;
@@ -263,9 +264,9 @@ impl ImageViewer {
             return;
         }
 
-        // Escape belongs to an open video track popup: it closes that popup instead of running
-        // the Escape binding (which is Exit by default). The popup's own Escape handling runs
-        // while drawing, later in this frame, so it is closed here instead.
+        // Escape belongs to an open video-track / WebP-FPS popup (`video_track_popup_active`):
+        // close all popups here instead of running the Escape binding (Exit by default). The
+        // popups' own Escape handling runs later while drawing, so it is handled here first.
         if self.video_track_popup_active(ctx)
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
         {
@@ -274,7 +275,7 @@ impl ImageViewer {
             return;
         }
 
-        // Ctrl+Z / Ctrl+Y outrank every mode's own bindings.
+        // Undo/Redo bindings (default Ctrl+Z / Ctrl+Y) outrank every mode's own bindings.
         if self.try_handle_history_shortcuts(ctx) {
             return;
         }
@@ -302,7 +303,7 @@ impl ImageViewer {
             }
         }
 
-        // Collect actions to run (we can't mutate self inside ctx.input closure)
+        // Collected inside the ctx.input closure below (cannot mutate self there), run after.
         let mut actions_to_run: Vec<Action> = Vec::new();
         let mut strip_item_open_from_strip = false;
         let mut strip_item_open_pointer_pos: Option<egui::Pos2> = None;
@@ -323,10 +324,10 @@ impl ImageViewer {
             None
         };
 
-        // Discrete scroll-bound actions (e.g. Next/Previous file on the wheel) fire
-        // once per physical notch: egui reports a smooth-scroll tail for ~13 frames
-        // per notch, so gating on `smooth_scroll_delta` alone skipped many files
-        // per tick. Accumulate raw wheel steps into whole ticks instead.
+        // Discrete scroll-bound actions (e.g. Next/Previous file on the wheel) fire once per
+        // physical notch: egui smooths one notch into a `smooth_scroll_delta` tail over many
+        // frames, so a sign test skipped several files per tick. Accumulate raw wheel steps
+        // into whole ticks instead.
         let scroll_guards_ok = !self.mode().is_strip()
             && !slider_wheel_guard_active
             && !self.pointer_over_shortcut_blocking_ui(
@@ -338,22 +339,22 @@ impl ImageViewer {
             if scroll_guards_ok {
                 let (raw_scroll_steps, raw_scroll_steps_x) = ctx.input(|i| {
                     let steps = self.wheel_steps_from_input(i, |unit, value, points| match unit {
-                        // One physical detent arrives as 1.0 line units: winit
-                        // divides the Windows wheel delta (120 per notch) by
-                        // WHEEL_DELTA, so a single click is exactly one tick.
+                        // One physical notch arrives as 1.0 Line unit: winit divides the Windows
+                        // wheel delta (WHEEL_DELTA = 120 per notch) by WHEEL_DELTA, so one
+                        // click is exactly one tick.
                         egui::MouseWheelUnit::Line => value,
                         egui::MouseWheelUnit::Page => value,
                         egui::MouseWheelUnit::Point => value / points,
                     });
-                    // Only plain wheel events: the modifier buckets stay for the
-                    // modified-wheel handlers in draw paths.
+                    // Plain wheel buckets only; modified buckets stay for the draw-path wheel
+                    // handlers.
                     (steps.y, steps.x)
                 });
                 let (up, down) = Self::discrete_scroll_tick_counts(
                     &mut self.solo_scroll_tick_accumulator,
                     raw_scroll_steps,
                 );
-                // Positive x steps are scroll_right ticks (see binding_triggered).
+                // Positive x steps are scroll_right ticks (returned as (right, left)).
                 let (right, left) = Self::discrete_scroll_tick_counts(
                     &mut self.solo_scroll_tick_accumulator_x,
                     raw_scroll_steps_x,
@@ -431,7 +432,7 @@ impl ImageViewer {
                 return;
             }
 
-            // Check discrete bindings that are not handled by dedicated pointer or hold logic.
+            // Discrete bindings not handled by dedicated pointer/hold logic.
             for (action, bindings) in &self.config.action_bindings {
                 let action = *action;
 
@@ -644,8 +645,8 @@ impl ImageViewer {
                         right_click_toggle_fullscreen = true;
                         return;
                     } else {
-                        // Center region: toggle play/pause for videos, do nothing for images
-                        // We'll handle this outside the closure since we need &mut self
+                        // Center region: video/animated-GIF play-pause is handled after this
+                        // closure (needs &mut self); static images do nothing.
                     }
                 }
             }
@@ -684,7 +685,7 @@ impl ImageViewer {
             return;
         }
 
-        // Handle center right-click for video/GIF play/pause toggle (but not over video controls)
+        // Center right-click toggles video playback or animated-GIF pause unless blocking UI owns the point.
         let has_animated_gif =
             self.mode().is_solo() && self.image.as_ref().map_or(false, |img| img.is_animated());
 
@@ -719,17 +720,17 @@ impl ImageViewer {
             if matches!(self.current_media_type, Some(MediaType::Video)) {
                 self.try_toggle_solo_video_play_pause();
             } else if has_animated_gif {
-                // Toggle GIF pause state
+                // Animated GIF center click toggles pause.
                 self.gif_paused = !self.gif_paused;
             }
         }
 
-        // Run all collected actions
+        // Run collected actions (after the ctx.input borrows above).
         for action in actions_to_run {
             self.run_action(action);
         }
 
-        // Backward-compatible fallback: treat Enter as fullscreen toggle when unbound.
+        // Fallback: Enter toggles fullscreen when ToggleFullscreen has no Enter binding.
         let enter_pressed = ctx.input(|i| self.main_key_pressed(egui::Key::Enter, i));
         let enter_bound = self.config.action_uses_binding(
             Action::ToggleFullscreen,
@@ -739,9 +740,9 @@ impl ImageViewer {
             self.request_shortcut_fullscreen_toggle();
         }
 
-        // Handle mode-specific navigation keys.
-        // - Manga fullscreen: retain manga-specific paging behavior.
-        // - Floating/normal fullscreen: PageUp/PageDown/Home/End navigate files.
+        // Mode-specific navigation: strip modes keep manga paging/pan/repeat bindings (masonry
+        // pan_* vs long-strip paging); solo modes add PageUp/PageDown fallbacks (Home/End ran in
+        // the binding loop above via FirstImage/LastImage) plus previous/next mouse-repeat.
         if self.mode().is_strip() {
             self.prev_image_mouse_repeat_at = None;
             self.next_image_mouse_repeat_at = None;

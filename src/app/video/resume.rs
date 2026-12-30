@@ -1,4 +1,5 @@
-//! Video resume positions across modes.
+//! Video resume positions and Solo<->strip handoff: resume timestamp capture, live player /
+//! texture / animation transfer across mode switches, resume seeks, and offscreen preview pruning.
 
 #![allow(unused_imports)]
 
@@ -28,12 +29,12 @@ impl ImageViewer {
         }
     }
 
-    /// Animated-image counterpart of the video texture/player capture: take the Solo
-    /// animation (recording its frame as the resume point) and leave a one-frame stub so
-    /// mode-switch placeholder/dimension logic keeps working. The captured image installs
-    /// into the manga entry only after the strip-entry refresh, which clears runtime
-    /// caches — installing earlier would lose it (video captures install here for the
-    /// same reason).
+    /// Animated-image counterpart of the video capture: record the current frame in
+    /// `manga_anim_resume_by_path`, swap `self.image` for a one-frame stub (placeholder/dimension
+    /// logic keeps working) and return the original animation. Install only via
+    /// `install_captured_solo_anim` after the strip-entry refresh — its runtime-cache clear wipes
+    /// `manga_animated_images` (video captures split the same way). `None` unless `image` has
+    /// frames and is animated or streaming (`anim_stream_rx`).
     pub(crate) fn capture_solo_anim_for_manga_return(
         &mut self,
     ) -> Option<(PathBuf, crate::image_loader::LoadedImage)> {
@@ -73,8 +74,8 @@ impl ImageViewer {
         }
     }
 
-    /// Immediate capture+install, for Solo-internal navigation (no strip-entry refresh
-    /// follows, so nothing wipes the transfer).
+    /// Immediate capture + `install_captured_solo_anim`, for Solo-internal navigation
+    /// (`load_media_internal` path switch): no strip-entry refresh follows to wipe the transfer.
     pub(crate) fn sync_solo_anim_position_to_manga_resume(&mut self) {
         let captured = self.capture_solo_anim_for_manga_return();
         self.install_captured_solo_anim(captured);
@@ -110,6 +111,8 @@ impl ImageViewer {
         }
     }
 
+    /// Captures the Solo video surface for the strip return: `Some(texture)` + `video_texture_dims`,
+    /// else `(path, None, w, h)` from `solo_video_gpu_surface`; `None` unless the source path matches.
     pub(crate) fn capture_solo_video_texture_for_manga_return(
         &self,
     ) -> Option<(PathBuf, Option<egui::TextureHandle>, u32, u32)> {
@@ -145,6 +148,7 @@ impl ImageViewer {
         Some((source_path, None, width, height))
     }
 
+    /// Resume unless the focused video was manually paused; unfocused paused tiles auto-resume.
     pub(crate) fn should_resume_handed_off_strip_video_in_solo(
         was_playing: bool,
         was_focused: bool,
@@ -152,12 +156,11 @@ impl ImageViewer {
         was_playing || !was_focused
     }
 
-    /// Extract a live strip/grid video player (`LongStrip`, `Masonry`, or `Gallery`) for direct
-    /// handoff into solo mode without tearing down and cold-restarting the decoder pipeline.
-    ///
-    /// Tile-scaled players from grid modes (`player.is_scaled_output()`) are still handed off for
-    /// 0ms continuity and flagged with `needs_full_res_upgrade` so solo silently hot-upgrades to
-    /// native resolution in the background.
+    /// Extract a live strip/grid video player (`LongStrip`, `Masonry`, or `Gallery`) into
+    /// `pending_solo_video_handoff` for handoff without a cold decoder restart. No-op unless
+    /// `index` matches a player whose path is `target_path`; clears any stale handoff.
+    /// Tile-scaled grid players (`player.is_scaled_output()`) still hand off for 0ms continuity,
+    /// flagged `needs_full_res_upgrade` for the background native-resolution upgrade in `media/load.rs`.
     pub(crate) fn prepare_solo_video_handoff_from_strip(
         &mut self,
         index: usize,
@@ -245,6 +248,9 @@ impl ImageViewer {
         true
     }
 
+    /// Installs a captured Solo video surface on the manga entry for `path`: `Some(texture)`
+    /// replaces any GPU surface; `None` moves `solo_video_gpu_surface` from Solo to
+    /// `Manga(index)` (an unknown `path` clears the Solo surface when `texture` is `None`).
     pub(crate) fn install_manga_video_texture_for_path(
         &mut self,
         path: PathBuf,

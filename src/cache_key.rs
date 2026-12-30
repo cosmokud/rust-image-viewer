@@ -1,16 +1,17 @@
 //! Single owner of cache-key identity: path -> key string.
 //!
-//! Resolution (absolute kept as-is, relative canonicalized), lossy `String`, Windows case folding,
-//! empty rejection and suffix spelling all live here.
+//! Resolution: absolute paths are kept verbatim; relative paths are `canonicalize()`d, falling
+//! back to the raw spelling on failure. Then lossy `String`, Windows lowercasing, empty rejection
+//! and the scope suffix.
 //!
-//! Only the *suffix* may differ between caches. `KeyScope::Bare` must stay byte-identical to what
-//! redb already persists on users' disks (metadata + folder-travel tables) -> no prefix stripping,
-//! no separator normalization, no added folding.
+//! Only the *suffix* may differ between caches. `KeyScope::Bare` is persisted in redb (metadata
+//! keys + folder-travel record path bytes) and must stay byte-identical to existing users' data:
+//! no prefix stripping, no separator normalization, no added folding, no schema change.
 
 use std::path::Path;
 
-/// Size and modification time of a file, as the identity a cache entry is validated against.
-/// Returns `None` when the file cannot be stat'ed: callers must then treat the entry as stale.
+/// `(file_len_bytes, mtime_nanos_since_unix_epoch as u64)` identity a cache entry is validated
+/// against. `None` if metadata/mtime is unreadable or pre-epoch: callers treat the entry as stale.
 pub fn file_identity(path: &Path) -> Option<(u64, u64)> {
     let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?;
@@ -20,10 +21,12 @@ pub fn file_identity(path: &Path) -> Option<(u64, u64)> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyScope {
+    /// Persisted redb key (metadata cache keys, folder-travel record path bytes): frozen spelling.
     Bare,
-    /// Clamped to >=1; in-memory only, but `#ts{side}` spelling is embedded in texture ids.
+    /// `#ts{side}` suffix, side clamped to >=1. In-memory only: decoded-image / texture cache
+    /// keys and `<kind>:{key}` egui texture names for `texture_upload::upload`; never persisted.
     TextureSide(u32),
-    /// `layout` is the caller's layout name, emitted verbatim after `#`.
+    /// `#<layout>` suffix; `layout` is the caller's layout name, emitted verbatim.
     TravelLayout(&'static str),
 }
 
@@ -55,7 +58,8 @@ pub fn key(path: &Path, scope: KeyScope) -> Option<String> {
 mod tests {
     use super::*;
 
-    // Absent dir -> no canonicalize, so the key is the spelling itself; no temp/link privileges.
+    // Nonexistent path: canonicalize fails and `key` falls back to the raw spelling, so tests
+    // need no temp dir or symlink privileges.
     fn absent_path() -> std::path::PathBuf {
         std::env::temp_dir()
             .join("riv-cache-key-absent")
@@ -80,8 +84,9 @@ mod tests {
         );
     }
 
-    // shortcut: Windows keys from absolute paths skip canonicalize, so they lack the `\\?\`
-    // verbatim prefix that relative keys carry. Upgrade only with a schema-compat decision.
+    // Windows: absolute paths skip canonicalize, so only relative (canonicalized) keys carry the
+    // `\\?\` verbatim prefix and the raw comparison needs trimming. Changing this spelling would
+    // change persisted `Bare` keys -> schema-compat decision required.
     #[test]
     fn relative_and_absolute_spellings_converge() {
         let rel = Path::new("Cargo.toml");

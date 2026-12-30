@@ -1,4 +1,4 @@
-//! Extension matching helpers.
+//! Extension matching helpers (case-insensitive, extension only, no filesystem access).
 
 #![allow(unused_imports)]
 
@@ -31,6 +31,8 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
+/// Case-insensitive match of the path's extension against any candidate; `false` when there
+/// is no extension or it is not valid UTF-8.
 pub(crate) fn extension_matches(path: &Path, candidates: &[&str]) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -47,11 +49,13 @@ pub(crate) fn is_raw_extension(path: &Path) -> bool {
     extension_matches(path, RAW_IMAGE_EXTENSIONS)
 }
 
-/// Alias kept for callers that ask about the file rather than its extension.
+/// Alias of [`is_raw_extension`] for callers that ask about the file rather than its extension.
 pub(crate) fn is_raw_image(path: &Path) -> bool {
     is_raw_extension(path)
 }
 
+/// Case-insensitive single-extension check; `false` when there is no extension or it is not
+/// valid UTF-8.
 pub(crate) fn extension_is(path: &Path, candidate: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())

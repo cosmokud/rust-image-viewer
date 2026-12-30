@@ -1,4 +1,4 @@
-//! WebP frame-rate override controls.
+//! Solo-mode (non-strip) animated-image seekbar and playback controls (GIF/WebP/APNG).
 
 #![allow(unused_imports)]
 
@@ -6,7 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Draw GIF seekbar and controls for non-manga mode
+    /// Solo-mode animated seekbar/control row: scrub, play/pause, prev/next, frame/time label,
+    /// and the custom-FPS popup for GIF/WebP/APNG paths.
     pub(crate) fn draw_gif_seekbar_inner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let chrome = chrome_palette_for_ui(ui);
         let Some(ref img) = self.image else {
@@ -19,6 +20,8 @@ impl ImageViewer {
         let frame_count = img.frame_count();
         let current_frame = img.current_frame_index();
         let total_duration_ms = img.total_duration_ms();
+        // While streaming, `frame_count()` only counts decoded frames; keep a monotonic bar span
+        // in `anim_seekbar_total_frames` (at least playhead + 1) so the drawn span never shrinks.
         let mut display_frame_count = frame_count;
         if !self.anim_stream_done {
             let base = self.anim_seekbar_total_frames.unwrap_or(frame_count.max(1));
@@ -42,7 +45,6 @@ impl ImageViewer {
         let mut file_navigation_requested: Option<VideoFileNavigation> = None;
 
         ui.vertical(|ui| {
-            // === Seek bar (top row) ===
             let seek_bar_height = 6.0;
             let available_width = ui.available_width();
             let (seek_rect, seek_response) = ui.allocate_exact_size(
@@ -58,11 +60,9 @@ impl ImageViewer {
                 egui::Vec2::new(seek_rect.width(), seek_bar_height),
             );
 
-            // Background bar
             ui.painter()
                 .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
-            // Progress bar
             let display_fraction = if self.gif_seeking {
                 self.gif_seek_preview_frame
                     .map(|f| f as f32 / (display_frame_count - 1).max(1) as f32)
@@ -78,10 +78,8 @@ impl ImageViewer {
                 );
                 ui.painter()
                     .rect_filled(progress_rect, 3.0, chrome.gif_progress);
-                // Green for GIF
             }
 
-            // Seek handle
             let handle_x = bar_inner.min.x + progress_width;
             let handle_center = egui::pos2(handle_x, bar_inner.center().y);
             let handle_radius = if seek_response.hovered() || seek_response.dragged() {
@@ -92,7 +90,6 @@ impl ImageViewer {
             ui.painter()
                 .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
-            // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
             let primary_released =
                 ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -111,7 +108,8 @@ impl ImageViewer {
                     let target_frame = ((frame_count - 1) as f32 * seek_fraction).round() as usize;
                     self.gif_seek_preview_frame = Some(target_frame);
 
-                    // Update the actual frame
+                    // Seek targets index decoded frames only (`frame_count`), while the drawn
+                    // bar span uses `display_frame_count` during streaming.
                     if let Some(ref mut img) = self.image {
                         img.set_frame(target_frame);
                         self.texture = None; // Force texture rebuild
@@ -140,9 +138,7 @@ impl ImageViewer {
 
             ui.add_space(4.0);
 
-            // === Bottom row: controls ===
             ui.horizontal(|ui| {
-                // Play/Pause button
                 let play_btn = Self::video_control_icon_button(
                     ui,
                     if self.gif_paused {
@@ -185,7 +181,6 @@ impl ImageViewer {
 
                 ui.add_space(8.0);
 
-                // Frame display
                 let duration_secs = total_duration_ms as f64 / 1000.0;
                 let current_time = (position_fraction as f64 * duration_secs).max(0.0);
                 ui.label(
@@ -200,7 +195,6 @@ impl ImageViewer {
                     .size(12.0),
                 );
 
-                // Animated image indicator on right
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(animated_label)

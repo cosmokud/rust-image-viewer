@@ -1,4 +1,4 @@
-//! The shared animation interface over GIF and animated WebP.
+//! Playback/seek interface over `LoadedImage` animation storage (full or GIF-windowed; GIF, WebP, APNG).
 
 #![allow(unused_imports)]
 
@@ -32,12 +32,12 @@ use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
 impl LoadedImage {
-    /// Check if this is an animated image
+    /// True when the image reports more than one frame.
     pub fn is_animated(&self) -> bool {
         self.frame_count() > 1
     }
 
-    /// Get total number of frames
+    /// Total frame count of the whole animation (not just the current GIF window).
     pub fn frame_count(&self) -> usize {
         match &self.animation_storage {
             AnimationStorage::FullyDecoded => self.frames.len(),
@@ -45,7 +45,7 @@ impl LoadedImage {
         }
     }
 
-    /// Get total duration of the animation in milliseconds
+    /// Sum of every frame's delay in ms across the whole animation.
     pub fn total_duration_ms(&self) -> u32 {
         match &self.animation_storage {
             AnimationStorage::FullyDecoded => self.frames.iter().map(|f| f.delay_ms).sum(),
@@ -53,7 +53,7 @@ impl LoadedImage {
         }
     }
 
-    /// Get current frame index
+    /// Current frame index: relative in `FullyDecoded`; absolute in `GifWindow`.
     pub fn current_frame_index(&self) -> usize {
         match &self.animation_storage {
             AnimationStorage::FullyDecoded => self.current_frame,
@@ -61,7 +61,7 @@ impl LoadedImage {
         }
     }
 
-    /// Set current frame index directly (for seeking)
+    /// Seek to `frame_index` (clamped to the last frame) and restart the frame timer.
     pub fn set_frame(&mut self, frame_index: usize) {
         match &mut self.animation_storage {
             AnimationStorage::FullyDecoded => {
@@ -79,11 +79,9 @@ impl LoadedImage {
                 let target_global = frame_index.min(state.total_frames - 1);
                 let window_end = state.window_start.saturating_add(self.frames.len());
                 if target_global < state.window_start || target_global >= window_end {
-                    // A window crossing used to re-decode from frame 0 right here, on the
-                    // UI thread: a multi-hundred-ms freeze every window during playback.
-                    // The next window is now decoded in the background while the current
-                    // one plays; take it when it covers the target, and only fall back to
-                    // the synchronous decode for seeks the prefetch did not anticipate.
+                    // Anticipated crossings must not re-decode on the UI thread: take a ready
+                    // prefetched window covering `target_global`, wait for an in-flight prefetch
+                    // that starts at/before the target, else fall back to a synchronous decode.
                     match Self::take_gif_prefetched_window(state, target_global) {
                         Some((start, decoded)) => {
                             let decoded_len = decoded.len();
@@ -123,8 +121,8 @@ impl LoadedImage {
                     }
                 }
 
-                // Second half of the window: start decoding the next one in the background
-                // so it is ready before playback crosses into it.
+                // Within the last half of the window, prefetch the next window so it is
+                // ready before playback crosses into it.
                 if !self.frames.is_empty() {
                     let relative = target_global.saturating_sub(state.window_start);
                     let frames_len = self.frames.len();
@@ -143,9 +141,8 @@ impl LoadedImage {
         }
     }
 
-    /// Record a freshly installed window, clamping the promised frame count to a truncated
-    /// file's real end. Without the clamp, every following animation step would see a window
-    /// shorter than requested and re-decode the tail again: a full stream decode per tick.
+    /// Record a freshly installed window; on a truncated file clamp `total_frames` and
+    /// `frame_delays_ms` to the real end, else every tick re-decodes the tail (stream decode/tick).
     fn note_gif_window_installed(state: &mut GifWindowState, start: usize, decoded_len: usize) {
         if state.truncated && decoded_len < state.window_size {
             let last_global = start.saturating_add(decoded_len);
@@ -157,8 +154,8 @@ impl LoadedImage {
         state.window_start = start;
     }
 
-    /// Global frame the window after the current one starts at, mirroring the crossing
-    /// arithmetic in `set_frame` (and the wrap to frame 0 at the end of the loop).
+    /// Global frame where the window after the current one starts, mirroring `set_frame`'s
+    /// crossing arithmetic; `Some(0)` wraps after the last window, `None` if it does not advance.
     fn gif_next_window_start(state: &GifWindowState, frames_len: usize) -> Option<usize> {
         let window_end = state.window_start.saturating_add(frames_len);
         if window_end >= state.total_frames {
@@ -171,6 +168,7 @@ impl LoadedImage {
         (start > state.window_start).then_some(start)
     }
 
+    /// Drain a finished background decode into `prefetched`; a disconnected worker counts as none.
     fn poll_gif_window_prefetch(state: &mut GifWindowState) {
         if state.prefetched.is_some() {
             return;
@@ -228,9 +226,8 @@ impl LoadedImage {
         state.prefetch_start = Some(start);
     }
 
-    /// The prefetched window covering `target`, if one is ready. When the background decode
-    /// for a covering window is still in flight, wait for that worker instead of starting a
-    /// second, synchronous decode of the same range on this thread.
+    /// The prefetched window covering `target`, if ready. If the in-flight prefetch starts at or
+    /// before `target`, block on its worker instead of duplicate-decoding; non-covering results drop.
     fn take_gif_prefetched_window(
         state: &mut GifWindowState,
         target: usize,
@@ -254,13 +251,13 @@ impl LoadedImage {
         None
     }
 
-    /// Get current position as a fraction (0.0 to 1.0) based on frame index
+    /// Playback position as a fraction of total duration (0.0..=1.0); falls back to
+    /// `current_frame_index / (frame_count - 1)` when the delays sum to zero.
     pub fn position_fraction(&self) -> f64 {
         if self.frame_count() <= 1 {
             return 0.0;
         }
 
-        // Calculate position based on cumulative time of frames before current
         let total_duration = self.total_duration_ms() as f64;
         if total_duration <= 0.0 {
             return self.current_frame_index() as f64 / (self.frame_count() - 1) as f64;
@@ -283,6 +280,7 @@ impl LoadedImage {
         cumulative_time / total_duration
     }
 
+    /// Delay of the current frame in ms; 100 ms fallback when the index has no stored delay.
     pub fn current_delay_ms(&self) -> u32 {
         match &self.animation_storage {
             AnimationStorage::FullyDecoded => self
@@ -302,7 +300,7 @@ impl LoadedImage {
         self.set_frame(0);
     }
 
-    /// Update animation frame if needed, returns true if frame changed
+    /// Advance to the next frame (wrapping) once the current frame's delay elapsed; true if changed.
     pub fn update_animation(&mut self) -> bool {
         if !self.is_animated() {
             return false;
@@ -318,7 +316,7 @@ impl LoadedImage {
         }
     }
 
-    /// Get the current frame
+    /// Frame at `current_frame`; panics if `frames` is empty.
     pub fn current_frame_data(&self) -> &ImageFrame {
         &self.frames[self.current_frame]
     }

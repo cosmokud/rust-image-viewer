@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
+    /// Backoff: `PRELOAD_RETRY_BASE_DELAY_MS << min(attempts - 1, 6)`, capped at `PRELOAD_RETRY_MAX_DELAY_MS`.
     pub(crate) fn retry_backoff_for_attempt(attempts: u8) -> Duration {
         let shift = attempts.saturating_sub(1).min(6) as u32;
         let factor = 1u64 << shift;
@@ -51,8 +52,8 @@ impl MangaLoader {
         loaded.remove(&index);
 
         let now = Instant::now();
-        // The stamp this failure happened at outlives the attempt count: once the budget is
-        // spent, an unchanged file must stay dead, and any change to the file must revive it.
+        // Keep the latest known stamp: after the budget is spent, unchanged = dead, changed = re-arm.
+        // `None` inherits the prior stamp so a stat failure cannot forge a file change.
         let stamp = stamp.or_else(|| retry.get(&index).and_then(|state| state.stamp));
         let attempts = retry
             .get(&index)
@@ -82,9 +83,9 @@ impl MangaLoader {
         Self::register_decode_failure_locked(&mut loaded, &mut retry, index, stamp);
     }
 
-    /// `rearm_failed_indices` over whatever is still blocked in this window, rate-limited per
-    /// index. Every prefetch pass goes through here, so a rewritten file comes back to life on
-    /// the next pass instead of waiting for the tile to be drawn.
+    /// `rearm_failed_indices` over indices in `[start, end)` at the retry ceiling; returns the rearmed
+    /// count. Called from `demand()` (skipped while `navigation_active`) and `prime()`; stamp re-reads
+    /// stay rate-limited per index inside `rearm_failed_indices`.
     pub(crate) fn rearm_failed_in_window(
         &mut self,
         image_list: &[PathBuf],
@@ -105,12 +106,10 @@ impl MangaLoader {
         self.rearm_failed_indices(image_list, blocked).len()
     }
 
-    /// A file rewritten since it failed is a different file: drop everything that memoizes the
-    /// failure so the next prefetch/draw request can decode it again.
-    ///
-    /// The stamp is re-read only for indices at the retry ceiling and at most once per
-    /// `FAILED_STAMP_RECHECK`; a broken but unchanged file therefore costs one `stat` per
-    /// interval and is never re-decoded, which is what kept corrupt GIFs pegging the CPU.
+    /// A rewritten file is a different file: drop everything memoizing the failure so the next
+    /// prefetch/draw request re-decodes it. Stamp re-reads happen only at the retry ceiling, at most
+    /// once per `FAILED_STAMP_RECHECK`, so an unchanged corrupt file costs one stat per interval and
+    /// is never re-decoded.
     pub fn rearm_failed_indices<I>(&mut self, image_list: &[PathBuf], indices: I) -> Vec<usize>
     where
         I: IntoIterator<Item = usize>,

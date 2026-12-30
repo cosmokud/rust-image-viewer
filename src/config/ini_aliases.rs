@@ -1,4 +1,4 @@
-//! The alias table: every accepted INI key and the field it maps to.
+//! Legacy `[Section]` INI spellings and the settings-registry key each routes to.
 
 #![allow(unused_imports)]
 
@@ -11,12 +11,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-/// Legacy ini spelling -> registry key. The registry then does the parsing, clamping and
-/// cross-key guards, so a legacy file and a preset file cannot diverge.
+/// `(section, lowercased key) -> registry key` for `Config::parse_ini`. Hits are parsed,
+/// clamped and cross-guarded by the registry (guards run after all lines land), so legacy
+/// INI and presets cannot diverge; misses fall through to `parse_ini`'s hand-written arms
+/// (legacy enum names, `[Shortcuts]`, `[State]`, per-channel RGB, retired keys ignored).
 ///
-/// The table is per section, and a spelling may appear in more than one section only when it
-/// must route to a different key there: `[Settings] controls_hide_delay` is the controls
-/// delay, `[Video] controls_hide_delay` is the legacy name for the bottom overlay delay.
+/// Lookup is exact per section (first match). `controls_hide_delay` maps differently in
+/// `[Settings]` vs `[Video]`; `show_fps`/`bottom_overlay_hide_delay` dual-list the same
+/// target. Targets must equal a `SETTINGS` key and self-alias (canonical keys parse only
+/// via this table); no spelling twice per section.
 pub(crate) const INI_ALIASES: [(IniSection, &[&str], &str); 111] = [
     (
         IniSection::Settings,

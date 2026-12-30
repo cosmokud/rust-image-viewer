@@ -33,12 +33,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Visible-index repair path: a high-priority retry for an in-view placeholder.
+    /// Visible-index repair path: high-priority retry for an in-view placeholder; returns `true`
+    /// when a new request was enqueued.
     ///
-    /// Refused once the retry ceiling is reached: every repair variant re-arms the index (the
-    /// `ForceReload`/`ResetState` repairs even drop its retry state), so without this guard the
-    /// UI's heal and quality-upgrade paths would re-queue a corrupt file on every pass. A
-    /// rewritten file is re-armed earlier, by `rearm_failed_indices`.
+    /// Refused at the retry ceiling except for videos whose revive budget re-opens (`grant_video_revive`):
+    /// `ForceReload`/`ResetState` clear retry state, so without this guard heal/quality-upgrade passes
+    /// would reset a corrupt file's budget. Rewritten files re-arm via `rearm_failed_indices`/X-mark refresh.
     pub fn retry_visible(&mut self, request: &VisibleRetry<'_>) -> bool {
         if self.retry_blocked(request.index) {
             // A video's spent thumbnail budget paces re-attempts instead of ending them: a visible
@@ -79,10 +79,9 @@ impl MangaLoader {
         )
     }
 
-    /// Force a high-priority retry for a visible item that is missing a texture.
-    ///
-    /// This is used as a self-healing path when UI detects an in-view placeholder
-    /// but loader bookkeeping says the item was already loaded.
+    /// Force a high-priority retry for a visible item missing a texture (also explicit quality
+    /// upgrades). Returns `true` only when a new `LoadRequest` was enqueued; a queued in-flight index
+    /// is promoted to `PRIORITY_URGENT_RETRY` (returns `false`), a running decode is left alone.
     pub(crate) fn request_visible_retry(
         &mut self,
         image_list: &[PathBuf],
@@ -102,9 +101,8 @@ impl MangaLoader {
         }
 
         if self.loading_indices.read().get(&index).copied() == Some(self.current_generation) {
-            // If the index is still waiting in the priority queue (e.g. queued earlier as
-            // off-screen speculative work), promote it immediately to urgent visible-retry
-            // priority so it jumps straight to the front of the queue.
+            // Still queued (e.g. earlier off-screen speculative work): promote to urgent
+            // visible-retry priority so it jumps to the front; a running decode is left alone.
             if self.scheduler.touch(&index, PRIORITY_URGENT_RETRY) {
                 self.scheduler.wake();
             }
@@ -125,10 +123,9 @@ impl MangaLoader {
         let target_texture_side =
             self.limit_target_texture_side_for_index(index, target_texture_side, max_texture_side);
 
-        // Visible placeholder takes precedence over potentially stale loaded bookkeeping.
-        // The UI only calls this for in-view placeholders or explicit quality upgrades, so
-        // we intentionally bypass loaded-side short-circuits here to avoid wedging tiles
-        // after cache eviction/downgrade races.
+        // Bypass loaded-side short-circuits: callers only reach here for in-view placeholders
+        // or explicit quality upgrades, and stale loaded bookkeeping after cache
+        // eviction/downgrade races would otherwise wedge the tile.
         self.loaded_levels.write().remove(&index);
 
         let (request_downscale_filter, request_gif_filter) = if force_triangle_filters {
@@ -151,11 +148,11 @@ impl MangaLoader {
         };
 
         // The repair band sits above the viewport band: the loader thinks this tile is done,
-        // so it must be re-decoded before any fresh visible work. `enqueue_load` records
-        // `loading_indices` before submitting to the scheduler so fast workers cannot race it.
-        // Keep `retry_state` intact until a decode actually succeeds (`coordinator::publish_one`
-        // clears it on usable pixels); wiping it here reset `attempts` to 0 on every retry and
-        // prevented corrupt media from ever reaching `PRELOAD_RETRY_MAX_ATTEMPTS`.
+        // so it must re-decode before fresh visible work. `enqueue_load` records `loading_indices`
+        // before `scheduler.submit` wakes the coordinator so fast workers cannot race it.
+        // Keep `retry_state` intact until a decode succeeds: the coordinator worker removes it
+        // under the lock when usable pixels are published (`try_send` Ok + generation re-check);
+        // wiping it here reset `attempts` to 0 and kept corrupt media below the ceiling forever.
         self.enqueue_load(PRIORITY_URGENT_RETRY, req);
         self.stats.images_pending = self.loading_indices.read().len();
         true

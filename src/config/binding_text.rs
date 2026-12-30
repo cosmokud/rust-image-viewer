@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+/// Comma-separated list -> deduped bindings in first-seen order. Invalid tokens are silently
+/// skipped (legacy INI tolerance; the registry's `set_text` rejects them instead).
 pub(crate) fn parse_binding_list(value: &str) -> Vec<InputBinding> {
     let mut bindings = Vec::new();
 
@@ -26,7 +28,9 @@ pub(crate) fn parse_binding_list(value: &str) -> Vec<InputBinding> {
     bindings
 }
 
-/// Convert InputBinding back to string representation
+/// Canonical text form: modifiers in ctrl/shift/alt order, keys as lowercase `Debug`.
+/// Empty modifier sets collapse to the bare token (`NumpadKey` always carries a modifier
+/// struct, so this is what keeps plain `numpad1` round-tripping).
 pub(crate) fn binding_to_string(binding: &InputBinding) -> String {
     match binding {
         InputBinding::Key(key) => key_to_string(key),
@@ -100,6 +104,8 @@ pub(crate) fn optional_shortcut_modifier_to_string(modifier: Option<&ShortcutMod
         .unwrap_or_else(|| "none".to_string())
 }
 
+/// `Debug` lowercased must stay inside `parse_key`'s vocabulary for round-trips; keys whose
+/// egui name `parse_key` lacks (e.g. Comma/Period/Slash) would not parse back.
 pub(crate) fn key_to_string(key: &egui::Key) -> String {
     format!("{:?}", key).to_lowercase()
 }

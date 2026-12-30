@@ -33,7 +33,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Pending counts for repaint scheduling. Authoritative source for "are we still loading?".
+    /// Raw in-flight/queued counts for repaint pacing (`loads` = `loading_indices.len()`, channel
+    /// depths for decoded/dimension results, `dimension_probes` = `dim_pending.len()`). Not a demand
+    /// signal; pair with `demand_outstanding`.
     pub fn backlog(&self) -> Backlog {
         Backlog {
             loads: self.loading_indices.read().len(),
@@ -43,8 +45,8 @@ impl MangaLoader {
         }
     }
 
-    /// Screen-priority queue counters for the diag overlay: decodes queued right now, plus how
-    /// many the screen policy has dropped and re-keyed since the loader started.
+    /// `WorkQueue::stats` for the diag overlay: `queued` now; `dropped` from rekey removals/trim
+    /// (`clear` not counted); `rekeyed` priority changes via `rekey` only (not `touch`/`submit`).
     pub fn screen_priority_stats(&self) -> crate::work_queue::QueueStats {
         self.scheduler.stats()
     }
@@ -57,10 +59,11 @@ impl MangaLoader {
         )
     }
 
-    /// True when a visible index still needs a request: not in flight and no loaded level
-    /// reaching the target side. `backlog` only counts in-flight work, so a caller that pumps
-    /// the preload queue off `backlog` alone stalls once batches are dropped (generation
-    /// change, full result channel) and needs pointer input to recover. Level-triggered signal.
+    /// True when a visible index still needs a request: supported, not in flight for the active
+    /// generation, no loaded level reaching the target, not in gate backoff, not at the retry
+    /// ceiling for images (videos stay outstanding while `video_revive_due`). A non-terminal retry
+    /// backoff still reports true so the pump polls until `next_retry_at`. Level-triggered: `backlog`
+    /// counts only in-flight work, so pumping off it alone stalls after dropped batches.
     pub fn demand_outstanding(
         &self,
         image_list: &[PathBuf],
@@ -81,7 +84,7 @@ impl MangaLoader {
                 return false;
             }
 
-            // Same skip gates as `prefetch`, so this is true only while a request is issuable.
+            // Shares prefetch's skip gates; an active non-terminal retry backoff still counts here.
             if loading.get(&idx).copied() == Some(self.current_generation) {
                 return false;
             }
@@ -120,20 +123,16 @@ impl MangaLoader {
         })
     }
 
-    /// Cheap "is any tile pacing the gate at all" probe: one map scan, no visible-set work, so the
-    /// idle frame path can skip the spatial query entirely.
+    /// Cheap "any tile pacing the gate" map scan; the idle path skips the spatial query when false.
     pub fn probe_gate_pacing(&self, now: Instant) -> bool {
         self.probe_blocked
             .values()
             .any(|state| now < state.next_probe_at)
     }
 
-    /// Remaining backoff of the soonest-usable visible tile the gate already blocked, `ZERO` when
-    /// one is usable right now. `None` when no visible tile is gate-blocked.
-    ///
-    /// The remaining time is the whole reason this returns a duration: the frame loop parks
-    /// between attempts and wakes exactly when the next one becomes issuable, instead of pumping
-    /// a full-frame repaint for the whole backoff window.
+    /// Remaining wait of the soonest-usable visible tile the gate blocked; `ZERO` when one is usable
+    /// now, `None` when no visible tile is gate-blocked. Returning the duration lets the frame loop
+    /// park and wake at the exact deadline instead of pumping a repaint for the whole backoff window.
     pub fn probe_blocked_visible_wake(
         &self,
         visible_indices: &[usize],
@@ -150,8 +149,7 @@ impl MangaLoader {
             .min()
     }
 
-    /// True while the probe gate or revive schedule paces a video thumbnail attempt. Hover is
-    /// only worth a pointer hit test when at least one tile is pacing.
+    /// True while the probe gate or revive schedule paces any video thumbnail (hover hit-test gate).
     pub fn video_thumbnail_pacing(&self, now: Instant) -> bool {
         self.probe_blocked
             .values()

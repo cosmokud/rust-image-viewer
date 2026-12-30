@@ -1,9 +1,9 @@
-//! High-performance Image & Video Viewer for Windows 11
+//! High-performance Image & Video Viewer for Windows 10/11
 //! Built with Rust + egui (eframe) + GStreamer
 //!
-//! This file only wires the crate together: module declarations, the global
-//! allocator, and the re-exports the crate root provides (`main()` is
-//! [`app::bootstrap::main`]). Everything else lives in [`app`].
+//! Crate-root wiring only: module declarations and the conditional mimalloc
+//! `#[global_allocator]`; `main()` is [`app::bootstrap::main`], pulled into the crate root via
+//! `pub(crate) use app::*;`. Everything else lives in [`app`].
 
 #![windows_subsystem = "windows"]
 

@@ -1,4 +1,4 @@
-//! Candidate ordering for a codec's caps, including forced software and hardware tiers.
+//! Decoder candidate enumeration for `--probe-video` and hardware-tier demotion selection.
 
 #![allow(unused_imports)]
 
@@ -33,8 +33,8 @@ pub struct DecoderCandidate {
 }
 
 /// Every installed video/audio decoder factory whose sink templates accept `codec_caps`, highest
-/// rank first. Enumerated from the registry, not from the rank table, so a demoted factory still
-/// shows up (rank NONE + reason) instead of disappearing.
+/// rank first. Enumerated from the live registry (`Rank::NONE` minimum), so a demoted factory
+/// still shows up as rank NONE + reason instead of disappearing.
 pub fn decoder_candidates_for(codec_caps: &gst::Caps) -> Vec<DecoderCandidate> {
     let types = gst::ElementFactoryType::DECODER
         | gst::ElementFactoryType::MEDIA_VIDEO
@@ -63,7 +63,7 @@ pub fn decoder_candidates_for(codec_caps: &gst::Caps) -> Vec<DecoderCandidate> {
     candidates
 }
 
-/// Why a factory does not have its bundle-default rank right now, if it does not.
+/// Why a live `DEMOTIONS` entry overrides this factory's rank: demoted target or forced fallback.
 pub(crate) fn override_reason(factory_name: &str) -> Option<&'static str> {
     let demotions = DEMOTIONS.lock();
     if demotions.iter().any(|d| d.factory == factory_name) {
@@ -75,8 +75,9 @@ pub(crate) fn override_reason(factory_name: &str) -> Option<&'static str> {
     None
 }
 
-/// Demote the next still-ranked hardware-decoder tier (D3D12 → D3D11). Returns false when
-/// no tier had a demotable factory left (only software decoders remain).
+/// Demote the next still-ranked hardware tier (D3D12 → D3D11) via `demote_decoder_factory`;
+/// `false` when no tier had a demotable factory left. Tier arrays omit the `*mpeg2device1dec`/`nv*`
+/// variants that `DECODER_FAMILIES.hardware` lists.
 pub(crate) fn demote_next_hardware_tier() -> bool {
     // A cooldown may have reinstated an earlier tier: always reconsider from D3D12.
     reinstate_stale_demotions();

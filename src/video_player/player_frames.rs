@@ -1,4 +1,4 @@
-//! Sampling frames, EOS, stall detection, restart and shutdown.
+//! Frame polling, stall detection, EOS/buffering bus drains, restart and control-event drain.
 
 #![allow(unused_imports)]
 
@@ -24,8 +24,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 impl VideoPlayer {
-    /// Get the latest video frame if updated
-    /// Takes ownership of the freshest frame and drops stale queued frames.
+    /// Poll the newest frame (stale queued ones are recycled) and run the per-frame side
+    /// effects: control-event drain, default audio/subtitle adoption, poll/frame timestamps,
+    /// and `original_*` learning from the frame's display size while unset or 0.
     pub fn get_frame(&mut self) -> Option<VideoFrame> {
         self.drain_control_events();
         self.adopt_default_subtitle_selection();
@@ -53,13 +54,14 @@ impl VideoPlayer {
         None
     }
 
-    /// Detect a frozen decoder on the currently playing pipeline and demote the
-    /// decoders it actually uses immediately, so the NEXT file loads without waiting for a
-    /// state-change timeout. Call once per UI frame while the video is visible.
+    /// Detect a frozen decoder on the playing pipeline and demote the decoders it actually
+    /// uses, so the NEXT file loads without waiting for a state-change timeout. Call once per
+    /// UI frame while the video is visible.
     ///
-    /// A hardware-decoder hang freezes frame delivery completely, so "no frame for a
-    /// while while playing" is a reliable signal once the guards (pause, buffering,
-    /// track-switch suppression, seek, EOS, slow start) are excluded.
+    /// A hardware-decoder hang freezes frame delivery completely, so `STALL_DETECTION_START_GRACE`
+    /// after play and `STALL_DETECTION_NO_FRAME_TIMEOUT` without a frame is reliable once the
+    /// guards (not playing, buffering pause, EOS, suppression window, seek/control work, missing
+    /// timestamps) are excluded.
     pub fn mark_wedged_if_stalled(&mut self) {
         if self.state.is_wedged() {
             return;
@@ -97,7 +99,9 @@ impl VideoPlayer {
         demote_active_decoders(&self.pipeline);
     }
 
-    /// Get square-pixel video display dimensions.
+    /// Display dimensions (square pixels): live pipeline size unless `has_output_dimensions`
+    /// (then `original_*`: source dims, or the first frame's display size if unknown), with
+    /// either falling back to the other source.
     pub fn dimensions(&self) -> (u32, u32) {
         if !self.has_output_dimensions {
             let live_w = self.state.video_width.load(Ordering::Acquire);
@@ -116,7 +120,7 @@ impl VideoPlayer {
         }
     }
 
-    /// True when the pipeline was configured with output-dimension scaling (e.g. grid tile preview).
+    /// True when the pipeline was created with fixed `output_dimensions` (CPU-scaled / headless).
     pub(crate) fn is_scaled_output(&self) -> bool {
         self.has_output_dimensions
     }
@@ -260,7 +264,8 @@ impl VideoPlayer {
         self.state.samples.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Check if video has ended
+    /// Drain up to 64 bus messages, handling `BUFFERING` pauses (never for local files), and
+    /// return `true` on EOS. Stream metadata/EOS/errors go through `drain_one_bus_message`.
     pub fn is_eos(&mut self) -> bool {
         const EOS_BUS_MESSAGES_PER_TICK: usize = 64;
 
@@ -288,8 +293,8 @@ impl VideoPlayer {
                         if self.is_local_file {
                             continue;
                         }
-                        // Queued, not inline: this runs from the per-frame poll, and a 1 s blocking
-                        // state change here is a visible frame stall.
+                        // Queued, not inline: this runs from the per-frame poll, and a blocking
+                        // state change (up to `STATE_CHANGE_TIMEOUT` = 5 s) is a frame stall.
                         if percent >= 100 {
                             self.buffering_pause_suppressed_until = None;
                             if self.is_playing
@@ -330,12 +335,11 @@ impl VideoPlayer {
         self.buffering_paused
     }
 
-    /// Drop the bus messages a flush seek posted while this pipeline was paused.
-    ///
-    /// Unlike `is_eos()` this never queues a state change: the pipeline is not playing, so a
-    /// seek-time `BUFFERING` here must not arm a pause for the moment `play_async()` goes live.
-    /// Stream metadata still lands, `EOS` still marks the pipeline ended, and a pipeline `Error`
-    /// is recorded instead of being silently consumed.
+    /// Drop the bus messages a flush seek posted while this pipeline was paused (no-op while
+    /// `is_playing`). Never queues a state change, so a seek-time `BUFFERING` cannot arm a pause
+    /// for the moment `play_async()` goes live. Stream metadata still lands, `EOS` still sets
+    /// `eos_seen`, and an `Error` moves to `control_error` (clearing the transient
+    /// `runtime_error` copy) because the caller treats a preroll failure as a broken pipeline.
     pub fn drain_bus_messages_while_paused(&mut self) {
         if self.is_playing {
             return;
@@ -349,11 +353,8 @@ impl VideoPlayer {
             let Some(msg) = bus.pop() else {
                 break;
             };
-            // No buffering policy here: the pipeline is not playing, so a seek-time BUFFERING
-            // must not arm a pause for the moment playback goes live. An error this early means
-            // the preroll failed, which the caller still treats as a broken pipeline.
             if let DrainedBusMessage::Error(text) = self.drain_one_bus_message(&msg) {
-                // The teardown path owns this error: leaving it in `runtime_error` as well would
+                // Teardown path owns this error: also leaving it in `runtime_error` would
                 // raise the transient notice for the same message.
                 self.runtime_error = None;
                 self.control_error = Some(text);
@@ -361,11 +362,10 @@ impl VideoPlayer {
         }
     }
 
-    /// Restart playback from the beginning without blocking the calling (UI) thread.
-    ///
-    /// The cheap local state reset happens here so the very next frame already reports "playing";
-    /// the seek and the state change run on the control thread. Returns `false` when the queue is
-    /// full, leaving end-of-stream set so the caller retries next frame.
+    /// Restart playback from the beginning without blocking the calling (UI) thread: the local
+    /// reset below makes the next frame report "playing", while the seek and state change run
+    /// on the control thread. Returns `false` (state untouched, EOS still set) when there is no
+    /// control queue or it rejects the command, so the caller retries next frame.
     pub fn restart_async(&mut self) -> bool {
         let Some(queue) = self.control_queue.as_ref() else {
             return false;
@@ -374,11 +374,9 @@ impl VideoPlayer {
             return false;
         }
 
-        // Mirrors what `seek_to_time(0.0)` + `play()` did inline before the queue existed.
         self.state.clear_frames();
-        // The 100ms position cache still holds the pre-seek time: a stalled-window check right
-        // after the restart would otherwise read the old position. The seek target follows
-        // the position to the restart point for the same reason.
+        // The 100 ms position cache still holds the pre-seek time, and `seek_target` makes a
+        // position read serve the restart point: a stall check right after would read the old one.
         self.last_position.set(None);
         self.seek_target.set(Some((Duration::ZERO, Instant::now())));
         self.last_frame_pts = None;
@@ -392,14 +390,14 @@ impl VideoPlayer {
         true
     }
 
-    /// Apply outcomes reported by the control thread. Cheap: one `try_recv` per frame.
+    /// Apply control-thread outcomes, draining every pending event (non-blocking `try_recv` loop).
     pub(crate) fn drain_control_events(&mut self) {
         while let Ok(event) = self.control_events.try_recv() {
             match event {
                 ControlEvent::Wedged(command) => {
                     self.state.mark_wedged();
-                    // A wedged track switch says nothing about the video decoder: skip it
-                    // there, so a subtitle pick cannot push a working decoder out.
+                    // A wedged track switch says nothing about the video decoder: skip the
+                    // demotion for subtitle/audio switches so a pick cannot push a decoder out.
                     if !matches!(command, WEDGE_SUBTITLE_SWITCH | WEDGE_AUDIO_SWITCH) {
                         demote_active_decoders(&self.pipeline);
                     }

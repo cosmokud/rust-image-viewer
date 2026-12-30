@@ -1,4 +1,4 @@
-//! Config parser and migration tests.
+//! Config defaults, INI/preset parser, alias and legacy-migration tests.
 
 #![allow(unused_imports)]
 
@@ -6,8 +6,6 @@ use super::*;
 
 use super::{default_config_ini, Config};
 
-/// The shipped legacy template and the hardcoded defaults must agree, so switching the app
-/// from `config.ini` to preset files cannot change behaviour for anyone.
 /// Every legacy spelling in `INI_ALIASES` must parse to the same `Config` as its registry
 /// key, so a hand-edited old file and a preset file can never disagree.
 #[test]
@@ -105,8 +103,8 @@ pub(crate) fn legacy_alias_spellings_parse_like_their_registry_key() {
     }
 }
 
-/// The alias table is an inverse map: every spelling resolves to one registry key, every
-/// target exists, and no spelling is claimed twice inside a section.
+/// Alias-table invariants: every target is a registry key, every target aliases itself,
+/// spellings are non-empty lowercase, and no spelling is claimed twice in one section.
 #[test]
 pub(crate) fn legacy_alias_table_is_a_total_inverse_map() {
     use super::{IniSection, INI_ALIASES};
@@ -135,7 +133,7 @@ pub(crate) fn legacy_alias_table_is_a_total_inverse_map() {
             seen.push((section, *spelling));
         }
     }
-    // Reverse direction: the canonical key of every routed entry wins over its aliases.
+    // Targets must equal a registry key byte-for-byte, not merely case-insensitively.
     for (section, keys, target) in INI_ALIASES {
         for spelling in keys {
             assert!(
@@ -147,9 +145,8 @@ pub(crate) fn legacy_alias_table_is_a_total_inverse_map() {
     }
 }
 
-/// `controls_hide_delay` means two different things by section: the controls delay under
-/// `[Settings]`, the retired per-video name for the bottom overlay delay under `[Video]`.
-/// Routing the alias table by spelling alone silently moved the Settings key.
+/// `controls_hide_delay` is section-dependent: controls delay in `[Settings]`, old per-video
+/// name for `bottom_overlay_hide_delay` in `[Video]`; spelling-only routing moved the Settings key.
 #[test]
 pub(crate) fn section_dependent_spellings_keep_their_own_field() {
     let config = Config::parse_ini(
@@ -160,6 +157,8 @@ pub(crate) fn section_dependent_spellings_keep_their_own_field() {
     assert_eq!(config.bottom_overlay_hide_delay, 2.0);
 }
 
+/// The shipped legacy template (`assets/config.ini`) and the hardcoded defaults must agree,
+/// so switching the app from `config.ini` to preset files cannot change behaviour for anyone.
 #[test]
 pub(crate) fn shipped_legacy_config_matches_code_defaults() {
     let shipped = Config::parse_ini(include_str!("../../assets/config.ini"));
@@ -178,8 +177,7 @@ pub(crate) fn shipped_legacy_config_matches_code_defaults() {
     assert!(diffs.is_empty(), "{diffs:#?}");
 }
 
-/// The exact ASS toggle ships on, parses from `[Video]`, and round-trips through the
-/// registry (which is also what the per-row reset and the presets write).
+/// `subtitle_exact_ass` defaults on (also in `default.ini`), parses from `[Video]`, and round-trips through the registry.
 #[test]
 pub(crate) fn subtitle_exact_ass_defaults_on_and_roundtrips() {
     use crate::settings_registry::{
@@ -250,8 +248,8 @@ pub(crate) fn fullscreen_remember_view_state_in_ram_parses_false() {
     assert!(!config.fullscreen_remember_view_state_in_ram);
 }
 
-/// A hand-edited `config.ini` is not limited to the slider range: the megapixel keys take any
-/// value above it (and any value down to their floor).
+/// A hand-edited `config.ini` is not limited to the slider range: the megapixel keys keep
+/// values above it and clamp only at their `hard_min` of 1 (not the slider min of 8).
 #[test]
 pub(crate) fn decode_limits_in_config_ini_are_not_limited_to_the_slider_range() {
     let config = Config::parse_ini(
@@ -341,8 +339,7 @@ pub(crate) fn anim_hover_delay_defaults_to_zero_and_parses() {
     );
 }
 
-/// Old `config.ini` files may still contain the retired CUDA keys; parsing them must silently
-/// ignore those keys without dropping surrounding Performance settings.
+/// Retired CUDA keys in old `config.ini` files are ignored without dropping nearby Performance settings.
 #[test]
 pub(crate) fn retired_cuda_keys_in_ini_are_silently_ignored() {
     let config = Config::parse_ini(
@@ -383,13 +380,11 @@ pub(crate) fn theme_defaults_to_system_and_roundtrips_case_insensitively() {
     assert_eq!(invalid.theme, UiTheme::System);
 }
 
-/// A test build must never resolve the user's real profile directory.
-///
-/// `ImageViewer::default()` runs `Config::load()`, which creates and repairs the active preset,
-/// and `Drop` flushes `pending_idle_config_sync` through `config.save()`. Without this split a
-/// `cargo test` run rewrites the live `presets/<name>.ini` with whatever a test mutated in
-/// memory, which is how a test-only value like `manga_arrow_scroll_speed = 400` (default 140)
-/// ended up deciding how the shipped app scrolled.
+/// A test build must never resolve the real profile directory: `app_dirs` redirects
+/// `cfg(test)` to `<temp>/riv-test-config/<pid>`. Otherwise `Config::load()` (creates/repairs
+/// the active preset) and `Drop`'s `pending_idle_config_sync` flush (`save()`) let `cargo test`
+/// rewrite the live `presets/<name>.ini` with test mutations: a test-only
+/// `manga_arrow_scroll_speed = 400` (default 140) once changed how the shipped app scrolled.
 #[test]
 pub(crate) fn tests_never_resolve_the_real_profile_directory() {
     let config_dir = crate::app_dirs::app_config_dir().expect("a config dir");
@@ -411,10 +406,9 @@ pub(crate) fn tests_never_resolve_the_real_profile_directory() {
     );
 }
 
-/// `assets/config.ini` ships the legacy spellings across `[Settings]`, `[Video]`,
-/// `[Performance]`, `[Shortcuts]`, and `[State]`. Probe every single key in the template with
-/// a non-default value (covering every setting kind, including RGB, keys, modifiers, bindings,
-/// binding lists, and `[State]` keys) to ensure `Config::parse_ini` drops none of them.
+/// `assets/config.ini` spans `[Settings]`, `[Shortcuts]`, `[Image]`, `[Video]`, `[Performance]`,
+/// and `[State]`. Probe every template key with a non-default value across all setting kinds
+/// (`[State]` keys against `state_*`) so `Config::parse_ini` cannot silently drop any key.
 #[test]
 pub(crate) fn every_settings_key_in_the_legacy_template_is_read() {
     use crate::settings_registry::capture;
@@ -538,14 +532,14 @@ pub(crate) fn every_non_shortcut_setting_is_in_legacy_template_and_parsed() {
 
 #[test]
 pub(crate) fn parse_ini_defers_masonry_max_clamp_and_preserves_background_rgb() {
-    // masonry_items_per_row appearing before masonry_items_per_row_max must survive > 10.
+    // masonry_items_per_row before masonry_items_per_row_max must survive > 10 (guards run after all lines).
     let parsed = Config::parse_ini(
         "[Settings]\nmasonry_items_per_row = 15\nmasonry_items_per_row_max = 20\n",
     );
     assert_eq!(parsed.masonry_items_per_row_max, 20);
     assert_eq!(parsed.masonry_items_per_row, 15);
 
-    // Editing background_rgb in the shipped assets/config.ini template must not be clobbered.
+    // background_rgb edited in the shipped template survives; commented `; background_r/g/b` lines stay inert.
     let edited = include_str!("../../assets/config.ini").replacen(
         "background_rgb = 0, 0, 0",
         "background_rgb = 12, 34, 56",
@@ -833,9 +827,10 @@ pub(crate) fn numpad_keys_roundtrip_distinct_from_main_keys() {
     );
 }
 
+/// Customized canonical `masonry_*` wins; a default `masonry_*` yields to a customized
+/// deprecated `gallery_*` alias, for pan and mark keys alike.
 #[test]
 pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
-    // Customized masonry_pan beats default gallery_pan.
     let edited_masonry = Config::parse_ini(
         "[Shortcuts]\nmasonry_pan = mouse_middle\ngallery_pan = mouse_left, shift+scroll_up, shift+scroll_down\n",
     );
@@ -844,7 +839,6 @@ pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
         vec![InputBinding::MouseMiddle]
     );
 
-    // Default masonry_pan yields to customized gallery_pan.
     let edited_gallery =
         Config::parse_ini("[Shortcuts]\nmasonry_pan = mouse_left\ngallery_pan = mouse_middle\n");
     assert_eq!(
@@ -852,7 +846,6 @@ pub(crate) fn parse_ini_resolves_masonry_and_gallery_shortcut_precedence() {
         vec![InputBinding::MouseMiddle]
     );
 
-    // Same smart precedence for mark_file.
     let edited_mark =
         Config::parse_ini("[Shortcuts]\nmasonry_mark_file = m\ngallery_mark_file = space\n");
     assert_eq!(
@@ -875,6 +868,7 @@ pub(crate) fn parse_ini_accepts_legacy_enum_aliases() {
     assert_eq!(parsed.theme, UiTheme::System);
     assert_eq!(parsed.fullscreen_mode, FullscreenMode::Windowed);
     assert_eq!(parsed.copy_path_separator, CopyPathSeparator::ForwardSlash);
+    // Explicit bool (yes/true) clears the muted-remember flag; only "remember" sets it.
     assert!(!parsed.video_muted_remember);
     assert!(parsed.video_muted_by_default);
 }
@@ -913,6 +907,7 @@ fn probe_text_for_template(id: usize) -> Option<String> {
             })
         }
         SettingKind::Enum { values } => {
+            // Enum-shaped in the registry, but it accepts `remember` or a numeric volume.
             if SETTINGS[id].key == "default_volume" {
                 return Some("0.35".to_string());
             }
@@ -970,7 +965,7 @@ pub(crate) fn exe_dir_config_migrates_once_and_never_wipes_state_on_relaunch() {
     assert!(presets_dir.join("user.ini").exists());
     assert!(!config_dir.join("config.ini").exists());
 
-    // Simulate a read-only / still-present exe_dir/config.ini AND updated runtime state on disk.
+    // Still-present exe_dir/config.ini (read-only dir) plus updated state; state.ini exists, so migration is skipped.
     std::fs::write(
         exe_dir.join("config.ini"),
         "[Settings]\nzoom_step = 1.02\n\n[State]\nmuted_state = true\nvolume_state = 0.0\nshow_breadcrumb_bar = true\n",
@@ -1082,12 +1077,13 @@ pub(crate) fn state_file_strips_utf8_bom_and_guards_non_finite_volume() {
     assert_eq!(state.show_breadcrumb_bar, Some(false));
     assert_eq!(state.last_update_check_unix, Some(123_456));
 
-    // Writing a non-finite volume falls back to 0.0 instead of writing NaN.
+    // Reading NaN yields None above; writing a non-finite volume falls back to 0.0.
     Config::write_state_file_to_path(&state_path, Some("user"), false, f64::NAN, true, None)
         .unwrap();
     let written = std::fs::read_to_string(&state_path).unwrap();
     assert!(written.contains("volume_state = 0.0"), "{written}");
 
+    // `update_video_state` ignores a non-finite volume, keeping the last finite value.
     let mut cfg = Config::default();
     cfg.update_video_state(false, 0.5);
     cfg.update_video_state(false, f64::NAN);
@@ -1167,7 +1163,7 @@ pub(crate) fn metadata_options_from_config_gate_xmp_subtoggles() {
     );
 }
 
-/// A legacy `config.ini` with an [Image] section takes every metadata key.
+/// A legacy `config.ini` `[Image]` section routes its `metadata_*` keys into `Config`.
 #[test]
 pub(crate) fn image_section_legacy_keys_parse_into_config() {
     let parsed = Config::parse_ini(
@@ -1216,7 +1212,7 @@ pub(crate) fn default_shortcuts_cover_reset_navigation_and_actions() {
         Action::VideoPlayPause,
         InputBinding::Key(egui::Key::Space)
     ));
-    // Stash navigation and marked-file clipboard actions.
+    // Stash keyboard defaults and marked-file clipboard actions.
     assert!(contains(
         Action::StashNavigateLeft,
         InputBinding::Key(egui::Key::ArrowLeft)
@@ -1308,6 +1304,8 @@ pub(crate) fn legacy_preset_content_migrates_reset_zoom_and_respects_new_marker(
     assert!(modern.get_bindings(Action::ResetZoom).is_empty());
 }
 
+/// A preset with either legacy binding shape migrates in one pass: old `toggle_fullscreen`
+/// list -> F/F11/F12/Enter; old modifier-wheel pan/zoom rows -> arrow pan + Ctrl+wheel zoom.
 #[test]
 pub(crate) fn preset_load_runs_fullscreen_and_modifier_wheel_migrations() {
     let content = "[Shortcuts]\ntoggle_fullscreen = mouse_middle, f, f12, enter\nmanga_pan_up = up, ctrl+scroll_up\nmanga_pan_down = down, ctrl+scroll_down\nmanga_zoom_in =\nmanga_zoom_out =\n";

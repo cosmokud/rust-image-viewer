@@ -1,4 +1,5 @@
-//! Zoom step actions.
+//! Solo-fullscreen HUD multiplicative zoom step (`apply_fullscreen_zoom_step`) and long-strip
+//! pointer-anchored zoom (`apply_strip_zoom_at_screen_pos`).
 
 #![allow(unused_imports)]
 
@@ -6,7 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Apply a single zoom step in fullscreen image mode (used for initial click)
+    /// One multiplicative step (`config.zoom_step`) for the solo-fullscreen HUD +/- press
+    /// (`draw_manga_zoom_bar` non-manga): clamps zoom, scales `offset` by the zoom ratio (not
+    /// pointer-anchored), saves view state + refreshes LOD, sets `zoom_target`, zeroes velocity.
     pub(crate) fn apply_fullscreen_zoom_step(&mut self, zoom_in: bool) {
         let step = self.config.zoom_step;
         let old_zoom = self.zoom.max(0.0001);
@@ -27,8 +30,9 @@ impl ImageViewer {
         }
     }
 
-    /// Apply pointer-anchored zoom for long-strip mode using screen-space cursor position.
-    /// Keeps the content point under the cursor stable while zooming.
+    /// Pointer-anchored zoom for long-strip only (rejects solo/grid): maps `anchor_screen` to a
+    /// page + fractional x/y (y clamped to screen), zooms, invalidates manga layout cache, then
+    /// restores that page fraction under the anchor; scroll clamps to [0, max_scroll] at edges.
     pub(crate) fn apply_strip_zoom_at_screen_pos(
         &mut self,
         new_zoom: f32,

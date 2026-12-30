@@ -60,8 +60,8 @@ pub(crate) mod tiling;
 pub(crate) mod trace;
 pub(crate) mod types;
 
-/// The shared screen-priority queue the loader's decode work lives in. Re-exported so every
-/// loader module sees it through `use super::*`, exactly like the channel types.
+/// Shared screen-priority queue for decode work; re-exported so child modules see `WorkQueue`
+/// and `Scheduled` via their `use super::*`.
 pub(crate) use crate::work_queue::{Scheduled, WorkQueue};
 
 pub(crate) use backoff::*;

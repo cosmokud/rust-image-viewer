@@ -1,4 +1,5 @@
-//! Background coordinators and their worker loops (load, probe, thumbnails).
+//! Background worker coordinators and their loops: media load, solo probe, folder preview scan
+//! and placeholder thumbnails, manga focused video load, stash hover preview, plus decode helpers.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 use crate::work_queue::WorkQueue;
 
+/// Latest-request-wins media-load loop: wakes on `wake_rx`, drains coalesced tokens, takes the
+/// one `latest_request` under the mutex, sends each result, invokes the wake callback, and keeps
+/// going while a newer request is present. Exits when the wake channel or result receiver closes.
 pub(crate) fn run_media_load_coordinator(
     latest_request: Arc<Mutex<Option<MediaLoadRequest>>>,
     wake_rx: crossbeam_channel::Receiver<()>,
@@ -50,9 +54,9 @@ pub(crate) fn decode_image_request(
     prefetched_probe: Option<crate::image_loader::ProbedImage>,
 ) -> Result<(LoadedImage, Option<crate::image_loader::AnimationFormat>), String> {
     // Primary Solo/Floating load: never trade the frame for an embedded RAW preview.
-    // Streamable animations (WebP, and GIFs under the full-decode budget) load frame 1
-    // here and stream the rest in the background; everything else loads in one piece
-    // (over-budget GIFs take the windowed loader, statics decode normally).
+    // Streamable animations (animated WebP, plus GIF/APNG under the full-decode budget) load
+    // frame 1 here and stream the rest in the background; everything else loads in one piece
+    // (over-budget GIFs take the windowed loader, APNG/statics decode normally).
     let stream_kind =
         LoadedImage::animation_stream_kind(path, Some(max_texture_side), metadata_options);
     let loaded = if stream_kind.is_some() {
@@ -215,6 +219,9 @@ const SOLO_UPGRADE_MIN_EOF_HEADROOM_SECS: f64 = 0.25;
 const SOLO_UPGRADE_LOOP_START_SECS: f64 = 0.0;
 
 /// Picks the lead seek target, parking at the loop start instead of running past the end.
+/// Returns `(target_secs, wrapped_to_loop_start)`: durations <= 0.8 s count as unknown; within
+/// `SOLO_UPGRADE_MIN_EOF_HEADROOM_SECS` of the end a looping video wraps to `LOOP_START_SECS`,
+/// otherwise the target clamps to `duration - 0.15`.
 fn solo_upgrade_target(
     duration_secs: Option<f64>,
     live_secs: f64,
@@ -235,11 +242,14 @@ fn solo_upgrade_target(
     }
 }
 
-/// Preroll the upgrade pipeline on the worker thread: paused, muted, and seeked to a lead ahead of
-/// the live LQ playhead, so the UI only ever has to start it, never seek it.
+/// Preroll the upgrade pipeline on the worker thread: pause, wait for the paused preroll, then
+/// seek to a lead ahead of the live LQ playhead so the UI only has to call `play_async`, never
+/// seek. When LQ is paused, HQ parks on LQ's exact frame instead.
 ///
-/// An adaptive retry runs when the seek (or a user scrub during it) left HQ too close to where LQ
-/// is now: on a slow 4K GOP the seek itself eats most of the lead.
+/// An adaptive retry (skipped after a loop-start wrap) runs when the seek, a user scrub during it
+/// (epoch change), or LQ moving more than 0.25 s past the target left HQ too close to where LQ
+/// is now: lead = clamp(seek_ms * 1.4 + 550, 750, 2500 ms). On a slow 4K GOP the seek itself
+/// eats most of the lead. Returns `SOLO_UPGRADE_CANCELLED` once `sync` is cancelled.
 fn prepare_deferred_solo_video_upgrade(
     player: &mut VideoPlayer,
     resume_position_secs: Option<f64>,
@@ -355,6 +365,9 @@ fn log_solo_upgrade_prep(
     });
 }
 
+/// Drains the queued solo-probe batch one request at a time; after each send, breaks out early
+/// when a newer batch has replaced the rest (`latest_batch` becomes `Some`), and clears `busy`
+/// under `latest_batch`'s lock once nothing is queued.
 pub(crate) fn run_solo_probe_coordinator(
     latest_batch: Arc<Mutex<Option<Vec<SoloProbeRequest>>>>,
     busy: Arc<std::sync::atomic::AtomicBool>,
@@ -630,8 +643,8 @@ pub(crate) fn load_folder_placeholder_thumbnail(
             })
         }
         MediaType::Video => {
-            // Placeholder scans can run alongside strip/masonry previews: share their gate so
-            // the two do not multiply concurrent decodes on a saturated disk.
+            // Placeholder video thumbnails can run alongside strip/masonry video probes: share
+            // VIDEO_PROBE_GATE so the two do not multiply concurrent decodes on a saturated disk.
             let thumbnail = crate::manga_loader::with_video_probe_gate(|| {
                 extract_video_first_frame_thumbnail(path, max_texture_side)
             })??;
@@ -656,7 +669,7 @@ pub(crate) fn load_folder_placeholder_thumbnail(
 
 pub(crate) struct MangaFocusedVideoLoadRequest {
     pub(crate) request_id: u64,
-    /// External subtitle sidecar the previous player was prerolled with, carried across a reload.
+    /// External subtitle sidecar the previous player loaded, carried across a reload.
     pub(crate) initial_suburi: Option<PathBuf>,
     /// No sidecar was carried over: find and attach the best one on disk.
     pub(crate) auto_discover_external_subtitle: bool,

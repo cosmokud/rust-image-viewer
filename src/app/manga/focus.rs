@@ -1,4 +1,4 @@
-//! Focused media index queries.
+//! Focused animated-media index query for the manga animation tick.
 
 #![allow(unused_imports)]
 
@@ -6,8 +6,14 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Determine the focused animated image index in manga mode.
-    /// Returns Some(idx) only if the focused media is an animated image.
+    /// Focused animated-image index for the manga animation tick, or None.
+    ///
+    /// Focus source: masonry = `manga_hovered_media_index`, but None until
+    /// `manga_hover_autoplay_resume_at` passes (scroll-settle hover cooldown); strip =
+    /// `manga_get_focused_media_index` (viewport). Solo/empty -> None.
+    /// Animated if the loader reports `AnimatedImage`, or the path looks animated
+    /// (`is_probably_animated_image_path`: GIF / animated WebP/PNG sniff) and the index is not
+    /// in `manga_anim_failed`; unloadable indices (`manga_media_is_unloadable`) return None.
     pub(crate) fn manga_get_focused_animated_index(&mut self) -> Option<usize> {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return None;

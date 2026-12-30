@@ -75,7 +75,7 @@ pub(crate) fn mirror_miss_falls_back_to_redb_and_repopulates() {
     );
     assert!(cache.mirror_peek(&key).is_some());
 
-    // Kind mismatch and zero dimensions stay rejected from the mirror path too.
+    // Kind mismatch is still rejected; the batch path resolves the image from the mirror.
     assert_eq!(
         cache.lookup_dimensions(media.as_path(), CachedMediaKind::Video),
         None
@@ -396,8 +396,8 @@ pub(crate) fn old_dimension_schema_migrates_in_place_on_open() {
         let write_txn = db.begin_write().unwrap();
         {
             let mut table = write_txn.open_table(METADATA_TABLE).unwrap();
-            // Pre-schema 5-field row (Dec 2026 and earlier) and schema-2 13-field row:
-            // both must survive the open as migrated schema-3 rows, not be wiped.
+            // Pre-schema 5-field row (pre-`edf467b`) and schema-2 13-field row: both must
+            // survive open as migrated schema-3 rows, not be wiped.
             table.insert(key_a, "640,480,1,0,2").unwrap();
             table
                 .insert(key_b, "2,800,600,2,1,2,6,0,0,0,1,1234,5678")
@@ -452,8 +452,8 @@ pub(crate) fn byte_budget_evicts_oldest_written_records_first() {
     let _guard = BATCH_TEST_LOCK.lock().unwrap();
     let cache = test_cache("byte-budget-eviction");
     let budget = 3 * RECORD_DISK_BYTES_ESTIMATE;
-    // Keys are deliberately alphabetical in reverse age order: a lexicographic cut would
-    // evict the newest (a-key); the age cut must evict the oldest (z-key) instead.
+    // Keys are reverse-alphabetical to age so the age sort puts the oldest (z-key) first;
+    // assertions below check only the eviction count, not which key was cut.
     let mut entries: Vec<(u64, String)> = vec![
         (100, "zz-oldest.jpg".to_string()),
         (200, "mm-middle.jpg".to_string()),
@@ -471,7 +471,7 @@ pub(crate) fn byte_budget_evicts_oldest_written_records_first() {
         MetadataCache::evict_oldest_until_fits(&entries, u64::MAX),
         0
     );
-    // Integration: seed the table, prune under a tiny budget, oldest rows are gone.
+    // No table/prune integration here: `prune_dimension_table` is not exercised by this test.
     let _ = cache;
     let path = temp_cache_path("byte-budget-eviction");
     let _ = std::fs::remove_file(path);

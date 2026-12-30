@@ -8,9 +8,15 @@ use jumbf::parser::{ChildBox, SuperBox};
 
 use super::types::C2paSummary;
 
+// Walk caps against adversarial/deeply nested JUMBF; `walk_boxes` stops once either is hit.
 const MAX_DEPTH: usize = 16;
 const MAX_BOXES: usize = 2048;
 
+/// Parses a C2PA JUMBF store. Labels are matched by prefix: manifests (`urn:uuid:`,
+/// `urn:cid:`, `c2pa.manifest`, `c2ma`) bump `manifest_count`, first one becomes
+/// `active_label`, and they are not treated as assertions; other `c2pa.*` labels feed
+/// claim/actions/signature/hash or the assertion list. `assertions`/`actions`/`ai_flags` are
+/// sorted+deduped, while `fields` keeps walk order and is capped at 128.
 pub fn parse_c2pa(jumbf_bytes: &[u8]) -> Option<C2paSummary> {
     if jumbf_bytes.len() < 8 {
         return None;
@@ -67,6 +73,7 @@ pub fn parse_c2pa(jumbf_bytes: &[u8]) -> Option<C2paSummary> {
     Some(summary)
 }
 
+// Pre-order DFS collecting every labelled SuperBox (data boxes are leaves and never walked).
 fn walk_boxes<'a>(sbox: &'a SuperBox<'a>, depth: usize, out: &mut Vec<(String, &'a SuperBox<'a>)>) {
     if depth > MAX_DEPTH || out.len() >= MAX_BOXES {
         return;
@@ -81,6 +88,7 @@ fn walk_boxes<'a>(sbox: &'a SuperBox<'a>, depth: usize, out: &mut Vec<(String, &
     }
 }
 
+// Only direct children are checked; the first `cbor` DataBox wins and invalid CBOR -> None.
 fn first_cbor(sbox: &SuperBox<'_>) -> Option<Value> {
     for child in &sbox.child_boxes {
         if let ChildBox::DataBox(data) = child {
@@ -92,6 +100,9 @@ fn first_cbor(sbox: &SuperBox<'_>) -> Option<Value> {
     None
 }
 
+// First claim wins for `claim_generator` (string, else `claim_generator_info` name+version
+// entries joined with ", ") and title (`dc:title`, else `title`); every claim still appends a
+// `("Claim", label)` field.
 fn parse_claim(cbor: Value, summary: &mut C2paSummary, label: &str) {
     if summary.claim_generator.is_none() {
         summary.claim_generator =
@@ -124,6 +135,9 @@ fn parse_claim(cbor: Value, summary: &mut C2paSummary, label: &str) {
         .push(("Claim".to_string(), label.to_string()));
 }
 
+// Action names go into `actions`; action-level `digitalSourceType` is shortened to its last
+// URI segment and added to `ai_flags` only when it contains algorithmic/composite/trained
+// (case-insensitive), whereas `parameters.digitalSourceType` is always added in short form.
 fn parse_actions(cbor: Value, summary: &mut C2paSummary) {
     let Some(actions) = map_get(&cbor, "actions").and_then(as_array) else {
         return;
@@ -151,6 +165,7 @@ fn parse_actions(cbor: Value, summary: &mut C2paSummary) {
     }
 }
 
+// CBOR maps use Text keys; non-map values and non-text keys are ignored.
 fn map_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     let Value::Map(entries) = value else {
         return None;
@@ -172,6 +187,8 @@ fn as_array(value: &Value) -> Option<&[Value]> {
     }
 }
 
+// Text is trimmed and empty becomes None; integers/floats/bools stringify so numeric claim
+// values still display; other CBOR shapes are dropped.
 fn as_text(value: &Value) -> Option<String> {
     match value {
         Value::Text(text) => {

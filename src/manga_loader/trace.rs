@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// `RIV_MANGA_TRACE=1` diagnostics: name the repair rule that fired, at most once per second.
-/// Off by default; the call sites are already slow paths, never per-frame loops.
+/// `RIV_MANGA_TRACE=1` (literal `1`) diagnostics: emit `rule idx=N` at most once per second
+/// globally (all rules share `LAST_MS`). Off by default; call sites are slow paths, not per-frame.
 pub fn trace_rule(rule: &str, index: usize) {
     use std::sync::atomic::AtomicU64;
     use std::sync::OnceLock;
@@ -65,7 +65,7 @@ pub fn trace_rule(rule: &str, index: usize) {
     }
 }
 
-/// One-line file identity for diag forensics: name + on-disk size (one stat, diag paths only).
+/// One-line file identity for diag forensics: name + on-disk size (one stat, diag paths only; missing -> 0B).
 pub(crate) fn diag_file_label(path: &std::path::Path) -> String {
     let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
     format!(

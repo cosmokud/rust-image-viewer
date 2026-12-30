@@ -1,4 +1,5 @@
-//! Strip/masonry video controls and their seekbars.
+//! Manga-mode video and animated-image seekbars/control rows, plus `get_resize_direction`
+//! (floating-window edge hit test; unrelated to media controls but hosted here).
 
 #![allow(unused_imports)]
 
@@ -6,7 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Draw seekbar and controls for a video in manga mode
+    /// Seekbar + transport row for manga-mode video `video_idx`: drag-scrub (pause on drag, adaptive
+    /// seek, commit + resume on release), play/pause, prev/next, time, mute/volume, track popups.
     pub(crate) fn draw_manga_video_seekbar(
         &mut self,
         ui: &mut egui::Ui,
@@ -21,6 +23,7 @@ impl ImageViewer {
         let mut audio_track_requested: Option<VideoAudioSelection> = None;
         let mut subtitle_selection_requested: Option<VideoSubtitleSelection> = None;
         let mut seek_error: Option<String> = None;
+        // Never assigned (always None): the cleanup branch below is currently dead code.
         let resume_error: Option<String> = None;
 
         if !self.manga_video_player_matches(video_idx) {
@@ -47,7 +50,6 @@ impl ImageViewer {
         );
 
         ui.vertical(|ui| {
-            // === Seek bar (top row) ===
             let seek_bar_height = 6.0;
             let available_width = ui.available_width();
             let (seek_rect, seek_response) = ui.allocate_exact_size(
@@ -63,11 +65,9 @@ impl ImageViewer {
                 egui::Vec2::new(seek_rect.width(), seek_bar_height),
             );
 
-            // Background bar
             ui.painter()
                 .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
-            // Progress bar
             let display_fraction = if self.manga_video_seeking {
                 self.manga_video_seek_preview_fraction
                     .unwrap_or(position_fraction)
@@ -84,7 +84,6 @@ impl ImageViewer {
                     .rect_filled(progress_rect, 3.0, chrome.video_progress);
             }
 
-            // Seek handle
             let handle_x = bar_inner.min.x + progress_width;
             let handle_center = egui::pos2(handle_x, bar_inner.center().y);
             let handle_radius = if seek_response.hovered() || seek_response.dragged() {
@@ -95,7 +94,6 @@ impl ImageViewer {
             ui.painter()
                 .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
-            // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
             let primary_released =
                 ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -189,13 +187,11 @@ impl ImageViewer {
 
             ui.add_space(4.0);
 
-            // === Bottom row: controls ===
             ui.horizontal(|ui| {
                 let Some(player) = self.manga_video_players.get_mut(&video_idx) else {
                     return;
                 };
 
-                // Play/Pause button
                 let is_playing = player.is_playing();
                 let play_btn = Self::video_control_icon_button(
                     ui,
@@ -238,7 +234,6 @@ impl ImageViewer {
 
                 ui.add_space(8.0);
 
-                // Time display
                 let pos_str = position
                     .map(format_duration)
                     .unwrap_or_else(|| "0:00".to_string());
@@ -251,13 +246,11 @@ impl ImageViewer {
                         .size(12.0),
                 );
 
-                // Right side: volume controls
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let Some(player) = self.manga_video_players.get_mut(&video_idx) else {
                         return;
                     };
 
-                    // Mute button
                     let is_muted = player.is_muted();
                     let mute_btn = Self::video_control_icon_button(
                         ui,
@@ -272,14 +265,13 @@ impl ImageViewer {
                     );
                     if mute_btn.clicked() {
                         player.toggle_mute();
-                        // Persist user's mute choice for all manga videos
+                        // Persist mute/volume for all manga videos (config sync deferred to idle).
                         self.manga_video_user_muted = Some(player.is_muted());
                         self.config
                             .update_video_state(player.is_muted(), player.volume());
                         self.pending_idle_config_sync = true;
                     }
 
-                    // Volume slider
                     let vol_slider_width = 80.0;
                     let vol_slider_height = 4.0;
                     let (vol_rect, vol_response) = ui.allocate_exact_size(
@@ -295,11 +287,11 @@ impl ImageViewer {
                         egui::Vec2::new(vol_slider_width, vol_slider_height),
                     );
 
-                    // Apply volume before painting so the thumb tracks the cursor
-                    // in the same frame, and gate on button-down rather than
-                    // dragged(): egui withholds dragged() from click_and_drag
-                    // widgets until the pointer moves past max_click_dist (6px)
-                    // or is held 0.8s, so the thumb sat still then jumped.
+                    // Apply volume before painting so the thumb tracks the cursor in the same
+                    // frame, and gate on button-down rather than dragged(): egui withholds
+                    // dragged() from click_and_drag widgets until the pointer moves past
+                    // max_click_dist (app pins 12 px; egui default 6) or max_click_duration
+                    // (0.8 s), so the thumb sat still then jumped.
                     if (vol_response.is_pointer_button_down_on() && primary_down)
                         || vol_response.clicked()
                         || vol_response.drag_stopped()
@@ -307,11 +299,11 @@ impl ImageViewer {
                         self.manga_video_volume_dragging = true;
                         if let Some(new_vol) = Self::active_seek_pointer_fraction(ctx, vol_bar) {
                             player.set_volume(new_vol as f64);
-                            // Persist user's volume choice for all manga videos
+                            // Persist volume for all manga videos.
                             self.manga_video_user_volume = Some(new_vol as f64);
                             if player.is_muted() && new_vol > 0.0 {
                                 player.set_muted(false);
-                                // Also persist unmuted state
+                                // Slider unmute also persists the unmuted state.
                                 self.manga_video_user_muted = Some(false);
                             }
                             self.config
@@ -394,7 +386,7 @@ impl ImageViewer {
         if let Some(selection) = subtitle_selection_requested {
             if let Some(player) = self.manga_video_players.get_mut(&video_idx) {
                 match apply_video_subtitle_selection(player, selection) {
-                    // A paused tile paints nothing on its own: the new text needs a frame.
+                    // Paused tiles request no repaints; ask for a frame so the new subtitle paints.
                     Ok(()) => ctx.request_repaint(),
                     Err(err) => self.queue_video_notice("Subtitle track unavailable", err),
                 }
@@ -402,8 +394,8 @@ impl ImageViewer {
         }
 
         if let Some(err) = seek_error {
-            // A wedged player already raises its own wedge notice: do not repeat it on every
-            // drag frame of a scrub that cannot go anywhere.
+            // A wedged player already raises its own wedge notice: suppress repeat seek-failure
+            // notices on every drag frame of a scrub that cannot move.
             if !self
                 .manga_video_players
                 .get(&video_idx)
@@ -421,7 +413,8 @@ impl ImageViewer {
         }
     }
 
-    /// Draw seekbar for animated GIFs in manga mode
+    /// Seekbar + transport row for an animated image tile (GIF or animated WebP): frame scrub sets the
+    /// frame and drops the cached texture, play/pause toggles `gif_paused`, prev/next, label, FPS controls.
     pub(crate) fn draw_manga_gif_seekbar(
         &mut self,
         ui: &mut egui::Ui,
@@ -441,6 +434,8 @@ impl ImageViewer {
         let current_frame = img.current_frame_index();
         let total_duration_ms = img.total_duration_ms();
         let mut display_frame_count = frame_count;
+        // While streaming, `frame_count` only covers decoded frames so far; keep a monotonic
+        // per-tile total in `manga_anim_seekbar_total_frames` so the handle never jumps back.
         let is_streaming = self.manga_anim_streams.contains_key(&gif_idx)
             || self
                 .manga_anim_stream_done
@@ -475,7 +470,6 @@ impl ImageViewer {
         let mut file_navigation_requested: Option<VideoFileNavigation> = None;
 
         ui.vertical(|ui| {
-            // === Seek bar (top row) ===
             let seek_bar_height = 6.0;
             let available_width = ui.available_width();
             let (seek_rect, seek_response) = ui.allocate_exact_size(
@@ -491,11 +485,9 @@ impl ImageViewer {
                 egui::Vec2::new(seek_rect.width(), seek_bar_height),
             );
 
-            // Background bar
             ui.painter()
                 .rect_filled(bar_inner, 3.0, chrome.slider_track);
 
-            // Progress bar
             let display_fraction = if self.gif_seeking {
                 self.gif_seek_preview_frame
                     .map(|f| f as f32 / (display_frame_count - 1).max(1) as f32)
@@ -511,10 +503,8 @@ impl ImageViewer {
                 );
                 ui.painter()
                     .rect_filled(progress_rect, 3.0, chrome.gif_progress);
-                // Green for GIF
             }
 
-            // Seek handle
             let handle_x = bar_inner.min.x + progress_width;
             let handle_center = egui::pos2(handle_x, bar_inner.center().y);
             let handle_radius = if seek_response.hovered() || seek_response.dragged() {
@@ -525,7 +515,6 @@ impl ImageViewer {
             ui.painter()
                 .circle_filled(handle_center, handle_radius, chrome.slider_handle);
 
-            // Handle seeking
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
             let primary_released =
                 ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -544,11 +533,10 @@ impl ImageViewer {
                     let target_frame = ((frame_count - 1) as f32 * seek_fraction).round() as usize;
                     self.gif_seek_preview_frame = Some(target_frame);
 
-                    // Update the actual frame
                     if let Some(img) = self.manga_animated_images.get_mut(&gif_idx) {
                         img.set_frame(target_frame);
                     }
-                    // Force texture update
+                    // Drop the cached texture so the new frame is uploaded on the next paint.
                     self.manga_texture_cache.remove(gif_idx);
                 }
                 ctx.request_repaint();
@@ -574,9 +562,7 @@ impl ImageViewer {
 
             ui.add_space(4.0);
 
-            // === Bottom row: controls ===
             ui.horizontal(|ui| {
-                // Play/Pause button
                 let play_btn = Self::video_control_icon_button(
                     ui,
                     if self.gif_paused {
@@ -619,7 +605,6 @@ impl ImageViewer {
 
                 ui.add_space(8.0);
 
-                // Frame display
                 let duration_secs = total_duration_ms as f64 / 1000.0;
                 let current_time = (position_fraction as f64 * duration_secs).max(0.0);
                 ui.label(
@@ -634,7 +619,6 @@ impl ImageViewer {
                     .size(12.0),
                 );
 
-                // Animated image indicator on right
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(animated_label)
@@ -664,7 +648,9 @@ impl ImageViewer {
         }
     }
 
-    /// Determine resize direction based on mouse position
+    /// Resize-edge hit test for a floating window rect. Top-right gets `max(border, 12 px)` so
+    /// the corner stays reachable despite the title-bar button cluster; other corners come from
+    /// matching adjacent edges; `None` when no edge matches.
     pub(crate) fn get_resize_direction(
         &self,
         pos: egui::Pos2,

@@ -23,8 +23,7 @@ pub(crate) fn detect_file_type(path: &Path) -> Option<CachedFileType> {
     detect_file_type_from_header_for_path(&header[..len], path)
 }
 
-/// Header detection that can tell a TIFF-container RAW (`.dng`, `.nef`, `.arw`, ...) from a
-/// plain TIFF: both share `II*\0` / `MM\0*`, so the extension is the only discriminator.
+/// Header detection; TIFF-container RAW (`.dng`/`.nef`/`.arw`) vs TIFF is extension-only (both share `II*\0`/`MM\0*`).
 pub(crate) fn detect_file_type_from_header_for_path(
     header: &[u8],
     path: &Path,
@@ -125,6 +124,7 @@ fn detect_raw_header(header: &[u8], path: &Path) -> Option<CachedFileType> {
     None
 }
 
+// Probe errors (`None`) -> true; only `Raw` is vetoed, every other type defaults to animated.
 pub(crate) fn detect_animated(path: &Path, file_type: CachedFileType) -> bool {
     match file_type {
         CachedFileType::Gif => gif_is_animated(path).unwrap_or(true),
@@ -164,6 +164,8 @@ pub(crate) fn webp_header_is_animated(header: &[u8]) -> Option<bool> {
         return None;
     }
 
+    // RIFF chunks: VP8X flags bit 1 = animated; ANIM/ANMF also proves it; odd payloads are
+    // padded. A payload past the 64 KiB header slice ends the scan as `Some(false)`.
     let mut cursor = 12usize;
     while cursor.checked_add(8)? <= header.len() {
         let chunk = header.get(cursor..cursor + 4)?;

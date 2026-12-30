@@ -1,9 +1,10 @@
-# Auto detect text files and perform LF normalization
+# Normalize text blobs to LF in the index (`* text=auto`); Windows checkouts may still get CRLF
+# in the working tree, so the two eol=lf exceptions below are load-bearing:
 * text=auto
-# Hooks are shell scripts git runs itself, so the shebang line must not gain a
-# carriage return: a Windows clone carrying `core.autocrlf` would otherwise
-# fail every hook with `bad interpreter` before it runs a line.
+# .githooks/* are shell scripts git executes itself: a CR from `core.autocrlf` in the shebang
+# makes every hook fail with `bad interpreter` before it runs a line.
 .githooks/* text eol=lf
-# Embedded with include_str! and compared byte-for-byte against the writer output, so a
-# CRLF checkout would break the drift test and rewrite the files every startup.
+# Embedded via include_str! (src/config/paths.rs, src/settings_registry/presets.rs) and compared
+# byte-for-byte against render_preset() in the drift test; ensure_builtin_presets_in rewrites
+# presets/default.ini every startup when bytes differ, so a CRLF checkout breaks both.
 assets/presets/*.ini text eol=lf

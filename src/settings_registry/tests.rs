@@ -266,8 +266,8 @@ mod tests {
             );
         }
 
-        // Enum membership, single-binding and rgb kinds reject garbage text. A binding *list*
-        // accepts anything: unparsable entries are dropped, so it ends at "unbound".
+        // Enum/Key/Modifier/Binding/Rgb kinds reject garbage text (error names the setting key)
+        // and leave config untouched. Binding lists reject bad tokens too; "" means unbound.
         for setting in SETTINGS {
             let garbage = match setting.kind {
                 SettingKind::Enum { .. }
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     pub(crate) fn every_kind_has_exactly_one_control() {
-        // Kind -> control is a bijection: a kind maps to exactly one control and no arm is dead.
+        // Every setting's control must match its kind; a wrong pairing panics in the match below.
         let mut kinds = Vec::new();
         for setting in SETTINGS {
             let control = setting.control();
@@ -444,9 +444,8 @@ mod tests {
         }
     }
 
-    /// A slider-only integer range is the slider's range, not the value's: what a caller writes
-    /// through the registry (the number box, `config.ini`, a preset) is stored as it stands above
-    /// the slider's `max`, and only `hard_min` holds it down.
+    /// A slider-only integer range bounds the slider, not the value: registry writes above `max`
+    /// (number box, `config.ini`, preset) are stored as typed; only `hard_min` holds them down.
     #[test]
     pub(crate) fn slider_only_integer_bounds_do_not_clamp_the_value() {
         let mut config = Config::default();
@@ -467,7 +466,8 @@ mod tests {
             assert_eq!(config.large_decode_threshold_megapixels, megapixels as u32);
         }
 
-        // The slider still stops at `max`, and a value no backend can hold is clamped, not wrapped.
+        // `hard_min` is the only value clamp; typed values pass straight through, and values no
+        // backend can hold saturate in the integer field instead of wrapping.
         assert_eq!(
             int_setting_value(SETTINGS[decode].kind, 100_000.0),
             100_000.0
@@ -1103,9 +1103,6 @@ mod tests {
         assert_eq!(rewritten, rendered);
     }
 
-    /// The subtitle rows are a normal part of the registry: each one takes a non-default
-    /// value, survives a preset render/parse round-trip, and its per-row reset lands back on
-    /// the shipped default.
     #[test]
     pub(crate) fn subtitle_settings_roundtrip_and_reset_per_row() {
         use super::{default_value, get, set, SettingValue};
@@ -1160,7 +1157,7 @@ mod tests {
         }
     }
 
-    /// The Image tab sits directly left of Video, and every row in it is a live Metadata toggle.
+    /// Image is the tab enum right before Video; its rows are live "Apply Metadata" toggles.
     #[test]
     pub(crate) fn image_tab_sits_left_of_video_with_metadata_group() {
         assert_eq!(SettingsTab::Image as usize + 1, SettingsTab::Video as usize);
@@ -1198,8 +1195,8 @@ mod tests {
         assert_eq!(setting_parent("metadata_xmp"), None);
     }
 
-    /// Search reaches the sub-toggles by label and by the standard's name, even though their
-    /// labels alone are just "Orientation" / "Adjustments".
+    /// Labels are only "Orientation"/"Adjustments"; the XMP-prefixed query matches because
+    /// `help` mentions "XMP orientation"/"XMP adjustments".
     #[test]
     pub(crate) fn xmp_sub_toggles_are_searchable() {
         for (query, key) in [
@@ -1215,8 +1212,6 @@ mod tests {
         }
     }
 
-    /// The [Image] section carries every metadata toggle and roundtrips both the shipped
-    /// defaults and a fully flipped set of values.
     #[test]
     pub(crate) fn image_section_roundtrips_default_and_custom_values() {
         let mut custom = Config::default();

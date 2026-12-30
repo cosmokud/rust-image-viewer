@@ -1,4 +1,5 @@
-//! Inline rename and the rename dialog commit path.
+//! Inline rename dialog state, draft validation, two-phase staged renames, and post-commit
+//! sync of history, marks, stash and prepared clipboard paths.
 
 #![allow(unused_imports)]
 
@@ -43,6 +44,8 @@ impl ImageViewer {
         self.controls_show_time = Instant::now();
     }
 
+    /// Sibling staging name `stem.riv-rename-<pid>-<serial+attempt>-tmp[.ext]` in the same parent
+    /// (atomic same-volume rename); first non-existent of 1024 wins, then an extension-less fallback.
     pub(crate) fn rename_temp_path(original_path: &Path, serial: usize) -> PathBuf {
         let parent = original_path.parent().unwrap_or_else(|| Path::new("."));
         let stem = original_path
@@ -78,6 +81,8 @@ impl ImageViewer {
         self.rename_overlay = None;
     }
 
+    /// Rejects empty/whitespace-only names, `.`/`..`, and any `/` or `\`. Reserved Windows
+    /// names and illegal characters are left to the OS rename error.
     pub(crate) fn validate_rename_draft(draft_name: &str) -> Result<(), String> {
         if draft_name.trim().is_empty() {
             return Err("File name cannot be empty".to_string());
@@ -137,6 +142,8 @@ impl ImageViewer {
                 return;
             }
 
+            // A target that is another open item's own path is allowed: every changed item
+            // stages through a unique temp name below, so swaps and chains resolve safely.
             if new_path.exists()
                 && !original_paths.contains(&new_path)
                 && new_path != item.original_path
@@ -174,6 +181,8 @@ impl ImageViewer {
             })
             .collect();
 
+        // Phase 1: every changed file moves to its unique temp sibling. Rollback on failure is
+        // best effort (rename errors ignored) and restores any temp already created.
         for (original_path, temp_path, _) in &staged_paths {
             if let Err(err) = fs::rename(original_path, temp_path) {
                 for (rollback_original, rollback_temp, _) in &staged_paths {
@@ -189,6 +198,8 @@ impl ImageViewer {
             }
         }
 
+        // Phase 2: temp -> final. On error, completed finals roll back in reverse and all temps
+        // return to originals (best effort, errors ignored); history is never recorded for a partial rename.
         let mut completed_final_paths: Vec<(PathBuf, PathBuf)> =
             Vec::with_capacity(staged_paths.len());
         for (original_path, temp_path, new_path) in &staged_paths {
@@ -217,6 +228,7 @@ impl ImageViewer {
             pairs: changed_paths.clone(),
         });
 
+        // Marks, stash, prepared clipboard and modal thumbnails follow the new path; sync only if changed.
         let mut prepared_clipboard_changed = false;
         let mut stash_changed = false;
         for (original_path, new_path) in &changed_paths {
@@ -271,6 +283,8 @@ impl ImageViewer {
         }
     }
 
+    /// Delete-key targets: marked paths in list order if any, else the existing current media
+    /// path. No pointer-hover fallback (unlike clipboard cut/copy targets).
     pub(crate) fn collect_keyboard_file_action_targets(&self) -> Vec<PathBuf> {
         let marked_paths = self.collect_marked_paths_in_current_order();
         if !marked_paths.is_empty() {

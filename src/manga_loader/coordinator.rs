@@ -1,4 +1,4 @@
-//! The loader's coordinator thread loop and its per-message handling.
+//! Coordinator thread: drains the shared priority `WorkQueue` onto `decode_pool` and records outcomes.
 
 #![allow(unused_imports)]
 
@@ -33,13 +33,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Coordinator loop that dispatches requests one-at-a-time up to `max_workers` concurrent
-    /// tasks on `decode_pool`.
-    ///
-    /// Unlike full-wave `decode_pool.scope` barriers (where a single slow off-screen item stalled
-    /// every other worker thread until the entire wave finished), single-slot dispatch wakes the
-    /// coordinator the instant ANY worker finishes and immediately pops the single highest-priority
-    /// item currently at the head of `WorkQueue`.
+    /// Coordinator loop: keeps up to `max_workers` (= pool threads, floored at 2 so the one-thread
+    /// fallback pool can still queue one slot) tasks in flight on `decode_pool`, popping the
+    /// highest-urgency (lowest numeric priority) `WorkQueue` entry when a slot frees. Single-slot
+    /// dispatch (not full-wave `scope` barriers) so a slow item never stalls the wave; each
+    /// worker's `SlotGuard` sends on `done_rx` on drop (also on panic unwind), waking the loop.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn coordinator_loop(
         scheduler: Arc<WorkQueue<usize, LoadRequest>>,
@@ -124,6 +122,7 @@ impl MangaLoader {
                     break;
                 };
 
+                // On-screen band: `urgent_in_flight` makes the dim worker yield background probes.
                 let is_urgent = scheduled.priority < PRIORITY_OFF_SCREEN_BASE;
                 if is_urgent {
                     urgent_in_flight.fetch_add(1, Ordering::AcqRel);
@@ -192,8 +191,8 @@ impl MangaLoader {
                             }
                         };
 
-                    // Request has finished one way or another; allow it to be re-requested if needed.
-                    // The RAII guard also guarantees cleanup if `load_single_image` ever panics.
+                    // Clear before publishing so it is re-requestable at once; the RAII guard
+                    // also clears it on panic unwind.
                     loading_guard.clear_now();
 
                     if generation.load(Ordering::SeqCst) != req_generation {
@@ -222,6 +221,8 @@ impl MangaLoader {
                             let deferred = decoded.deferred;
 
                             let loaded_side = if decoded.tiles.is_some() {
+                                // Tiled: full source width = fully loaded (`width.max(height)`
+                                // satisfies any LOD); a downscaled strip records only the requested LOD.
                                 if decoded.width >= decoded.original_width
                                     && decoded.original_width > 0
                                 {
@@ -230,9 +231,9 @@ impl MangaLoader {
                                     decoded.requested_side.max(decoded.width)
                                 }
                             } else if decoded.media_type == MangaMediaType::Video {
-                                // A video thumbnailer (e.g. OS shell fallback) may cap its output
-                                // below `requested_side`; record `requested_side` as satisfied so
-                                // the loader does not re-decode the same capped frame in a loop.
+                                // Video thumbnails may cap below `requested_side` (thumbnailer max,
+                                // e.g. Windows shell preview); recording `requested_side` stops the
+                                // loader re-decoding the same capped frame in a loop.
                                 decoded
                                     .width
                                     .max(decoded.height)
@@ -245,10 +246,9 @@ impl MangaLoader {
                                 Ok(_) => {
                                     let mut loaded = loaded_levels.write();
                                     let mut retry = retry_state.write();
-                                    // Re-check generation inside the lock so `cancel_all()` cannot
-                                    // bump the generation and drain `result_rx` between `try_send`
-                                    // and this bookkeeping update, leaving a stale `loaded_levels`
-                                    // entry for a dropped payload.
+                                    // Re-check generation under the lock: `cancel_all()` bumps it and
+                                    // drains `result_rx`, so a payload it dropped must not leave a
+                                    // stale `loaded_levels` entry (SeqCst pairs with that drain).
                                     if generation.load(Ordering::SeqCst) != req_generation {
                                         return;
                                     }
@@ -259,7 +259,8 @@ impl MangaLoader {
                                             .or_insert(loaded_side);
                                         retry.remove(&req.index);
                                     } else if deferred {
-                                        // The probe backoff already paces the next attempt.
+                                        // Gated probe did not run: no retry spent;
+                                        // `ProbeBlockedState` backoff paces the next try.
                                         loaded.remove(&req.index);
                                     } else {
                                         Self::register_decode_failure_locked(
@@ -271,8 +272,8 @@ impl MangaLoader {
                                     }
                                 }
                                 Err(TrySendError::Full(_decoded)) => {
-                                    // Channel full: drop decoded result.
-                                    // We intentionally do NOT mark as loaded so the main thread can re-request.
+                                    // Channel full: drop the payload, do NOT mark loaded (clear any
+                                    // older level) so the main thread re-requests it.
                                     let mut loaded = loaded_levels.write();
                                     if generation.load(Ordering::SeqCst) == req_generation {
                                         loaded.remove(&req.index);
@@ -315,6 +316,8 @@ impl MangaLoader {
         }
     }
 
+    /// Remove `index` from `loading_indices` only if the stored generation matches (a stale worker
+    /// cannot clear a newer request's in-flight marker).
     pub(crate) fn clear_loading_if_generation(
         loading_indices: &Arc<RwLock<HashMap<usize, usize>>>,
         index: usize,

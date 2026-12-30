@@ -1,4 +1,5 @@
-//! Rubber-band mark selection overlay.
+//! Rubber-band mark selection: preview index hit-testing over the strip/masonry layout and
+//! the per-item READY/MARKED/COPIED/CUT overlay painter.
 
 #![allow(unused_imports)]
 
@@ -10,10 +11,14 @@ impl ImageViewer {
         &mut self,
         selection_rect: egui::Rect,
     ) -> Vec<usize> {
+        // Rubber-band selection exists only in the fullscreen manga strip: every solo mode
+        // returns empty here (the two guards together exclude all non-strip modes).
         if self.mode().is_solo() || !self.mode().is_fullscreen() || self.image_list.is_empty() {
             return Vec::new();
         }
 
+        // Masonry/Gallery share the cached layout rects (spacing, gallery fit, zoom, offset,
+        // scroll): the cache must be ensured first or rects may be stale/empty.
         if self.mode().is_masonry() {
             self.masonry_ensure_layout_cache();
             return self
@@ -28,6 +33,9 @@ impl ImageViewer {
                 .collect();
         }
 
+        // LongStrip rects mirror the renderer's page placement (`manga/draw.rs`): centered by
+        // display width plus `offset.x`, y from cached page start minus scroll offset. Keep in
+        // sync with the draw pass and `ui/pointer.rs::strip_item_screen_rect_for_cursor_autohide`.
         let screen_width = self.screen_size.x.max(1.0);
         let image_count = self.image_list.len();
         let mut preview_indices = Vec::new();
@@ -56,6 +64,9 @@ impl ImageViewer {
         rect: egui::Rect,
         visual: FileMarkVisual,
     ) {
+        // Preview (rubber-band) is fixed amber; only Marked reads the user's
+        // `config.marked_file_border_rgb`; Copied/Cut are fixed. Labels must match
+        // `ui/pointer.rs::mark_chip_label`, which sizes the cursor-autohide hit rect.
         let (label, border_color, chip_fill) = match visual {
             FileMarkVisual::Preview => (
                 "READY",
@@ -101,6 +112,8 @@ impl ImageViewer {
     }
 
     pub(crate) fn mark_masonry_runtime_cache_resident(&mut self) {
+        // Only stamp a non-empty list: `has_resident_masonry_runtime_cache` requires a non-zero
+        // signature equal to the current `image_list_signature`.
         if !self.image_list.is_empty() {
             self.masonry_runtime_cache_signature = self.image_list_signature;
         }

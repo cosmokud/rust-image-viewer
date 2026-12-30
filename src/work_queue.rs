@@ -1,19 +1,15 @@
-//! A shared priority queue for background work whose order the UI thread decides.
+//! Shared priority queue for background work whose order the UI thread decides.
 //!
-//! Background workers must always start whatever the viewport shows *right now*. A bounded FIFO
-//! channel cannot do that: once a scroll burst is enqueued, a visible tile waits behind every one
-//! of those requests and nothing can be reordered or dropped. This queue is shared (`Arc`) by the
-//! producer and the consumers, so up to the instant a worker pops an entry the UI can:
+//! Workers must start what the viewport shows *right now*; a bounded FIFO makes a visible tile
+//! wait behind a scroll burst and cannot reorder or drop. The queue is shared (`Arc`) between
+//! producer and consumers, so until a worker pops an entry the UI can promote it (on screen),
+//! demote it (off screen, must not compete) or drop it (far away; re-requested if it returns).
 //!
-//! - **promote** it (it is on screen now),
-//! - **demote** it (it is off screen, so it must not compete with the viewport),
-//! - **drop** it (it is too far away to matter; it will be re-requested if it comes back).
+//! Ordering is `(priority, seq)` in a `BTreeMap`: lower numeric priority = more urgent, and
+//! `seq` keeps ties FIFO so a settled screen fills top-to-bottom.
 //!
-//! Ordering is `(priority, sequence)`: the lowest priority is served first, and the sequence
-//! keeps equal priorities FIFO so a settled screen still fills top-to-bottom.
-//!
-//! Wakes are coalesced through a capacity-1 channel: a consumer that finds the queue empty parks
-//! on it, and every submit leaves at most one token, so a scroll burst cannot queue wake-ups.
+//! Wakes coalesce through a capacity-1 channel: every `submit` leaves at most one token, so a
+//! scroll burst cannot queue wake-ups; an empty queue parks consumers on that channel.
 
 use crossbeam_channel::{Receiver, Sender};
 use hashbrown::HashMap;
@@ -23,10 +19,9 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long a consumer parks before re-checking the queue on its own.
-///
-/// This only bounds how long a shutdown takes to be noticed; work itself always wakes a parked
-/// consumer immediately through the coalescing channel.
+/// How long a blocked worker/coordinator loop waits before re-checking queue/producer liveness
+/// or exit flags. Work itself always wakes a parked consumer immediately through the coalescing
+/// channel; this only bounds how long unsignalled shutdown state takes to be noticed.
 pub(crate) const WORK_QUEUE_PARK_POLL: Duration = Duration::from_millis(250);
 
 /// What a [`WorkQueue::rekey`] pass did.
@@ -37,10 +32,9 @@ pub(crate) struct RekeyOutcome<K> {
     pub(crate) rekeyed: usize,
 }
 
-/// One entry as a consumer sees it: the priority it was queued at, and its payload.
-///
-/// The queue is the only authority on priority (the UI re-keys entries while they wait), so a
-/// consumer reads it here instead of trusting a copy carried inside the payload.
+/// One entry as a consumer sees it: the queue's current priority for the key (re-keyed by
+/// `submit`/`touch`/`rekey` while queued) plus payload. Consumers must read `priority` here,
+/// not a copy in the payload, because the UI re-keys entries while they wait.
 pub(crate) struct Scheduled<T> {
     pub(crate) priority: i32,
     pub(crate) item: T,
@@ -50,16 +44,16 @@ pub(crate) struct Scheduled<T> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct QueueStats {
     pub(crate) queued: usize,
-    /// Entries dropped by a demotion/drop pass since the queue was created.
+    /// Entries removed by `rekey` (callback `None`) or `trim_to`; `clear` does not count.
     pub(crate) dropped: u64,
-    /// Entries whose priority was rewritten since the queue was created.
+    /// Priority changes counted by `rekey` since creation (`touch`/`submit` re-keys do not).
     pub(crate) rekeyed: u64,
 }
 
 struct Slot<T> {
     priority: i32,
     seq: u64,
-    /// Last time the producer said it wanted this entry. A demotion pass reads it to tell
+    /// Last time `submit`/`touch` re-affirmed this entry; `rekey`'s callback reads it to tell
     /// "still on screen" from "left behind".
     touched_at: Instant,
     item: T,
@@ -102,14 +96,12 @@ where
         )
     }
 
-    /// Insert `item` under `key`, or re-key the entry that is already queued for it.
+    /// Insert `item` under `key`, or merge into/re-key the pending entry for that key.
     ///
-    /// `merge` receives the queued payload and the freshly built one when the key is already
-    /// pending, so a re-request can keep the sharper target side instead of queueing a second
-    /// decode of the same file. The entry keeps its original sequence number: a repeated request
-    /// must not jump ahead of equally urgent work that has waited longer.
-    ///
-    /// Returns `true` when the entry is new, `false` when an existing one was re-keyed/merged.
+    /// Existing key: `merge(queued, new)` runs under the lock, `touched_at` is refreshed, and
+    /// the slot moves to `priority` (if changed) keeping its original `seq`, so a repeated
+    /// request neither jumps ahead of equally urgent older work nor queues a second decode.
+    /// Returns `true` for a new entry, `false` when merged/re-keyed; always wakes a consumer.
     pub(crate) fn submit(
         &self,
         key: K,
@@ -157,11 +149,10 @@ where
         self.inner.lock().slots.contains_key(key)
     }
 
-    /// Re-key and re-touch an entry that is already queued, without replacing its payload.
-    ///
-    /// This is the "still on screen" signal for a consumer that paints an item every frame but
-    /// must not queue new work for it: the demotion pass reads the touch time to tell a visible
-    /// item from one the viewport left behind. Returns `false` when the key is not queued.
+    /// Re-key (priority only) and re-touch a queued entry without replacing its payload; the
+    /// "still on screen" signal for a consumer that paints an item every frame but must not
+    /// queue new work. `rekey` reads `touched_at` to tell visible items from left-behind ones.
+    /// Returns `false` when the key is not queued.
     pub(crate) fn touch(&self, key: &K, priority: i32) -> bool {
         let mut state = self.inner.lock();
         let state = &mut *state;
@@ -178,7 +169,7 @@ where
         true
     }
 
-    /// Pop the single highest-priority (lowest numeric priority) entry, if any.
+    /// Pop the single highest-urgency (lowest numeric priority) entry, if any.
     pub(crate) fn pop_one(&self) -> Option<Scheduled<T>> {
         let mut state = self.inner.lock();
         let state = &mut *state;
@@ -208,7 +199,7 @@ where
             .is_some_and(|(priority, _)| *priority < threshold)
     }
 
-    /// Pop up to `max` entries, lowest priority first. Empty when nothing is queued.
+    /// Pop up to `max` entries: lowest numeric priority first, FIFO within ties (empty if `max == 0`).
     pub(crate) fn pop_batch(&self, max: usize) -> Vec<Scheduled<T>> {
         if max == 0 {
             return Vec::new();
@@ -237,10 +228,10 @@ where
         out
     }
 
-    /// Re-key every queued entry from `f`, which returns the new priority or `None` to drop it.
-    ///
-    /// One lock, one pass: this is the screen-priority heartbeat, so it has to stay cheap enough
-    /// to run on the frame path.
+    /// Re-key every queued entry via `f(key, priority, touched_at) -> Option<new_priority>` under
+    /// one lock acquisition; `None` drops the entry. `f` runs under the lock, so keep it O(1)
+    /// and never call back into the queue. `rekeyed` counts changed priorities, `dropped` counts
+    /// removals (hash-map order, not service order).
     pub(crate) fn rekey<F>(&self, mut f: F) -> RekeyOutcome<K>
     where
         F: FnMut(&K, i32, Instant) -> Option<i32>,
@@ -283,10 +274,10 @@ where
         }
     }
 
-    /// Drop the lowest-priority entries until at most `max` remain; returns what was dropped.
-    ///
-    /// This is the hard bound that keeps a scroll burst from growing the queue without limit:
-    /// the entries it removes are exactly the ones the screen is furthest from.
+    /// Drop least-urgent entries (highest numeric priority, newest `seq` first within a tie)
+    /// until at most `max` remain, returning keys in drop order. Hard bound against unbounded
+    /// scroll bursts: it removes exactly the entries the screen is furthest from. `max == 0`
+    /// drops all; counts toward `dropped`.
     pub(crate) fn trim_to(&self, max: usize) -> Vec<K> {
         let mut state = self.inner.lock();
         let state = &mut *state;
@@ -307,7 +298,7 @@ where
         dropped
     }
 
-    /// Drop every queued entry.
+    /// Drop every queued entry without touching `dropped`/`rekeyed` counters or waking consumers.
     pub(crate) fn clear(&self) {
         let mut state = self.inner.lock();
         state.order.clear();
@@ -372,17 +363,14 @@ where
     }
 }
 
-/// Park a consumer until work is submitted or the poll interval elapses.
-/// `false` means every producer is gone and the consumer should exit.
-///
-/// Tokens are drained only *after* waking, never before: a submit that lands between the
-/// caller's empty-queue check and this wait must still wake it, and draining first would swallow
-/// that token and leave the work parked for the whole poll interval.
+/// Park a consumer until work is submitted or the poll interval elapses; `false` means every
+/// producer is gone and the consumer should exit. Tokens are drained only after waking: a
+/// submit between the caller's empty-queue check and this wait must still wake it; draining
+/// first would swallow that token and park for a whole poll interval.
 pub(crate) fn park_for_work(wake_rx: &Receiver<()>) -> bool {
     match wake_rx.recv_timeout(WORK_QUEUE_PARK_POLL) {
         Ok(()) => {
-            // A burst coalesces into at most one token, but clear any leftovers so the consumer
-            // does not spin through them before looking at the queue.
+            // Clear burst leftovers so the consumer re-checks the queue instead of spinning on tokens.
             while wake_rx.try_recv().is_ok() {}
             true
         }

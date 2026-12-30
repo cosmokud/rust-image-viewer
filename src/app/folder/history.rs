@@ -1,4 +1,4 @@
-//! Folder navigation history (back/forward stacks).
+//! Folder navigation history: browser-style back/forward cursor, history labels, sync/async directory jumps.
 
 #![allow(unused_imports)]
 
@@ -17,6 +17,8 @@ impl ImageViewer {
     }
 
     pub(crate) fn record_folder_navigation_to_directory(&mut self, directory: &Path) {
+        // Browser-style: drop forward entries when the cursor entry (current media's folder)
+        // differs, insert it, append the destination (deduped), and park the cursor on the tail.
         let destination = directory.to_path_buf();
         let current_directory = self
             .current_media_path()
@@ -191,11 +193,10 @@ impl ImageViewer {
         );
     }
 
-    /// Resolve a folder jump in the Gallery/Masonry layouts off the UI thread.
-    ///
-    /// The current folder view is left untouched until the scan resolves. A fresh cache hit
-    /// still applies synchronously; a cache miss starts a background scan and returns true
-    /// while [`PendingFolderNavigation`] waits (and paints the delayed loading modal).
+    /// Breadcrumb/history folder jump (async allowed). Async applies only in Gallery/Masonry grid
+    /// layouts (`mode().is_masonry()`): a fresh directory-cache hit applies synchronously; a miss
+    /// starts a background scan, returns true with [`PendingFolderNavigation`] set, and leaves the
+    /// view untouched until the result lands (the delayed loading modal takes over).
     pub(crate) fn navigate_to_breadcrumb_directory_internal(
         &mut self,
         directory: &Path,
@@ -210,8 +211,8 @@ impl ImageViewer {
         )
     }
 
-    /// Synchronous folder jump for an address-bar file open: the file's parent list must be
-    /// resolved in this call so the requested file can be selected/opened immediately.
+    /// Synchronous folder jump (`allow_async = false`) for address-bar file opens: the parent
+    /// list must exist in this call so the requested file can be selected/opened immediately.
     pub(crate) fn navigate_to_breadcrumb_directory_sync(&mut self, directory: &Path) -> bool {
         self.navigate_to_breadcrumb_directory_impl(
             directory,
@@ -241,10 +242,10 @@ impl ImageViewer {
             self.persist_current_masonry_folder_metadata_snapshot();
         }
 
-        // Persist the current folder viewport state before any folder-travel jump.
+        // Must run before any branch replaces image_list: stores current folder's item index + scroll.
         self.store_folder_travel_position_for_current_folder();
 
-        // A recently scanned folder is already in RAM: apply it immediately.
+        // Fresh cache hit (mtime-validated by cached_media_for_directory): apply without a scan.
         if let Some(files) = self
             .media_directory_index
             .cached_media_for_directory(directory)
@@ -279,8 +280,8 @@ impl ImageViewer {
             return true;
         }
 
-        // Non-grid layouts keep the synchronous path: folder cards and breadcrumbs are a
-        // fullscreen grid affordance, and solo/address opens need the list ready immediately.
+        // Everything else (Long Strip, solo, sync address-bar open) resolves in this call: scan
+        // here, cache under the media index, and apply immediately below.
         let files = get_media_in_directory(directory);
         if files.is_empty() {
             self.error_message = Some(format!(
@@ -332,6 +333,8 @@ impl ImageViewer {
             }
         }
 
+        // Selection: keep current media if it is still in `directory` and in `files`; else first
+        // real media entry, then an up-entry, then files[0], then the directory itself.
         let current_path = self.current_media_path();
         let target_path = current_path
             .filter(|path| {

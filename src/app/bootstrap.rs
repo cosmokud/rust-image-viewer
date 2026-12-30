@@ -1,6 +1,6 @@
-//! Process entry: `main()` — diagnostics, single-instance handoff, pre-window
-//! sizing and `eframe::run_native`. Everything after the window exists belongs to
-//! [`crate::app::app_loop`].
+//! Process entry: `main()` — headless probe exits, diagnostics, single-instance handoff,
+//! pre-window sizing and `eframe::run_native` (whose closure builds `ImageViewer`). The
+//! per-frame driver lives in [`crate::app::app_loop`].
 
 #![allow(unused_imports)]
 
@@ -12,6 +12,8 @@ use crate::prelude::*;
 /// thread-local, and winit's window creation then fails `OleInitialize` with
 /// `RPC_E_CHANGED_MODE` on a main thread already in an MTA. A scoped worker's COM drops
 /// when the thread exits; a panicked probe reads as unknown dimensions.
+///
+/// Test-only: production startup probes on the `startup_prewarm` thread.
 #[allow(dead_code)]
 fn probe_dimensions_off_thread(path: &PathBuf, opts: MetadataOptions) -> Option<(u32, u32)> {
     std::thread::scope(|scope| {
@@ -63,7 +65,6 @@ pub(crate) fn main() -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     crate::windows_env::claim_taskbar_identity();
 
-    // Parse command line arguments
     let image_path = if args.len() > 1 {
         Some(PathBuf::from(&args[1]))
     } else {
@@ -76,17 +77,19 @@ pub(crate) fn main() -> eframe::Result<()> {
         tracing::info!(target: "startup", "launch request received without media file");
     }
 
-    // Load config early to check single_instance setting
+    // Load config early: the single_instance switch, decoder ranks and metadata cache limits
+    // below are all read from it before any worker thread can decode.
     let config = Config::load();
     // Decoder-rank atomics and the pending GStreamer preference must be in place before any
     // prewarm worker can decode (no GStreamer init here). `with_config` applies them again,
     // which is idempotent.
     crate::app::apply_decoder_preferences_from_config(&config);
     configure_metadata_cache_size_limit(config.metadata_cache_max_size_mb);
+    // Only manga/folder sessions turn the metadata cache on; startup probes stay off it.
     set_metadata_cache_enabled(false);
 
-    // ============ SINGLE INSTANCE MODE ============
-    // Try to become the primary instance or send the file to an existing instance
+    // Single-instance handoff (Windows only): become the primary instance or forward the
+    // path to the running one and exit before any window/GPU work.
     #[cfg(target_os = "windows")]
     let (file_receiver, _lock) = {
         if let Some(file_path) = image_path.as_ref() {
@@ -98,18 +101,14 @@ pub(crate) fn main() -> eframe::Result<()> {
             ) {
                 SingleInstanceResult::Primary(lock) => {
                     tracing::debug!(target: "single_instance", "acquired primary instance lock");
-                    // We are the primary instance - proceed with window creation
                     (Some(receiver), Some(lock))
                 }
                 SingleInstanceResult::Secondary => {
                     tracing::debug!(target: "single_instance", "secondary instance forwarded request");
-                    // Another instance is running and we sent our file path to it
-                    // Exit this instance
                     return Ok(());
                 }
                 SingleInstanceResult::Disabled => {
                     tracing::debug!(target: "single_instance", "single-instance mode disabled or unavailable");
-                    // Single instance mode is disabled, proceed normally
                     (None, None)
                 }
             }
@@ -185,24 +184,11 @@ pub(crate) fn main() -> eframe::Result<()> {
         startup_window_for_no_file(screen_size)
     };
 
-    // Configure native options
-    //
-    // IMPORTANT NOTE ON VRAM USAGE:
-    // This application uses wgpu (DX12/Vulkan on Windows) via eframe/egui-wgpu for
-    // hardware-accelerated rendering, which allocates a base amount of VRAM for:
-    // - Swapchain surfaces (front/back buffers)
-    // - Default font texture atlas
-    // - Shader pipelines
-    //
-    // The current configuration minimizes VRAM usage while retaining GPU acceleration:
-    // - No MSAA (multisampling)
-    // - No depth buffer
-    // - No stencil buffer
-    // - Textures only created when media is loaded
-    // - Textures released when switching media
-    // - Smart repaint scheduling (no repainting when idle)
-    //
-    // Note: We don't set fullscreen in the viewport to avoid triggering NVIDIA GSYNC
+    // Minimal GPU footprint: wgpu via eframe/egui-wgpu, no MSAA/depth/stencil (2D content
+    // only), media textures created on load and dropped on switch, repaints only when asked
+    // (see `draw_frame`'s scheduler). `LOW_LATENCY` = AutoVsync + 1 frame in flight.
+    // Fullscreen is deliberately not set on the viewport builder: it triggers NVIDIA GSYNC;
+    // fullscreen is applied through native window state instead.
     let mut surface_config = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
     surface_config.present_mode = if config.vsync {
         eframe::wgpu::PresentMode::AutoVsync
@@ -275,6 +261,9 @@ pub(crate) fn main() -> eframe::Result<()> {
             .unwrap_or(eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL);
     }
     wgpu_setup.device_descriptor = Arc::new(|adapter| {
+        // GL may not support `Limits::default()`, so start from the webgl2 downlevel set;
+        // `using_resolution` below only raises the three texture-size caps to the adapter's
+        // own maximums, leaving every other limit at the base set.
         let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
             eframe::wgpu::Limits::downlevel_webgl2_defaults()
         } else {
@@ -294,12 +283,9 @@ pub(crate) fn main() -> eframe::Result<()> {
     };
 
     let options = eframe::NativeOptions {
-        // Keep the renderer lightweight at idle. This viewer renders 2D UI + a single image/video
-        // texture; MSAA and a depth buffer are not required for perceptible quality.
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        // VRAM/GPU optimization: Disable MSAA and depth buffer (not needed for 2D image viewer)
-        // This reduces GPU memory allocation significantly
+        // 2D UI + one media texture: MSAA and depth/stencil buffers buy nothing and cost VRAM.
         multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,
@@ -312,8 +298,8 @@ pub(crate) fn main() -> eframe::Result<()> {
             .with_inner_size(initial_size) // Pre-calculated size based on media dimensions
             .with_position(initial_pos) // Pre-calculated centered position
             .with_drag_and_drop(true),
-        // Performance: run event loop in reactive mode (only repaint when needed)
-        // This drastically reduces CPU usage when idle
+        // eframe's default event loop is reactive: it sleeps until input or a `request_repaint*`
+        // from `draw_frame`'s scheduler, which keeps idle CPU near zero.
         ..Default::default()
     };
 

@@ -1,4 +1,4 @@
-//! Decoder rank demotions and their 60s cooldown.
+//! Runtime decoder rank demotions, forced software fallbacks and their 60s cooldown.
 
 #![allow(unused_imports)]
 
@@ -28,7 +28,8 @@ pub(crate) struct RankDemotion {
     pub(crate) factory: &'static str,
     pub(crate) previous_rank: gst::Rank,
     pub(crate) demoted_at: Instant,
-    /// Software decoder forced ahead of the remaining hardware tier for the same window.
+    /// Fallback decoder forced to `forced_software_rank()` for the same window; `""` for the
+    /// direct NV-decoder demotions in [`demote_hardware_decoders_for_load`].
     pub(crate) fallback: &'static str,
     pub(crate) fallback_previous_rank: gst::Rank,
     /// The load attempt that made this demotion (see [`next_load_owner`]), or
@@ -57,7 +58,7 @@ pub(crate) fn current_load_owner() -> Option<u64> {
     CURRENT_LOAD_OWNER.with(Cell::get)
 }
 
-/// Set the current load owner for the duration of one load attempt.
+/// Sets thread-local load owner until dropped; restores previous owner (nesting ok, same thread).
 pub(crate) struct LoadOwnerScope(Option<u64>);
 
 impl LoadOwnerScope {
@@ -82,7 +83,7 @@ pub(crate) fn demotion_expired(demoted_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(demoted_at) >= DEMOTION_COOLDOWN
 }
 
-/// Put a demoted decoder and its forced fallback back to the ranks they had before.
+/// Restore the demoted decoder and its forced fallback; a missing factory (incl. `""`) is skipped.
 fn restore_demotion(demotion: &RankDemotion) {
     if let Some(factory) = gst::ElementFactory::find(demotion.factory) {
         factory.set_rank(demotion.previous_rank);
@@ -102,9 +103,7 @@ fn restore_demotion(demotion: &RankDemotion) {
     );
 }
 
-/// Restore demotions newest-first.
-///
-/// The order matters: a later demotion may have forced the same fallback an earlier one already
+/// Restore newest-first: a later demotion may have forced the same fallback an earlier one
 /// changed, so undoing it first is what puts every rank back to its original value.
 fn restore_newest_first(selected: Vec<RankDemotion>) {
     for demotion in selected.into_iter().rev() {
@@ -112,7 +111,7 @@ fn restore_newest_first(selected: Vec<RankDemotion>) {
     }
 }
 
-/// Restore hardware ranks demoted longer than `DEMOTION_COOLDOWN` ago.
+/// Reinstate demotions older than `DEMOTION_COOLDOWN` (all kinds, incl. fallbacks), newest first.
 pub(crate) fn reinstate_stale_demotions() {
     let now = Instant::now();
     let expired = {
@@ -132,13 +131,13 @@ pub(crate) fn reinstate_stale_demotions() {
     restore_newest_first(expired);
 }
 
-/// Restore the demotions made at or after `since` by `owner`, leaving every other one in place.
+/// Restore demotions made at or after `since` by `owner`, leaving all others in place.
 ///
-/// Called once a player has been built: its pipeline already autoplugged a decoder, so putting
-/// the ranks back only affects later loads. Without this, one file whose decoders stay silent
-/// would push every other file of the same codec onto software decoding for the whole cooldown.
-/// The owner token keeps a concurrent load's demotions (or a playback wedge's) from being
-/// reinstated by this one.
+/// Called by `RestoreDecoderRanks::drop` when a load finishes (player built or load gave up):
+/// the pipeline already autoplugged its decoder, so restoring ranks only affects later loads.
+/// Without it one silent-decoder file would push every file of the same codec onto software
+/// decoding for the whole cooldown. Owner scoping keeps a concurrent load's demotions (or a
+/// playback wedge's `NO_LOAD_OWNER`) from being reinstated here.
 pub(crate) fn reinstate_demotions_since(since: Instant, owner: u64) {
     let target = {
         let mut demotions = DEMOTIONS.lock();
@@ -157,11 +156,10 @@ pub(crate) fn reinstate_demotions_since(since: Instant, owner: u64) {
     restore_newest_first(target);
 }
 
-/// Demote the decoders this pipeline actually autoplugged, and nothing else.
-///
-/// A stall or a wedge is evidence about the decoders in *this* pipeline: an H.264 file must
-/// never push the AV1 decoders (or any other codec's) out of the autoplug race. Cooldown-expired
-/// demotions are reinstated first, exactly as the old unconditional AV1 demotion did.
+/// Demote only the decoders this pipeline autoplugged (hardware via [`demote_decoder_factory`],
+/// software via [`demote_silent_software_decoder`]). A stall or wedge is evidence about *this*
+/// pipeline's decoders: an H.264 file must never push the AV1 decoders (or any other codec's)
+/// out of the autoplug race. Expired demotions are reinstated first.
 pub(crate) fn demote_active_decoders(pipeline: &gst::Pipeline) {
     reinstate_stale_demotions();
     for name in autoplugged_decoders(pipeline) {
@@ -169,17 +167,18 @@ pub(crate) fn demote_active_decoders(pipeline: &gst::Pipeline) {
     }
 }
 
-/// Take every hardware video decoder out of the autoplug race for one load.
+/// Take the ranked hardware video decoders out of the autoplug race for one oversized load.
 ///
-/// A stream larger than the hardware decoders accept must never be offered to one: on a
-/// 4096x6216 level-6 H.264 clip `d3d12h264dec` accepts the caps and then faults the NVIDIA
-/// driver (`DXGI_ERROR_DRIVER_INTERNAL_ERROR` at 200 MiB of an 11 GiB budget, reported as
-/// `VK_ERROR_DEVICE_LOST` when wgpu draws through Vulkan). That removal is adapter-wide, so it
-/// kills the viewer's own device too — the "crash" is the driver going down, not the player.
+/// A stream past the hardware limit must never reach a decoder: `d3d12h264dec` accepts a
+/// 4096x6216 level-6 H.264 clip's caps then faults the NVIDIA driver
+/// (`DXGI_ERROR_DRIVER_INTERNAL_ERROR` at 200 MiB of 11 GiB; `VK_ERROR_DEVICE_LOST` when wgpu
+/// draws via Vulkan). That removal is adapter-wide, so it kills wgpu's device too — the crash
+/// is the driver going down, not the player.
 ///
-/// [`demote_decoder_factory`] needs a software fallback per codec and only knows the D3D12/D3D11
-/// tiers; the NV-codec decoders are hardware too, so they are demoted here directly. Every rank
-/// is recorded and put back by the caller's `RestoreDecoderRanks` guard.
+/// Family decoders use [`demote_decoder_factory`] (needs a `DECODER_FAMILIES` entry and an
+/// installed software fallback); `nvh264dec`/`nvh265dec`/`nvav1dec`/`nvjpegdec` are absent
+/// from that table, so they are demoted directly (no fallback required). Must run inside
+/// `LoadOwnerScope`: ranks are recorded with the current owner for `RestoreDecoderRanks`.
 pub(crate) fn demote_hardware_decoders_for_load() {
     for family in DECODER_FAMILIES {
         for decoder in family.hardware {
@@ -203,8 +202,8 @@ pub(crate) fn demote_hardware_decoders_for_load() {
             factory: decoder,
             previous_rank,
             demoted_at: Instant::now(),
-            // No software fallback to prefer: the family demotions above already raised one for
-            // the codecs that have it, and an empty name is skipped by `restore_demotion`.
+            // No software fallback to prefer: family demotions above already raised one where
+            // available, and `""` makes `restore_demotion` a no-op (`ElementFactory::find` misses).
             fallback: "",
             fallback_previous_rank: gst::Rank::NONE,
             owner: current_load_owner().unwrap_or(NO_LOAD_OWNER),
@@ -212,15 +211,15 @@ pub(crate) fn demote_hardware_decoders_for_load() {
     }
 }
 
-/// Runtime-demote a decoder factory so `decodebin`/`playbin` stop autoplugging it.
+/// Runtime-demote a decoder factory to `Rank::NONE` so later autoplugging skips it.
 ///
-/// Unlike the `GST_PLUGIN_FEATURE_RANK` environment variable (which is only consulted
-/// while the registry is loaded, i.e. before `gst::init`), this mutates the live feature
-/// objects and therefore affects every pipeline created afterwards in this process.
-///
-/// `false` = nothing was demoted (factory absent, already NONE, it is a software decoder, or this
-/// bundle ships no installed software decoder for its codec). The demotion is recorded so
-/// `reinstate_stale_demotions` can undo it.
+/// Unlike `GST_PLUGIN_FEATURE_RANK` (applied while `gst::init` loads the registry), this
+/// mutates the live feature object, affecting every pipeline built afterwards in this
+/// process. Refuses ranked software decoders (`debug_assert!` panics in debug builds;
+/// `create::demote_decoder` routes them to [`demote_silent_software_decoder`]), absent or
+/// already-NONE factories, and codecs with no installed software fallback. Records previous
+/// ranks in `DEMOTIONS` and forces the fallback to `forced_software_rank()` (2048). Returns
+/// `false` when nothing was demoted.
 pub(crate) fn demote_decoder_factory(factory_name: &'static str) -> bool {
     let Some(factory) = gst::ElementFactory::find(factory_name) else {
         return false;
@@ -276,16 +275,16 @@ pub(crate) fn demote_decoder_factory(factory_name: &'static str) -> bool {
     true
 }
 
-/// Demote a *software* decoder that produced no frames for a file, in favour of the codec's next
-/// installed software decoder.
+/// Demote a *software* decoder that produced no frames, in favour of its codec's next installed
+/// software decoder (`DECODER_FAMILIES` preference order).
 ///
-/// [`demote_decoder_factory`] refuses software decoders because they are what hardware demotions
-/// fall back to. This is the separate case where the software decoder itself is the broken one:
-/// `openh264dec` rejects a level-6 H.264 stream that `avdec_h264` decodes. The replacement is
-/// forced ahead of the silent decoder, so the next attempt cannot pick it again for the cooldown.
+/// Unlike [`demote_decoder_factory`] (which refuses software: it is the hardware fallback), this
+/// handles the software decoder itself being broken (`openh264dec` rejects a level-6 H.264 stream
+/// `avdec_h264` decodes). Sets it to `NONE` and forces the replacement to
+/// `forced_software_rank()`.
 ///
-/// `false` when this is not a known software decoder, it is already unranked, or its codec ships
-/// no other installed software decoder.
+/// `false` when not a known software decoder, factory absent/already `NONE`, or no other
+/// installed software decoder for its codec.
 pub(crate) fn demote_silent_software_decoder(factory_name: &'static str) -> bool {
     if !is_software_decoder(factory_name) {
         return false;
@@ -337,13 +336,14 @@ pub(crate) fn demote_silent_software_decoder(factory_name: &'static str) -> bool
     true
 }
 
-/// Runtime counterpart of the `AV1_D3D12_STABILITY_RANK` env entry: demotes
-/// `d3d12av1dec` below `d3d11av1dec` on the live feature objects.
+/// Runtime counterpart of `AV1_D3D12_STABILITY_RANK`: caps `d3d12av1dec` at `Rank::PRIMARY`
+/// (256) on the live feature object, once per process (the `OnceLock` latches even if no
+/// change is needed), so the D3D11 AV1 decoder (rank 512 when hardware-preferred) wins
+/// autoplug.
 ///
-/// This exists because `GST_PLUGIN_FEATURE_RANK` is only applied during `gst::init()`,
-/// which can already have happened (e.g. by a thumbnail-probe worker) before the app
-/// configuration was applied. Demoting the live feature works regardless of init order.
-/// If the user explicitly forced a lower rank (e.g. software-only), it is left alone.
+/// `GST_PLUGIN_FEATURE_RANK` is only applied while `gst::init()` loads the registry, which a
+/// thumbnail-probe worker can already have run before the app's decoder preference was stored.
+/// Only lowers a rank above `PRIMARY`; a rank at or below it (e.g. software `NONE`) is left alone.
 pub(crate) fn apply_av1_decoder_stability_ranks() {
     pub(crate) static APPLIED: OnceLock<()> = OnceLock::new();
     APPLIED.get_or_init(|| {

@@ -1,33 +1,28 @@
-//! Detached native window shared by the confirmation dialogs.
-//!
-//! Delete confirmation and rename are windows of their own, exactly like Settings and Stash:
-//! they never cover the viewer, they can be moved aside on their own, and they own their own
-//! keyboard input. Their content is drawn in the Settings palette so every dialog in the app
-//! looks like one family.
+//! Detached native window shared by the delete, rename, undo/redo and View Metadata dialogs:
+//! each is its own viewport/window like Settings and Stash (viewer stays usable, dialog owns its
+//! keys) and uses the Settings palette/button style.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// Frames the dialog re-asserts its centered geometry and asks for the keyboard while the
-/// native window settles.
+/// Placement frames a new dialog re-asserts centered geometry and asks for focus; 0 stops. Re-armed on open.
 pub(crate) const DIALOG_WINDOW_PLACE_FRAMES: u8 = 3;
 
-/// Padding inside the dialog window, on every side.
+/// Inner padding inside the dialog viewport on every side (egui points).
 pub(crate) const DIALOG_WINDOW_MARGIN: f32 = 18.0;
 
-/// Height reserved below the card list: hint line, divider, buttons and their spacing.
+/// Footer height subtracted from the card list (divider, buttons, hints; list floor 96 px).
 pub(crate) const DIALOG_FOOTER_HEIGHT: f32 = 108.0;
 
-/// Shortest the dialog may be dragged: heading, one card, hint line and the buttons.
+/// Min inner resize height, clamped to `size.y` on a smaller screen.
 pub(crate) const DIALOG_WINDOW_MIN_HEIGHT: f32 = 300.0;
 
-/// Tallest the dialog may be dragged. A finite bound because some window managers reject an
-/// unbounded maximum height.
+/// Max inner resize height (finite: some WMs reject unbounded); raised to `size.y` if needed.
 pub(crate) const DIALOG_WINDOW_MAX_HEIGHT: f32 = 4096.0;
 
-/// What the user chose in a confirmation dialog this frame.
+/// Footer/frame choice; metadata reuses the slots as Copy Summary / Close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DialogChoice {
     Confirm,
@@ -36,11 +31,10 @@ pub(crate) enum DialogChoice {
 
 #[cfg(target_os = "windows")]
 fn sync_dialog_dark_titlebar(title: &str, dark_mode: bool) {
-    // Re-sent on every frame the dialog draws, not latched on `(hwnd, dark_mode)`: a latch
-    // skipped the sync when a *reused* window came back with a caption bar the OS had reset
-    // behind the app (a DPI change, a system theme change, or an activation repaint). The
-    // native calls are cheap, and the whole point is that the caption bar agrees with the
-    // dialog on the frame the dialog is on screen.
+    // Called every frame; HWND 0 = no-op. NOTE: `set_window_dark_titlebar` latches on `(hwnd, dark)`
+    // itself, and unlike Settings/Stash this dialog path never calls `forget_window_frame_theme`,
+    // so a recycled HWND returning with the same `dark` flag can hit that latch and skip re-syncing
+    // a caption bar the OS reset (DPI/theme/activation). Latched cost: one mutex + vec scan.
     let hwnd = side_window_hwnd(title);
     if hwnd == 0 {
         return;
@@ -48,11 +42,10 @@ fn sync_dialog_dark_titlebar(title: &str, dark_mode: bool) {
     crate::windows_env::set_window_dark_titlebar(hwnd as winapi::shared::windef::HWND, dark_mode);
 }
 
-/// Places a dialog's native window at its centered rectangle in one native call, deriving the
-/// outer size from the live outer/inner rectangles so the title bar and border are preserved when
-/// the requested inner size differs from the one the window currently has. Returns `false` when
-/// the handle or the real viewport rectangles are not available yet (frame 1 of creation), so
-/// the viewport builder's size and position stand alone until the handle exists.
+/// Centers/sizes the native window in one `set_window_rect` (physical px): outer size =
+/// `outer_rect.size() + (size - inner_rect.size())` so frame/border are kept. False when HWND is
+/// absent, `outer_rect` None, or bad ppp; caller then waits (Windows) or uses egui commands.
+/// GOTCHA: `inner_rect` None falls back to `size`, so the requested size is not applied.
 #[cfg(target_os = "windows")]
 fn place_dialog_window_natively(
     ctx: &egui::Context,
@@ -87,6 +80,7 @@ fn place_dialog_window_natively(
     )
 }
 
+/// Windows: true while the HWND is not created yet. Off Windows always false (egui fallback used).
 #[cfg(target_os = "windows")]
 fn dialog_hwnd_unavailable(title: &str) -> bool {
     side_window_hwnd(title) == 0
@@ -97,11 +91,9 @@ fn dialog_hwnd_unavailable(_title: &str) -> bool {
     false
 }
 
-/// Runs one frame of a detached confirmation window.
-///
-/// Returns `None` while the window is still open, and the user's choice on the frame the
-/// window asked to close itself or a button was pressed. The dialog style is installed for the
-/// child's frame and handed back before the viewer draws again, exactly like Settings does.
+/// One frame of a detached dialog viewport: clamps size to the work area, swaps in Settings style
+/// (restored before returning), runs placement and draws `body`. Returns Some(Cancel) when the
+/// native window asked to close itself; callers combine footer choices with `choice.or(frame_choice)`.
 pub(crate) fn dialog_window_frame(
     ctx: &egui::Context,
     viewport_id: egui::ViewportId,
@@ -111,17 +103,15 @@ pub(crate) fn dialog_window_frame(
     body: impl FnOnce(&egui::Context, &mut egui::Ui),
 ) -> Option<DialogChoice> {
     let screen = settings_screen_rect(ctx);
-    // Fixed-size dialogs still shrink on a small screen instead of hanging off the work area.
+    // Clamp to 40 px inside the work area but never below 360x240 (tiny screens can still overflow).
     let size = egui::vec2(
         size.x.min((screen.width() - 40.0).max(360.0)),
         size.y.min((screen.height() - 40.0).max(240.0)),
     );
-    // Only an approximation: the outer size also carries the native title bar, so the exact
-    // centering is re-sent once the window reports its real outer rectangle.
+    // Approximate (adds a 34 px title-bar guess); exact centering is re-sent once real outer_rect is known.
     let initial_position = screen.center() - (size + egui::vec2(0.0, 34.0)) * 0.5;
-    // Vertical resize only: the card list grows with the window, while a pinned width keeps the
-    // two buttons and the filename fields from reflowing. There is no per-axis resizable flag,
-    // so the width is pinned by making the minimum and maximum width the same.
+    // Vertical resize only: pin width by setting min == max (egui has no per-axis resizable flag),
+    // so buttons/filename fields do not reflow; the card list absorbs the height.
     let min_size = egui::vec2(size.x, DIALOG_WINDOW_MIN_HEIGHT.min(size.y));
     let max_size = egui::vec2(size.x, DIALOG_WINDOW_MAX_HEIGHT.max(size.y));
     let viewport_builder = egui::ViewportBuilder::default()
@@ -144,12 +134,12 @@ pub(crate) fn dialog_window_frame(
     ctx.show_viewport_immediate(viewport_id, viewport_builder, |ui, _class| {
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
-        // A decorated window brings its own close button; closing it cancels, like Esc.
+        // Decorated window's own close button: close_requested maps to Cancel, like Esc.
         if ctx.input(|input| input.viewport().close_requested()) {
             choice = Some(DialogChoice::Cancel);
         }
-        // A reused viewport id ignores the builder size and position, so both are re-sent for a
-        // few frames until the native window settles on them.
+        // Reused viewport ids ignore builder size/position: re-send placement for a few frames
+        // (Windows tries one SetWindowPos when HWND exists, else egui commands).
         if 0 < *place_frames {
             *place_frames -= 1;
             #[cfg(target_os = "windows")]
@@ -166,12 +156,12 @@ pub(crate) fn dialog_window_frame(
                     ));
                 }
             }
-            // else: frame 1 of creation — the viewport builder already carries the size and
-            // initial position, and separate InnerSize + OuterPosition commands here would
-            // expose an intermediate rectangle. Wait for the handle and place directly.
+            // else (Windows, frame 1 of creation — HWND not up yet): builder already carries the
+            // size/position; wait for the handle instead of exposing an intermediate rect.
             if *place_frames == DIALOG_WINDOW_PLACE_FRAMES - 1 {
-                // A dialog opened from a menu or a shortcut takes the keyboard immediately, so
-                // Esc/Enter work without the user clicking into the window first.
+                // Intended to give the dialog the keyboard immediately (Esc/Enter work unclicked).
+                // GOTCHA: `placed_natively` may have zeroed `place_frames` above, skipping this;
+                // on Windows Focus is only sent when the HWND was unavailable on frame 1.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
@@ -194,7 +184,7 @@ pub(crate) fn dialog_window_frame(
     choice
 }
 
-/// Title + one-line summary both dialogs open with.
+/// Title + one-line summary used by rename/delete/history (metadata draws its own header).
 pub(crate) fn dialog_heading(ui: &mut egui::Ui, title: &str, summary: &str) {
     let palette = ui_palette_for_ui(ui);
     ui.label(
@@ -210,8 +200,7 @@ pub(crate) fn dialog_heading(ui: &mut egui::Ui, title: &str, summary: &str) {
     );
 }
 
-/// The button row every dialog ends with: confirm and cancel as equal halves, painted with the
-/// same widget the Settings window uses (inverted primary, surface secondary).
+/// Two equal-width 32 px `settings_button`s: confirm slot Primary (accent), cancel slot Secondary (surface).
 pub(crate) fn dialog_footer(
     ui: &mut egui::Ui,
     confirm_label: &str,

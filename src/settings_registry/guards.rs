@@ -1,4 +1,5 @@
-//! Small parsing guards shared by the setters (RGB text, muted/volume text).
+//! Shared value parsing/formatting helpers (`parse_or_err`, RGB text) and the tri-state video
+//! muted/volume setters backing `muted_by_default` (id 51) and `default_volume` (id 52).
 
 #![allow(unused_imports)]
 
@@ -28,7 +29,7 @@ pub(crate) fn rgb_text(rgb: [u8; 3]) -> String {
     format!("{}, {}, {}", rgb[0], rgb[1], rgb[2])
 }
 
-/// `remember` sets the remember flag; an explicit bool clears it.
+/// `remember` sets the remember flag (and `video_muted_by_default = true`); a bool clears it.
 pub(crate) fn set_video_muted(config: &mut Config, text: &str) -> Result<(), String> {
     if text.eq_ignore_ascii_case("remember") {
         config.video_muted_by_default = true;
@@ -40,7 +41,8 @@ pub(crate) fn set_video_muted(config: &mut Config, text: &str) -> Result<(), Str
     Ok(())
 }
 
-/// `remember` sets the remember flag; a number stores the volume and clears it.
+/// `remember` sets the remember flag (and `video_default_volume = 0.0`); otherwise a finite
+/// number clamps to 0.0-1.0 and clears the flag.
 pub(crate) fn set_video_volume(config: &mut Config, text: &str) -> Result<(), String> {
     if text.eq_ignore_ascii_case("remember") {
         config.video_default_volume = 0.0;

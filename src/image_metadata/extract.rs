@@ -1,8 +1,9 @@
 //! Container chunk extraction for JPEG, PNG, WebP, GIF, TIFF-based RAW and ISOBMFF.
 //!
-//! Everything goes through [`Read`] + [`Seek`] so large payloads (`IDAT`, `VP8`, `SOS`
-//! scan data) are skipped instead of read. Each standard is gated by
-//! [`MetadataOptions`]: a disabled standard is never read, decompressed or copied.
+//! Container walking uses [`Read`] + [`Seek`] so large payloads (`IDAT`, `VP8`, post-`SOS`
+//! scan data) are skipped, never buffered. [`MetadataOptions`] gates what is kept,
+//! decompressed and parsed: a disabled standard is never decompressed or returned, though
+//! JPEG APP1 segments and Canon CR3 `CMT*` boxes are read into bounded memory first.
 
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
@@ -11,16 +12,19 @@ use std::path::Path;
 use super::makernotes::locate_maker_note;
 use super::types::{MakerNoteBlob, MetadataOptions};
 
+// Per-standard hard caps so a hostile length field cannot force unbounded reads/allocation.
 const MAX_EXIF_BYTES: usize = 32 * 1024 * 1024;
 const MAX_XMP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IPTC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ICC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_C2PA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MAKERNOTE_BYTES: usize = 8 * 1024 * 1024;
+// Structural bounds for IFD entries and ISOBMFF box recursion/walk.
 const MAX_IFD_ENTRIES: usize = 512;
 const MAX_ISO_DEPTH: usize = 8;
 const MAX_ISO_BOXES: usize = 2048;
 
+// ISOBMFF `uuid` box identifiers: Canon CR3 metadata container and Adobe XMP.
 const CANON_UUID: [u8; 16] = [
     0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
 ];
@@ -28,7 +32,8 @@ const XMP_UUID: [u8; 16] = [
     0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac,
 ];
 
-/// Raw, still-encoded metadata payloads pulled out of a container.
+/// Unparsed metadata payloads keyed by standard; the sibling parsers summarize them.
+/// `exif` is always a TIFF stream with any `Exif\0\0` container prefix already stripped.
 #[derive(Clone, Debug, Default)]
 pub struct RawMetadataChunks {
     pub exif: Option<Vec<u8>>,
@@ -98,7 +103,7 @@ pub fn extract_metadata_chunks_from_reader<R: Read + Seek>(
     } else {
         Ok(())
     };
-    // Malformed/truncated files keep whatever was safely recovered before the error.
+    // Walkers bail on the first malformed structure; whatever `out` already holds is returned.
     let _ = result;
     out
 }
@@ -301,9 +306,9 @@ fn extract_jpeg<R: Read + Seek>(
 
 /// Reassembles a JUMBF stream split over JPEG APP11 segments.
 ///
-/// Each segment repeats the 8-byte box header of the stream it belongs to, so only the first
-/// fragment keeps it; the last segment may also be padded to an even length, so the stream is
-/// cut back to the size its header declares.
+/// Fragments sort by `(instance, sequence)`. A fragment starting with the first fragment's
+/// 8-byte box header (some writers repeat it) has it stripped; a known header's declared
+/// length then truncates padding past the box end.
 fn assemble_jumbf(parts: &mut [(u16, u32, Vec<u8>)]) -> Option<Vec<u8>> {
     if parts.is_empty() {
         return None;
@@ -363,7 +368,8 @@ fn assemble_icc(parts: &mut [(u8, u8, Vec<u8>)]) -> Option<Vec<u8>> {
     }
 }
 
-/// Pulls resource `0x0404` (IPTC-NAA) out of a Photoshop `8BIM` resource block.
+/// Pulls the first `0x0404` (IPTC-NAA) `8BIM` resource out of a Photoshop resource payload;
+/// the leading `Photoshop 3.0\0` signature is optional.
 fn extract_photoshop_iptc(data: &[u8]) -> Option<Vec<u8>> {
     let mut i = data
         .strip_prefix(b"Photoshop 3.0\0")
@@ -830,7 +836,7 @@ fn u32_from(bytes: [u8; 4], le: bool) -> u32 {
     }
 }
 
-/// Encodes a value into its byte order, keeping the full width of the destination slice.
+/// Writes `value` in TIFF byte order into `out[..2]`; callers pass the exact 2-byte slot.
 fn put_u16(out: &mut [u8], value: u16, le: bool) {
     out[..2].copy_from_slice(&if le {
         value.to_le_bytes()
@@ -847,7 +853,9 @@ fn put_u32(out: &mut [u8], value: u32, le: bool) {
     });
 }
 
-/// Reads an entry payload, returning the bytes and where they live in the file.
+/// Reads an entry payload as `(bytes, offset)`, where `offset` is the file position of
+/// `bytes[0]`. Inline payloads (<= 4 bytes) report the 4-byte value slot
+/// (`entry_offset + 8`), which is what MakerNote `tiff_offset` must subtract.
 fn read_tiff_entry_data<R: Read + Seek>(
     reader: &mut R,
     entry: &TiffEntry,
@@ -1035,6 +1043,11 @@ fn load_entries<R: Read + Seek>(
 }
 
 /// Writes a minimal, self-contained TIFF with IFD0 + ExifIFD + GPS IFD.
+///
+/// Out-of-line payloads are copied verbatim, not relocated, so offsets embedded inside a
+/// MakerNote (`0x927C`) no longer resolve; maker-note parsing must use the original
+/// [`MakerNoteBlob`]. Entries keep their input order and the `0x8769`/`0x8825` pointers are
+/// appended last, so the IFD is not tag-sorted (in-repo parsers do not require that).
 pub(super) fn serialize_tiff(
     le: bool,
     ifd0: &[LoadedEntry],

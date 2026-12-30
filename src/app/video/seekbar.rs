@@ -1,4 +1,6 @@
-//! The main video seekbar.
+//! Animated-image (WebP/GIF/APNG) custom-FPS slider and preset/manual-FPS popup, shared by the
+//! solo (`media/webp_fps.rs`) and strip (`manga/video_controls.rs`) control bars. The video
+//! seekbar lives in `video/seek_mode.rs`; this module name is historical.
 
 #![allow(unused_imports)]
 
@@ -6,6 +8,10 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// 80x22 px FPS slider (1..=ANIMATED_IMAGE_CUSTOM_MAX_FPS, double-click resets to the default,
+    /// wheel +1/-1 arms `arm_media_slider_wheel_guard`) plus an FPS button popup with presets
+    /// 120/90/60/30/24, manual entry and Default. `sync_custom_fps_with_current_media_default`
+    /// resets the stored choice only when `media_path` changes, never on frame/duration growth.
     pub(crate) fn draw_webp_fps_controls(
         &mut self,
         ui: &mut egui::Ui,

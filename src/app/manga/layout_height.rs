@@ -1,11 +1,11 @@
-//! Total height / layout-cache for strip mode.
+//! Manga layout-offset cache ensure + y->index lookup shared by strip and masonry.
 
 use crate::app::*;
 
 impl ImageViewer {
-    /// Ensure the cached manga layout offsets are available.
-    ///
-    /// This uses `manga_total_height` as the single cache rebuild point.
+    /// Ensure the cached manga layout offsets are available: masonry delegates to
+    /// `masonry_ensure_layout_cache`; strip rebuilds through `manga_total_height` (the single
+    /// strip cache rebuild point).
     pub(crate) fn manga_ensure_layout_cache(&mut self) {
         if self.mode().is_masonry() {
             self.masonry_ensure_layout_cache();
@@ -14,15 +14,22 @@ impl ImageViewer {
 
         let _ = self.manga_total_height();
 
-        // Be defensive: if the cache says it's valid but the vector size is wrong,
-        // force a rebuild next call.
+        // Defensive: a valid flag with a wrong offset-vector length (expected len + 1) clears
+        // the flag so the next call rebuilds.
         let expected = self.image_list.len().saturating_add(1);
         if self.manga_total_height_cache_valid && self.manga_layout_offsets.len() != expected {
             self.manga_total_height_cache_valid = false;
         }
     }
 
-    /// Find the page index that contains absolute strip coordinate `y`.
+    /// Map an absolute screen-space strip coordinate `y` to a media index.
+    ///
+    /// Solo/empty -> clamped `current_index`. Masonry: layout items are unscaled, so `y` is
+    /// compared against `item.y * zoom` (vertical band query at `y / zoom` when the rtree backend
+    /// is enabled, linear scan otherwise) and picks the band tile whose center X is nearest the
+    /// viewport content center (`screen_size.x / 2 - offset.x`); no band hit falls back to
+    /// nearest center Y. Strip: clamps non-finite/out-of-range `y` to [0, total] and returns the
+    /// last prefix-sum start <= y (clamped to len - 1).
     pub(crate) fn manga_index_at_y(&mut self, y: f32) -> usize {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return self

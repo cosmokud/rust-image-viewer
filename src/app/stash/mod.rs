@@ -1,4 +1,5 @@
-//! Stash dialog: every marked file in one gallery, opened from the title-bar menu.
+//! Stash window: every marked file in one gallery, opened from the title-bar menu.
+//! `stash.entries` mirrors `marked_files`: the stash is exactly the marked set.
 
 #![allow(unused_imports)]
 

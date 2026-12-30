@@ -1,4 +1,4 @@
-//! GIF/animated seekbar.
+//! Long-strip (manga mode) video/animated-image bottom controls bar.
 
 #![allow(unused_imports)]
 
@@ -6,11 +6,10 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Draw video/GIF controls bar for manga reading mode at the bottom of the screen.
-    /// Shows seekbar and audio controls for the currently focused video,
-    /// or a GIF seekbar for animated images.
+    /// Long-strip preview controls bar (bottom of screen): the focused video's seekbar and
+    /// audio controls, or an animated image's GIF seekbar. Not drawn in Solo or grid layouts.
     pub(crate) fn draw_manga_video_controls(&mut self, ctx: &egui::Context) {
-        // Only show in manga mode fullscreen
+        // Only Strip layouts reach here (Solo is excluded; grid layouts fail shows_preview below).
         if self.mode().is_solo() || !self.mode().is_fullscreen() {
             return;
         }
@@ -25,20 +24,19 @@ impl ImageViewer {
 
         let focused_idx = self.manga_focused_video_index;
 
-        // Determine the type of focused media
         let focused_media_type = if let Some(idx) = focused_idx {
             self.manga_loader
                 .as_ref()
                 .and_then(|loader| loader.get_media_type(idx))
         } else {
-            // Check if current image is an animated GIF/WebP
+            // No focused video index: classify the focused media item's loader type.
             let current_idx = self.manga_get_focused_media_index();
             self.manga_loader
                 .as_ref()
                 .and_then(|loader| loader.get_media_type(current_idx))
         };
 
-        // Check if we have a video playing or an animated image
+        // Video bar needs a focused video index; animated bar only needs the media type.
         let has_video =
             focused_idx.is_some() && matches!(focused_media_type, Some(MangaMediaType::Video));
         let has_animated = matches!(focused_media_type, Some(MangaMediaType::AnimatedImage));
@@ -63,7 +61,6 @@ impl ImageViewer {
             .show(ctx, |ui| {
                 let painter = ui.painter();
 
-                // Semi-transparent background
                 painter.rect_filled(bar_rect, 0.0, chrome.media_bar_bg);
                 if chrome.media_bar_border.a() > 0 {
                     painter.rect_filled(

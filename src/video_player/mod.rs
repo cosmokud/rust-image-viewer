@@ -1,32 +1,34 @@
 //! Module map for the split of `video_player.rs`.
 //!
-//! `VideoPlayer` ([`player`]) is one GStreamer pipeline driven from the UI
-//! thread through a small control queue ([`control`]); everything that decides
-//! *which* elements go into it lives on its own.
+//! `VideoPlayer` ([`player`]) is one GStreamer pipeline; the UI thread polls it and queues
+//! blocking work on a per-player control thread ([`control`], [`gst_threads`]); everything that
+//! decides *which* elements go into it lives on its own.
 //!
 //! | Concern | Where |
 //! | --- | --- |
 //! | Windows GStreamer environment discovery | [`env`] |
-//! | Decoder preference/rank policy, demotions, candidates | [`decoders`], [`demotions`], [`candidates`] |
-//! | VP8/VP9 alpha handling and the opaque fallback memo | [`alpha`] |
-//! | Exact ASS/SSA rendering through a standalone `assrender` micro-pipeline | [`ass_renderer`] |
+//! | Decoder rank policy, demotions, candidates | [`decoders`], [`demotions`], [`candidates`] |
+//! | VP8/VP9 alpha handling, opaque fallback memo, `VideoPlayer::drop` | [`alpha`] |
+//! | Exact ASS/SSA rendering via a standalone `assrender` micro-pipeline | [`ass_renderer`] |
 //! | ISO-BMFF nesting guard before `qtdemux` | [`container_guard`] |
-//! | Building the pipeline with fallback | [`create`] |
-//! | Hardware-acceleration probes | [`caps`] |
-//! | Public types (seek mode, tracks, subtitle selection, frames) | [`types`] |
+//! | Pipeline build with decoder fallback; player init/startup bus | [`create`], [`player_init`] |
+//! | D3D12 decode availability / DLL probes | [`caps`] |
+//! | Public types: seek mode, tracks, selections, colors, frames | [`types`] |
 //! | Zero-copy D3D11/D3D12 frame extraction | [`d3d11`], [`d3d12`] |
-//! | The shared stream state written from bus/appsink callbacks | [`state`] |
-//! | Bounded GStreamer calls and the control thread | [`gst_threads`] |
-//! | playbin property helpers, limited-range expansion | [`properties`], [`limited_range`] |
-//! | Track labels and subtitle font fallbacks | [`labels`] |
-//! | Player construction | [`player_init`] |
-//! | Transport (play/pause, position, duration) | [`player_transport`] |
-//! | Seeking | [`player_seek`] |
-//! | Volume/mute | [`player_volume`] |
-//! | Track selection | [`player_tracks`] |
+//! | Shared stream state written from bus/appsink callbacks | [`state`] |
+//! | `VideoPlayer` struct | [`player`] |
+//! | Control commands, events, latest-wins queue, control thread | [`control`], [`gst_threads`] |
+//! | Playbin property/flag helpers; limited-range expansion | [`properties`], [`limited_range`] |
+//! | Track labels, font fallbacks, sample repacking; duration format | [`labels`], [`format`] |
+//! | Play/pause, buffering/error accessors, position/duration reads | [`player_transport`] |
+//! | Seek planning/execution, position cache, prime-after-seek | [`player_seek`] |
+//! | Volume get/set (mute + `apply_volume` live in `player_tracks`) | [`player_volume`] |
+//! | Audio/subtitle tracks, switching, mute/volume, subtitle cues | [`player_tracks`] |
 //! | Sparse embedded-subtitle extraction from local containers | [`container_subtitles`] |
-//! | Frames, EOS, stall detection, shutdown | [`player_frames`] |
-//! | Bus error draining | [`bus_errors`] |
+//! | Frame polling, stall detection, EOS/buffering drains, restart | [`player_frames`] |
+//! | Bus message classification/draining (stream metadata, EOS, errors) | [`bus_errors`] |
+//! | Pure-Rust subtitle engine: decoding, SRT/VTT/ASS parsing, cue lookup | [`subtitles`] |
+//! | Unit tests | [`tests`] |
 
 #![allow(unused_imports)]
 

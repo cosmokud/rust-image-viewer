@@ -22,12 +22,13 @@ const INITIAL_UNIFORM_BUFFER_SLOTS: usize = 32;
 const MAX_CACHED_HANDLES_PER_SURFACE: usize = 16;
 /// VRAM one surface may keep pinned in cached frame textures.
 ///
-/// A cached handle is a reference to a buffer the decoder pool handed out, so it keeps that
-/// buffer resident until it is evicted. Sixteen of them is nothing for a 1080p stream (8 MiB
-/// each) and 580 MiB for a 4K one (33 MiB each), which is what a paused 4K clip actually held
-/// (measured with `--probe-gpu-play`). The byte ceiling keeps a large frame from buying the
-/// same count, and the handle ceiling still bounds the small ones.
+/// Each cached handle references a decoder-pool buffer, keeping it resident until evicted:
+/// ~127 MiB for sixteen 1080p frames (7.9 MiB each), ~506 MiB for sixteen 4K UHD frames
+/// (31.6 MiB each; a paused 4K clip was observed holding ~16 via `--probe-gpu-play`). The
+/// byte ceiling stops one large frame buying the same count; the count ceiling bounds small ones.
 const MAX_CACHED_HANDLE_BYTES: usize = 192 * 1024 * 1024;
+/// Frames kept alive per surface so the decoder pool cannot recycle a buffer whose NT-handle
+/// texture the GPU may still be sampling.
 const INFLIGHT_SAMPLE_RING_LEN: usize = 3;
 /// One frame texture's footprint in bytes (BGRA).
 fn handle_bytes(width: u32, height: u32) -> usize {
@@ -61,7 +62,7 @@ impl From<TextureFilter> for D3dFilterMode {
     }
 }
 
-/// Uniform payload matching `D3dVideoUniforms` in `d3d_video.wgsl` (64 bytes, 16-byte aligned).
+/// Uniform payload matching `D3dVideoUniforms` in `d3d_video.wgsl`: 64 bytes, WGSL field order.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct D3dVideoUniforms {
@@ -109,6 +110,9 @@ impl D3dVideoUniforms {
 pub fn is_wgpu_dx12_backend(render_state: &egui_wgpu::RenderState) -> bool {
     #[cfg(target_os = "windows")]
     {
+        // SAFETY: `as_hal` only downcasts the device to the DX12 HAL (None on any other
+        // backend); the guard is tested with `is_some()` and dropped immediately without
+        // being dereferenced or retained, and the wgpu device outlives the call.
         unsafe { render_state.device.as_hal::<wgpu::hal::api::Dx12>() }.is_some()
     }
     #[cfg(not(target_os = "windows"))]
@@ -178,8 +182,7 @@ impl D3dGpuSurface {
     }
 }
 
-/// Persistent GPU zero-copy D3D video pipeline, uniform staging buffer, and keyed
-/// shared-texture handle caches stored inside `egui_wgpu::CallbackResources`.
+/// Persistent zero-copy D3D pipeline, uniform staging, and per-key shared-handle caches.
 pub struct D3dVideoResources {
     pipeline: wgpu::RenderPipeline,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
@@ -195,8 +198,7 @@ pub struct D3dVideoResources {
 }
 
 impl D3dVideoResources {
-    /// Builds the zero-copy D3D video render pipeline matching `egui`'s `target_format`
-    /// and premultiplied-alpha `BlendState`.
+    /// Builds the zero-copy D3D pipeline for egui's `target_format` and premultiplied `BlendState`.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("riv_d3d_video_shader"),
@@ -428,6 +430,17 @@ fn import_shared_nt_handle_texture(
         return None;
     }
 
+    // SAFETY: every raw DX12 call targets the live device behind `device`:
+    // - `as_hal` downcasts to the DX12 HAL (`?` returns None on any other backend) and keeps
+    //   the hal device borrowed for this whole block.
+    // - `shared.nt_handle` is a non-zero GStreamer-owned NT handle kept alive by
+    //   `shared.sample`; `OpenSharedHandle` only borrows it (never closed here) and returns an
+    //   owned `ID3D12Resource` whose desc is validated before wrapping.
+    // - `texture_from_raw` + `create_texture_from_hal` use the same raw device and a descriptor
+    //   matching the D3D12 desc (extent, mip count, sample count 1, Bgra8Unorm for UNORM or
+    //   TYPELESS). The shared texture is initialized by GStreamer (sync'd before frame
+    //   extraction); `UNINITIALIZED` maps to COMMON (shared NT textures enter DX12 in COMMON)
+    //   and `create_texture_from_hal` uses `TextureClearMode::None` (no clear needed).
     unsafe {
         let hal_dev = device.as_hal::<wgpu::hal::api::Dx12>()?;
         let mut resource: Option<ID3D12Resource> = None;
@@ -493,9 +506,6 @@ fn import_shared_nt_handle_texture(
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
-            // Shared D3D12/D3D11 textures enter DX12 in D3D12_RESOURCE_STATE_COMMON;
-            // wgpu-hal's conv::map_texture_usage_to_state maps UNINITIALIZED -> COMMON
-            // (and create_texture_from_hal uses TextureClearMode::None).
             wgpu::TextureUses::UNINITIALIZED,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -522,8 +532,8 @@ fn import_shared_nt_handle_texture(
     None
 }
 
-/// Registers [`D3dVideoResources`] in `render_state.renderer`'s `callback_resources`
-/// once at startup so the first zero-copy video frame has zero shader-compilation hitch.
+/// Registers [`D3dVideoResources`] in `render_state.renderer`'s `callback_resources` (used by
+/// `--probe-gpu-play`; the app inserts the same resources lazily in upload/prepare).
 pub fn register_d3d_video_resources(render_state: &egui_wgpu::RenderState) {
     let mut renderer = render_state.renderer.write();
     if !renderer.callback_resources.contains::<D3dVideoResources>() {
@@ -532,11 +542,10 @@ pub fn register_d3d_video_resources(render_state: &egui_wgpu::RenderState) {
     }
 }
 
-/// Imports and caches a zero-copy D3D12/D3D11 shared [`VideoFrame`] for `key`.
-///
-/// Pooled GStreamer buffers hit the `(nt_handle, subresource_index, width, height)` cache with
-/// zero `OpenSharedHandle` calls after warmup. Returns `false` on non-DX12 backends or if the
-/// handle cannot be imported so callers can fall back to CPU RGBA cleanly.
+/// Imports and caches a zero-copy D3D12/D3D11 shared [`VideoFrame`] for `key`. A hit needs
+/// the same `(nt_handle, subresource_index, content_width, content_height)` plus the first
+/// GstMemory pointer (`memory_ptr`), skipping `OpenSharedHandle`. Early rejections leave
+/// surfaces untouched; an import failure removes `key`'s surface. `false` => CPU RGBA path.
 pub fn upload_d3d_video_frame(
     render_state: &egui_wgpu::RenderState,
     key: D3dSurfaceKey,
@@ -554,6 +563,7 @@ pub fn upload_d3d_video_frame(
         return false;
     }
 
+    // First GstMemory data pointer: catches a pool recycling the same handle for a new buffer.
     let memory_ptr = shared
         .sample
         .buffer()
@@ -676,7 +686,7 @@ pub fn remove_d3d_surface(render_state: &egui_wgpu::RenderState, key: D3dSurface
     }
 }
 
-/// Drops all manga inline zero-copy D3D video surfaces, preserving solo and stash surfaces.
+/// Drops every `Manga(_)` surface (both kinds); all non-manga keys survive.
 pub fn clear_manga_d3d_surfaces(render_state: &egui_wgpu::RenderState) {
     let mut renderer = render_state.renderer.write();
     if let Some(resources) = renderer.callback_resources.get_mut::<D3dVideoResources>() {
@@ -694,7 +704,8 @@ pub fn clear_all_d3d_surfaces(render_state: &egui_wgpu::RenderState) {
     }
 }
 
-/// Moves a persistent zero-copy D3D video surface from `from` to `to` without reopening handles.
+/// Moves the `from` surface to `to` without reopening handles (cached handles move with it,
+/// any existing surface at `to` is replaced). `from == to` -> `true`; absent `from` -> `false`.
 pub fn move_d3d_surface(
     render_state: &egui_wgpu::RenderState,
     from: D3dSurfaceKey,
@@ -777,6 +788,7 @@ impl egui_wgpu::CallbackTrait for D3dPaintCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        // Called per callback after all `prepare`s; `flush_uploads` no-ops once it has run.
         if let Some(resources) = callback_resources.get_mut::<D3dVideoResources>() {
             resources.flush_uploads(device, queue);
         }
@@ -810,10 +822,11 @@ impl egui_wgpu::CallbackTrait for D3dPaintCallback {
     }
 }
 
-/// Paints a zero-copy shared D3D GPU video surface via `d3d_video.wgsl`.
+/// Paints the cached zero-copy D3D surface at `key` via `d3d_video.wgsl`.
 ///
-/// Returns `true` when handled (including when completely clipped offscreen), or `false` when
-/// headless / non-DX12 / surface missing / non-uniform RGB tint requires a CPU fallback.
+/// `true` when handled: callback queued, clipped offscreen, or non-positive `final_rect`.
+/// `false` for CPU fallback: headless, non-DX12, missing surface/handle, non-uniform RGB tint,
+/// or non-positive `clip_rect`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_d3d_video(
     ctx: &egui::Context,
@@ -875,6 +888,7 @@ pub(crate) fn paint_d3d_video(
         return false;
     }
 
+    // Backing texture may exceed content dims (import enforces backing >= content): rescale UVs.
     let uv_scale_x = (content_w as f32 / backing_w as f32).clamp(0.0, 1.0);
     let uv_scale_y = (content_h as f32 / backing_h as f32).clamp(0.0, 1.0);
     clipped_sub_uv.uv_min[0] *= uv_scale_x;
@@ -937,7 +951,7 @@ mod tests {
         let uhd = handle_bytes(3840, 2160);
         let fhd = handle_bytes(1920, 1080);
 
-        // One 4K frame fits; six plus a seventh (231 MiB) do not.
+        // One 4K frame fits; six fit, a seventh pushes past the 192 MiB ceiling.
         assert!(!cache_over_budget(0, 0, uhd));
         assert!(!cache_over_budget(5, uhd * 5, uhd));
         assert!(cache_over_budget(6, uhd * 6, uhd));

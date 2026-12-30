@@ -13,22 +13,25 @@ rust-version = "1.99"
 build = "build.rs"
 
 [features]
+# Opt-in only: no script or workflow enables these (`default = []`), so shipped builds use the
+# system allocator and the non-turbojpeg JPEG path unless `--features` is passed.
 default = []
 mimalloc-allocator = ["dep:mimalloc"]
 turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 # GUI framework
-# Same as eframe's default features minus `links` (webbrowser/url), which the viewer
-# never opens: nothing calls `open_url` or renders `egui::Link`.
+# eframe's defaults minus `links` (egui-winit/links -> webbrowser; nothing here calls `open_url`
+# or renders `egui::Link`) and minus `winit/default`, restored by the direct winit dep below.
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "web_screen_reader", "wgpu", "x11"] }
-# eframe's default features also include `winit/default`, which cannot be named in a
-# dependency's feature list; this direct dependency (same version eframe resolves) keeps
-# winit's default features on now that eframe's defaults are off.
+# `winit/default` is in eframe's defaults but cannot be named in a dependency's feature list,
+# so winit is a direct dep (0.30 -> 0.30.13 in Cargo.lock, the version eframe 0.37 pins) to keep
+# its default features on now that eframe's defaults are off.
 winit = "0.30"
 egui = "0.37"
 egui-wgpu = "0.37"
-# egui_extras powers SVG/icon loaders for egui::Image::include_image usage.
+# egui_extras `image`/`svg` backs egui::include_image! icons (`assets/lucide/*.svg`) via
+# egui_extras::install_image_loaders (`src/app/bootstrap.rs`).
 egui_extras = { version = "0.37", features = ["image", "svg"] }
 wgpu = "30.0"
 
@@ -37,10 +40,10 @@ image = { version = "0.25", default-features = false, features = ["webp", "ico",
 zune-core = "0.5"
 zune-jpeg = "0.5"
 zune-png = "0.5"
-# Static WebP decodes through native libwebp first and falls back to the `image` crate
-# (`image-webp`); animated WebP uses `webp-animation`. `zune-image`'s own webp codec is
-# unused and has an unconditional `use jxl_oxide::...` upstream, so its `webp` feature
-# would also drag JPEG XL (`jxl-oxide`, `zune-jpegxl`) into the build.
+# Static WebP: `webp_native` (libwebp) first, then `image` (`image-webp`) as fallback; animated
+# WebP uses `webp-animation`. zune-image's own webp codec is unused: its codecs/webp.rs has an
+# unconditional `use jxl_oxide::...` while the `webp` feature only enables `image-webp` (build
+# error unless `jpeg-xl` also drags `jxl-oxide` + `zune-jpegxl` in); keep both crates out.
 zune-image = { version = "0.5", default-features = false, features = ["jpeg", "png", "bmp", "psd", "simd"] }
 webp-animation = "0.10"
 libwebp-sys2 = "0.2"
@@ -59,7 +62,8 @@ gstreamer = "0.23"
 gstreamer-video = "0.23"
 gstreamer-app = "0.23"
 
-# Concurrency & parallelism for high-performance manga mode
+# Concurrency, caches/stores, telemetry and shared data structures; manga/long-strip is the
+# heavy user of most of them
 rayon = "1.10"
 crossbeam-channel = "0.5"
 crossbeam-queue = "0.3"
@@ -74,8 +78,7 @@ smallvec = "1.13"
 redb = "2.6"
 moka = { version = "0.12", features = ["sync"] }
 rstar = "0.12"
-# crates.io does not currently expose a crate literally named `image-simd`.
-# We alias `wide` under this name for SIMD pixel math in hot paths.
+# No crates.io crate is named `image-simd`: `wide` is aliased to it for SIMD pixel math in hot paths.
 image-simd = { package = "wide", version = "0.7" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -94,12 +97,14 @@ flate2 = "1"
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["winuser", "wingdi", "dwmapi", "libloaderapi", "winreg", "processenv", "synchapi", "handleapi", "namedpipeapi", "fileapi", "winbase", "errhandlingapi", "winerror", "minwinbase", "shellscalingapi", "shellapi", "processthreadsapi"] }
 clipboard-win = "5.4"
-# Same version eframe/winit use, so `HasWindowHandle` is the trait `CreationContext` implements.
+# 0.6 (0.6.2 in Cargo.lock), same as eframe/winit: eframe::CreationContext implements this crate's
+# HasWindowHandle, used in `src/app/decode.rs`.
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Variant", "Win32_Networking_WinHttp", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
 [build-dependencies]
-# For build script to embed the Windows icon (.ico).
+# build.rs only: winres embeds assets/icon.ico and the VersionInfo fields (`Comments` carries the
+# commit stamp read by scripts/build-release.ps1).
 winres = "0.1"
 
 [package.metadata.packager]
@@ -146,36 +151,33 @@ SectionEnd
 [profile.release]
 opt-level = 3
 lto = true
-# Fat LTO merges every crate's bitcode into one module and optimizes *that*, so the codegen
-# units spent before it reaches the merged module are invisible in the shipped binary: the
-# output is still one module, optimized as one. Only the pre-LTO pass widens.
-#
-# Measured here (16 threads, one crate rebuilt and relinked, `-Z time-passes`): at
-# codegen-units = 1 the pre-LTO LLVM pass is 90s of a 162s rustc; at 16 it is 8s of 130s,
-# and the rest is LLVM_fatlto (117s, one thread) plus 0.3s of linking. It also applies to
-# every dependency, where 1 turned 427 parallel compilations into 427 serial ones.
-#
-# This is the profile CI ships, and the only one it ships: the instruction set an artifact is
-# built for is not part of a profile, so it comes from `-C target-cpu` in `.cargo/config.toml`
-# (AVX2) and from `RUSTFLAGS` in `build-installers.ps1` for the legacy set built beside it. A
-# workstation gets a 35s rebuild instead of 2m06s from `git config riv.releaseLto thin`, which
-# writes the machine-local lto = "thin" that .cargo/config.toml includes; nothing about that
-# file reaches a clone or a runner.
+# codegen-units 16 under fat LTO: fat LTO merges every crate's bitcode into one module and
+# optimizes *that*, so the pre-LTO codegen units only widen the parallel first pass; the shipped
+# output is still one module, optimized as one.
+# Measured (16 threads, 1 crate rebuilt+relinked, `-Z time-passes`): CGU 1 = 90s of 162s rustc;
+# CGU 16 = 8s of 130s (LLVM_fatlto 117s single-threaded + 0.3s link), and CGU 1 also turned every
+# dependency crate's parallel compilations into serial ones.
+# The only profile CI ships. ISA is not a profile field: `-C target-cpu=x86-64-v3` comes from
+# `.cargo/config.toml`, and `RUSTFLAGS` in `build-installers.ps1` overrides it for the legacy
+# twin. Workstations can set `git config riv.releaseLto thin` (`.githooks/post-checkout` writes
+# `.cargo/release-profile.local.toml`, included by `.cargo/config.toml`; 35s rebuild vs 2m06s);
+# nothing machine-local reaches a clone or CI runner.
 codegen-units = 16
 panic = "abort"
 strip = true
 
-# `build.rs`, build scripts and proc-macros run while the crate is compiled and none of
-# their code ships, so release's opt-level 3 is paid for nothing.
+# Build scripts and proc-macros run on the host and none of their code ships, so release's
+# opt-level 3 buys nothing; cap at 1 (codegen-units 16 matches release).
 [profile.release.build-override]
 opt-level = 1
 codegen-units = 16
 
-# Debug profile optimizations - reduce memory usage during development too
+# Dev at opt-level 1: lower runtime memory/CPU while keeping debug assertions and overflow checks.
 [profile.dev]
 opt-level = 1
 
-# Use thin LTO for faster builds with good optimization
+# Opt-in local profile (no script/workflow selects it): thin LTO + 4 CGUs for quicker iteration;
+# inherits release (opt-level 3, panic=abort, strip=true).
 [profile.release-fast]
 inherits = "release"
 lto = "thin"

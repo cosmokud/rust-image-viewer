@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Format duration as MM:SS or HH:MM:SS
+/// Format a duration as M:SS (or H:MM:SS past an hour), truncating sub-second precision.
 pub fn format_duration(duration: Duration) -> String {
     let total_secs = duration.as_secs();
     let hours = total_secs / 3600;

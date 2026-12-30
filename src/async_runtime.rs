@@ -1,7 +1,8 @@
-//! Shared Tokio runtime used by background workers across the app.
+//! Shared Tokio runtime for background workers (blocking I/O and CPU-bound work).
 //!
-//! The GUI stays synchronous (eframe/egui), but heavy I/O and CPU-bound blocking
-//! work can be dispatched through this runtime via `spawn_blocking_or_thread`.
+//! The eframe/egui GUI thread stays synchronous; dispatch work via `spawn_blocking_or_thread`.
+//! Cargo enables only `rt-multi-thread`, `sync` and `time`, and the builder enables only `time`
+//! (no IO/net driver): jobs run on the blocking pool, not as async IO tasks.
 use std::sync::OnceLock;
 
 static TOKIO_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
@@ -26,12 +27,16 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
     TOKIO_RUNTIME.get_or_init(build_runtime).as_ref()
 }
 
-/// Ensure the global runtime is initialized.
+/// Builds the process-wide runtime once (`OnceLock`); returns whether Tokio is available.
+/// `bootstrap::main` calls this eagerly but ignores the bool; `spawn_blocking_or_thread` falls
+/// back to OS threads when it is `false`.
 pub fn init_runtime() -> bool {
     runtime().is_some()
 }
 
-/// Spawn a background worker; fall back to an OS thread when Tokio is unavailable.
+/// Spawns a background worker; falls back to an OS thread when Tokio is unavailable.
+/// Tokio path ignores `thread_name` (runtime threads are named `riv-tokio`); it only names the
+/// fallback OS thread. Spawn failures are swallowed (job dropped); there is no completion handle.
 pub fn spawn_blocking_or_thread<F>(thread_name: &str, job: F)
 where
     F: FnOnce() + Send + 'static,

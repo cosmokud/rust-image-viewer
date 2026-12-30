@@ -1,4 +1,4 @@
-//! Mirror between `Config` and the settings UI values.
+//! Config-to-UI value/text mirrors, settings status, and opening the settings dialog.
 
 #![allow(unused_imports)]
 
@@ -17,7 +17,8 @@ impl ImageViewer {
         }
     }
 
-    /// Raw INI text mirror for the Rgb/Key/Modifier/Binding/BindingList editors.
+    /// Text mirror for every setting (`settings.texts[id]`): raw INI text for text rows,
+    /// `true`/`false` for bools, and numbers formatted at each setting's decimals.
     pub(crate) fn settings_texts_from_config(config: &Config) -> Vec<String> {
         crate::settings_registry::SETTINGS
             .iter()
@@ -36,15 +37,15 @@ impl ImageViewer {
     }
 
     pub(crate) fn open_settings_modal(&mut self, ctx: &egui::Context, tab: SettingsTabSlot) {
-        // Already open: bring the existing dialog to the front instead of resetting its state.
+        // Already open: focus the existing dialog, keeping its tab/search/state (`tab` is ignored).
         if self.settings.open {
             ctx.send_viewport_cmd_to(settings_viewport_id(), egui::ViewportCommand::Focus);
             ctx.request_repaint();
             return;
         }
         self.settings.open = true;
-        // Geometry is resolved from the remembered rectangle on every open; only a dialog that
-        // has never been placed falls back to a centred half-screen box.
+        // Geometry is re-resolved from the remembered rectangle on every open (cleared here).
+        // Without one (or off Windows): centred default box, tab-strip width, half screen tall.
         self.settings.screen = None;
         self.settings.place_frames = SETTINGS_WINDOW_PLACE_FRAMES;
         self.settings.tab = tab;
@@ -58,11 +59,11 @@ impl ImageViewer {
         self.close_settings_row_menu();
         self.refresh_settings_mirrors();
         self.settings.pending_confirm = None;
-        // Opening Settings is the first-run entry point: with only `Default` in the folder, seed
-        // an editable `User` preset as an exact copy of `default.ini`.
+        // Defensive seed: startup already creates `user.ini` on first run, but opening Settings
+        // re-seeds it as an exact copy of `default.ini` when only `Default` is in the folder.
         let _ = crate::settings_registry::ensure_user_preset();
         self.refresh_settings_presets();
-        // Always reflect the preset that actually backs the live config.
+        // Selected = active preset if it is still listed, else the first editable preset.
         self.settings.selected = self
             .config
             .active_preset

@@ -1,4 +1,4 @@
-//! Public config vocabulary: filters, seek policy, startup/window modes, bindings.
+//! Public config enums: filters, seek policy, startup/window modes, subtitles and theme.
 
 #![allow(unused_imports)]
 
@@ -11,24 +11,22 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-/// Image resampling filter types for scaling operations.
-/// Listed from fastest (lowest quality) to slowest (highest quality).
+/// Image resampling filters, ordered fastest/lowest-quality to slowest/highest-quality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFilter {
-    /// Nearest neighbor - fastest, pixelated look (good for pixel art)
+    /// Nearest neighbor: fastest, pixelated (pixel art).
     Nearest,
-    /// Triangle (bilinear) - fast, smooth but can be blurry
+    /// Triangle (bilinear): fast, can look blurry.
     Triangle,
-    /// Catmull-Rom - good balance of speed and quality (recommended default)
+    /// Catmull-Rom: sharper than bilinear, moderate cost.
     CatmullRom,
-    /// Gaussian - smooth results, slightly soft
+    /// Gaussian: smooth, slightly soft.
     Gaussian,
-    /// Lanczos3 - highest quality, sharpest results, slowest
+    /// Lanczos3: sharpest, highest quality, slowest.
     Lanczos3,
 }
 
 impl ImageFilter {
-    /// Convert to image crate's FilterType
     pub fn to_image_filter(&self) -> image::imageops::FilterType {
         match self {
             Self::Nearest => image::imageops::FilterType::Nearest,
@@ -40,17 +38,16 @@ impl ImageFilter {
     }
 }
 
-/// Texture filtering mode for GPU rendering
+/// GPU texture filtering mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureFilter {
-    /// Nearest neighbor - sharp pixels, no smoothing (good for pixel art, uses less VRAM)
+    /// Nearest neighbor: crisp pixels, no smoothing (pixel art).
     Nearest,
-    /// Linear (bilinear) - smooth interpolation between pixels (recommended for photos)
+    /// Linear (bilinear): smooth interpolation (default for static, animated and video).
     Linear,
 }
 
 impl TextureFilter {
-    /// Convert to egui's texture filter enum.
     pub fn to_egui_filter(&self) -> egui::TextureFilter {
         match self {
             Self::Nearest => egui::TextureFilter::Nearest,
@@ -58,7 +55,6 @@ impl TextureFilter {
         }
     }
 
-    /// Convert to egui TextureOptions
     pub fn to_egui_options(&self) -> egui::TextureOptions {
         match self {
             Self::Nearest => egui::TextureOptions::NEAREST,
@@ -66,7 +62,8 @@ impl TextureFilter {
         }
     }
 
-    /// Convert to egui TextureOptions, optionally enabling mipmapping.
+    /// egui options for this filter: optional mipmap mode using the same filter, and
+    /// `wrap_mode` forced to `ClampToEdge` (textures never tile).
     pub fn to_egui_options_with_mipmap(&self, mipmap: bool) -> egui::TextureOptions {
         let mipmap_mode = if mipmap {
             Some(self.to_egui_filter())
@@ -132,7 +129,7 @@ pub enum CopyPathSeparator {
 /// Font family the subtitle overlay draws its text with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubtitleFontFamily {
-    /// The built-in proportional face (Ubuntu Light + CJK fallbacks).
+    /// egui's built-in proportional face (Ubuntu Light, with loaded CJK fonts).
     #[default]
     Default,
     /// Segoe UI, the Windows UI face.
@@ -172,7 +169,6 @@ pub enum UiTheme {
 }
 
 impl UiTheme {
-    /// Convert to egui's theme preference.
     pub fn to_egui_theme_preference(self) -> egui::ThemePreference {
         match self {
             Self::System => egui::ThemePreference::System,

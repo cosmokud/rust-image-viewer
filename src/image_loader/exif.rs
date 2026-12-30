@@ -21,15 +21,13 @@ const MIN_EXIF_THUMBNAIL_LONG_SIDE: u32 = 32;
 /// Maximum preview target side eligible for the EXIF thumbnail fast-path.
 pub(crate) const MAX_EXIF_THUMBNAIL_TARGET_SIDE: u32 = 512;
 
-/// Attempts to decode an embedded IFD1 JPEG thumbnail for small previews (`max_texture_side <= 512`).
-///
-/// Returns `(source_width, source_height, out_width, out_height, rgba_pixels)` where
-/// `source_*` are the primary image's *display* dimensions so layout/display metadata remain
-/// exact.
-///
-/// Skipped entirely when EXIF is disabled, and when the primary image carries metadata the
-/// thumbnail cannot: an ICC profile, an XMP orientation override or XMP adjustments would make
-/// the preview differ in colour, orientation or crop from the image it stands in for.
+/// Attempts to decode an embedded IFD1 JPEG thumbnail for small previews
+/// (`max_texture_side` in `1..=MAX_EXIF_THUMBNAIL_TARGET_SIDE`). Returns `(source_w, source_h,
+/// out_w, out_h, rgba)` with `source_*` = the primary's *display* dims (orientation/crop from
+/// `opts`). Bails (`None`) unless `opts.exif` is on, the path is JPEG, `opts.makernotes` is
+/// off, the primary's raw size fits the decode budget, and the primary carries none of the
+/// metadata the thumbnail cannot reproduce: ICC (`opts.icc`), XMP orientation override
+/// (`opts.xmp && opts.xmp_orientation`) or XMP adjustments (`opts.xmp && opts.xmp_adjustments`).
 pub(crate) fn try_load_exif_thumbnail(
     path: &Path,
     max_texture_side: u32,
@@ -96,8 +94,9 @@ pub(crate) fn try_load_exif_thumbnail(
 
 /// Extracts and decodes the IFD1 embedded JPEG thumbnail from a container stream.
 ///
-/// When `target_constraint` is `Some((source_w, source_h, target_long))`, validates size
-/// (no upscaling past 1.25x) and aspect ratio (~20% tolerance) before decoding pixels.
+/// Orientation is the IFD1 tag, falling back to the primary's, default 1. With
+/// `target_constraint` `Some((source_w, source_h, target_long))`, size (max 1.25x upscale)
+/// and aspect (~20%) are checked on the header dims and again on the oriented decoded frame.
 pub(crate) fn extract_exif_thumbnail_rgba_from_reader<R: std::io::BufRead + std::io::Seek>(
     reader: &mut R,
     target_constraint: Option<(u32, u32, u32)>,
@@ -156,6 +155,7 @@ pub(crate) fn extract_exif_thumbnail_rgba_from_reader<R: std::io::BufRead + std:
         }
     }
 
+    // 4096-side caps reject absurd embedded header dimensions at header parse.
     let options = DecoderOptions::new_fast()
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
         .set_max_width(4096)
@@ -188,8 +188,8 @@ pub(crate) fn extract_exif_thumbnail_rgba_from_reader<R: std::io::BufRead + std:
     Some((final_w, final_h, final_pixels))
 }
 
-/// Checks whether the thumbnail satisfies `target_long` without upscaling past 1.25x
-/// and matches the primary image's aspect ratio within ~20%.
+/// True when the oriented thumbnail is >= `MIN_EXIF_THUMBNAIL_LONG_SIDE`, needs at most 1.25x
+/// upscaling to `target_long`, and keeps the primary's aspect ratio within ~20%.
 pub(crate) fn thumbnail_satisfies_target(
     source_w: u32,
     source_h: u32,
@@ -215,9 +215,8 @@ pub(crate) fn thumbnail_satisfies_target(
     min_cross > 0 && max_cross.saturating_mul(5) <= min_cross.saturating_mul(6)
 }
 
-/// Applies EXIF orientation (1..=8) to an RGBA pixel buffer.
-///
-/// Thin wrapper over the metadata module's transform so the viewer has exactly one
+/// Applies EXIF orientation (1..=8) to RGBA, returning `(width, height, pixels)` (5..=8 swap
+/// width/height). Thin wrapper over the metadata module's transform so there is exactly one
 /// implementation of the 2..=8 rotations.
 pub(crate) fn apply_exif_orientation(
     width: u32,

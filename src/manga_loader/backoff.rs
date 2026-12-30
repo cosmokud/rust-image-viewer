@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// Drop this index's gate cooldown and probe backoff. Used when the tile comes back into view
-    /// or is hovered: a video that scrolled away and returned gets a fresh probed attempt.
+    /// Drop this index's gate cooldown and probe backoff (`reset_index_state_for` uses this), so
+    /// the next request gets a fresh probed attempt.
     pub fn clear_probe_cooldown_for(&mut self, index: usize) {
         clear_probe_cooldown(index);
         self.probe_blocked.remove(&index);
@@ -53,10 +53,9 @@ impl MangaLoader {
         self.probe_blocked.contains_key(&index) || probe_cooldown_active(index)
     }
 
-    /// Clear the gate-failure history for `index`: a payload actually reached the texture cache.
-    ///
-    /// Leaving the entry in place kept `demand_outstanding` true for a tile that had already
-    /// resolved, so the parked frame loop kept waking every pump interval for the session.
+    /// Clear `probe_blocked` and `video_revive`: a payload reached the texture cache, so gate-failure
+    /// history and spent revive budget are obsolete. Leaving `probe_blocked` set kept
+    /// `demand_outstanding` true for a resolved tile and woke the parked loop every pump interval.
     pub fn note_probe_succeeded(&mut self, index: usize) {
         self.probe_blocked.remove(&index);
         self.video_revive.remove(&index);
@@ -82,15 +81,15 @@ impl MangaLoader {
         }
     }
 
-    /// Drop every memo that makes `index` look settled: retry ceiling, in-flight/loaded levels,
-    /// gate cooldown and probe backoff. Used when a dropped payload or a re-entered window means
-    /// the tile never actually got a chance to resolve.
+    /// Drop every settled memo (`retry_state`, loading/loaded, cooldown, `probe_blocked`) so the tile
+    /// can resolve fresh; `prefetch` re-entry and `grant_video_revive` call this.
     pub fn rearm_index(&mut self, index: usize) {
         self.reset_index_state_for(index);
         self.release_inflight(index);
     }
 
-    /// `rearm_index` for a batch, skipping indices that already have a texture.
+    /// Batch form of `rearm_index`; no filtering here (callers pass only the indices to reset,
+    /// e.g. `prefetch` passes videos that left `probe_blocked`).
     pub fn rearm_indices<I>(&mut self, indices: I)
     where
         I: IntoIterator<Item = usize>,
@@ -105,11 +104,10 @@ impl MangaLoader {
         self.video_revive.remove(&index);
     }
 
-    /// Record that `index` cannot be drawn at all: pin it at the retry ceiling (so prefetch
-    /// and every visible-retry path skip it) and drop its in-flight/loaded bookkeeping.
-    ///
-    /// This is the "X card" state. It is cleared only by [`Self::rearm_failed_indices`], i.e.
-    /// when the file itself changed, which is what keeps a corrupt file off the CPU entirely.
+    /// Record that `index` cannot be drawn: pin retry at the ceiling (prefetch/visible-retry skip
+    /// it), drop in-flight/loaded bookkeeping, and pin videos at `VIDEO_THUMBNAIL_REVIVE_MAX` revives.
+    /// "X card" state, cleared by a file-stamp change (app X-mark refresh -> `reset_index_state_for`,
+    /// or [`Self::rearm_failed_indices`]) or a whole-loader clear; an unchanged file stays dead.
     pub fn mark_unloadable(&mut self, index: usize, path: &Path) {
         let now = Instant::now();
         let stamp = FileStamp::of_path(path);
@@ -154,8 +152,8 @@ impl MangaLoader {
         self.dim_pending.remove(&index);
     }
 
-    /// True once `index` exhausted its retry budget; nothing else will re-request it, so the
-    /// caller must stop treating it as outstanding work.
+    /// True once `index` reached `PRELOAD_RETRY_MAX_ATTEMPTS`. Images stay blocked until a file-stamp
+    /// change; videos re-open via `grant_video_revive` (`demand_outstanding`/`retry_visible` handle it).
     pub fn retry_blocked(&self, index: usize) -> bool {
         self.retry_state
             .read()
@@ -196,9 +194,9 @@ impl MangaLoader {
     }
 
     /// Snapshot of work for the caller's stall tracking:
-    /// `(indices a worker has started decoding, indices awaiting a dimension probe)`.
+    /// `(indices popped from the scheduler (decoding), indices awaiting a dimension probe)`.
     ///
-    /// A request waiting in the priority queue is deliberately excluded: it is behind the
+    /// A request still queued in the priority queue is deliberately excluded: it is behind the
     /// screen's work by design, and the stale-work sweep must not reclaim it as if a decode had
     /// hung.
     pub fn decoding_index_snapshot(&self) -> (Vec<usize>, Vec<usize>) {
@@ -211,11 +209,9 @@ impl MangaLoader {
         (decoding, self.dim_pending.iter().copied().collect())
     }
 
-    /// Sync jump-tracking to an externally handled visible-index change.
-    ///
-    /// Masonry scrollbar dragging can jump far enough that the UI already knows it has
-    /// repositioned. Only the direction and position are recorded: pending decodes are kept,
-    /// because they still land in the cache and returning to this position should be a redraw.
+    /// Sync jump-tracking to an externally handled visible-index change (masonry scrollbar drags
+    /// can jump far enough that the UI already repositioned). Only direction and position are
+    /// recorded; pending decodes are kept because they still land in the cache for the return.
     pub fn sync_visible_index(&mut self, visible_index: usize) {
         let previous_index = self.last_visible_index;
 

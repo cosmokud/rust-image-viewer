@@ -1,4 +1,4 @@
-//! Mute/volume application.
+//! Volume getter/setter; mute and sink application live in `player_tracks.rs::apply_volume`.
 
 #![allow(unused_imports)]
 
@@ -24,13 +24,14 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 impl VideoPlayer {
-    /// Set volume (0.0 to 1.0)
+    /// Clamp to 0.0..=1.0, store, and write via `apply_volume` (muted or audio `Off` writes 0.0
+    /// to the `volume` element while the stored value is kept; NaN is not rejected).
     pub fn set_volume(&mut self, volume: f64) {
         self.volume = volume.clamp(0.0, 1.0);
         self.apply_volume();
     }
 
-    /// Get current volume
+    /// Stored volume in 0.0..=1.0 (mute and audio `Off` are applied separately on the sink).
     pub fn volume(&self) -> f64 {
         self.volume
     }

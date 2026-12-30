@@ -1,4 +1,4 @@
-//! Alpha-video handling: decodebin detection, the opaque fallback memo and rank demotion.
+//! VP8/VP9 alpha fallback (detection, memo, decodebin demotion) and `VideoPlayer` teardown.
 
 #![allow(unused_imports)]
 
@@ -23,10 +23,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Autoplugged when a VP8/VP9 stream carries an alpha plane. Their `alphacombine` bin errors on
-/// the first buffer ("Cannot handle streams without an initial alpha buffer") and never
-/// prerolls, so such a file decodes only with these ranked `NONE` for the attempt: opaque
-/// output, no transparency. Chrome decodes the same files itself.
+/// Autoplugged for VP8/VP9 alpha streams; their `alphacombine` bin errors on the first buffer
+/// ("Cannot handle streams without an initial alpha buffer") and never prerolls, so such a file
+/// decodes only with these ranked `NONE` for the attempt (opaque output, no alpha).
 pub(crate) const ALPHA_DECODEBINS: &[&str] = &["vp8alphadecodebin", "vp9alphadecodebin"];
 
 /// Every element that exists only on the alpha decode path. The failing bus message's source
@@ -34,12 +33,11 @@ pub(crate) const ALPHA_DECODEBINS: &[&str] = &["vp8alphadecodebin", "vp9alphadec
 pub(crate) const ALPHA_PATH_ELEMENTS: &[&str] =
     &["alphacombine", "vp8alphadecodebin", "vp9alphadecodebin"];
 
-/// Pre-roll wait that lets the alpha failure surface; it arrives within tens of ms of the first
-/// buffer, and a healthy load is done prerolling well inside this.
+/// Upper bound for `preroll_alpha_error`: its bus sync handler stops the wait at the first sample
+/// or alpha error; the error normally lands within tens of ms of the first buffer.
 pub(crate) const ALPHA_PREROLL_WINDOW: Duration = Duration::from_millis(500);
 
-/// The failing element's factory name: `Message::src` is a bare `Object`, so it needs the
-/// downcast before `ElementExt::factory` applies.
+/// Downcast `Message::src` (bare `Object`) to `gst::Element`, then read its factory name.
 pub(crate) fn message_src_factory(message: &gst::Message) -> Option<String> {
     message
         .src()
@@ -48,8 +46,8 @@ pub(crate) fn message_src_factory(message: &gst::Message) -> Option<String> {
         .map(|factory| factory.name().to_string())
 }
 
-/// True for the alpha-path decode failure. `src_factory` is the failing element's factory name;
-/// the text match is the fallback for errors that only survive as message text.
+/// True for the alpha-path decode failure: `src_factory` in `ALPHA_PATH_ELEMENTS`, or the
+/// lowercase `"{error} {debug}"` text contains `alpha buffer` (fallback when the factory is lost).
 pub(crate) fn is_alpha_decode_error(
     src_factory: Option<&str>,
     error: &str,
@@ -63,8 +61,7 @@ pub(crate) fn is_alpha_decode_error(
         .contains("alpha buffer")
 }
 
-/// The `video_alpha_opaque_fallback` setting. A process-wide flag because playback (media worker)
-/// and first-frame extraction (probe workers) both read it and neither sees the app config.
+/// Process-wide `video_alpha_opaque_fallback`; playback and probe workers lack app config.
 pub(crate) static ALPHA_FALLBACK_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn set_alpha_opaque_fallback_enabled(enabled: bool) {
@@ -75,8 +72,8 @@ pub fn alpha_opaque_fallback_enabled() -> bool {
     ALPHA_FALLBACK_ENABLED.load(Ordering::Acquire)
 }
 
-/// `Some(reason)` when `error`/`debug` (or the failing element's factory) is the alpha-path
-/// failure, so playback and thumbnail extraction share one detector.
+/// `Some("{error} src={factory|?}")` when this is the alpha-path failure; playback and
+/// thumbnail extraction share this detector.
 pub(crate) fn alpha_decode_error_reason(
     src_factory: Option<&str>,
     error: &str,
@@ -86,8 +83,8 @@ pub(crate) fn alpha_decode_error_reason(
         .then(|| format!("{error} src={}", src_factory.unwrap_or("?")))
 }
 
-/// Record `path` as needing opaque decoding after an alpha failure, counting it for the diag
-/// summary. `true` the first time only (one line per path).
+/// Record `path` as needing opaque decoding after an alpha failure and bump the `AlphaFallback`
+/// diag counter; `true` only when newly memoized (one `[video-alpha]` line per path+mtime).
 pub(crate) fn note_alpha_opaque_fallback(path: &Path, reason: &str) -> bool {
     let fresh = remember_alpha_opaque(path, reason);
     if fresh {
@@ -96,8 +93,7 @@ pub(crate) fn note_alpha_opaque_fallback(path: &Path, reason: &str) -> bool {
     fresh
 }
 
-/// A file that needs opaque decoding, keyed by path + mtime so an edited file is retried with
-/// alpha instead of inheriting the old verdict.
+/// File needing opaque decoding, keyed by path + mtime so an edited file is retried with alpha.
 pub(crate) struct AlphaMemo {
     pub(crate) path: PathBuf,
     pub(crate) modified: Option<std::time::SystemTime>,
@@ -129,8 +125,7 @@ pub(crate) fn alpha_memo_matches(
     entry.path == path && entry.modified == modified
 }
 
-/// True when `path` is already known to need opaque decoding, so a play can skip the attempt that
-/// is known to fail.
+/// True when `path` is memoized as needing opaque decoding (skip the known-failing attempt).
 pub fn alpha_opaque_memoized(path: &Path) -> bool {
     alpha_opaque_reason(path).is_some()
 }
@@ -145,8 +140,8 @@ pub fn alpha_opaque_reason(path: &Path) -> Option<String> {
         .map(|entry| entry.reason.clone())
 }
 
-/// Record `path` as needing opaque decoding. `true` only the first time, so the diag line is
-/// written once per path instead of once per attempt.
+/// Record `path` as needing opaque decoding (FIFO at `ALPHA_MEMO_CAP`) and write its
+/// `[video-alpha]` diag line; `true` only on first insert, so one line per path+mtime.
 pub(crate) fn remember_alpha_opaque(path: &Path, reason: &str) -> bool {
     let key = alpha_memo_key(path, reason);
     let mut memo = ALPHA_MEMO.lock();
@@ -200,8 +195,9 @@ pub(crate) fn demote_alpha_decodebins() -> AlphaRankGuard {
     AlphaRankGuard(saved)
 }
 
-/// Build the player for one attempt, also surfacing the alpha-path error this attempt hit (the
-/// player is dropped on failure, so the reason has to come out with the error).
+/// Build the player for one attempt and run `start`, surfacing any alpha-path error this attempt
+/// hit: on `Ok` waits `ALPHA_PREROLL_WINDOW` for a post-state-change bus error (dropping the player
+/// and returning `Err(reason)`); on `Err` takes `alpha_decode_error` before drop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn alpha_attempt<F>(
     path: &Path,
@@ -249,8 +245,8 @@ where
     }
 }
 
-/// `--probe-video` line: alpha decodebin ranks, whether the live pipeline took the alpha autoplug
-/// path, and whether (and why) the opaque fallback applies to `path`. One run diagnoses a file.
+/// `--probe-video` line: live ranks of every `ALPHA_PATH_ELEMENTS` factory, which alpha-path
+/// elements the pipeline autoplugged, and whether (why) the opaque fallback applies to `path`.
 pub fn alpha_state_line(path: &Path, pipeline: &gst::Pipeline) -> String {
     let ranks: Vec<String> = ALPHA_PATH_ELEMENTS
         .iter()
@@ -279,26 +275,26 @@ pub fn alpha_state_line(path: &Path, pipeline: &gst::Pipeline) -> String {
     )
 }
 
-/// True when the error indicates a GStreamer call that hit its timeout bound (a wedged
-/// pipeline), as opposed to an ordinary playback error (corrupt file, missing codec...).
+/// Substring match for the timeout/wedge error strings ("Timed out", "unresponsive", "decoder
+/// hang") that should demote a hardware tier; ordinary playback errors return false.
 pub(crate) fn is_timeout_like_error(err: &str) -> bool {
     err.contains("Timed out") || err.contains("unresponsive") || err.contains("decoder hang")
 }
 
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
-        // Close the control queue first: the worker holds pipeline/state clones and must not start
-        // a new state change while the teardown below moves the pipeline to NULL.
+        // Close the control queue first so no new state change can be enqueued while the teardown
+        // below moves the pipeline to NULL. The worker owns pipeline/state clones, and a command
+        // already queued (or woken by a buffered token before Disconnected) still drains from the
+        // shared VecDeque, so it can overlap this teardown (flagged race, not fixed here).
         self.control_queue = None;
         // Closing supersedes any in-flight decode-through seek and leaves no gate armed.
         self.state.next_seek_generation();
         self.state.disarm_seek_decode_gate();
-        // If this player froze while playing, demote its own decoders NOW so the
-        // next navigation does not have to wait for a state-change timeout. Covers the
-        // race where the user navigates before the per-frame stall detection fired.
-        // Only trust the frame timestamps when this player is actively polled (solo or
-        // focused manga video): grid previews are polled once at load time and would
-        // otherwise look "stalled" while decoding perfectly fine.
+        // A player that froze while playing demotes its own decoders NOW, so the next navigation
+        // skips the state-change timeout and the race before per-frame stall detection fired is
+        // covered. Only trust frame timestamps while actively polled (solo/focused video): grid
+        // previews only pull a frame at load time and would otherwise look "stalled" mid-decode.
         let recently_polled = self
             .last_polled_at
             .get()
@@ -329,8 +325,9 @@ impl Drop for VideoPlayer {
             .spawn(shutdown)
             .is_err()
         {
-            // Extremely rare fallback: if thread creation fails, run the teardown inline
-            // but keep it bounded so a wedged pipeline cannot freeze the dropping thread.
+            // Extremely rare fallback when the teardown thread cannot be spawned: run Ready/Null
+            // through `run_gst_with_timeout` (its own helper thread + timeout) instead; if that
+            // spawn also fails the call runs inline and unbounded.
             let pipeline_ready = self.pipeline.clone();
             let _ = run_gst_with_timeout("state-ready", STATE_CHANGE_TIMEOUT, move || {
                 pipeline_ready.set_state(gst::State::Ready)

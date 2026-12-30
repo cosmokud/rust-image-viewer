@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
-/// On-disk record schema lives in `encode.rs` (`SCHEMA_VERSION` there is the single
-/// source). A database is only rebuilt wholesale when it predates the table split (it
-/// still carries the thumbnail tables) or when redb reports corruption; older record
-/// shapes in the current table are migrated in place below.
+/// Opens (or creates) the metadata database. Rebuilt empty when its length exceeds
+/// `max_size_bytes` (if nonzero), it holds pre-split legacy tables, or redb reports
+/// `Corrupted` on an existing file; otherwise older record shapes migrate in place.
+/// Other open errors return `None`. Record schema lives in `encode.rs` (`SCHEMA_VERSION`).
 
 pub(crate) fn open_database_with_size_limit(
     path: &Path,
@@ -35,8 +35,7 @@ pub(crate) fn open_database_with_size_limit(
 
     match create_database_with_size_limit(path, max_size_bytes, false) {
         Ok(db) if database_contains_legacy_tables(&db.0) => {
-            // Pre-split databases store thumbnails/frames this build no longer reads anywhere;
-            // there is nothing worth migrating, so rebuild empty instead of carrying them.
+            // Pre-split DBs hold thumbnails/frames nothing reads anymore; rebuild empty instead of migrating.
             drop(db);
             let _ = std::fs::remove_file(path);
             create_database_with_size_limit(path, max_size_bytes, true).ok()
@@ -74,9 +73,8 @@ pub(crate) fn create_database_with_size_limit(
     Ok((db, file_len))
 }
 
-/// Pre-split databases are the only ones still wiped wholesale: they carry the thumbnail
-/// tables (`video_first_frame_rgba`, `image_thumbnail_rgba`) that no reader consults anymore.
-/// An old *record shape* in the current table is migrated instead (see `migrate_legacy_records`).
+/// True when the DB still carries a pre-split thumbnail table (`video_first_frame_rgba`,
+/// `image_thumbnail_rgba`); open then deletes and recreates the file empty (no readers left).
 pub(crate) fn database_contains_legacy_tables(db: &Database) -> bool {
     let Ok(read_txn) = db.begin_read() else {
         return false;
@@ -94,12 +92,10 @@ pub(crate) fn database_contains_legacy_tables(db: &Database) -> bool {
     false
 }
 
-/// Rewrites records stored in an older shape into the current one, in place, on open.
-/// `decode_record` reads every shape this build understands, so a decodable row survives
-/// with a zero stamp/age where the old shape had none; a row that does not decode at all (or
-/// has zero dimensions) is deleted here rather than left to poison later scans. One write
-/// transaction for the whole migration; a failed transaction leaves the file untouched and
-/// the next open simply retries.
+/// Rewrites older record shapes into the current one in place on open: only rows where
+/// `record_needs_migration` is true (decodable, nonzero dims, not current prefix) are
+/// touched, keeping zero stamp/age for columns their shape lacked. Undecodable/zero-dim rows
+/// are NOT deleted here (the prune scan drops them); one write txn, failed commit = untouched.
 pub(crate) fn migrate_legacy_records(db: &Database) {
     let rewrites: Vec<(String, String)> = {
         let Ok(read_txn) = db.begin_read() else {
@@ -145,6 +141,8 @@ pub(crate) fn migrate_legacy_records(db: &Database) {
     let _ = write_txn.commit();
 }
 
+/// Sets the process-wide byte cap (`max_size_mb` MiB, 0 = unlimited); read live by
+/// `apply_batch`/prune, while an open `SizeLimitedFileBackend` keeps its open-time snapshot.
 pub fn configure_metadata_cache_size_limit(max_size_mb: u64) {
     let max_size_bytes = max_size_mb.saturating_mul(BYTES_PER_MIB);
     METADATA_CACHE_MAX_SIZE_BYTES.store(max_size_bytes, Ordering::Relaxed);

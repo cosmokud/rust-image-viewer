@@ -1,4 +1,5 @@
-//! Floating autosize requests.
+//! Per-frame texture updates: animation stream draining, image/video frame uploads, retained
+//! placeholder handoff and the one-shot solo image texture guard.
 
 #![allow(unused_imports)]
 
@@ -6,24 +7,24 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Update texture for current frame (handles both images and video)
-    /// Returns true if a repaint is needed for animations
+    /// Poll players/animation state and upload the current image/video frame; returns true when
+    /// this frame needs another repaint (streamed frames, new video frame, seeking, pending
+    /// layout or swap).
     pub(crate) fn update_texture(&mut self, ctx: &egui::Context) -> bool {
         self.solo_texture_updated_this_frame = false;
         let mut needs_repaint = false;
         let mut activate_deferred_video_swap = false;
         let mut solo_displayed_video_position = None;
 
-        // In manga mode, animated WebPs are handled per-item; don't stream/play the
-        // fullscreen animation pipeline.
+        // Manga mode drives animated WebPs per item: reset the solo stream so it cannot feed
+        // the focused image.
         if self.mode().is_manga() {
             self.reset_fullscreen_anim_stream_state();
         }
 
         // ── Drain streamed animation frames (animated WebP) ──
-        // The background thread sends individual frames as they are decoded.
-        // We append them to `self.image.frames` so the animation plays
-        // progressively — no need to wait for the full decode.
+        // Append decoded frames to `image.frames` (up to 8 per tick) so playback starts before
+        // the full decode; frames whose path no longer matches are dropped.
         if self.mode().is_solo() {
             if let Some(ref rx) = self.anim_stream_rx {
                 const MAX_SOLO_STREAM_FRAMES_PER_TICK: usize = 8;
@@ -37,7 +38,6 @@ impl ImageViewer {
                     match rx.try_recv() {
                         Ok(frame) => {
                             drained_this_tick += 1;
-                            // Only accept if path still matches what we are viewing.
                             let path_ok = self
                                 .anim_stream_path
                                 .as_ref()
@@ -90,10 +90,8 @@ impl ImageViewer {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
 
-            // Drain a Solo-resolution upgrade above a handed-off strip animation. Frames
-            // collect until they cover the playhead (or the upgrade stream ends), then
-            // swap in wholesale and keep streaming into the swapped frames — playback
-            // never pauses for the re-decode, mirroring the video HQ hot-swap.
+            // Drain a Solo-resolution upgrade above a handed-off strip animation: collect frames
+            // until they cover the playhead (or the stream ends), then swap wholesale and keep streaming.
             if self.anim_upgrade_rx.is_some() {
                 const MAX_UPGRADE_FRAMES_PER_TICK: usize = 8;
                 let mut drained_this_tick = 0usize;
@@ -153,6 +151,8 @@ impl ImageViewer {
             }
         }
 
+        // Unavailable preview or retained placeholder: upload the extracted first-frame
+        // thumbnail for the current path and drop any stale video surface.
         if matches!(self.current_media_type, Some(MediaType::Video))
             && (!self.has_solo_video_surface() || self.retained_media_placeholder_visible)
         {
@@ -199,14 +199,12 @@ impl ImageViewer {
         }
 
         let solo_current_display_min_side = self.solo_current_display_min_side();
-        // On the frame a new image arrives, the layout that sets its fit zoom runs after this
-        // upload; use the pending layout's expected display size so the first upload picks the
-        // settled mipmap policy instead of re-uploading on the next frame.
+        // On the frame a new image arrives the fit layout runs after this upload: use the pending
+        // layout's expected display size so the first upload picks the settled mipmap policy.
         let solo_static_display_min_side = self
             .solo_pending_layout_display_min_side(ctx)
             .unwrap_or(solo_current_display_min_side);
-        // While the previous video is retained and still playing during next/previous loading,
-        // it remains the active video identity until the replacement player is installed.
+        // While a previous video is retained and playing during next/prev loading, it stays the active video identity.
         let current_video_path = self
             .current_video_path
             .clone()
@@ -237,31 +235,26 @@ impl ImageViewer {
 
         let webp_fps_override = self.webp_effective_fps_override();
 
-        // Handle image texture updates
         let allow_image_animation = self.mode().is_solo();
         let mut commit_retained_placeholder = false;
         let allocate_fresh_image_texture = self.solo_image_texture_upload_needs_fresh_handle();
         if let Some(ref mut img) = self.image {
-            // In manga mode, keep the main image static (first frame only).
             let allow_animation = allow_image_animation;
             let webp_override_delay = webp_fps_override
                 .filter(|_| Self::path_uses_animated_fps_override(img.path.as_path()))
                 .map(Self::frame_delay_for_fps);
 
-            // Only update animation if not paused and we have more than one frame.
-            // While a resume frame is still streaming in, hold still: playing frames
-            // 0..n first and then jumping reads as a flash of the wrong frame — the
-            // retained strip placeholder (already at the parked frame) stays up instead,
-            // exactly like a video warming up behind its last-frame texture.
+            // Hold animation while paused, single-frame, or a resumed frame is still streaming:
+            // playing frames 0..n then jumping flashes the wrong frame; the retained strip
+            // placeholder (parked at the target frame) stays up, like a video warming up behind
+            // its last-frame texture.
             let frame_changed = if allow_animation
                 && !self.gif_paused
                 && self.anim_resume_pending.is_none()
                 && img.is_animated()
             {
-                // If we are still streaming and the current frame is the last
-                // available one, hold it until the next frame arrives instead of
-                // wrapping back to frame 0. Once streaming is done, normal
-                // looping resumes.
+                // Streaming: hold the last available frame instead of wrapping to frame 0;
+                // normal looping resumes once `anim_stream_done`.
                 if !self.anim_stream_done && img.current_frame_index() + 1 >= img.frame_count() {
                     false // wait for more frames
                 } else if let Some(delay) = webp_override_delay {
@@ -273,9 +266,8 @@ impl ImageViewer {
                 false
             };
 
-            // Static textures may initially upload without mipmaps (e.g. near 1:1 view).
-            // If the user later zooms out far enough, force a one-time texture reupload with
-            // mipmaps to suppress halftone/dot-pattern aliasing noise.
+            // Static textures may start without mipmaps (near 1:1); zooming out far enough
+            // re-uploads once with mipmaps to suppress halftone/dot-pattern aliasing.
             let static_mipmap_upgrade_needed = if !img.is_animated()
                 && self.texture.is_some()
                 && self.texture_frame == img.current_frame_index()
@@ -299,16 +291,16 @@ impl ImageViewer {
                     || static_mipmap_upgrade_needed)
             {
                 let frame = img.current_frame_data();
-                // This should already be constrained in the loader, but keep this guard to
-                // avoid backend crashes if a frame slips through.
+                // The loader already clamps frames, but upload_frame_with_limit re-guards the
+                // backend against an oversized frame slipping through.
                 let downscale_filter = if img.is_animated() {
                     self.config.gif_resize_filter.to_image_filter()
                 } else {
                     self.config.downscale_filter.to_image_filter()
                 };
 
-                // Animated frames resolve to the animated filter without mipmaps; static
-                // images follow the display-size mipmap policy.
+                // Animated frames: animated sample filter, never mipmaps; static images:
+                // display-size mipmap policy (the CPU downscale filter is chosen above).
                 let kind = if img.is_animated() {
                     crate::texture_upload::UploadKind::AnimatedFrame
                 } else {
@@ -341,14 +333,11 @@ impl ImageViewer {
                 }
             }
 
-            // Only request repaint for animated images that are not paused
             if allow_animation && img.is_animated() && !self.gif_paused {
-                // Calculate time until next frame to avoid unnecessary repaints
                 let current_delay = webp_override_delay
                     .unwrap_or_else(|| Duration::from_millis(img.current_delay_ms() as u64));
                 let elapsed = img.last_frame_time.elapsed();
                 if elapsed < current_delay {
-                    // Schedule repaint for when the next frame is due
                     let remaining = current_delay - elapsed;
                     ctx.request_repaint_after(remaining);
                 } else {
@@ -358,13 +347,11 @@ impl ImageViewer {
         }
 
         if commit_retained_placeholder {
-            // The completed frame's texture is now uploaded: hand the view over from the
-            // retained placeholder (layout runs right after `update_texture`).
+            // Texture uploaded: hand the view over from the retained placeholder (layout runs right after).
             self.retained_media_placeholder_visible = false;
             self.consume_deferred_media_view_reset();
         }
 
-        // Handle video frame updates
         crate::diag::note_stage("video_poll");
         // Failed queued state changes surface here instead of on the click/call site.
         if let Some(err) = self
@@ -383,14 +370,12 @@ impl ImageViewer {
             self.queue_video_notice("Playback error", err);
         }
         if let Some(ref mut player) = self.video_player {
-            // Detect a frozen decoder early and demote the AV1 hardware decoders so the
-            // next navigation loads without a state-change timeout delay.
+            // Detect a frozen decoder early and demote the decoders this pipeline autoplugged
+            // so the next navigation skips the broken path without a state-change timeout delay.
             player.mark_wedged_if_stalled();
 
-            // Update duration cache
             player.update_duration();
 
-            // Check for video end and handle looping
             if player.is_eos() {
                 if self.config.video_loop {
                     // Enqueues only: a wedged decoder used to block this frame for 5 s.
@@ -400,7 +385,6 @@ impl ImageViewer {
                 }
             }
 
-            // Get new frame if available
             if let Some(frame) = player.get_frame() {
                 self.last_video_frame = Some(frame.clone());
                 // The overlay reads the same stream_time clock as the frame just uploaded.
@@ -443,8 +427,8 @@ impl ImageViewer {
                         );
                     }
 
-                    // Live video frames change continuously, so per-frame mipmap generation is
-                    // wasted work. Reuse the same GPU texture across frames to avoid allocations.
+                    // Live frames change continuously: skip mipmaps (UploadKind::VideoFrame)
+                    // and reuse the texture slot to avoid per-frame allocations.
                     let policy = solo_video_policy;
                     let (handle, w, h) = upload_video_frame_rgba_fallback(
                         ctx,
@@ -469,10 +453,9 @@ impl ImageViewer {
                 needs_repaint = true;
             }
 
-            // Only request repaint for active video playback or when seeking
+            // Active playback requests an immediate repaint (a ~7 ms timer caps pacing below
+            // 144 Hz); paused seeking still needs a repaint while the scrub is live.
             if player.is_playing() {
-                // Do not use a 7ms timer here: 7ms mathematically caps the UI below 144 Hz.
-                // Immediate repaint lets the platform frame pacing hit high-refresh monitors.
                 ctx.request_repaint();
             } else if self.is_seeking {
                 needs_repaint = true;
@@ -513,16 +496,14 @@ impl ImageViewer {
             self.pending_media_layout = true;
         }
 
-        // Shadow warmup runs after the LQ poll so it sees this frame's playhead, and the swap
-        // lands before this frame paints.
+        // Shadow warmup runs after the LQ poll (sees this frame's playhead); the swap lands before paint.
         if self.pending_solo_video_upgrade_sync.is_some()
             || self.staged_solo_video_upgrade.is_some()
         {
             self.poll_staged_solo_video_upgrade(ctx);
         }
 
-        // If we are waiting on video dimensions (e.g. right after switching videos),
-        // we need a repaint to get the first decoded frame ASAP.
+        // Waiting on video dimensions (e.g. just switched videos): repaint to get the first frame ASAP.
         if self.pending_media_layout {
             needs_repaint = true;
         }
@@ -530,12 +511,13 @@ impl ImageViewer {
         needs_repaint
     }
 
-    /// Side-effect-free upload guard: if a post-`update_texture` LOD cache hit cleared
-    /// `self.texture` while `self.image` is present, upload the current frame immediately so
-    /// the current frame never renders a blank background in `CentralPanel`.
+    /// Guarded one-shot solo image upload: if a post-`update_texture` LOD cache hit cleared
+    /// `self.texture` while `self.image` is present, upload the current frame now so
+    /// `CentralPanel` never renders a blank frame. No-op in manga mode, with a texture present,
+    /// or while a resumed frame is pending.
     pub(crate) fn ensure_current_solo_image_texture_uploaded(&mut self, ctx: &egui::Context) {
-        // A pending resume frame holds the retained placeholder: uploading the current
-        // (frame 0) frame here was the first-frame flash on strip->Solo entry.
+        // A pending resume frame holds the retained placeholder: uploading frame 0 here was the
+        // strip->Solo first-frame flash.
         if self.mode().is_manga() || self.texture.is_some() || self.anim_resume_pending.is_some() {
             return;
         }

@@ -1,4 +1,4 @@
-//! Keeping/restoring the visible frame across media swaps.
+//! Visible-frame placeholder retention across media swaps, view freeze/reset, and solo texture-cache LRU.
 
 #![allow(unused_imports)]
 
@@ -22,6 +22,7 @@ impl ImageViewer {
             && self.manga_dimension_cache_list_signature == self.image_list_signature
     }
 
+    /// Any supported target retains the visible frame; unsupported (`None`) does not.
     pub(crate) fn retain_visible_media_placeholder_for_swap(
         _is_fullscreen: bool,
         target_media_type: Option<MediaType>,
@@ -92,6 +93,7 @@ impl ImageViewer {
         None
     }
 
+    /// Clear retained-placeholder flags; drop placeholder texture/surface only if no decoded image/player owns it.
     pub(crate) fn drop_retained_media_placeholder(&mut self) {
         self.retained_media_placeholder_visible = false;
         self.defer_media_view_reset = false;
@@ -109,9 +111,8 @@ impl ImageViewer {
         }
     }
 
-    /// Deals with a previous solo video kept playing while the next file loads when the
-    /// replacement is an image: stop the old player and drop its frame so the new image can
-    /// take over cleanly.
+    /// Stop and clear a retained solo video (player, texture/GPU surface, path) so a newly
+    /// completed image can take over cleanly.
     pub(crate) fn clear_retained_solo_video_for_image_swap(&mut self) {
         if self.video_player.is_some()
             || self.video_texture.is_some()
@@ -126,8 +127,8 @@ impl ImageViewer {
         }
     }
 
-    /// Drops the retained previous image/video and its loading state when the replacement load
-    /// fails, so the error panel is never hidden behind a stale frame.
+    /// On failed replacement, clear retained solo video and unbacked image placeholder texture;
+    /// reset placeholder/layout flags so the error panel is never hidden behind a stale frame.
     pub(crate) fn discard_retained_solo_media_on_failure(&mut self) {
         self.clear_retained_solo_video_for_image_swap();
         if self.image.is_none() {
@@ -138,6 +139,7 @@ impl ImageViewer {
         self.pending_media_layout = false;
     }
 
+    /// Snap zoom/rotation targets to the live camera, zero velocities, and cancel pending media layout.
     pub(crate) fn freeze_current_media_view(&mut self) {
         self.zoom_target = self.zoom;
         self.zoom_velocity = 0.0;
@@ -146,6 +148,7 @@ impl ImageViewer {
         self.pending_media_layout = false;
     }
 
+    /// Reset the per-media camera (pan, zoom, rotation, flip) and floating transition snapshot.
     pub(crate) fn reset_media_view_for_swap(&mut self) {
         self.offset = egui::Vec2::ZERO;
         self.zoom_velocity = 0.0;
@@ -169,6 +172,7 @@ impl ImageViewer {
         }
     }
 
+    /// Remove a cached texture and bump the cache generation so probe-window dedup signatures invalidate.
     pub(crate) fn remove_solo_image_texture_cache_entry(&mut self, key: &str) {
         self.solo_texture_cache_generation = self.solo_texture_cache_generation.wrapping_add(1);
         self.solo_image_texture_cache.remove(key);
@@ -183,7 +187,7 @@ impl ImageViewer {
             .push_back(key.to_owned());
     }
 
-    /// RGBA8 bytes a solo texture of these dimensions occupies on the GPU.
+    /// RGBA8 byte size used to charge a solo texture against the cache budget.
     pub(crate) fn solo_texture_bytes(width: u32, height: u32) -> usize {
         (width as usize)
             .saturating_mul(height as usize)
@@ -201,6 +205,8 @@ impl ImageViewer {
                 > Self::SOLO_IMAGE_TEXTURE_CACHE_BUDGET_BYTES
     }
 
+    /// Insert/replace a cache entry. A new key evicts LRU entries (explicit order, map-key fallback)
+    /// until count/byte limits fit; replacing a key skips eviction. Insert/remove bump the cache generation.
     pub(crate) fn insert_solo_image_texture_cache_entry(
         &mut self,
         key: String,

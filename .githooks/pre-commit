@@ -1,17 +1,16 @@
 #!/bin/sh
-# The gate that is about the change itself, run before a commit exists: the tree is what
-# rustfmt writes. It is cheap against a build that is already there -- a formatting check is
-# 1.5 s -- so a commit never waits on a compile that costs minutes.
+# Pre-commit formatting gate: `cargo fmt --all -- --check` fails the commit if rustfmt would
+# rewrite anything. Cheap against an existing build (~1.5 s, no compile), so committing never
+# waits on a build that costs minutes.
 #
-# Clippy is left out on purpose: the tree carries 152 clippy diagnostics across 10 files, so
-# a `-D warnings` gate would be bypassed rather than obeyed until those are cleared.
+# Clippy is left out on purpose: the tree is not clippy-clean yet, so a `-D warnings` gate would
+# be bypassed rather than obeyed until those warnings are cleared.
 #
-# It runs no test, on purpose. The path guard is pre-push's, and the suite belongs to the
-# workflows: a guard that reads source and compiles nothing cannot hang, and a hook that
-# can hang is a hook that gets bypassed.
+# No tests run here: pre-push owns the path guard and the workflows own the suite. A hook that
+# reads source and compiles nothing cannot hang, and a hook that can hang gets bypassed.
 #
-# RIV_SKIP_PRECOMMIT=1 skips it, for a commit made on a machine that has already answered
-# it. Neither pre-push nor prepare-commit-msg is skipped by it.
+# RIV_SKIP_PRECOMMIT=1 (exact value `1`) prints a notice and exits 0 before the check. Only this
+# hook reads it: pre-push and prepare-commit-msg still run for that commit.
 
 set -eu
 

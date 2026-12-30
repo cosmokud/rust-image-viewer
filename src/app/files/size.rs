@@ -1,4 +1,5 @@
-//! Asynchronous file-size probing for dialogs.
+//! File-size labels: synchronous `std::fs::metadata` for dialog item cards (re-run each dialog
+//! frame) and a single-slot background probe for the current file's title-bar size.
 
 #![allow(unused_imports)]
 
@@ -6,12 +7,16 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// `std::fs::metadata` + `format_file_size`: binary 1024-based units labelled KB/MB/GB.
     pub(crate) fn file_size_label_for_path(path: &Path) -> Option<String> {
         std::fs::metadata(path)
             .ok()
             .map(|metadata| Self::format_file_size(metadata.len()))
     }
 
+    /// Called every frame a rename/delete/history dialog draws (the size stat repeats each
+    /// frame); dims must hit caches: current path uses live displayed dims, others
+    /// `solo_known_media_dimensions(..., true)` (one sync probe, then memoized).
     pub(crate) fn delete_modal_item_info(&self, path: &PathBuf) -> DeleteModalItemInfo {
         let display_name = path
             .file_name()
@@ -42,6 +47,7 @@ impl ImageViewer {
     }
 
     pub(crate) fn start_async_file_size_probe(&mut self, path: PathBuf) {
+        // Single probe slot; the path rides back in the channel so a superseded request can be rejected.
         let (tx, rx) = crossbeam_channel::bounded::<(PathBuf, Option<String>)>(1);
         self.pending_file_size_probe = Some(rx);
         self.pending_file_size_probe_path = Some(path.clone());
@@ -58,6 +64,8 @@ impl ImageViewer {
         };
 
         match rx.try_recv() {
+            // Slot clears before validation; lands only when the path is the pending request and
+            // still `image_list[current_index]`, then requests repaint for the title-bar label.
             Ok((path, label)) => {
                 let matches_pending = self
                     .pending_file_size_probe_path
@@ -81,6 +89,7 @@ impl ImageViewer {
                 }
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {}
+            // Worker dropped without sending: clear the slot so a new probe can start.
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 self.pending_file_size_probe = None;
                 self.pending_file_size_probe_path = None;
@@ -107,6 +116,8 @@ impl ImageViewer {
             return;
         }
 
+        // One probe slot: skip while any probe is in flight (even for another path) or a retry
+        // for this path is already pending; otherwise clear the stale label and start a probe.
         if self.pending_file_size_probe.is_some()
             || self
                 .pending_file_size_probe_path
@@ -121,6 +132,7 @@ impl ImageViewer {
         self.start_async_file_size_probe(path);
     }
 
+    /// Animated-image seekbar chip label: webp -> WEBP, png -> APNG, gif/None -> GIF.
     pub(crate) fn animated_image_label_for_path(path: Option<&PathBuf>) -> &'static str {
         if let Some(path) = path {
             let ext = path

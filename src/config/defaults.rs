@@ -1,4 +1,4 @@
-//! Defaults, reset-to-defaults and the legacy-binding migrations.
+//! Hardcoded `Config` defaults, default bindings (`set_defaults`), and legacy binding migrations.
 
 #![allow(unused_imports)]
 
@@ -12,6 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 
 impl Config {
+    /// Non-binding defaults; `Default` adds `set_defaults()`, `parse_ini` fills missing actions.
     pub(crate) fn default_without_bindings() -> Self {
         Self {
             action_bindings: HashMap::new(),
@@ -122,7 +123,6 @@ impl Config {
             large_decode_threshold_megapixels: 16,
             parallel_large_decodes: 1,
             decode_memory_guard: true,
-            // Image quality defaults
             downscale_filter: ImageFilter::Lanczos3,
             gif_resize_filter: ImageFilter::Triangle,
             texture_filter_static: TextureFilter::Linear,
@@ -159,7 +159,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Set default keybindings
+    /// Adds the shipped default bindings without clearing existing ones.
     pub(crate) fn set_defaults(&mut self) {
         // General shortcuts
         self.add_binding(InputBinding::Key(egui::Key::F), Action::ToggleFullscreen);
@@ -304,7 +304,7 @@ impl Config {
         self.add_binding(InputBinding::CtrlScrollDown, Action::MasonryZoomOut);
         self.add_binding(InputBinding::MouseLeftDouble, Action::MasonryResetZoom);
 
-        // Stash window keyboard navigation
+        // Stash window keyboard actions (navigation, selection, clipboard)
         self.add_binding(
             InputBinding::Key(egui::Key::ArrowLeft),
             Action::StashNavigateLeft,
@@ -371,11 +371,8 @@ impl Config {
         );
     }
 
-    /// Presets written before the reset bindings existed shipped `reset_zoom =`
-    /// (unbound) while double-click still reset the view. Upgrade that old default
-    /// to the double-click binding once while keeping any custom binding the user
-    /// added; later explicit empty values (new-format presets) stay unbound because
-    /// the migration only runs when the new reset keys are absent.
+    /// Pre-reset-row presets shipped empty `reset_zoom` with double-click still resetting;
+    /// runs only without `manga_reset_zoom`/`masonry_reset_zoom`, appending `MouseLeftDouble` once.
     pub(crate) fn migrate_legacy_reset_zoom_default(&mut self) {
         let mut bindings = self.get_bindings(Action::ResetZoom);
         if !bindings.contains(&InputBinding::MouseLeftDouble) {
@@ -384,7 +381,6 @@ impl Config {
         self.replace_action_bindings(Action::ResetZoom, &bindings);
     }
 
-    /// Add a binding
     pub(crate) fn add_binding(&mut self, input: InputBinding, action: Action) {
         let bindings = self.action_bindings.entry(action).or_default();
         if !bindings.contains(&input) {
@@ -392,6 +388,7 @@ impl Config {
         }
     }
 
+    /// Replaces the action's binding list, dropping duplicates in first-seen order.
     pub(crate) fn replace_action_bindings(&mut self, action: Action, bindings: &[InputBinding]) {
         let mut unique_bindings = Vec::with_capacity(bindings.len());
         for binding in bindings {
@@ -403,6 +400,8 @@ impl Config {
         self.action_bindings.insert(action, unique_bindings);
     }
 
+    /// Rewrites the two legacy shipped `toggle_fullscreen` defaults (MouseMiddle+F/F12/Enter,
+    /// MouseRight+F/F11/F12/Enter) to F/F11/F12/Enter; customized lists are untouched.
     pub(crate) fn migrate_legacy_toggle_fullscreen_binding(&mut self) {
         let Some(existing_bindings) = self.action_bindings.get(&Action::ToggleFullscreen).cloned()
         else {
@@ -448,6 +447,7 @@ impl Config {
         self.replace_action_bindings(Action::ToggleFullscreen, &replacement_bindings);
     }
 
+    /// Order-insensitive set equality with `expected`; an absent action matches only `[]`.
     pub(crate) fn action_bindings_match_exact(
         &self,
         action: Action,
@@ -466,6 +466,8 @@ impl Config {
             .all(|binding| actual_bindings.contains(binding))
     }
 
+    /// Rewrites the old modifier-wheel defaults (pan rows carried arrow+Ctrl+wheel, zoom rows
+    /// were empty) per mode only when all four rows match; result splits arrow pan from Ctrl+wheel zoom.
     pub(crate) fn migrate_legacy_modifier_wheel_defaults(&mut self) {
         let is_legacy_manga_defaults = self.action_bindings_match_exact(
             Action::MangaPanUp,
@@ -526,12 +528,11 @@ impl Config {
         }
     }
 
-    /// Split a legacy single-list pan binding (`pan = mouse_left, ctrl+scroll_up, ...`) into
-    /// the drag row plus one row per direction. Wheel bindings move to their direction by
-    /// viewport naming (Ctrl+scroll_up pans up, Shift+scroll_down pans left); mouse buttons
-    /// stay on the drag row; any other legacy binding (keys) is copied onto all four
-    /// directional rows and kept on the drag row. A directional action the preset already
-    /// customized (it differs from the shipped default) is left alone: the new keys win.
+    /// Splits a legacy single-list pan row into the drag row plus per-direction rows:
+    /// wheels move to their direction (`Ctrl+scroll_up`->`PanUp`, `Shift+scroll_down`->`PanLeft`)
+    /// and leave drag; single mouse buttons stay on drag; other legacy bindings (keys,
+    /// multi-click) join every still-default direction row and stay on drag. Customized
+    /// direction rows (order-sensitive Vec compare) are skipped: the new keys win.
     pub(crate) fn migrate_legacy_pan_bindings(&mut self) {
         fn is_wheel(binding: &InputBinding) -> bool {
             matches!(
@@ -642,10 +643,9 @@ impl Config {
         }
     }
 
-    /// Runs every binding migration for a parsed preset or legacy INI.
-    /// `legacy_reset_zoom` is true when the source has neither of the new reset-row
-    /// keys, so an old empty/custom `reset_zoom` becomes double-click capable.
-    /// Returns true when the bindings changed.
+    /// Runs every binding migration for a parsed preset or legacy INI (idempotent: each fires
+    /// only on its exact legacy shape). `legacy_reset_zoom` is true when the source has neither
+    /// `manga_reset_zoom` nor `masonry_reset_zoom`; returns true when bindings changed.
     pub(crate) fn migrate_legacy_bindings(&mut self, legacy_reset_zoom: bool) -> bool {
         let before = self.action_bindings.clone();
         self.migrate_legacy_toggle_fullscreen_binding();
@@ -657,8 +657,8 @@ impl Config {
         before != self.action_bindings
     }
 
-    /// Applies a preset file's values onto this config and runs every legacy binding
-    /// migration. Returns parser/apply warnings and whether migrations changed the bindings.
+    /// Applies a preset file's parsed values onto this config (unmentioned fields unchanged),
+    /// then runs every legacy binding migration. Returns `(warnings, migrated)`.
     pub(crate) fn apply_preset_content(&mut self, content: &str) -> (Vec<String>, bool) {
         let parsed = crate::settings_registry::parse_preset_detailed(content);
         let legacy_reset_zoom =

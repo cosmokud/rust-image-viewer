@@ -162,8 +162,8 @@ impl MangaLoader {
             return state.expect("completed flight");
         }
 
-        // Owner: probe, publish to the flight + memo so waiters and later callers
-        // never re-open the same header (the metadata cache still absorbs stores).
+        // Owner: probe once, store in the metadata cache + memo, then publish to the flight
+        // so waiters and later callers never re-open the same header.
         let mut guard = DimProbeFlightGuard {
             key,
             flight: Arc::clone(&flight),
@@ -203,14 +203,14 @@ impl MangaLoader {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
     }
 
-    /// Dimensions without touching the gstreamer gate: cache, shell metadata, filename hint.
-    /// Counted once per gstreamer pipeline start: the summary line reports probes/s.
+    /// Counts one gstreamer dimension-probe attempt (`probe_video_dimensions_with_gstreamer`);
+    /// the 1 s `summary` diag line reports it as `gst_probes`.
     pub(crate) fn note_gst_probe() {
         crate::diag::count(crate::diag::Counter::GstProbes, 1);
     }
 
     /// Genuine video dimensions obtainable without touching gstreamer or `VIDEO_PROBE_GATE`.
-    /// Returns `None` if neither the metadata cache nor container header probing has real dims —
+    /// Returns `None` if neither the metadata cache nor shell metadata probing has real dims —
     /// never returns `FALLBACK_VIDEO_DIMENSIONS` or filename guesses.
     pub(crate) fn probe_video_dimensions_cheap_real(path: &std::path::Path) -> Option<(u32, u32)> {
         if let Some((w, h)) = lookup_cached_dimensions(path, CachedMediaKind::Video) {
@@ -227,6 +227,8 @@ impl MangaLoader {
         None
     }
 
+    /// Dimensions without touching the gstreamer gate: cache, shell metadata, filename hint,
+    /// then `FALLBACK_VIDEO_DIMENSIONS`. May guess, unlike `probe_video_dimensions_cheap_real`.
     pub(crate) fn cheap_video_dimensions(path: &std::path::Path) -> (u32, u32) {
         if let Some((w, h)) = Self::probe_video_dimensions_cheap_real(path) {
             return (w, h);
@@ -235,8 +237,7 @@ impl MangaLoader {
         Self::fallback_video_dimensions(path).unwrap_or(FALLBACK_VIDEO_DIMENSIONS)
     }
 
-    /// Load a single image on a worker thread.
-    /// For video files, this extracts the first frame as a thumbnail placeholder.
+    /// Load one tile on a worker thread (video files get a first-frame placeholder).
     pub(crate) fn load_single_image(
         req: &LoadRequest,
         generation: &AtomicUsize,
@@ -296,15 +297,14 @@ impl MangaLoader {
             .max(1)
             .min(req.max_texture_side.max(1));
 
-        // Determine media type
         let media_type = get_media_type(&req.path)?;
 
         match media_type {
             MediaType::Video => {
-                // For videos, try to extract the first frame as a thumbnail
-                // This provides a visual preview instead of a gray placeholder
-                // One permit for the whole tile: extraction and its inner dimension probe share it.
-                // A gate timeout starts this index's cooldown only if the request is still current.
+                // Video tile: extract the first frame as a thumbnail placeholder. One gate
+                // permit for the tile; `extract_video_first_frame` reuses it instead of taking
+                // a second. None = stale generation, cooldown, or gate contention (no cooldown
+                // starts here; the deferred payload lets `ProbeBlockedState` pace the retry).
                 let tile_permit =
                     probe_permit_for_index_if_current(req.index, generation, req.generation);
                 // No permit (gate timeout or cooldown) is a transient miss, not a bad file: the
@@ -384,15 +384,13 @@ impl MangaLoader {
                 }
             }
             MediaType::Image => {
-                // Get original dimensions from file header first (fast, no decode)
                 let (original_width, original_height) =
                     Self::probe_image_dimensions_cached(&req.path, &req.metadata_options)?;
 
-                // Animated media (GIF and animated WebP) only decode their first frame here:
-                // a tile needs one frame, and the full animation is loaded lazily by
-                // `manga_update_animated_textures` when the user actually focuses on it.
-                // Loading the full animation in a scroll pass made one long GIF pay a whole
-                // stream count plus window composite for a thumbnail nobody sees animate.
+                // Animated media (GIF, animated WebP, APNG) decode only their first frame here:
+                // a tile needs one frame; `manga_update_animated_textures` lazily loads the
+                // full animation on focus. Full animation in a scroll pass made one long GIF
+                // pay a stream count plus window composite for a thumbnail nobody sees animate.
                 let is_animated_webp = LoadedImage::is_animated_webp(&req.path);
                 let is_apng = LoadedImage::is_animated_png(&req.path);
                 let is_gif = req
@@ -514,8 +512,7 @@ impl MangaLoader {
                 };
                 img.reset_animation_to_first_frame();
 
-                // Determine if this is an animated image. For the first-frame-only loads the
-                // frame count is 1 by construction, so the header check above decides.
+                // Frame count is 1 for first-frame loads; the header checks above decide.
                 let manga_media_type = if is_animated_webp || is_gif || is_apng || img.is_animated()
                 {
                     MangaMediaType::AnimatedImage
@@ -594,6 +591,8 @@ impl MangaLoader {
         self.dimension_cache
             .get(&index)
             .map(|(width, height, media_type)| {
+                // Tiled static pages are sized by target width: compute_tall_tiled_dimensions
+                // caps only the width side and scales height, so the source limit is page width.
                 let source_limit = if !self.last_layout.is_grid()
                     && *media_type == MangaMediaType::StaticImage
                     && should_tile_vertically(*width, *height, max_texture_side)
@@ -607,14 +606,14 @@ impl MangaLoader {
             .unwrap_or(quantized)
     }
 
-    /// Probe video dimensions for stable layout sizing.
-    ///
-    /// Uses cached/container metadata first, then a lightweight first-frame probe under the
-    /// dim-probe permit, then filename heuristics.
-    ///
-    /// Returns `Ok(dims)` when probing completed (either real dims or `None` for an unprobeable
-    /// file), or `Err(())` when `defer_on_contention` is true and no probe permit was available
-    /// so the caller can defer without poisoning `dimension_cache` with fake fallback dims.
+    /// Probe real video dimensions for stable layout sizing: metadata cache / shell metadata
+    /// (`probe_video_dimensions_cheap_real`), then the gstreamer dimension probe or a
+    /// first-frame extraction under a non-blocking dim-probe permit. Never returns filename
+    /// guesses; `run_dim_request` supplies fallback dims and marks them synthetic.
+    /// `Ok(Some(dims))` = real dims. `Ok(None)` = probe produced no real dims (or the index is
+    /// cooling down and `defer_on_contention == false`). `Err(())` = `defer_on_contention` was
+    /// set and the index is cooling down or no dim-probe permit was free, so the caller defers
+    /// instead of poisoning `dimension_cache` with fake fallback dims.
     pub(crate) fn probe_video_dimensions_with_defer(
         index: usize,
         path: &std::path::Path,
@@ -667,7 +666,7 @@ impl MangaLoader {
         Ok(None)
     }
 
-    /// Probe video dimensions for stable layout sizing.
+    /// Non-deferring wrapper: cooldown, gate contention, or unprobeable file -> `None`.
     pub(crate) fn probe_video_dimensions(
         index: usize,
         path: &std::path::Path,
@@ -704,21 +703,21 @@ impl MangaLoader {
         }
     }
 
-    /// First frame of a video tile, entirely delegated to the app's one alpha-aware extractor.
-    ///
-    /// The permit is only claimed here so a tile's whole probe chain (dimensions, then the frame)
-    /// shares one gate slot; the decode runs inside `extract_video_first_frame_thumbnail`, which
-    /// demotes the alpha decodebin and retries opaque when the stream carries a VP8/VP9 alpha
-    /// plane. Keeping a second, alpha-unaware copy of that pipeline here is what left every such
-    /// webm on a permanent placeholder: this copy aborted on the alphacombine bus error ("Cannot
+    /// First frame of a video tile, delegated to the app's alpha-aware extractor
+    /// `extract_video_first_frame_thumbnail`: it demotes the alpha decodebin and retries opaque
+    /// when a VP8/VP9 alpha stream fails on the alphacombine path.
+    /// The permit is only reused/acquired so a tile's probe chain (dimensions, then the frame)
+    /// shares one gate slot. Do not reintroduce a local alpha-unaware pipeline: it left every
+    /// alpha webm on a permanent placeholder by aborting on the alphacombine bus error ("Cannot
     /// handle streams without an initial alpha buffer") instead of falling back, while playback
-    /// of the very same file worked.
+    /// worked.
     pub(crate) fn extract_video_first_frame(
         path: &std::path::Path,
         max_texture_side: u32,
         permit: Option<&VideoProbePermit>,
     ) -> Option<FirstFrame> {
-        // Released by the guard on every path below, including the early returns.
+        // `owned` drops on every exit (including the `?` early return), releasing an acquired
+        // permit; a caller-supplied ticket stays borrowed.
         let mut owned = None;
         let _probe_permit = probe_permit(permit, &mut owned)?;
         crate::extract_video_first_frame_thumbnail(path, max_texture_side)

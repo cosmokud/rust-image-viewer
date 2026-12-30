@@ -1,4 +1,4 @@
-//! Manga cache clearing.
+//! Manga cache clearing and focused-media index selection.
 
 #![allow(unused_imports)]
 
@@ -6,7 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Clear the manga image cache to free GPU memory
+    /// Drop all manga runtime caches (`clear_manga_runtime_cache(false)`: textures, video
+    /// players/surfaces, animations, mailbox, loader + dimensions) and the masonry layout cache.
     pub(crate) fn manga_clear_cache(&mut self) {
         self.clear_manga_runtime_cache(false);
 
@@ -15,9 +16,10 @@ impl ImageViewer {
         self.masonry_layout_total_height = 0.0;
     }
 
-    /// Determine the focused media index in manga mode.
-    /// The focused item is the one with the most viewport coverage (center-weighted).
-    /// Returns the index of the media item that should be actively playing.
+    /// Manga focused media index: solo/empty -> `current_index`; masonry -> intersecting tile
+    /// minimizing `dx² * 0.25 + dy²`; strip -> nearest page center among rtree candidates (or
+    /// `manga_index_at_y` range). No intersection / unusable cache -> clamped `current_index`
+    /// (masonry's nearest-Y fallback is unreachable for finite scores; see NOTE below).
     pub(crate) fn manga_get_focused_media_index(&mut self) -> usize {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return self.current_index;
@@ -116,7 +118,8 @@ impl ImageViewer {
                 return best_idx;
             }
 
-            // Fallback when all items are panned out of horizontal viewport.
+            // NOTE: `f32::MAX` is finite, so a no-intersection result returned the seeded
+            // `current_index` above; this fallback only runs if a candidate score became NaN.
             let mut fallback_score = f32::MAX;
             for (idx, item) in self.masonry_layout_items.iter().enumerate() {
                 let cy = (item.y + item.height * 0.5) * zoom;
@@ -145,7 +148,7 @@ impl ImageViewer {
         }
 
         if candidate_indices.is_empty() {
-            // Only consider items intersecting the viewport.
+            // Rtree disabled or returned no candidates: scan the index range covering the viewport.
             let start_idx = self.manga_index_at_y(viewport_top);
             let mut end_idx = self.manga_index_at_y(viewport_bottom);
             if end_idx < start_idx {
@@ -163,7 +166,7 @@ impl ImageViewer {
         let mut best_idx = self.current_index.min(len.saturating_sub(1));
         let mut best_center_distance = f32::MAX;
 
-        // Use prefix sums directly for speed.
+        // Page center from cumulative Y offsets; pick nearest to viewport center.
         for &idx in &candidate_indices {
             if idx >= len || idx + 1 >= self.manga_layout_offsets.len() {
                 continue;

@@ -14,7 +14,8 @@ pub(crate) enum StashMenuEntry {
 }
 
 impl ImageViewer {
-    /// Selected paths in gallery order, so bulk actions follow what the user sees.
+    /// Selected paths in gallery order, so bulk actions follow what the user sees; selected paths
+    /// not in the current gallery order (filtered out or stale) are appended, sorted.
     pub(crate) fn stash_selected_paths(&self) -> Vec<PathBuf> {
         let mut ordered: Vec<PathBuf> = self
             .stash
@@ -92,6 +93,7 @@ impl ImageViewer {
         self.stash.selection_anchor = Some(path.clone());
     }
 
+    /// Selects every path of the filtered gallery, including rows scrolled out of view.
     pub(crate) fn stash_select_all(&mut self) {
         self.stash.selection = self.stash.layout.paths.iter().cloned().collect();
         if self.stash.selected.is_none() {
@@ -100,6 +102,7 @@ impl ImageViewer {
         self.stash.selection_anchor = self.stash.selected.clone();
     }
 
+    /// Clears the multi-selection only; `selected` stays so the details column keeps its file.
     pub(crate) fn stash_clear_selection(&mut self) {
         self.stash.selection.clear();
     }
@@ -176,8 +179,9 @@ impl ImageViewer {
                 }
                 self.remove_paths_from_stash(&paths);
             }
-            // The open actions act on one file: the first selected, in gallery order, which is
-            // the tile the user right-clicked.
+            // Open actions act on one file: the first selected in gallery order (the clicked
+            // tile when the selection is single, since right-clicking an unselected tile selects
+            // only it).
             StashAction::OpenFileLocation => {
                 let Some(path) = paths.first() else {
                     return;

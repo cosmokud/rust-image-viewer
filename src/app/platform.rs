@@ -1,4 +1,4 @@
-//! Windows-specific OS glue: CJK fonts, file reveal, shell clipboard.
+//! OS glue: CJK/subtitle system fonts, shell open/reveal/clipboard, file associations, Recycle Bin.
 
 #![allow(unused_imports)]
 
@@ -6,10 +6,8 @@ use crate::app::*;
 use crate::config::SubtitleFontFamily;
 use crate::prelude::*;
 
-/// CJK fallback font files, in priority order, as `(font name, file name)`.
-///
-/// Only file names live here: the directory is resolved from `WINDIR` at load time, so no
-/// drive-letter path is ever baked into the binary.
+/// CJK fallback font files in priority order, as `(font name, file name)`.
+/// Only file names live here: `WINDIR` is resolved at load time, so no drive path is baked in.
 pub(crate) fn windows_cjk_font_candidates() -> [(&'static str, &'static str); 6] {
     [
         // Japanese
@@ -31,8 +29,8 @@ fn windows_fonts_dir() -> Option<PathBuf> {
     std::env::var_os("WINDIR").map(|dir| PathBuf::from(dir).join("Fonts"))
 }
 
-/// Font file candidates for one system subtitle family: regular faces, then bold faces.
-/// The first file that exists wins, so a missing Georgia still gets Times New Roman.
+/// Font file candidates for one system subtitle family: regular faces, then bold faces;
+/// the first existing file wins (a missing Georgia still gets Times New Roman).
 pub(crate) fn subtitle_font_file_candidates(
     family: SubtitleFontFamily,
 ) -> Option<(&'static [&'static str], &'static [&'static str])> {
@@ -90,10 +88,12 @@ pub(crate) fn load_windows_subtitle_font_data(
 /// Builds the complete egui font set: epaint's defaults, every loaded CJK font, and the chosen
 /// subtitle face with its bold variant.
 ///
-/// Each subtitle family gets the loaded CJK fonts plus the default Latin and icon faces as
-/// fallbacks, so picking Arial, Georgia or Hack can never turn a CJK character or `♪` into
-/// tofu. The family's bold name is always registered, falling back to the regular face when
-/// the bold file is missing, so a bold run never asks for a family that does not exist.
+/// Custom families (`subtitle:*`) get the loaded CJK fonts plus `Ubuntu-Light` and `egui-icons`
+/// as fallbacks so a chosen face (Arial, Georgia) never turns a CJK character or `♪` into tofu;
+/// Hack keeps CJK through the Monospace append in the loop above. Default/Monospace take the
+/// early return: they use the built-in families as-is. The bold family name is always
+/// registered (falling back to the regular chain when the bold file is missing), so a bold
+/// run never asks for a family that does not exist.
 pub(crate) fn build_font_definitions(
     cjk: &[(String, Arc<egui::FontData>)],
     subtitle: Option<(
@@ -187,11 +187,11 @@ pub(crate) fn open_path_in_default_app(path: &std::path::Path) -> std::io::Resul
     }
 }
 
-/// Shows the shell's own "Open with" picker for `path`, the same dialog Explorer uses.
+/// Shows the shell's own "Open with" picker for `path` (same dialog Explorer uses).
 ///
-/// `SHOpenWithDialog` is the shell's association picker: it lists the apps the file type can open
-/// with and offers "Always use this app", unlike a hand-built list. It is modal to `parent`, so
-/// the dialog stays above the viewer window.
+/// `SHOpenWithDialog` lists the apps the file type can open with and offers "Always use this
+/// app"; `OAIF_ALLOW_REGISTRATION | OAIF_EXEC` enables that registration box and launches the
+/// picked app. Modal to `parent`, so the dialog stays above the viewer window.
 #[cfg(target_os = "windows")]
 pub(crate) fn open_path_with_shell_dialog(
     parent: winapi::shared::windef::HWND,
@@ -204,9 +204,11 @@ pub(crate) fn open_path_with_shell_dialog(
         SHOpenWithDialog, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
     };
 
-    // The shell wants an initialized apartment on the thread the dialog runs on. Already
+    // The shell needs an initialized apartment on the thread the dialog runs on; already being
     // initialized another way (RPC_E_CHANGED_MODE) is fine: the dialog still runs.
     let mut should_uninitialize = false;
+    // SAFETY: `CoInitializeEx` takes no pointers and is called on this thread; `should_uninitialize`
+    // records S_OK so the `CoUninitialize` below balances it exactly once.
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if hr.is_ok() {
@@ -230,10 +232,14 @@ pub(crate) fn open_path_with_shell_dialog(
         oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
     };
 
-    // Modal: this returns once the user picked an app or cancelled.
+    // SAFETY: `wide_path` is NUL-terminated and alive for the call; `info` is an initialized stack
+    // OPENASINFO pointing at it (OAIF_EXEC may launch the chosen app); `parent` is passed through.
+    // Modal: returns once the user picked an app or cancelled.
     let result = unsafe { SHOpenWithDialog(Some(WindowsHwnd(parent as *mut _)), &info) };
 
     if should_uninitialize {
+        // SAFETY: only reached when `should_uninitialize` is true, i.e. this thread's
+        // `CoInitializeEx` returned S_OK and COM has not been uninitialized yet.
         unsafe {
             CoUninitialize();
         }
@@ -275,12 +281,12 @@ pub(crate) fn file_association_groups() -> [(&'static str, &'static str, &'stati
 }
 
 /// Registers `exe` with Windows for every supported image, video and camera RAW extension,
-/// exactly as the installer's file-associations page does (`APP_ASSOCIATE` in
+/// mirroring the installer's file-associations page (`APP_ASSOCIATE` in
 /// `packaging/nsis/installer.nsi`): per-kind ProgIds under `HKCU\Software\Classes` pointing at
-/// `exe`, each `.<ext>` defaulting to its ProgId and listed in `OpenWithProgids`. Returns how
-/// many extensions were registered. Writing the per-extension default only offers the app:
-/// where a `UserChoice` already names another app, Windows keeps it until the user picks this
-/// one in Settings or Open with.
+/// `exe`, each `.<ext>` defaulting to its ProgId and listed in `OpenWithProgids` (extra to the
+/// installer). Returns how many extensions were registered. Writing the per-extension default
+/// only offers the app: where a `UserChoice` already names another app, Windows keeps it until
+/// the user picks this one in Settings or Open with.
 pub(crate) fn register_supported_file_associations(exe: &Path) -> Result<usize, String> {
     #[cfg(target_os = "windows")]
     {
@@ -337,9 +343,11 @@ fn register_supported_file_associations_windows(exe: &Path) -> Result<usize, Str
             count += 1;
         }
     }
-    // Tell the shell associations changed, so Explorer and Open with pick the offer up now
-    // instead of after the next sign-in.
+    // Tell the shell associations changed so Explorer and Open with pick the offer up now,
+    // not after the next sign-in. Flag 0 is `SHCNF_IDLIST`.
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    // SAFETY: `SHChangeNotify` with SHCNF_IDLIST ignores both item pointers, and they are null;
+    // no memory is owned or retained by the call.
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, 0, std::ptr::null(), std::ptr::null());
     }
@@ -362,6 +370,8 @@ fn reg_write_sz(subkey: &str, value: Option<&str>, data: &str) -> Result<(), Str
     let subkey_w = wide_nul(&full_subkey);
     let mut key = std::ptr::null_mut();
     let mut disposition: DWORD = 0;
+    // SAFETY: `subkey_w` is NUL-terminated UTF-16 alive for the call; `key` and `disposition` are
+    // valid out-pointers. The opened handle is closed by `RegCloseKey` on every path below.
     let status = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -380,6 +390,8 @@ fn reg_write_sz(subkey: &str, value: Option<&str>, data: &str) -> Result<(), Str
     }
     let value_w = value.map(wide_nul);
     let data_w = wide_nul(data);
+    // SAFETY: `key` is a live HKCU handle opened above; `value_w`/`data_w` are NUL-terminated
+    // UTF-16 buffers alive for the call; the byte count matches `data_w`'s UTF-16 length.
     let status = unsafe {
         RegSetValueExW(
             key,
@@ -390,6 +402,8 @@ fn reg_write_sz(subkey: &str, value: Option<&str>, data: &str) -> Result<(), Str
             (data_w.len() * std::mem::size_of::<u16>()) as DWORD,
         )
     };
+    // SAFETY: `key` is the handle returned by the successful `RegCreateKeyExW` above and is
+    // closed exactly once here (also before returning the `RegSetValueExW` error).
     unsafe {
         RegCloseKey(key);
     }
@@ -403,8 +417,9 @@ fn reg_write_sz(subkey: &str, value: Option<&str>, data: &str) -> Result<(), Str
 pub(crate) fn sh_open_folder_and_select_item(path: &Path) -> std::io::Result<()> {
     let mut should_uninitialize = false;
 
-    // Shell selection APIs are COM-based. If COM is already initialized on this thread with
-    // another model, continue (RPC_E_CHANGED_MODE). For any other failure, abort early.
+    // SAFETY: `CoInitializeEx` takes no pointers and is called on this thread; `should_uninitialize`
+    // records S_OK so every `CoUninitialize` below balances it exactly once. RPC_E_CHANGED_MODE
+    // (COM already initialized another way) is tolerated: the shell call below still runs.
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if hr.is_ok() {
@@ -423,9 +438,13 @@ pub(crate) fn sh_open_folder_and_select_item(path: &Path) -> std::io::Result<()>
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 alive for the call; the returned PIDL is owned
+    // by this function and freed exactly once via `ILFree` below (or not at all if null).
     let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide_path.as_ptr())) };
     if pidl.is_null() {
         if should_uninitialize {
+            // SAFETY: `should_uninitialize` is true only when this thread's `CoInitializeEx`
+            // returned S_OK and it has not been balanced yet.
             unsafe {
                 CoUninitialize();
             }
@@ -436,13 +455,19 @@ pub(crate) fn sh_open_folder_and_select_item(path: &Path) -> std::io::Result<()>
         ));
     }
 
+    // SAFETY: `pidl` is a live non-null absolute PIDL from `ILCreateFromPathW`; cidl 0 selects
+    // that single item, the `apidl` pointer is not dereferenced (None), and flags is 0.
     let select_result = unsafe { SHOpenFolderAndSelectItems(pidl as *const _, None, 0) };
 
+    // SAFETY: `pidl` is the non-null PIDL from `ILCreateFromPathW` above, not freed yet and not
+    // used after this point.
     unsafe {
         ILFree(Some(pidl as *const _));
     }
 
     if should_uninitialize {
+        // SAFETY: `should_uninitialize` means the earlier init returned S_OK and the null-PIDL
+        // branch above did not run (it returns early), so this is the single matching uninit.
         unsafe {
             CoUninitialize();
         }

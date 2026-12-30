@@ -1,4 +1,5 @@
-//! Decoded-frame mailbox used by the manga uploader.
+//! Manga upload pacing + decoded-mailbox policy: TTV/frame/byte budgets, upload batch limit,
+//! foreground band sorting with navigation penalties, cap pruning, loader visible-index sync.
 
 #![allow(unused_imports)]
 
@@ -65,6 +66,8 @@ impl ImageViewer {
         1000.0 / hz
     }
 
+    /// Inline upload budget per frame (ms): navigation -> `(budget*0.25).clamp(0.8, 2.0)`, else
+    /// `(budget*0.45).clamp(1.8, 6.0)`.
     pub(crate) fn manga_inline_upload_budget_ms(&self, navigation_active: bool) -> f32 {
         let frame_budget_ms = self.current_frame_budget_ms();
         if navigation_active {
@@ -109,6 +112,11 @@ impl ImageViewer {
         (soft, hard)
     }
 
+    /// Textures per upload pass: 1 if a strip focused video is playing; else base 6 +2 masonry
+    /// +2 per zoom <=0.75/<=0.50, +2 per pending decoded >=8/>=16, +1 loads >=24, +2 TTV >=8.
+    /// Pass p95 >= soft/hard budget: -2/-4 (`<=0.35*soft` + >=6 pending: +1); previous frame time
+    /// (active render frames only) >=1.30x/1.08x: -2/-1 (`<=0.75x` + >=10 pending: +1). Active
+    /// navigation returns `MANGA_UPLOAD_BATCH_MIN` (masonry) or 1; otherwise clamp 3..20.
     pub(crate) fn manga_compute_upload_batch_limit(
         &self,
         pending_loads: usize,
@@ -124,7 +132,6 @@ impl ImageViewer {
             limit += 2;
         }
 
-        // Lower zoom usually means many more items are visible; prioritize fast fill.
         if self.zoom <= 0.75 {
             limit += 2;
         }
@@ -132,7 +139,6 @@ impl ImageViewer {
             limit += 2;
         }
 
-        // Increase throughput when decode backlog is building.
         if pending_decoded >= 8 {
             limit += 2;
         }
@@ -143,7 +149,6 @@ impl ImageViewer {
             limit += 1;
         }
 
-        // If many visible placeholders are waiting, bias toward lower latency.
         if self.manga_ttv_pending.len() >= 8 {
             limit += 2;
         }
@@ -151,7 +156,6 @@ impl ImageViewer {
         let frame_budget_ms = self.current_frame_budget_ms();
         let (soft_budget_ms, hard_budget_ms) = self.manga_upload_p95_soft_hard_budgets_ms();
 
-        // Adapt upload budget to measured upload pass latency, scaled to display refresh period.
         if let Some(upload_p95_ms) = self.perf_metrics.p95(Metric::MangaUploadPassMs) {
             if upload_p95_ms >= hard_budget_ms {
                 limit = limit.saturating_sub(4);
@@ -162,8 +166,6 @@ impl ImageViewer {
             }
         }
 
-        // Guard UI smoothness by reacting to recent frame time relative to display refresh period.
-        // `fps_last_dt_s` is updated from active render frames only.
         if self.fps_last_dt_s.is_finite() && self.fps_last_dt_s > 0.0 {
             let frame_ms = self.fps_last_dt_s * 1000.0;
             if frame_ms >= frame_budget_ms * 1.30 {
@@ -175,8 +177,6 @@ impl ImageViewer {
             }
         }
 
-        // During active scroll/navigation in any vertical-scroll view, prioritize frame-time
-        // consistency over fill rate to avoid UI-thread upload bursts.
         if self.manga_navigation_active_for_heavy_work() {
             return if self.mode().is_masonry() {
                 Self::MANGA_UPLOAD_BATCH_MIN
@@ -203,6 +203,10 @@ impl ImageViewer {
         }
     }
 
+    /// Stable sort for upload key `(band, upgrade_penalty, index distance, media_penalty,
+    /// lod_penalty)`: visible first; navigation adds +1 for cached upgrades (blank visible tiles
+    /// upload ahead) and +1 for videos; LOD side breaks distance ties. Returns near_radius (masonry
+    /// `clamp(items_per_row, 2, cap) * 3`, strip `visible_set.len().max(2)`).
     pub(crate) fn manga_sort_decoded_mailbox_for_upload(
         &mut self,
         visible_set: &HashSet<usize>,
@@ -227,7 +231,6 @@ impl ImageViewer {
                     anchor_index,
                     near_radius,
                 );
-                // Blank visible tiles must upload ahead of upgrades for tiles already on screen.
                 let upgrade_penalty = if navigation_active
                     && texture_cache.contains_for_path(decoded.index, decoded.path.as_path())
                 {
@@ -288,6 +291,8 @@ impl ImageViewer {
         keep
     }
 
+    /// Sort + truncate via `manga_decoded_mailbox_keep_count`; drops are forgotten by the loader,
+    /// freed off-thread, and counted.
     pub(crate) fn manga_prune_decoded_mailbox(
         &mut self,
         visible_set: &HashSet<usize>,
@@ -329,6 +334,7 @@ impl ImageViewer {
         near_radius
     }
 
+    /// Forward a changed `current_index` to the loader's visible-index tracking in grid modes.
     pub(crate) fn masonry_sync_loader_visible_index(&mut self, previous_visible_index: usize) {
         if !self.mode().is_masonry() || self.current_index == previous_visible_index {
             return;

@@ -1,8 +1,9 @@
-//! Frame-locked external subtitle overlay, drawn by the app from parsed cues.
+//! Frame-locked subtitle cue overlay, drawn by the app from parsed cues (external sidecars and
+//! app-overlay embedded text tracks; exact `.ass` rendering has its own overlay).
 //!
-//! `playbin` never renders an external sidecar: it is parsed into memory and painted here, on
-//! the same `stream_time` clock as [`VideoFrame::pts`](crate::video_player::VideoFrame), so the
-//! text shown always belongs to the picture shown.
+//! `playbin` is never handed external subtitles: they are parsed into memory and painted here on
+//! the same `stream_time` clock as the uploaded frame (`VideoFrame::pts`), so the text shown
+//! belongs to the picture shown.
 
 #![allow(unused_imports)]
 
@@ -10,16 +11,16 @@ use crate::app::*;
 use crate::config::{SubtitleFontFamily, SubtitleTextEdge};
 use crate::prelude::*;
 
-/// Named egui families the system subtitle faces register into (`platform.rs` owns the fonts).
+/// Named egui families the system subtitle faces register into; `platform.rs` builds the font
+/// definitions and also registers the `:bold` variants.
 pub(crate) const SUBTITLE_FONT_FAMILY_SANS: &str = "subtitle:sans";
 pub(crate) const SUBTITLE_FONT_FAMILY_CLEAN_SANS: &str = "subtitle:arial";
 pub(crate) const SUBTITLE_FONT_FAMILY_WIDE_SANS: &str = "subtitle:verdana";
 pub(crate) const SUBTITLE_FONT_FAMILY_SERIF: &str = "subtitle:serif";
 
 impl SubtitleFontFamily {
-    /// The egui family this setting draws with. `bold` asks for the family's real bold face;
-    /// `platform.rs` registers that family even when the bold file is missing, so the name
-    /// always resolves.
+    /// Egui family for this setting; `bold` selects the `:bold` variant, which `platform.rs`
+    /// always registers (falling back to the regular chain when the bold file is missing).
     pub(crate) fn egui_family(self, bold: bool) -> egui::FontFamily {
         let name = match self {
             Self::Default => return egui::FontFamily::Proportional,
@@ -36,8 +37,8 @@ impl SubtitleFontFamily {
         }
     }
 
-    /// Whether a bold face file is even attempted for this family. The built-in face and Hack
-    /// have none, so bold text stays a subpixel double paint there.
+    /// Whether this family has a system bold face file at all (Default and Hack do not, so bold
+    /// text there is drawn by subpixel double paint).
     pub(crate) fn has_system_bold_face(self) -> bool {
         matches!(
             self,
@@ -47,8 +48,8 @@ impl SubtitleFontFamily {
 }
 
 /// Subtitle appearance resolved from `Config`, shared by the live overlay and the Settings
-/// preview. [`Self::default`] is exactly the historical look: white text on a 71% black pill,
-/// automatic size, 3% bottom margin.
+/// preview. [`Self::default`] is the historical look: white text, 71% black pill (alpha 181),
+/// 100% automatic size, 3% bottom margin, no edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SubtitleOverlayStyle {
     pub font_family: SubtitleFontFamily,
@@ -99,10 +100,9 @@ impl SubtitleOverlayStyle {
         }
     }
 
-    /// Font size of a subtitle block, scaled to the video rect and clamped to readable bounds.
-    ///
-    /// At `100` percent this is exactly the automatic size the overlay always used, so the
-    /// default look does not move.
+    /// Subtitle font size in points: auto base 4.5% (manga) or 4.4% (solo) of rect height,
+    /// clamped 11..=44 / 13..=44. At 100% this is the historical auto size; other percentages
+    /// scale that already-clamped base and clamp again to 9..=140.
     pub(crate) fn font_size(&self, rect_height: f32, manga: bool) -> f32 {
         let base = if manga {
             (rect_height * 0.045).clamp(11.0, 44.0)
@@ -115,13 +115,14 @@ impl SubtitleOverlayStyle {
         (base * self.font_size_percent as f32 / 100.0).clamp(9.0, 140.0)
     }
 
-    /// Bottom clearance between the subtitle block and the video edge.
+    /// Bottom clearance between subtitle block and video edge: `percent` of height, floor 6 px,
+    /// ceiling 24 px scaled up for percentages above the 3% default.
     pub(crate) fn bottom_margin(&self, rect_height: f32) -> f32 {
         let percent = self.bottom_margin_percent as f32;
         if percent <= 0.0 {
             return 0.0;
         }
-        // The 24 px ceiling was tuned for the 3% default; a larger margin scales it so the
+        // Ceiling scales with percent above 3% (24 px was tuned for the 3% default), so the
         // slider keeps its effect on tall videos.
         let ceiling = 24.0 * (percent / 3.0).max(1.0);
         (rect_height * percent / 100.0).clamp(6.0, ceiling)
@@ -182,10 +183,9 @@ struct SubtitleLine {
 }
 
 impl ImageViewer {
-    /// Bottom clearance the controls bar needs over `rect` when it is visible and overlaps it.
-    ///
-    /// The bar is drawn at the bottom of the screen, so a video rect that reaches under it (a
-    /// zoomed/panned video, or a tile that fills the viewport) keeps the subtitles above it.
+    /// Bottom clearance the controls bar (56 pt) plus its 8 pt gap needs over `rect`, in points:
+    /// `(rect.bottom() - (screen.bottom() - VIDEO_CONTROLS_BAR_HEIGHT - 8)).max(0)`; 0 when the
+    /// bar is hidden. Keeps subtitles above the bar for zoomed/panned video or full-viewport tiles.
     pub(crate) fn subtitle_overlay_bottom_inset(
         rect: egui::Rect,
         screen: egui::Rect,
@@ -198,17 +198,17 @@ impl ImageViewer {
         (rect.bottom() - (controls_top - 8.0)).max(0.0)
     }
 
-    /// Split active cues into top-aligned ones (`{\an8}`) and the default bottom block.
+    /// Partition active cues into top-aligned ones (`{\an7}`..=`{\an9}` set `top_aligned` in the
+    /// parser) and the default bottom block.
     pub(crate) fn split_subtitle_cues(
         cues: &[SubtitleCue],
     ) -> (Vec<&SubtitleCue>, Vec<&SubtitleCue>) {
         cues.iter().partition(|cue| cue.top_aligned)
     }
 
-    /// Whether the chosen family's real bold face is registered right now.
-    ///
-    /// The bold family always exists; it only starts with its own face when the bold file
-    /// loaded, so comparing the first chain entry with the regular family's tells them apart.
+    /// Whether the chosen family's real bold face is registered right now: the `:bold` chain
+    /// starts with the same face as the regular chain when no bold file loaded, so comparing
+    /// first entries tells them apart (the bold family name itself always exists).
     fn subtitle_bold_face_available(ui: &egui::Ui, family: SubtitleFontFamily) -> bool {
         if !family.has_system_bold_face() {
             return false;
@@ -227,8 +227,9 @@ impl ImageViewer {
         })
     }
 
-    /// The family actually installed right now, falling back to the built-in face while a
-    /// newly picked family is still loading (egui panics on an unregistered family).
+    /// The system family actually installed right now; Default/Monospace (no file candidates)
+    /// pass through, and a picked system family falls back to Default until its background face
+    /// load installs it (asking egui for an unregistered family panics).
     fn registered_subtitle_family(ui: &egui::Ui, family: SubtitleFontFamily) -> SubtitleFontFamily {
         if subtitle_font_file_candidates(family).is_none() {
             return family;
@@ -244,7 +245,8 @@ impl ImageViewer {
         }
     }
 
-    /// Lay out one cue's lines into centered, wrapped galleys.
+    /// Lay out one cue's non-empty lines as centered, wrapped galleys: returns them and the block
+    /// size (max line width x summed height); `bold` is true if any span or `style.bold` is bold.
     fn layout_subtitle_block(
         painter: &egui::Painter,
         cue: &SubtitleCue,
@@ -290,10 +292,9 @@ impl ImageViewer {
         (lines, size)
     }
 
-    /// Paint one cue as a rounded pill with its styled lines centered on it.
-    ///
-    /// `bottom` is the pill's bottom edge when given, its top edge otherwise. Returns the
-    /// pill's height, `0.0` for an empty cue.
+    /// Paint one cue as a rounded pill (8 px horizontal and 4 px vertical padding, 6 px radius)
+    /// with its styled lines centered. `bottom` is the pill's bottom edge when given, else `top`
+    /// is its top edge; returns the pill height (`0.0` for an empty cue).
     #[allow(clippy::too_many_arguments)]
     fn paint_subtitle_block(
         painter: &egui::Painter,
@@ -319,8 +320,7 @@ impl ImageViewer {
             egui::vec2(size.x + 16.0, height),
         );
         if let Some(background) = style.background_color() {
-            // A soft drop shadow lifts the pill off bright scenes. Derived from the pill alpha
-            // so it fades with the background instead of staying a hard black band at 1%.
+            // Soft drop shadow derived from pill alpha, so it fades with the background instead of a hard band at 1%.
             painter.rect_filled(
                 pill.translate(egui::vec2(0.0, 1.5)),
                 6.0,
@@ -376,10 +376,9 @@ impl ImageViewer {
         height
     }
 
-    /// Paint the active external cues over `rect`, clipped to what the viewport shows.
-    ///
-    /// `controls_visible` lifts the bottom block above the video controls bar when the two
-    /// overlap. No-op with no cues, so callers can call it unconditionally.
+    /// Paint active parsed cues over `rect`, clipped to `ui.clip_rect().intersect(rect)`.
+    /// `controls_visible` lifts the bottom block above the video controls bar when it overlaps;
+    /// no-op for empty cues or non-positive rect/clip, so callers can call it unconditionally.
     pub(crate) fn paint_subtitle_overlay(
         ui: &egui::Ui,
         rect: egui::Rect,
@@ -397,8 +396,8 @@ impl ImageViewer {
         }
         let painter = ui.painter().with_clip_rect(clip);
 
-        // A family picked this frame is registered on the next one: draw with the built-in
-        // face until then instead of asking egui for a family it does not know yet.
+        // A picked system family is installed only after its background face load lands: draw
+        // with the built-in face until egui's family map contains it (an unknown family panics).
         let resolved = SubtitleOverlayStyle {
             font_family: Self::registered_subtitle_family(ui, style.font_family),
             ..*style
@@ -447,8 +446,8 @@ impl ImageViewer {
         }
     }
 
-    /// The sample cue the Settings preview paints: two lines, the second with a music note so
-    /// a missing glyph shows up as tofu right in the dialog.
+    /// The sample cue the Settings preview paints: two lines, the second with a music note to
+    /// expose a missing glyph as tofu.
     fn subtitle_preview_cues() -> Vec<SubtitleCue> {
         let span = |text: &str| SubtitleSpan {
             text: text.to_owned(),
@@ -470,8 +469,8 @@ impl ImageViewer {
         }]
     }
 
-    /// A fake video frame behind the preview: dark cinema, a bright diagonal band and a warm
-    /// floor, so the text can be judged over both dark and bright regions.
+    /// A fake video frame behind the preview (dark field, bright diagonal band, warm floor) so
+    /// the text is judged over both dark and bright regions.
     fn paint_subtitle_preview_scene(painter: &egui::Painter, rect: egui::Rect) {
         let painter = painter.with_clip_rect(rect);
         painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(10, 13, 20));
@@ -520,7 +519,7 @@ impl ImageViewer {
         );
     }
 
-    /// Live preview of the subtitle style, painted into the Settings -> Video card.
+    /// Live preview of the subtitle style, painted into the Settings -> Video Subtitles card.
     pub(crate) fn paint_subtitle_preview(ui: &mut egui::Ui, style: &SubtitleOverlayStyle) {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 135.0), egui::Sense::hover());

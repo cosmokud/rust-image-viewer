@@ -42,7 +42,8 @@ impl LoadedImage {
         self.apply_rotation_ccw();
     }
 
-    /// Apply rotation to all frames (clockwise)
+    /// Rotate every frame 90 degrees clockwise in place, then swap `original_width`/
+    /// `original_height` so `display_dimensions()` stays the on-screen size.
     pub(crate) fn apply_rotation(&mut self) {
         for frame in &mut self.frames {
             *frame = rotate_frame_90_cw(frame);
@@ -50,7 +51,8 @@ impl LoadedImage {
         std::mem::swap(&mut self.original_width, &mut self.original_height);
     }
 
-    /// Apply rotation to all frames (counter-clockwise)
+    /// Rotate every frame 90 degrees counter-clockwise in place, then swap `original_width`/
+    /// `original_height` (same invariant as `apply_rotation`).
     pub(crate) fn apply_rotation_ccw(&mut self) {
         for frame in &mut self.frames {
             *frame = rotate_frame_90_ccw(frame);

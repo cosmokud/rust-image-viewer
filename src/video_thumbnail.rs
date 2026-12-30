@@ -1,11 +1,10 @@
 use std::path::Path;
 
-/// Converts coded video frame dimensions to square-pixel display dimensions by applying
-/// pixel aspect ratio (`par_num / par_den`) and optional container rotation (`orientation_deg`).
+/// Square-pixel display dimensions from coded size, PAR (`par_num / par_den`) and container
+/// rotation (`orientation_deg`; axes swap only for 90/270 mod 360).
 ///
-/// Scales the axis that expands (rather than shrinks) when `par != 1:1` so full coded resolution
-/// is preserved on both axes (e.g. `1080x1080` with PAR `9:16` becomes `1080x1920`, and
-/// `1440x1080` with PAR `4:3` becomes `1920x1080`). Invalid or extreme PAR values are ignored.
+/// PAR != 1:1 (valid 0.05..=20) scales the expanding axis (clamped 1..=65535): `1080x1080` PAR
+/// `9:16` -> `1080x1920`, `1440x1080` PAR `4:3` -> `1920x1080`; zero coded dims unchanged; bad PAR ignored.
 pub fn video_display_dimensions(
     coded_width: u32,
     coded_height: u32,
@@ -42,9 +41,8 @@ pub fn video_display_dimensions(
     (w.max(1), h.max(1))
 }
 
-/// Extract a preview frame for a video without relying on GStreamer runtime DLLs.
-///
-/// Returns `(pixels_rgba, width, height, original_width, original_height)`.
+/// Shell thumbnail preview without GStreamer DLLs (`None` on non-Windows or failure); returns
+/// `(pixels_rgba, width, height, original_width, original_height)`; original dims from shell metadata (fallback thumbnail size).
 pub fn extract_video_first_frame_without_gstreamer(
     path: &Path,
     max_texture_side: u32,
@@ -61,25 +59,22 @@ pub fn extract_video_first_frame_without_gstreamer(
     }
 }
 
-/// Keep a thumbnail/probe pipeline on software decoders.
-///
-/// `uridecodebin` otherwise picks the D3D12 hardware decoder for these short-lived
-/// pipelines, once per tile. A folder sweep then leaves a trail of decoder devices and
-/// shared-texture handles behind it, which can exhaust GPU memory and lose the wgpu
-/// device that egui draws through. Playback keeps the hardware decoder.
+/// Keep a thumbnail/probe pipeline (`dec` element) on software decoders: `uridecodebin` otherwise
+/// picks the D3D12 hardware decoder for these short-lived per-tile pipelines, leaking decoder
+/// devices/shared-texture handles until GPU memory exhaustion can lose the wgpu device egui draws
+/// through. Playback keeps hardware; missing `dec` or `force-sw-decoders` keeps the default choice.
 pub(crate) fn force_software_decoding(pipeline: &gstreamer::Pipeline) {
     use gstreamer::prelude::*;
 
     let Some(decodebin) = pipeline.by_name("dec") else {
         return;
     };
-    // Builds without the property keep their default decoder choice.
     if decodebin.find_property("force-sw-decoders").is_some() {
         let _ = decodebin.set_property("force-sw-decoders", true);
     }
 }
 
-/// Probe exact video dimensions without relying on GStreamer runtime DLLs.
+/// Display dimensions from Windows shell properties (`System.Video.FrameWidth/Height` + PAR/Orientation, no GStreamer); `None` on non-Windows/missing/0.
 pub fn probe_video_dimensions_without_gstreamer(path: &Path) -> Option<(u32, u32)> {
     #[cfg(target_os = "windows")]
     {
@@ -93,10 +88,10 @@ pub fn probe_video_dimensions_without_gstreamer(path: &Path) -> Option<(u32, u32
     }
 }
 
-/// Probe video dimensions through GStreamer preroll.
-///
-/// This is slower than Windows shell metadata, but more reliable for WEBM files whose
-/// shell thumbnail/dimension data may be tiny or incomplete.
+/// Probe display dimensions via `uridecodebin` preroll (software decoders): own `GST_INIT`
+/// (pending decoder preference + AV1 ranks), 8s PAUSED timeout, 1.5s async wait, then Null; PAR
+/// applied, rotation not (0 passed); `reject_pathological_container` paths return `None` unopened.
+/// Slower than shell metadata but more reliable for WEBM files whose shell dims are tiny/incomplete.
 pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> {
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -108,8 +103,7 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
 
     use crate::video_player::run_gst_with_timeout;
 
-    // A pathologically nested ISO-BMFF file overflows qtdemux's stack, which no
-    // error path can catch; treat it as "no dimensions" instead of opening it.
+    // A pathologically nested ISO-BMFF file overflows qtdemux's stack (no error path can catch it); treat as "no dimensions".
     if crate::video_player::reject_pathological_container(path).is_err() {
         return None;
     }
@@ -206,12 +200,18 @@ pub fn probe_video_dimensions_with_gstreamer(path: &Path) -> Option<(u32, u32)> 
     probed_dimensions
 }
 
+/// Run `f` in a COM apartment (STA, `COINIT_APARTMENTTHREADED`), balancing `CoUninitialize` only
+/// when this call initialized COM; `RPC_E_CHANGED_MODE` still runs `f` without uninit, errors -> None.
 #[cfg(target_os = "windows")]
 fn with_com_apartment<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
     let mut should_uninitialize = false;
+    // SAFETY: null reserved pointer and COINIT_APARTMENTTHREADED are valid arguments. A successful
+    // HRESULT (S_OK or S_FALSE, both `is_ok`) must be balanced by exactly one CoUninitialize on
+    // this same thread, tracked by should_uninitialize; RPC_E_CHANGED_MODE means COM is already
+    // initialized with another model, so it must not be uninitialized here.
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if hr.is_ok() {
@@ -224,6 +224,8 @@ fn with_com_apartment<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     let result = f();
 
     if should_uninitialize {
+        // SAFETY: balances the successful CoInitializeEx above on this same thread; this branch
+        // runs once because should_uninitialize is set only there and f() is synchronous.
         unsafe {
             CoUninitialize();
         }
@@ -232,6 +234,7 @@ fn with_com_apartment<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     result
 }
 
+/// Build an `IShellItem` from `path`; requires an active COM apartment (`with_com_apartment`); `None` on failure.
 #[cfg(target_os = "windows")]
 fn shell_item_from_path(path: &Path) -> Option<windows::Win32::UI::Shell::IShellItem> {
     use std::os::windows::ffi::OsStrExt;
@@ -245,9 +248,12 @@ fn shell_item_from_path(path: &Path) -> Option<windows::Win32::UI::Shell::IShell
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: wide_path is a live NUL-terminated UTF-16 buffer for the call; pbc=None is valid;
+    // COM is initialized by with_com_apartment; the returned IShellItem is ref-counted by windows-rs.
     unsafe { SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None).ok() }
 }
 
+/// Read `System.Video.FrameWidth/Height` (+ PAR / Orientation) from `IShellItem2` into display dims; `None` if absent/0.
 #[cfg(target_os = "windows")]
 fn probe_video_dimensions_from_shell_item(
     shell_item: &windows::Win32::UI::Shell::IShellItem,
@@ -267,6 +273,8 @@ fn probe_video_dimensions_from_shell_item(
             .chain(std::iter::once(0))
             .collect();
 
+        // SAFETY: wide is a live NUL-terminated UTF-16 property name; key is a valid writable
+        // PROPERTYKEY and is only used when the call succeeds.
         unsafe { PSGetPropertyKeyFromName(PCWSTR(wide.as_ptr()), &mut key).ok()? }
 
         Some(key)
@@ -275,7 +283,9 @@ fn probe_video_dimensions_from_shell_item(
     let shell_item2: IShellItem2 = shell_item.cast().ok()?;
     let width_key = property_key("System.Video.FrameWidth")?;
     let height_key = property_key("System.Video.FrameHeight")?;
+    // SAFETY: COM call on a live IShellItem2; width_key is initialized and alive for the call.
     let width = unsafe { shell_item2.GetUInt32(&width_key).ok()? };
+    // SAFETY: COM call on a live IShellItem2; height_key is initialized and alive for the call.
     let height = unsafe { shell_item2.GetUInt32(&height_key).ok()? };
 
     if width == 0 || height == 0 {
@@ -283,14 +293,17 @@ fn probe_video_dimensions_from_shell_item(
     }
 
     let par_num = property_key("System.Video.HorizontalAspectRatio")
+        // SAFETY: COM call on a live IShellItem2; key is initialized and alive for the call.
         .and_then(|key| unsafe { shell_item2.GetUInt32(&key).ok() })
         .filter(|&v| v > 0)
         .unwrap_or(1);
     let par_den = property_key("System.Video.VerticalAspectRatio")
+        // SAFETY: COM call on a live IShellItem2; key is initialized and alive for the call.
         .and_then(|key| unsafe { shell_item2.GetUInt32(&key).ok() })
         .filter(|&v| v > 0)
         .unwrap_or(1);
     let orientation = property_key("System.Video.Orientation")
+        // SAFETY: COM call on a live IShellItem2; key is initialized and alive for the call.
         .and_then(|key| unsafe { shell_item2.GetUInt32(&key).ok() })
         .unwrap_or(0);
 
@@ -311,6 +324,8 @@ fn probe_video_dimensions_windows(path: &Path) -> Option<(u32, u32)> {
     })
 }
 
+/// Shell thumbnail (`GetImage`, `THUMBNAILONLY | BIGGERSIZEOK`, side 128..=2048) to a top-down
+/// 32-bpp BI_RGB DIB -> RGBA; original dims from shell metadata (fallback bitmap); all GDI handles freed.
 #[cfg(target_os = "windows")]
 fn extract_video_thumbnail_windows(
     path: &Path,
@@ -332,6 +347,9 @@ fn extract_video_thumbnail_windows(
         let side = max_texture_side.clamp(128, 2048) as i32;
         let shell_item = shell_item_from_path(path)?;
         let image_factory: IShellItemImageFactory = shell_item.cast().ok()?;
+        // SAFETY: COM call on a live IShellItemImageFactory in this apartment; SIZE is by-value.
+        // On success the returned HBITMAP is owned by this function and deleted exactly once via
+        // hobj on every path below (all early returns call DeleteObject).
         let hbitmap: HBITMAP = unsafe {
             image_factory
                 .GetImage(
@@ -342,6 +360,12 @@ fn extract_video_thumbnail_windows(
         };
 
         let hobj: HGDIOBJ = hbitmap.into();
+        // SAFETY: hobj is the valid HBITMAP from GetImage (deleted once before every return below).
+        // GetObjectW gets a BITMAP-sized writable buffer, and width/height are checked > 0 before
+        // use. pixels is zero-initialized to width*height*4 bytes (positive i32 dims cannot
+        // overflow 64-bit usize), the exact size of the top-down (`biHeight: -height`) 32-bpp
+        // BI_RGB DIB written by GetDIBits through its pointer; hdc is a checked non-null
+        // compatible DC deleted before return; the bitmap is never selected into hdc.
         let converted = unsafe {
             let mut bitmap = BITMAP::default();
             if GetObjectW(

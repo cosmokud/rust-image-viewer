@@ -37,7 +37,7 @@ impl From<TextureFilter> for Nv12FilterMode {
     }
 }
 
-/// Uniform payload matching `Nv12Uniforms` in `nv12_video.wgsl` (64 bytes, 16-byte aligned).
+/// Uniform payload matching `Nv12Uniforms` in `nv12_video.wgsl`: 64 bytes, field order as WGSL.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Nv12Uniforms {
@@ -111,8 +111,7 @@ struct Nv12GpuSurface {
     range: VideoColorRange,
 }
 
-/// Persistent GPU NV12 pipeline, uniform staging buffer, and keyed Y+UV texture surfaces
-/// stored inside `egui_wgpu::CallbackResources`.
+/// Persistent NV12 pipeline, uniform staging, and per-key Y+UV surfaces (`CallbackResources`).
 pub struct Nv12VideoResources {
     pipeline: wgpu::RenderPipeline,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
@@ -128,8 +127,7 @@ pub struct Nv12VideoResources {
 }
 
 impl Nv12VideoResources {
-    /// Builds the NV12 video render pipeline matching `egui`'s `target_format` and
-    /// premultiplied-alpha `BlendState`.
+    /// Builds the NV12 pipeline for egui's `target_format` and premultiplied `BlendState`.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("riv_nv12_video_shader"),
@@ -439,8 +437,8 @@ impl Nv12VideoResources {
     }
 }
 
-/// Registers [`Nv12VideoResources`] in `render_state.renderer`'s `callback_resources`
-/// once at startup so the first video frame has zero shader-compilation hitch.
+/// Registers [`Nv12VideoResources`] in `render_state.renderer`'s `callback_resources` (used
+/// by `--probe-gpu-play`; the app inserts the same resources lazily in upload/prepare).
 pub fn register_nv12_video_resources(render_state: &egui_wgpu::RenderState) {
     let mut renderer = render_state.renderer.write();
     if !renderer.callback_resources.contains::<Nv12VideoResources>() {
@@ -480,6 +478,7 @@ pub fn upload_nv12_frame(
 
     let uv_w = frame.width.div_ceil(2);
     let uv_h = frame.height.div_ceil(2);
+    // `has_valid_pixels` already checked dims > 0 and that both last-row end offsets fit.
     let y_min_bytes = (frame.height as usize - 1) * y_stride as usize + frame.width as usize;
     let uv_row_bytes = uv_w as usize * 2;
     let uv_min_bytes = (uv_h as usize - 1) * uv_stride as usize + uv_row_bytes;
@@ -546,7 +545,7 @@ pub fn upload_nv12_frame(
     true
 }
 
-/// Drops the persistent GPU textures for `key`, freeing VRAM immediately.
+/// Drops the cached Y/UV textures and bind group for `key`; a later upload reallocates.
 pub fn remove_nv12_surface(render_state: &egui_wgpu::RenderState, key: Nv12SurfaceKey) {
     let mut renderer = render_state.renderer.write();
     if let Some(resources) = renderer.callback_resources.get_mut::<Nv12VideoResources>() {
@@ -554,7 +553,7 @@ pub fn remove_nv12_surface(render_state: &egui_wgpu::RenderState, key: Nv12Surfa
     }
 }
 
-/// Drops all manga inline video GPU surfaces, preserving solo and stash surfaces.
+/// Drops every `Manga(_)` surface (both kinds); all non-manga keys survive.
 pub fn clear_manga_nv12_surfaces(render_state: &egui_wgpu::RenderState) {
     let mut renderer = render_state.renderer.write();
     if let Some(resources) = renderer.callback_resources.get_mut::<Nv12VideoResources>() {
@@ -572,7 +571,8 @@ pub fn clear_all_nv12_surfaces(render_state: &egui_wgpu::RenderState) {
     }
 }
 
-/// Moves a persistent NV12 GPU surface from `from` to `to` without CPU readback or texture reallocation.
+/// Moves the `from` surface to `to` without CPU readback or texture reallocation (any
+/// existing surface at `to` is replaced). `from == to` -> `true`; absent `from` -> `false`.
 pub fn move_nv12_surface(
     render_state: &egui_wgpu::RenderState,
     from: Nv12SurfaceKey,
@@ -684,10 +684,10 @@ impl egui_wgpu::CallbackTrait for Nv12PaintCallback {
     }
 }
 
-/// Paints an NV12 GPU video surface via the WGSL NV12 YUV->RGB shader.
+/// Paints the cached NV12 surface at `key` via `nv12_video.wgsl` (YUV->RGB).
 ///
-/// Returns `true` when handled (including when completely clipped offscreen), or `false` when
-/// headless / surface missing / non-uniform RGB tint requires a CPU fallback.
+/// `true` when handled: callback queued, clipped offscreen, non-positive `final_rect`.
+/// `false` for CPU fallback: headless, missing surface, non-uniform tint, non-positive `clip_rect`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_nv12_video(
     ctx: &egui::Context,

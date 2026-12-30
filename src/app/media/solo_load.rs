@@ -1,30 +1,30 @@
-//! Async image/video loads that feed the solo view.
+//! Async image/video loads and the solo HQ video-upgrade handoff.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// Lead at which the live LQ playhead has effectively caught up with the paused HQ pipeline.
+/// Start HQ when LQ is within this lead (seconds) of HQ's parked target (`lead_remaining <=`).
 const SOLO_UPGRADE_STARTUP_LEAD_SECS: f64 = 0.045;
 
-/// LQ further behind HQ's target than this means the prepared lead was eaten by the decode.
+/// LQ this far past HQ's parked target (seconds) means decode ate the lead; re-seek HQ.
 const SOLO_UPGRADE_FAR_BEHIND_SECS: f64 = 0.45;
 
-/// Re-dispatch budget: past this, LQ playback wins and the upgrade stops chasing the playhead.
+/// Re-seek budget: past this many re-dispatches, stay on LQ.
 const SOLO_UPGRADE_MAX_RESEEKS: u8 = 3;
 
-/// Frame-distance tolerance that still counts as the same picture while LQ is paused.
+/// Max HQ/LQ PTS difference (seconds) that still counts as the same picture while paused.
 const SOLO_UPGRADE_PAUSED_MATCH_SECS: f64 = 0.08;
 
-/// Largest HQ/LQ drift a swap may show on screen.
+/// Normal-swap HQ/LQ drift tolerance (seconds); 2 re-seeks or 1.2 s warming bypass the drift check.
 const SOLO_UPGRADE_MAX_DRIFT_SECS: f64 = 0.18;
 
-/// A staged HQ that delivered no live frame this long after starting never will: stay on LQ.
+/// If staged HQ delivers no live frame this long after `play_async`, discard it and stay on LQ.
 const SOLO_UPGRADE_LIVE_START_TIMEOUT: Duration = Duration::from_millis(3500);
 
-/// Whether an HQ parked at the loop start has waited long enough for LQ to wrap: an unknown
-/// playhead or length can never prove the wrap, and a known one only gets a little past its loop.
+/// Whether a loop-start park has waited out: missing playhead/length gives 600 ms, a known
+/// duration gives `duration + 1.5s` clamped to 3..=8 s.
 fn solo_upgrade_wrap_wait_expired(
     staged_at: Instant,
     lq_pts: Option<Duration>,
@@ -58,8 +58,7 @@ impl ImageViewer {
         );
     }
 
-    /// Background sharpness refresh of the already-displayed image (zoom LOD reload): it keeps
-    /// the current frame on screen and must never paint the navigation loading overlay.
+    /// Silent background zoom-LOD refresh of the displayed image; never paints the loading overlay.
     pub(crate) fn start_async_image_lod_refresh(
         &mut self,
         path: PathBuf,
@@ -133,6 +132,7 @@ impl ImageViewer {
         self.live_video_output_bounds_for_solo()
     }
 
+    /// Keep on-screen size across an HQ dims change: zoom *= sqrt((old_w/new_w)*(old_h/new_h)), clamped.
     pub(crate) fn rescale_zoom_for_video_dimension_upgrade(
         &mut self,
         old_dims: (u32, u32),
@@ -159,8 +159,7 @@ impl ImageViewer {
         self.start_async_video_load_internal(path, false);
     }
 
-    /// Launch a silent background full-resolution video decode to hot-upgrade an already-playing
-    /// tile-scaled grid video player in solo mode without disturbing playback, zoom, or surfaces.
+    /// Muted deferred-play HQ decode to hot-upgrade a tile-scaled solo video; LQ keeps audio and motion.
     pub(crate) fn start_async_video_load_for_upgrade(&mut self, path: PathBuf) {
         self.start_async_video_load_internal(path, true);
     }
@@ -181,7 +180,7 @@ impl ImageViewer {
             return;
         }
 
-        // A newer request supersedes the player the previous one staged (and cancels its worker).
+        // Newer request supersedes any staged player and cancels the old worker's sync; late results go stale.
         if is_upgrade {
             self.cancel_staged_solo_video_upgrade();
         } else {
@@ -241,14 +240,15 @@ impl ImageViewer {
 
         let saved_position = self.manga_video_preview_resume_by_path.get(&path).copied();
 
-        // FIX: Destroy the 1st-frame thumbnail so the UI is forced to use our seamless masonry frame!
+        // Drop a pending first-frame thumbnail: a mode-switch placeholder must keep its
+        // seamless frame, and a resume/upgrade load must not paint frame 0 over the live video.
         if is_upgrade || saved_position.is_some() || self.pending_mode_switch_placeholder.is_some()
         {
             self.pending_video_thumbnail_placeholder = None;
         }
 
-        // The worker picks its lead seek from the live playhead, so HQ lands ahead of LQ even
-        // though creating a pipeline takes seconds.
+        // The worker reads its lead seek from this live playhead sync (updated every frame), so
+        // HQ lands ahead of LQ even though building a pipeline takes seconds.
         let upgrade_sync = is_upgrade.then(|| {
             let (position, playing) = self.video_player.as_ref().map_or((None, false), |player| {
                 (player.displayed_position(), player.is_playing())
@@ -285,9 +285,8 @@ impl ImageViewer {
         });
     }
 
-    /// Starts the async image load, or adopts the startup prewarm decode when it was run for
-    /// this exact path and texture side. A rejected/absent prewarm falls back to the normal
-    /// coordinator request.
+    /// Adopt the startup prewarm decode only when path and texture side match exactly;
+    /// rejected/absent prewarm drops it and falls back to the normal worker request.
     pub(crate) fn start_image_load_or_adopt_prewarm(
         &mut self,
         path: &PathBuf,
@@ -322,9 +321,8 @@ impl ImageViewer {
         }
     }
 
-    /// Installs a completed image decode (ordinary worker result or startup prewarm result)
-    /// into the viewer state. Returns `true` when the caller must `continue` the poll loop
-    /// because a streaming animation was started.
+    /// Install a completed decode (worker or startup-prewarm result). Returns `true` when a
+    /// streaming animation was started and the caller must `continue` the poll loop.
     fn install_pending_image_result(
         &mut self,
         preserve_view_on_complete: bool,
@@ -333,11 +331,10 @@ impl ImageViewer {
     ) -> bool {
         match result {
             Ok(loaded) => {
-                // A still frame that completes while a retained placeholder is on
-                // screen keeps that placeholder texture and frozen view until
-                // `update_texture` swaps the new frame in. Closing the gap here
-                // means a Next/Prev pressed in this same frame (before
-                // `update_texture` runs) still captures the visible placeholder
+                // A completed still frame keeps the already-bound texture and frozen view until
+                // `update_texture` uploads the new frame (`texture_frame = usize::MAX` forces it
+                // below). This covers retained placeholders and zoom LOD refreshes, and lets a
+                // Next/Prev pressed before `update_texture` capture the visible placeholder
                 // instead of dropping the view to background for a frame.
                 let keep_placeholder_until_texture_upload = self.texture.is_some()
                     && self.anim_resume_pending.is_none()
@@ -349,9 +346,8 @@ impl ImageViewer {
                 if !keep_placeholder_until_texture_upload {
                     self.retained_media_placeholder_visible = false;
                 }
-                // No dimension store here: these are already-oriented display dims, and
-                // the metadata cache stores the raw frame size plus its orientation.
-                // The header probe on the next visit fills it correctly.
+                // Store post-orientation display dims in the RAM dimension memo only: the
+                // metadata cache stores raw frame size + orientation (a later header probe fills it).
 
                 self.cache_loaded_image_first_frame(
                     &path,
@@ -365,11 +361,10 @@ impl ImageViewer {
                     self.metadata_options().options_mask(),
                     loaded.image.display_dimensions(),
                 );
-                // Resume where the manga placeholder was parked, like video preview
-                // handoff: streamed animations apply it when the stream reaches the
-                // frame; complete/windowed loads apply it immediately. The retained
-                // placeholder texture is cleared only once that is settled below —
-                // clearing it up front flashed frame 0 while the stream caught up.
+                // Resume where the strip placeholder/previous Solo view was parked, like the
+                // video handoff: streamed animations apply it once the stream reaches the frame;
+                // complete/windowed loads apply it immediately. The retained placeholder stays up
+                // until then — clearing it up front flashed frame 0 while the stream caught up.
                 let resume_frame = self.manga_anim_resume_by_path.get(&path).copied();
                 self.image = Some(loaded.image);
                 self.image_changed =
@@ -435,9 +430,8 @@ impl ImageViewer {
         let mut applied_any = false;
 
         loop {
-            // A startup prewarm result arrives on its own channel; drain it when it belongs
-            // to the pending image request and feed it through the same installation helper
-            // as a worker result.
+            // Drain the startup-prewarm channel when it belongs to the pending image request and
+            // feed it through the same install path as a worker result.
             let prewarm_matches_pending = self
                 .startup_prewarm_rx
                 .as_ref()
@@ -584,9 +578,9 @@ impl ImageViewer {
                     subtitle_warning,
                     ..
                 } => {
-                    // A deferred upgrade (the only video load that preserves the view) may only
-                    // ever be staged into its own live solo view: it is never a user load, so any
-                    // other outcome drops it instead of installing a paused, muted HQ player.
+                    // A deferred upgrade (the only video load with preserve_view_on_complete) may
+                    // stage only into its own live solo view; otherwise drop it rather than install
+                    // a paused, muted HQ player.
                     let is_upgrade_load = pending.preserve_view_on_complete;
                     let is_silent_upgrade =
                         self.pending_solo_video_upgrade_request_id == Some(result_request_id);
@@ -605,6 +599,7 @@ impl ImageViewer {
 
                         match result {
                             Ok(player) => {
+                                // `staged_at` is the request start (`pending.started_at`), so park timeouts include build time.
                                 self.stage_solo_video_upgrade(
                                     ctx,
                                     result_request_id,
@@ -628,6 +623,7 @@ impl ImageViewer {
 
                     match result {
                         Ok(mut player) => {
+                            // Path-keyed Solo resume overrides index-keyed strip resume; invalid seconds are dropped.
                             let resume_position_secs = self
                                 .manga_video_preview_resume_by_path
                                 .get(&path)
@@ -667,6 +663,8 @@ impl ImageViewer {
                                 self.queue_video_notice("Subtitle unavailable", warning);
                             }
 
+                            // With `defer_media_view_reset` install silently: `update_texture` applies
+                            // the deferred reset/layout on the new player's first uploaded frame.
                             if self.defer_media_view_reset {
                                 self.pending_media_layout = false;
                             } else {
@@ -697,6 +695,7 @@ impl ImageViewer {
         }
     }
 
+    /// Load `path` while keeping the previous solo frame/video visible until the replacement is ready.
     pub(crate) fn load_image_retaining_visible_media(&mut self, path: &PathBuf) {
         self.load_media_internal(path, true);
     }
@@ -729,8 +728,8 @@ impl ImageViewer {
         }
     }
 
-    /// Install a worker-prepared HQ player as `staged`: nothing on screen changes yet and LQ keeps
-    /// playing. The swap happens later, in one frame, once HQ visibly moves and is not buffering.
+    /// Install a worker-prepared HQ player as `staged`: nothing on screen changes yet and LQ
+    /// keeps playing. Swap later in one frame once HQ proves live/non-buffering motion, or a paused match.
     pub(crate) fn stage_solo_video_upgrade(
         &mut self,
         ctx: &egui::Context,
@@ -740,8 +739,7 @@ impl ImageViewer {
         meta: Option<SoloVideoUpgradePrepMeta>,
         staged_at: Instant,
     ) {
-        // The worker never unmutes a deferred player; enforce it here so a swap can hand over
-        // audio on its own terms and LQ stays the only audible pipeline.
+        // Worker never unmutes a deferred player; keep LQ the only audible pipeline until the swap.
         player.set_muted(true);
         player.drain_bus_messages_while_paused();
 
@@ -765,8 +763,7 @@ impl ImageViewer {
             last_seen_lq_epoch: self.solo_video_upgrade_epoch(),
         };
 
-        // The prerolled frame the worker left behind is uploaded now: the swap itself then only
-        // moves an already-populated GPU surface, so its first painted frame reallocates nothing.
+        // Upload the prerolled frame now so the swap moves an already-populated surface without reallocating.
         self.stage_next_solo_upgrade_frame(&mut staged, ctx);
         if staged.target_pts.is_none() {
             staged.target_pts = staged
@@ -862,7 +859,7 @@ impl ImageViewer {
             return;
         };
 
-        // Ownership guards: any of these means the staged player no longer belongs to the view.
+        // Ownership/health guard: view changed, LQ gone, or staged player wedged/errored -> discard.
         let abandoned = !self.mode().is_solo()
             || self.current_video_path.as_ref() != Some(&staged.path)
             || self.video_player.is_none()
@@ -876,8 +873,8 @@ impl ImageViewer {
         }
 
         let video_loop = self.config.video_loop;
-        // End of stream ends the handoff: a looping HQ restarts, a non-looping one is never
-        // swapped in (playback would end early and go silent while LQ is still fine).
+        // EOS ends the handoff: a non-looping HQ is never swapped in (playback would end early
+        // while LQ is fine); a looping HQ that went live restarts instead.
         if staged.player.is_eos() {
             if !video_loop {
                 crate::diag::trace(
@@ -937,8 +934,8 @@ impl ImageViewer {
         self.poll_staged_solo_video_upgrade_warming(ctx, staged, lq_pts);
     }
 
-    /// LQ is paused: HQ only needs a frame on the same picture, then the swap is instant and
-    /// silent (no state change on either pipeline).
+    /// LQ is paused: swap once a staged frame is within `SOLO_UPGRADE_PAUSED_MATCH_SECS` of LQ's PTS
+    /// (unknown counts as match) or after 2 re-seeks; otherwise re-preroll HQ off-thread.
     fn poll_staged_solo_video_upgrade_paused(
         &mut self,
         ctx: &egui::Context,
@@ -965,6 +962,7 @@ impl ImageViewer {
             }
             _ => true,
         };
+        // Unknown PTS counts as matching so a timestamp-less pipeline cannot block the swap forever.
         let has_staged_visual =
             staged.staged_gpu_surface.is_some() || staged.staged_cpu_texture.is_some();
 
@@ -1004,8 +1002,7 @@ impl ImageViewer {
                 staged.saw_lq_near_eof_for_wrap = false;
                 staged.target_pts = Some(Duration::ZERO);
             } else if solo_upgrade_wrap_wait_expired(staged.staged_at, lq_pts, duration) {
-                // LQ's playhead or length stayed unknown, or the wrap never came: a park has to
-                // give up rather than wait for a loop that may never be detectable.
+                // Unknown playhead/length or no wrap yet: give up rather than wait for an undetectable loop.
                 crate::diag::trace("solo-upgrade", "loop-start park expired; re-preparing HQ");
                 self.reseek_staged_solo_video_upgrade(ctx, staged);
                 return;
@@ -1050,8 +1047,7 @@ impl ImageViewer {
         staged.player.set_muted(true);
         staged.player.drain_bus_messages_while_paused();
         staged.player.play_async();
-        // A seek-time BUFFERING can land a frame after going live; it must not pause the HQ that
-        // was just started.
+        // Seek-time BUFFERING can arrive just after play_async; don't let it pause the fresh HQ.
         staged
             .player
             .suppress_buffering_pause_for(Duration::from_millis(1200));
@@ -1108,8 +1104,7 @@ impl ImageViewer {
             }
         }
 
-        // A decoder that froze after going live must never be swapped in: it would freeze LQ's
-        // motion on screen, which is the stutter this whole handoff exists to avoid.
+        // A decoder frozen after going live must never swap in; it would freeze LQ's motion on screen.
         staged.player.mark_wedged_if_stalled();
         let play_elapsed = staged
             .play_started_at
@@ -1135,7 +1130,8 @@ impl ImageViewer {
         let has_staged_visual =
             staged.staged_gpu_surface.is_some() || staged.staged_cpu_texture.is_some();
         let not_buffering = !staged.player.is_buffering_paused();
-        // A decoder that starts slowly still swaps, but only after it has proven one live frame.
+        // Live motion proof: >=3 advancing frames, or >=1 after 900 ms for a slow decoder start.
+        // Advancing = new PTS (>5 ms later), or sample count grew for dimensionless frames.
         let motion_proven = staged.live_frames_after_play >= 3
             || (staged.live_frames_after_play >= 1 && play_elapsed >= Duration::from_millis(900));
 
@@ -1145,6 +1141,7 @@ impl ImageViewer {
                 (Some(hq_pts), Some(lq_pts)) => (hq_pts.as_secs_f64() - lq_pts.as_secs_f64()).abs(),
                 _ => 0.0,
             };
+            // Unknown PTS = zero drift; 2 earlier re-seeks or 1.2 s warming bypass the drift check.
             if drift <= SOLO_UPGRADE_MAX_DRIFT_SECS
                 || self.solo_video_upgrade_reseek_attempts >= 2
                 || play_elapsed >= Duration::from_millis(1200)
@@ -1160,8 +1157,8 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
-    /// Hand the frame over to the staged HQ player: mute LQ first so the two audio sinks never
-    /// overlap, then move the warmed surface onto `Solo` in the same frame.
+    /// Hand over to staged HQ: mute LQ first, copy volume/mute and track selection onto HQ, then
+    /// move the warmed GPU surface (or CPU texture fallback) onto `Solo` in the same frame.
     fn commit_staged_solo_video_upgrade(
         &mut self,
         ctx: &egui::Context,
@@ -1191,7 +1188,7 @@ impl ImageViewer {
             staged.player.pause_async();
         }
 
-        // Visual: the warmed surface becomes the drawn one without a reallocation.
+        // Visual: move the warmed surface onto `Solo` without reallocating (fallbacks below).
         let moved_surface =
             staged
                 .staged_gpu_surface
@@ -1252,7 +1249,7 @@ impl ImageViewer {
         let live_frames = staged.live_frames_after_play;
         let total_ms = staged.staged_at.elapsed();
 
-        // The outgoing player tears its pipeline down on its own background thread.
+        // Replacing `video_player` drops LQ; its `Drop` tears the pipeline down on a background thread.
         self.video_player = Some(staged.player);
         self.solo_video_frame_pts = None;
         if let Some(old_dims) = old_dims {
@@ -1296,7 +1293,7 @@ impl ImageViewer {
         self.clear_pending_solo_video_upgrade_sync();
 
         if self.solo_video_upgrade_reseek_attempts >= SOLO_UPGRADE_MAX_RESEEKS {
-            // Staying on LQ is the approved fallback; do not spend frames chasing forever.
+            // Budget exhausted: stay on LQ and reset the counter instead of chasing the playhead forever.
             self.solo_video_upgrade_reseek_attempts = 0;
             crate::diag::trace(
                 "solo-upgrade",
@@ -1328,7 +1325,7 @@ impl ImageViewer {
         }
     }
 
-    /// Drop the staged HQ player and its surface, cancelling the worker that is preparing one.
+    /// Cancel the upgrade sync (checked at worker seek checkpoints), drop staged player/surface.
     fn cancel_staged_solo_video_upgrade(&mut self) {
         self.clear_pending_solo_video_upgrade_sync();
         if let Some(staged) = self.staged_solo_video_upgrade.take() {
@@ -1341,12 +1338,12 @@ impl ImageViewer {
         }
     }
 
-    /// Every path that leaves, replaces, or stops the solo video lands here.
+    /// Cancel any staged/in-flight HQ upgrade, drop its pending video load, and reset the re-seek budget.
     pub(crate) fn clear_staged_solo_video_upgrade(&mut self) {
         self.cancel_staged_solo_video_upgrade();
         let abandoned_request_id = self.pending_solo_video_upgrade_request_id.take();
-        // A worker that already finished its upgrade would otherwise deliver a deferred HQ player
-        // with no upgrade left to own it, and the ordinary solo load path would install it live.
+        // Clear an upgrade-owned pending video load so a worker that already finished cannot
+        // hand a deferred HQ player to the ordinary solo video path after the upgrade is gone.
         if self.pending_media_load.as_ref().is_some_and(|pending| {
             pending.kind == PendingMediaLoadKind::Video
                 && (pending.preserve_view_on_complete

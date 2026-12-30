@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
-/// A dimension record: the stored frame size plus whatever display metadata was probed with
-/// it, and the file identity it belongs to.
+/// One persisted dimension record: frame/display size, probe metadata, file identity stamp, write age.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CachedRecord {
     /// Stored frame size (before orientation/crop) for images; display size for videos.
@@ -40,23 +39,21 @@ pub(crate) struct CachedRecord {
     /// File identity at probe time (`len()` + modified nanos); `0,0` skips validation.
     pub(crate) file_size: u64,
     pub(crate) modified_nanos: u64,
-    /// Unix seconds when this record was written; `0` for records migrated from the
-    /// pre-stamp format (unknown age, so eviction treats them as the oldest).
+    /// Unix seconds when the writer resolved this record; `0` for migrated rows from shapes
+    /// without the age column (pre-schema and schema 2), so unknown age is evicted first.
     pub(crate) cached_at_secs: u64,
 }
 
 impl CachedRecord {
-    /// Video dimensions from before the pixel-aspect-ratio/rotation-aware probes describe the
-    /// coded frame, not the displayed one: trusting them lays the tile out at the wrong aspect
-    /// ratio and sizes the hover player to it. Image dimensions were never affected.
+    /// False for video rows probed before PAR/rotation-aware probes (coded size, wrong layout);
+    /// image dimensions are unaffected.
     pub(crate) fn dimensions_are_current(&self, expected_kind: CachedMediaKind) -> bool {
         expected_kind != CachedMediaKind::Video || self.epoch >= DIMENSION_RECORD_EPOCH
     }
 
-    /// Whether the file on disk is still the one this record describes.
-    ///
-    /// A zero stamp means the record predates stamping and is trusted as-is; every record the
-    /// current writer produces carries one.
+    /// Whether the file on disk is still the one this record describes. `(0, 0)` is trusted
+    /// as-is (legacy rows, or identity unavailable at resolve time); otherwise `file_identity`
+    /// must match both length and modified nanos.
     pub(crate) fn stamp_matches(&self, path: &Path) -> bool {
         if self.file_size == 0 && self.modified_nanos == 0 {
             return true;
@@ -66,8 +63,8 @@ impl CachedRecord {
         })
     }
 
-    /// The on-screen size this record answers for `opts`, or `None` when it was probed with
-    /// fewer standards than the caller needs (the caller must re-probe and update the record).
+    /// On-screen size for `opts` (`None` if zero dims or probed with too few standards): videos
+    /// return stored dims; images apply EXIF/XMP orientation, then the XMP crop (clamped).
     pub(crate) fn display_dimensions(
         &self,
         expected_kind: CachedMediaKind,
@@ -76,8 +73,7 @@ impl CachedRecord {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        // Video dimensions are display sizes, not frame sizes: they do not depend on
-        // EXIF/XMP probe flags, so a record probed without those standards still answers.
+        // Videos return before the probe-flag gate: display dims do not depend on EXIF/XMP.
         if expected_kind == CachedMediaKind::Video {
             return Some((self.width, self.height));
         }
@@ -111,8 +107,8 @@ pub(crate) enum CacheWriteOp {
     Shutdown,
 }
 
-/// A dimension store awaiting resolution. Carries no disk-derived facts so that
-/// [`store_cached_dimensions`] never opens a file on the caller's thread.
+/// A dimension store awaiting resolution: [`store_cached_dimensions`] carries no disk facts;
+/// [`store_probed_dimensions`] adds probe facts. The writer still reads file type/`animated`.
 pub(crate) struct PendingDimension {
     pub(crate) key: String,
     pub(crate) path: PathBuf,
@@ -123,7 +119,7 @@ pub(crate) struct PendingDimension {
     pub(crate) probed: Option<CachedProbedDims>,
 }
 
-/// The facts a metadata probe produced, ready to be stored.
+/// Facts an image probe produced, ready to store (zero raw dims are dropped on store).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CachedProbedDims {
     /// Stored frame size, never the oriented size.

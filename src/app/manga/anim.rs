@@ -1,4 +1,6 @@
-//! Animated tile texture updates.
+//! Focused animated-tile lifecycle: async prep, frame streaming/hold, park/resume by path, and
+//! placeholder uploads. Also hosts the preload pump's level-triggered demand signal
+//! (`manga_refresh_demand_outstanding_with_hints`).
 
 #![allow(unused_imports)]
 
@@ -14,6 +16,8 @@ impl ImageViewer {
         }
     }
 
+    /// Animation target side: dynamic-media LOD floored at the cached texture's max dimension
+    /// (both clamped by `max_texture_side`), so animation never downsizes below its thumbnail.
     pub(crate) fn manga_anim_target_side(&mut self, idx: usize) -> u32 {
         let cached_side_floor = self
             .image_list
@@ -29,8 +33,9 @@ impl ImageViewer {
             .max(cached_side_floor)
     }
 
-    /// Upload an animated entry's current frame into its tile texture slot. Used to put a
-    /// parked placeholder frame on screen without playing.
+    /// Upload the entry's current frame into its tile texture slot (parked placeholder / first
+    /// frame path). Existing slots update in place and mark `manga_anim_updated_this_frame`;
+    /// a fresh insert forgets loader indices evicted by the texture cache.
     pub(crate) fn manga_upload_anim_frame_texture(&mut self, ctx: &egui::Context, idx: usize) {
         let target_side = self.manga_anim_target_side(idx);
         let filter = self.manga_anim_filter();
@@ -140,7 +145,8 @@ impl ImageViewer {
     /// Jump an entry to its parked frame when that frame is resident. Returns true when
     /// applied now; a frame past the decoded frontier stays pending for the stream drain.
     /// Windowed GIFs park by global frame number, so their resume seeks the window
-    /// directly (the existing seek-cost caveat applies, same as a seekbar scrub).
+    /// directly (same seek-cost caveat as a seekbar scrub). Applying queues a placeholder
+    /// texture upload via `manga_anim_placeholder_uploads`.
     pub(crate) fn manga_apply_anim_resume(&mut self, idx: usize) -> bool {
         let Some(path) = self.image_list.get(idx).cloned() else {
             return false;
@@ -163,7 +169,8 @@ impl ImageViewer {
         false
     }
 
-    /// Clamp a pending resume to the last resident frame (stream ended short of it).
+    /// Finalize a pending resume on stream close: consume the saved frame, clamp for fully-decoded
+    /// storage, seek windowed GIFs directly, queue placeholder upload; applies nothing if no frames landed.
     pub(crate) fn manga_clamp_anim_resume(&mut self, idx: usize) {
         let Some(path) = self.image_list.get(idx).cloned() else {
             return;
@@ -187,9 +194,9 @@ impl ImageViewer {
         }
     }
 
-    /// Prepare the focused animation on a worker thread. Scrolling/focus changes never wait
-    /// for this decode the way videos never wait for theirs: the tile keeps its thumbnail
-    /// texture until the prep lands.
+    /// Prepare the focused animation on a worker thread: `animation_stream_kind` picks
+    /// first-frame-only (`Streamed`) vs whole-file (`Complete`), errors send `Failed`, one
+    /// bounded(1) channel per prep. The tile keeps its thumbnail texture until the prep lands.
     pub(crate) fn manga_spawn_anim_prep(
         &mut self,
         idx: usize,
@@ -227,6 +234,10 @@ impl ImageViewer {
         self.manga_anim_preps.insert(idx, rx);
     }
 
+    /// Apply a landed prep; drop stale results for an already-resident `idx`. `Streamed` starts
+    /// the animation stream from `base_frames` (or marks stream done) and applies parked resume;
+    /// `Complete` marks stream done (animated: seekbar total + resume; single-frame: memoized in
+    /// `manga_anim_failed`); `Failed` keeps an existing thumbnail still or marks unloadable.
     fn manga_apply_anim_prep(&mut self, idx: usize, result: MangaAnimPrepResult) {
         match result {
             MangaAnimPrepResult::Streamed(img) => {
@@ -271,8 +282,7 @@ impl ImageViewer {
                         .insert(idx, total_frames.max(1));
                     self.manga_apply_anim_resume(idx);
                 } else {
-                    // Decoded, but not as animation: a single usable frame is all this
-                    // file has. Show it as a still instead of retrying.
+                    // Single-frame file: keep it as a still instead of retrying.
                     self.manga_anim_seekbar_total_frames.remove(&idx);
                     self.manga_anim_failed.insert(idx);
                 }
@@ -283,18 +293,18 @@ impl ImageViewer {
                     .get(idx)
                     .is_some_and(|path| self.manga_texture_cache.contains_for_path(idx, path));
                 if has_thumbnail {
-                    // The tile already shows a frame; only the animation is unavailable,
-                    // so it stays a still image.
+                    // Thumbnail exists: only the animation is unavailable, keep the still.
                     self.manga_anim_failed.insert(idx);
                 } else {
-                    // Nothing drawable at all: X card, and no further decodes.
+                    // Nothing drawable: X card, no further decodes.
                     self.manga_mark_media_unloadable(idx);
                 }
             }
         }
     }
 
-    /// Land finished animation preparations. Returns true when anything landed.
+    /// Land finished animation preparations (a disconnected worker channel counts as failed).
+    /// Returns true when anything landed.
     pub(crate) fn manga_drain_anim_preps(&mut self) -> bool {
         let mut landed = false;
         let indices: Vec<usize> = self.manga_anim_preps.keys().copied().collect();
@@ -319,7 +329,8 @@ impl ImageViewer {
         landed
     }
 
-    /// Upload parked placeholder frames that still owe the tile texture an upload.
+    /// Drain parked placeholder uploads; indices whose decoded entry was evicted are skipped.
+    /// Returns true when the pending set was non-empty (repaint hint), not when an upload ran.
     pub(crate) fn manga_drain_anim_placeholder_uploads(&mut self, ctx: &egui::Context) -> bool {
         if self.manga_anim_placeholder_uploads.is_empty() {
             return false;
@@ -336,6 +347,8 @@ impl ImageViewer {
     /// Outstanding-demand signal for the preload pump: a visible item is neither in flight nor
     /// loaded at the target LOD. Level-triggered, unlike the in-flight backlog counters.
     /// `visible` is the active mode's visible set (masonry, strip or collected fallback).
+    /// Cached false needs `!force_recheck`, prior false, no missing textures, zero uploads last
+    /// pass, unchanged visible set/target side/list signature/layout, and <50 ms since last check.
     pub(crate) fn manga_refresh_demand_outstanding_with_hints(
         &mut self,
         visible: Option<&[usize]>,
@@ -384,8 +397,8 @@ impl ImageViewer {
                     )
                 });
                 // Loader bookkeeping alone can read "satisfied" forever while the tile renders a
-                // placeholder (level set by a decode that never reached the GPU). The texture cache
-                // is the only truth for what is actually drawn.
+                // placeholder (level set by a decode that never reached the GPU). Rendered tile
+                // textures (cache or live video surface) are the only truth for what is drawn.
                 let missing = self.manga_repair_visible_textures(indices);
 
                 self.manga_demand_last_visible.clear();

@@ -1,4 +1,4 @@
-//! Constructors and `Default`/`Drop` for the loader and the texture cache.
+//! Constructors and `Default`/`Drop` for the loader, probe gate/permit and texture cache; spawns workers.
 
 #![allow(unused_imports)]
 
@@ -50,7 +50,7 @@ impl Drop for VideoProbePermit {
 }
 
 impl MangaLoader {
-    /// Create a new manga loader with background thread pool.
+    /// Create a loader: channels + `WorkQueue`, below-normal decode pool, coordinator/dimension threads.
     pub fn new() -> Self {
         let LoaderChannels {
             result_tx,
@@ -73,8 +73,8 @@ impl MangaLoader {
         let dim_generation = Arc::new(AtomicUsize::new(0));
         let urgent_in_flight = Arc::new(AtomicUsize::new(0));
 
-        // Dedicated decode pool: decode work must not compete with the global Rayon pool that
-        // thumbnails and previews also use, and its threads run below normal priority.
+        // Dedicated decode pool: decode must not compete with the global Rayon pool and runs below
+        // normal priority; a failed build falls back to one below-normal thread.
         let decode_pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(decode_worker_thread_count())
@@ -91,7 +91,7 @@ impl MangaLoader {
                 }),
         );
 
-        // Spawn a coordinator thread that processes requests using the decode pool
+        // Coordinator owns `wake_rx`/`result_tx`; the loader keeps `scheduler`/`result_rx` + map `Arc`s.
         let loading_clone = Arc::clone(&loading_indices);
         let loaded_clone = Arc::clone(&loaded_levels);
         let retry_clone = Arc::clone(&retry_state);
@@ -116,10 +116,8 @@ impl MangaLoader {
             );
         });
 
-        // Spawn a lightweight dimension probe worker on its own dedicated thread.
-        // Never borrows `decode_pool` (so off-screen header/video probes can never starve visible
-        // thumbnail decodes), and yields background/off-screen probes while urgent thumbnail work
-        // is queued or in-flight.
+        // Dedicated dimension-probe thread: never borrows `decode_pool` (off-screen probes must not
+        // starve visible decodes) and yields background work while `urgent_decode_active`.
         let shutdown_clone = Arc::clone(&shutdown);
         let dim_generation_clone = Arc::clone(&dim_generation);
         let dim_scheduler = Arc::clone(&scheduler);
@@ -275,15 +273,15 @@ impl Default for MangaLoader {
 
 impl Drop for MangaLoader {
     fn drop(&mut self) {
-        // Signal shutdown to coordinator thread, and wake it so the exit does not wait out the
-        // park interval.
+        // Signal shutdown and wake the idle coordinator (`wake_rx`) so it skips the park interval;
+        // detached threads observe `shutdown` on their next poll (dim worker: <=500ms select).
         self.shutdown.store(true, Ordering::Release);
         self.scheduler.wake();
     }
 }
 
 impl MangaTextureCache {
-    /// Count-bounded cache used by the cache tests.
+    /// Count-bounded test cache: unpinned LRU capped at `max_entries` (min 1), byte budget unlimited.
     #[cfg(test)]
     pub fn new(max_entries: usize) -> Self {
         let capacity = NonZeroUsize::new(max_entries.max(1)).expect("cache capacity is non-zero");

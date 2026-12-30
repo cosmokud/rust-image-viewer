@@ -1,19 +1,16 @@
-//! Auto-update: the version a release is published under, read from the release's
-//! own `version.txt`, and the installer for that version, fetched only when the
-//! user asks for it from the update chip.
+//! Auto-update: latest release version from `releases/latest/download/version.txt`, and the
+//! matching installer for that version, fetched only when the user asks from the update chip.
 //!
-//! The version is read at `releases/latest/download/version.txt` — GitHub's stable
-//! address for an asset of the newest release — so a check is one fixed address
-//! and a line of text: nothing to parse out of a response format, and no API rate
-//! limit to spend. The installer is asked for in the release its version names,
-//! under the name the packager gave that file there.
+//! `version.txt` is GitHub's stable `latest/download` asset address: one fixed URL and a line
+//! of text — no release JSON to parse and no API rate limit. The installer is asked for
+//! in the release its version names (`releases/download/v<version>/`), under the packager's
+//! asset name.
 //!
-//! There are four installers per release, and the one a running copy may put on
-//! is the one it was installed from: the AVX2 build or the x86-64-v2 (legacy)
-//! one, each with or without the bundled GStreamer runtime. Which one is running
-//! is read from the build itself (`riv_legacy_build`, set by `build.rs` from the
-//! `target-cpu` the binary was compiled for) and from the `gstreamer` folder that
-//! the bundled installer puts beside the executable.
+//! Each release carries four installers: AVX2 or x86-64-v2 legacy, each with or without the
+//! bundled GStreamer runtime. `current_install_variant` picks this build's variant:
+//! `cfg(riv_legacy_build)` (set by `build.rs` for RUSTFLAGS `target-cpu=x86-64-v2` or
+//! `generic`) selects AVX2 vs legacy, and a `gstreamer` folder beside the exe selects bundled
+//! vs separate.
 
 use parking_lot::Mutex;
 use std::ffi::c_void;
@@ -23,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Where this app's releases are published, and the two files a check asks for.
+/// Host, repository release paths, and release-asset name used by checks and downloads.
 const RELEASE_HOST: &str = "github.com";
 const LATEST_PATH: &str = "/cosmokud/rust-image-viewer/releases/latest/download";
 const RELEASE_PATH: &str = "/cosmokud/rust-image-viewer/releases/download";
@@ -35,8 +32,7 @@ const LATEST_PAGE: &str = "/cosmokud/rust-image-viewer/releases/latest";
 /// What this app calls itself on the wire.
 const USER_AGENT: &str = concat!("RustImageViewer/", env!("CARGO_PKG_VERSION"));
 
-/// What the installer is called where it is fetched to. Nothing outside this app
-/// reads that name.
+/// Local temp filename for the downloaded installer; not a release asset name.
 const INSTALLER_FILE: &str = "rust-image-viewer-setup.exe";
 
 /// Nothing smaller than this is this app's installer, so a truncated download is
@@ -45,7 +41,7 @@ const MIN_INSTALLER_BYTES: u64 = 256 * 1024;
 
 const READ_CHUNK_BYTES: u32 = 64 * 1024;
 
-/// How long between two automatic checks, from the user's hours setting.
+/// Automatic check interval from the user's hours setting, clamped to at least 1 hour.
 pub(crate) fn check_interval(config: &crate::config::Config) -> Duration {
     Duration::from_secs(
         config
@@ -55,9 +51,9 @@ pub(crate) fn check_interval(config: &crate::config::Config) -> Duration {
     )
 }
 
-/// How long until the next automatic check: the interval minus the age of the
-/// stamp the last check left, so a relaunch inside the interval waits out the
-/// rest of it. Zero means due now.
+/// How long until the next automatic check: interval minus the age of the saved stamp, so a
+/// relaunch inside the interval waits out the rest. Zero means due now; a future stamp (clock
+/// moved backwards) yields the full interval.
 pub(crate) fn time_until_check(config: &crate::config::Config) -> Duration {
     let interval = check_interval(config);
     match config.state_last_update_check_unix {
@@ -68,8 +64,7 @@ pub(crate) fn time_until_check(config: &crate::config::Config) -> Duration {
     }
 }
 
-/// Remember that a check was asked for, so the next launch inside the interval
-/// skips it.
+/// Stamp the check at `unix_now()` and save state so a relaunch inside the interval skips it.
 pub(crate) fn note_check(config: &mut crate::config::Config) {
     config.state_last_update_check_unix = Some(unix_now());
     config.save_state();
@@ -81,14 +76,14 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// The version of the newest release, where it is newer than the one running.
+/// Newest release version when newer than the running one; `None` when there is no offer.
 static OFFER: Mutex<Option<String>> = Mutex::new(None);
 
-/// What a download that failed is reported with, for the dialog to show.
+/// Last download-failure message, shown by the dialog.
 static ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-/// The installer a download left ready to be run. The UI thread takes it and
-/// starts it, so no process is spawned from a worker.
+/// Installer finished by a download. The UI thread takes it and starts it, so no process is
+/// spawned from a worker.
 static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 static CHECKING: AtomicBool = AtomicBool::new(false);
@@ -172,9 +167,8 @@ pub(crate) fn set_error(message: &str) {
     *ERROR.lock() = Some(message.to_string());
 }
 
-/// Whether the last check could not reach GitHub. A check that answers "nothing
-/// newer" and one that never got an answer both leave no offer, so the manual
-/// check reports them differently.
+/// Whether the last check could not reach GitHub. "Nothing newer" and a failed request both
+/// leave no offer, so the manual check path reports them differently.
 pub(crate) fn check_failed() -> bool {
     CHECK_FAILED.load(Ordering::Acquire)
 }
@@ -237,18 +231,16 @@ pub(crate) fn take_ready_installer() -> Option<PathBuf> {
     READY.lock().take()
 }
 
-/// Start an installer silently, and ask it to start the app again once the new
-/// version is in place, with `reopen` as the path argument so the file that was on
-/// screen comes back. `false` is answered where the program could not be started.
+/// Starts the installer silently (`/S`), asking it to restart the app with `reopen` as the
+/// argument so the file on screen comes back; returns `false` when spawn fails.
 ///
-/// The path rides on `/R`, whose value `.onInstSuccess` in
-/// `packaging/nsis/installer.nsi` hands to the restarted exe. It is passed raw so
-/// only the value is quoted: `${GetOptions}` ignores an option that sits inside a
-/// quoted argument. Being the installer's own argument, it also survives the UAC
-/// re-launch that a per-machine install makes.
+/// The path rides on `/R` (`.onInstSuccess` in `packaging/nsis/installer.nsi`); it is passed
+/// raw so only the value is quoted — `${GetOptions}` ignores an option inside a quoted
+/// argument, and the installer's own argument survives MultiUser's UAC re-launch in
+/// per-machine modes.
 ///
-/// `/NS` is intentionally omitted: in `packaging/nsis/installer.nsi` it suppresses
-/// both Desktop and Start Menu shortcut creation rather than Desktop-only.
+/// `/NS` is intentionally omitted: `installer.nsi` uses it to suppress both Desktop and Start
+/// Menu shortcuts, not Desktop-only.
 pub(crate) fn run_installer(installer: &Path, reopen: Option<&Path>) -> bool {
     INSTALLING.store(true, Ordering::SeqCst);
     let mut command = std::process::Command::new(installer);
@@ -290,9 +282,9 @@ pub(crate) fn current_install_variant() -> InstallVariant {
     }
 }
 
-/// Whether the installer that put this copy in place also put a GStreamer runtime
-/// beside it. The bundled installers target the `gstreamer` folder in the install
-/// directory, and the app finds it there at startup.
+/// Whether a GStreamer runtime sits beside this exe (bundled installers target
+/// `$INSTDIR/gstreamer`, which startup discovery reads): true when `lib/gstreamer-1.0` is a
+/// dir or `bin/gstreamer-1.0-0.dll` is a file under it.
 fn bundled_gstreamer_beside_exe() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -322,9 +314,9 @@ fn installer_path(version: &str, variant: InstallVariant) -> String {
     )
 }
 
-/// Releases before 0.5.7 named the legacy-separate installer
-/// `-setup-no-gstreamer-legacy.exe`; copies of those releases still ask for
-/// that name, so their download falls back to it.
+/// Pre-0.5.7 releases published the legacy-separate installer as
+/// `-setup-no-gstreamer-legacy.exe` (renamed in 0.5.7); `fetch_installer_body` retries this
+/// URL for the legacy-separate variant when the current name is missing.
 fn pre_rename_legacy_separate_path(version: &str) -> String {
     format!(
         "{RELEASE_PATH}/v{version}/rust-image-viewer_{version}_x64-setup-no-gstreamer-legacy.exe"
@@ -352,6 +344,7 @@ fn fetch_installer(version: &str) -> Option<PathBuf> {
 fn fetch_installer_body(path: &Path, version: &str) -> Option<u64> {
     let variant = current_install_variant();
     let mut reply = http::request(RELEASE_HOST, &installer_path(version, variant));
+    // Pre-0.5.7 releases only published the legacy-separate asset under the old suffix.
     if reply.is_none() && variant == InstallVariant::LegacySeparate {
         reply = http::request(RELEASE_HOST, &pre_rename_legacy_separate_path(version));
     }
@@ -390,7 +383,7 @@ fn installer_dir() -> PathBuf {
     std::env::temp_dir().join("rust-image-viewer")
 }
 
-/// The version the newest release is published under, as `version.txt` reads it.
+/// Newest release version from `version.txt` (reads at most 4 KiB; invalid UTF-8 -> `None`).
 fn published_version() -> Option<String> {
     let body = http::request(RELEASE_HOST, &format!("{LATEST_PATH}/{VERSION_ASSET}"))?
         .read_all(4 * 1024)?;
@@ -409,10 +402,10 @@ fn newer_release_from_text(text: &str, running: &str) -> Option<String> {
     })
 }
 
-/// Whether a release is one to offer: a version this app reads, newer than the
-/// one running. A build made from a pre-release tag is the release its version
-/// names before it, so the stable release that ends the cycle is offered while
-/// the release before it is not a step backwards.
+/// Whether `published` is offerable: a parseable three-part version newer than `running`.
+/// A hyphen in `running` marks a pre-release of the bare version it names, so the stable
+/// release ending that cycle is offered (equal version counts as newer) while the previous
+/// release is not a step backwards.
 fn is_newer(published: &str, running: &str) -> bool {
     let Some(published) = parse_version(published) else {
         return false;
@@ -426,7 +419,7 @@ fn is_newer(published: &str, running: &str) -> bool {
     published > release || (published == release && pre_release)
 }
 
-/// A version as the three numbers it is made of.
+/// Three dot-separated `u32`s (optional leading `v`/`V`, exactly three parts).
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let text = text.trim();
     let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
@@ -462,7 +455,7 @@ mod http {
         WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
     };
 
-    /// One WinHTTP handle, closed when it goes out of scope.
+    /// Owned non-null WinHTTP handle, closed exactly once on drop.
     struct Handle(*mut c_void);
 
     impl Handle {
@@ -473,14 +466,17 @@ mod http {
 
     impl Drop for Handle {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null HINTERNET from a successful WinHttpOpen/Connect/
+            // OpenRequest (Handle::new rejects null), exclusively owned by this Handle;
+            // Drop runs once and is the only close path, so the handle is closed exactly once.
             unsafe {
                 let _ = WinHttpCloseHandle(self.0);
             }
         }
     }
 
-    /// A response ready to be read: the request, the handles it hangs off, and
-    /// the length the server said the body would be.
+    /// A response ready to be read: the request, the handles it hangs off (fields drop in
+    /// declaration order: request, then connect, then session), and the Content-Length if sent.
     pub(super) struct Reply {
         request: Handle,
         _connect: Handle,
@@ -488,13 +484,20 @@ mod http {
         pub(super) length: Option<u64>,
     }
 
-    /// Ask one host for one path. A redirect is followed by WinHTTP itself, and a
-    /// non-200 response is answered with nothing.
+    /// Ask one host for one path over HTTPS (port 443, `WINHTTP_FLAG_SECURE`; WinHTTP follows
+    /// redirects itself; timeouts 5/5/5/10s). A non-200 response returns `None`.
     pub(super) fn request(host: &str, path: &str) -> Option<Reply> {
         let agent = wide(USER_AGENT);
         let host = wide(host);
         let target = wide(path);
 
+        // SAFETY: `agent`/`host`/`target` are NUL-terminated UTF-16 buffers alive through
+        // the block; `w!("GET")` is a static NUL-terminated string; null PCWSTRs and
+        // null extra params are documented optionals. Returned HINTERNETs are wrapped in
+        // `Handle` immediately (null -> `?`), keeping parents alive while used and closing
+        // every handle on early return. Out params are initialized stack locals with `size`
+        // in bytes and `index = 0`; status is u32 with FLAG_NUMBER, length is u64 with
+        // FLAG_NUMBER64, and a failed length query yields `None`.
         unsafe {
             let session = Handle::new(WinHttpOpen(
                 PCWSTR(agent.as_ptr()),
@@ -584,6 +587,11 @@ mod http {
         pub(super) fn read_chunk(&self, chunk: &mut [u8]) -> Option<usize> {
             let mut available = 0u32;
 
+            // SAFETY: `self.request.0` is the live non-null request HINTERNET owned by
+            // `Reply` (closed only in its Drop); `&mut available`/`&mut read` are valid u32
+            // out slots; `chunk` is an exclusive initialized slice, `wanted <= chunk.len()`
+            // fits its u32 length (callers use <= 64 KiB chunks), so WinHttpReadData writes
+            // at most `wanted` bytes and callers only expose `read <= wanted` bytes.
             unsafe {
                 WinHttpQueryDataAvailable(self.request.0, &mut available).ok()?;
 

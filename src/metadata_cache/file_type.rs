@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
+/// Persisted in record field 3 (`encode.rs`): append-only, never renumber/reuse; 1..=9 image, 100..=109 video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CachedFileType {
     Jpeg,

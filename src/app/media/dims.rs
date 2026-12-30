@@ -1,4 +1,4 @@
-//! Displayed media rectangle and size maths.
+//! Displayed media rectangle, size maths, and cached-dimension memo.
 
 #![allow(unused_imports)]
 
@@ -42,6 +42,7 @@ impl ImageViewer {
         value
     }
 
+    /// Pending image dims: header/cached dims first; stale texture dims only with a retained placeholder.
     pub(crate) fn pending_image_display_dimensions(
         retained_placeholder_visible: bool,
         texture_dims: Option<(u32, u32)>,
@@ -89,9 +90,8 @@ impl ImageViewer {
 
     pub(crate) fn media_display_dimensions(&self) -> Option<(u32, u32)> {
         if self.retained_media_placeholder_visible {
-            // The visible frame belongs to the retained placeholder while the next file
-            // loads, so its display dimensions (not the incoming target's header or freshly
-            // decoded frame dimensions) drive drawing/hit-testing/zoom math during the wait.
+            // Retained placeholder owns the visible frame while the next file loads: its display
+            // dims (not the incoming target's header/frame) drive draw, hit-testing, and zoom.
             if let Some(dims) = self
                 .image_texture_dims
                 .or(self.video_texture_dims)

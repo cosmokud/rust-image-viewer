@@ -1,5 +1,6 @@
-//! Everything `src/main.rs` imported at the crate root, re-exported so every
-//! module can `use crate::prelude::*;` instead of repeating the list.
+//! Crate-wide re-export surface: many modules start with `use crate::prelude::*;` instead of
+//! repeating std/crate/third-party imports. `#![allow(unused_imports)]` is required because each
+//! importer uses only a subset; adding a name here is crate-wide API (watch for glob collisions).
 
 #![allow(unused_imports)]
 

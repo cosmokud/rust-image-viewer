@@ -1,29 +1,22 @@
-//! Undo/redo of the file mutations the app performs.
+//! Undo/redo of the app's file mutations. Both stacks (`undo_history` / `redo_history`) are RAM
+//! only — never persisted, and history never edits config or the .exe; applying entries touches
+//! disk and can rewrite the stash file (`save_stash`).
 //!
-//! The history is RAM only: it is gone when the process is, and it never touches the .exe or the
-//! settings. Every entry is applied only after its confirmation dialog has listed the files
-//! involved, and an entry that can no longer be applied — a deleted file that has left the
-//! Recycle Bin, a name that has since been taken — is reported and dropped, so the next Ctrl+Z
-//! reaches the action before it.
-//!
-//! Both stacks hold the same kind of action, so an undo and the redo that follows it are the same
-//! value moved between the stacks.
+//! Nothing runs until the confirmation window lists the paths and Confirm is pressed. The entry
+//! is popped before applying and only moves to the other stack when every file succeeded; any
+//! error reports and drops the whole entry — partial changes become un-undoable and nothing retries.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// How many mutations the history keeps. Anything older cannot be reached from the keyboard
-/// anyway, and each entry holds paths.
+/// Max undo entries; overflow drops the oldest (`remove(0)`). The redo stack needs no trim.
 pub(crate) const HISTORY_LIMIT: usize = 64;
 
 impl ImageViewer {
-    /// Records one applied mutation and drops the redo branch: a new action makes the future that
-    /// was branched off unreachable, exactly like an editor.
+    /// Pushes one mutation and clears the redo branch; no-op while `history_applying`.
     pub(crate) fn history_record(&mut self, action: HistoryAction) {
-        // A confirmed entry is being applied: the mutations it performs are that entry, not new
-        // user actions, so they must not push anything onto the stacks.
         if self.history_applying {
             return;
         }
@@ -34,8 +27,8 @@ impl ImageViewer {
         }
     }
 
-    /// Undo/redo file actions (default Ctrl+Z / Ctrl+Y), handled before the ordinary
-    /// bindings so no mode can claim them. Returns true when the input was consumed.
+    /// Consumes the Undo/Redo bindings (default Ctrl+Z / Ctrl+Y) by opening the confirmation for
+    /// the top of the stack; false while a confirmation is open or input capture is armed.
     pub(crate) fn try_handle_history_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         if self.history_confirm.is_some() || self.input_capture_active() {
             return false;
@@ -62,7 +55,8 @@ impl ImageViewer {
         false
     }
 
-    /// Opens the confirmation for the top of one stack. Nothing is applied here.
+    /// Opens the confirmation for the top of one stack (nothing applied); empty sets "Nothing to
+    /// undo/redo". Clears `file_action_menu`; DeleteToRecycle undo pre-lists paths missing from the bin.
     fn request_history(&mut self, direction: HistoryDirection) {
         let action = match direction {
             HistoryDirection::Undo => self.undo_history.last(),
@@ -81,7 +75,6 @@ impl ImageViewer {
             return;
         };
 
-        // The dialog can say in advance which deleted files will not come back.
         let unrestorable = match (&action, direction) {
             (HistoryAction::DeleteToRecycle { paths, .. }, HistoryDirection::Undo) => {
                 recycle_bin_missing_paths(paths)
@@ -98,10 +91,9 @@ impl ImageViewer {
         self.file_action_menu = None;
     }
 
-    /// Applies the confirmed entry and moves it to the opposite stack.
-    ///
-    /// The entry leaves the stack it came from before anything runs: an action that cannot be
-    /// applied is reported and forgotten, never retried forever.
+    /// Applies the confirmed entry, then pushes it to the other stack only if it returned no
+    /// errors. Popped before running: errors report and drop the whole entry (even after a
+    /// partial restore/rename), so the next undo reaches the action before it.
     pub(crate) fn commit_history_confirmation(&mut self, direction: HistoryDirection) {
         let action = match direction {
             HistoryDirection::Undo => self.undo_history.pop(),
@@ -125,9 +117,12 @@ impl ImageViewer {
         }
     }
 
-    /// Brings every cached view of the restored files back in line, then refreshes the windows
-    /// that show them: the solo view, the strip/grid list, and the Stash gallery with its
-    /// details column.
+    /// Re-syncs caches after `restored` files return from the Recycle Bin (`stashed` = paths
+    /// held pre-deletion): clears unloadable/thumbnail/detail-preview entries, re-adds existing
+    /// `stashed` paths, re-lists, and selects/loads the first restored path if current was missing.
+    /// GOTCHA: `current_missing` is sampled before `refresh_media_list_after_path_mutation`, which
+    /// re-anchors list/index/title on `restored.first()` even if the current path still exists;
+    /// the reload/scroll block is then skipped (solo shows old media, strip keeps old scroll).
     fn restored_paths_changed_every_window(&mut self, restored: &[PathBuf], stashed: &[PathBuf]) {
         for path in restored {
             self.unloadable_files.remove(path);
@@ -165,8 +160,6 @@ impl ImageViewer {
             self.stash.scroll_to_selection = true;
         }
 
-        // The viewer had moved to another file (or to nothing) when these were deleted: it goes
-        // back to the restored one instead of showing a list that no longer matches the disk.
         let current_missing = self.current_media_path().is_none_or(|path| !path.exists());
         self.refresh_media_list_after_path_mutation(restored.first().cloned());
 
@@ -195,8 +188,9 @@ impl ImageViewer {
         self.needs_repaint = true;
     }
 
-    /// One mutation applied in one direction. Returns one message per file that could not be
-    /// touched; the rest of the entry is applied regardless.
+    /// Applies one action in one direction; returns one message per untouched file while still
+    /// processing the rest (any error then drops the entry). Redo arms call mutators that record
+    /// history themselves; `history_applying` suppresses that duplicate.
     fn apply_history_action(
         &mut self,
         direction: HistoryDirection,
@@ -211,8 +205,8 @@ impl ImageViewer {
                 errors
             }
             (HistoryAction::DeleteToRecycle { paths, .. }, HistoryDirection::Redo) => {
-                // `perform_delete_targets` is the one place a deletion refreshes the view; the
-                // applying guard keeps it from recording itself as a new action.
+                // `perform_delete_targets` refreshes the view, clears pending targets and records
+                // history; `history_applying` blocks that record (a new error hides error_before).
                 let error_before = self.error_message.take();
                 self.perform_delete_targets(paths.clone());
                 match self.error_message.take() {
@@ -224,6 +218,8 @@ impl ImageViewer {
                 }
             }
             (HistoryAction::DeleteFromStash { paths }, HistoryDirection::Undo) => {
+                // Skips missing/already-stashed paths, marks + saves; missing paths error and drop
+                // the entry. GOTCHA: `selection` below includes missing paths.
                 self.stash_remember_paths(paths);
                 let missing: Vec<String> = paths
                     .iter()
@@ -239,10 +235,14 @@ impl ImageViewer {
                 missing
             }
             (HistoryAction::DeleteFromStash { paths }, HistoryDirection::Redo) => {
+                // Removes entries/marks and records history itself (suppressed by applying guard).
                 self.remove_paths_from_stash(paths);
                 Vec::new()
             }
             (HistoryAction::Rename { pairs }, direction) => {
+                // Undo swaps pairs to `(after, before)`, redo uses `(before, after)`. Pairs are
+                // independent (missing from / existing to / rename error recorded and skipped);
+                // success moves marks/stash, drops `from`'s thumbnail; last `to` anchors refresh.
                 let backwards = direction == HistoryDirection::Undo;
                 let mut errors = Vec::new();
                 let mut last_completed = None;

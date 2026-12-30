@@ -1,4 +1,4 @@
-//! Input binding types and their text form.
+//! Input binding model (keys, mouse, wheel, modifiers) and its canonical text form.
 
 #![allow(unused_imports)]
 
@@ -105,9 +105,9 @@ impl MouseGesture {
     }
 }
 
-/// A mouse wheel direction without modifiers. Plain/single-modifier wheel
-/// bindings keep the dedicated `InputBinding` variants; any other combination
-/// lives in `InputBinding::ScrollWithModifiers`.
+/// A mouse wheel direction without modifiers. Plain, Ctrl-only and Shift-only wheel bindings
+/// keep the dedicated `Scroll*`/`CtrlScroll*`/`ShiftScroll*` variants; Alt-only and
+/// multi-modifier combinations live in `InputBinding::ScrollWithModifiers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScrollDirection {
     Up,
@@ -137,7 +137,7 @@ impl ScrollDirection {
     }
 }
 
-/// Represents all possible input types for shortcuts
+/// All shortcut input bindings; the builders below fold combinations into canonical variants.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InputBinding {
     // Keyboard keys
@@ -208,8 +208,8 @@ impl InputBinding {
         }
     }
 
-    /// Builds a wheel binding from a direction and modifier combination, folding
-    /// no modifier or a single Ctrl/Shift into the dedicated `Scroll*` variants.
+    /// Builds a wheel binding from a direction and modifier combination, folding no modifier,
+    /// Ctrl-only, or Shift-only into the dedicated `Scroll*`/`CtrlScroll*`/`ShiftScroll*` variants.
     pub fn scroll_with_modifiers(direction: ScrollDirection, modifiers: ShortcutModifier) -> Self {
         match (modifiers.ctrl, modifiers.shift, modifiers.alt) {
             (false, false, false) => match direction {
@@ -314,12 +314,13 @@ impl ShortcutModifier {
     }
 }
 
-/// Parse an input binding from string
+/// Parses one binding token: lowercased/trimmed, `+`-separated ctrl/shift/alt modifiers in any
+/// position plus exactly one base token (key, mouse gesture, wheel direction, or numpad key).
 pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
     let s = s.trim().to_lowercase();
 
-    // Split the `+`-joined modifier prefix from the input token. Any order is accepted;
-    // the canonical text form always emits ctrl, shift, alt in that order.
+    // Split on `+` and collect ctrl/shift/alt tokens from any position; exactly one
+    // non-modifier base token must remain. Canonical output order is ctrl, shift, alt.
     let mut modifiers = ShortcutModifier::NONE;
     let mut base_tokens: Vec<&str> = Vec::new();
     for token in s.split('+').map(str::trim) {
@@ -341,8 +342,8 @@ pub fn parse_input_binding(s: &str) -> Option<InputBinding> {
         return Some(InputBinding::mouse_with_modifiers(gesture, modifiers));
     }
 
-    // Scroll wheel bindings take any ctrl/shift/alt combination; plain/single
-    // modifiers keep their dedicated variants while the rest use
+    // Scroll wheel bindings take any ctrl/shift/alt combination; plain, Ctrl-only and
+    // Shift-only keep their dedicated variants while the rest use
     // `ScrollWithModifiers` (e.g. `alt+scroll_up`, `ctrl+shift+scroll_up`).
     let scroll_direction = match *base {
         "scroll_up" | "wheel_up" => Some(ScrollDirection::Up),
@@ -395,6 +396,9 @@ fn parse_mouse_gesture(base: &str) -> Option<MouseGesture> {
     })
 }
 
+/// Gate for legacy strip/masonry "click item to open" keys: right/middle mouse gestures
+/// (with or without modifiers) or any key binding; left-click and wheel are rejected so
+/// pan/zoom defaults stay unambiguous.
 pub(crate) fn is_strip_item_open_binding(binding: &InputBinding) -> bool {
     if let InputBinding::MouseWithModifiers(gesture, _) = binding {
         return matches!(
@@ -463,6 +467,7 @@ impl FullscreenMode {
 }
 
 impl WindowTitlePathMode {
+    // Canonical INI spellings keep the legacy boolean `true`/`false` for FullPath/Filename.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",

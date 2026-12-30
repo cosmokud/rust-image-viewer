@@ -1,4 +1,4 @@
-//! Solo-mode next/prev/first/last and video stepping.
+//! Solo next/prev/first/last navigation (incl. pending initial-scan replay) and video stepping.
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,7 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl SoloPendingNavigation {
+    /// Preload bias: Steps > 0 / First -> Forward, Steps < 0 / Last -> Backward, Steps(0) -> None.
     pub(crate) fn momentum(self) -> Option<SoloPreloadMomentum> {
         match self {
             SoloPendingNavigation::Steps(steps) if steps > 0 => Some(SoloPreloadMomentum::Forward),
@@ -16,6 +17,7 @@ impl SoloPendingNavigation {
         }
     }
 
+    /// Steps wrap modulo len via rem_euclid after clamping `resolved_index` to len-1; First/Last map to ends; empty -> 0.
     pub(crate) fn resolve(self, resolved_index: usize, len: usize) -> usize {
         if len == 0 {
             return 0;
@@ -33,9 +35,9 @@ impl SoloPendingNavigation {
 }
 
 impl ImageViewer {
-    /// Queues next/previous/first/last when the startup directory scan is still the only
-    /// reason the image list has a single entry. This is what makes the first keypress after
-    /// launch work immediately instead of wrapping onto the already-open file.
+    /// Queues next/prev/first/last while the initial startup scan is pending and the list has one
+    /// entry (solo, InitialLoad, len <= 1); `poll_pending_media_directory_scan` replays it on the
+    /// resolved list. Steps combine via saturating_add, anything else replaces; sets momentum now.
     pub(crate) fn queue_solo_navigation_for_pending_directory(
         &mut self,
         navigation: SoloPendingNavigation,
@@ -64,6 +66,7 @@ impl ImageViewer {
         true
     }
 
+    /// Nearest video candidate forward/backward (wrapping, current excluded); None if len <= 1 or none; probes animated WebP/PNG.
     pub(crate) fn adjacent_video_index(&self, forward: bool) -> Option<usize> {
         let len = self.image_list.len();
         if len <= 1 {
@@ -97,6 +100,8 @@ impl ImageViewer {
         self.navigate_video_file_to_index(target_index);
     }
 
+    /// Jumps only if `target_index` is still a video candidate: strip moves index/scroll/preload;
+    /// solo saves view state, moves index and loads retaining the visible media.
     pub(crate) fn navigate_video_file_to_index(&mut self, target_index: usize) {
         if !self
             .image_list
@@ -121,13 +126,13 @@ impl ImageViewer {
         self.load_image_retaining_visible_media(&path);
     }
 
-    /// Load previous image
+    /// Solo previous (wraps 0 -> last): queues during the initial scan, sets Backward momentum,
+    /// saves fullscreen view state (no-op unless fullscreen solo + config flag) and loads; strip scrolls.
     pub(crate) fn prev_image(&mut self) {
         if self.image_list.is_empty() {
             return;
         }
 
-        // In manga mode, scroll to previous image instead of loading
         if self.mode().is_strip() {
             self.stop_manga_wheel_scroll();
             let prev_index = if self.current_index == 0 {
@@ -149,7 +154,6 @@ impl ImageViewer {
             return;
         }
 
-        // Save current view state before navigating (fullscreen only)
         self.save_current_fullscreen_view_state();
         self.set_solo_preload_momentum(SoloPreloadMomentum::Backward);
 
@@ -162,13 +166,12 @@ impl ImageViewer {
         self.load_image_retaining_visible_media(&path);
     }
 
-    /// Load first image
+    /// Solo first (same queue/save guards as `prev_image`, loads index 0 unless already there); strip jumps to start.
     pub(crate) fn first_image(&mut self) {
         if self.image_list.is_empty() {
             return;
         }
 
-        // In manga mode, jump to start of strip
         if self.mode().is_strip() {
             self.manga_go_to_start();
             return;
@@ -181,7 +184,6 @@ impl ImageViewer {
             return;
         }
 
-        // Save current view state before navigating (fullscreen only)
         self.save_current_fullscreen_view_state();
 
         self.set_current_index_clamped(0);
@@ -189,13 +191,12 @@ impl ImageViewer {
         self.load_image_retaining_visible_media(&path);
     }
 
-    /// Load last image
+    /// Solo last (same guards as `first_image`, loads len-1 unless already there); strip jumps to end.
     pub(crate) fn last_image(&mut self) {
         if self.image_list.is_empty() {
             return;
         }
 
-        // In manga mode, jump to end of strip
         if self.mode().is_strip() {
             self.manga_go_to_end();
             return;
@@ -209,7 +210,6 @@ impl ImageViewer {
             return;
         }
 
-        // Save current view state before navigating (fullscreen only)
         self.save_current_fullscreen_view_state();
 
         self.set_current_index_clamped(last_index);

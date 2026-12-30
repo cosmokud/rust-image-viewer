@@ -1,4 +1,5 @@
-//! Visible-tile retry scheduling and target sides.
+//! Visible-tile retry scheduling and target sides, texture-upgrade hysteresis, virtualization
+//! backend selection, and deferred mipmap-upgrade ticking.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,7 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// True once the tile's placeholder TTV timestamp is >= `MANGA_PLACEHOLDER_STALL_RETRY_MS` old.
     pub(crate) fn manga_should_heal_placeholder_retry(&self, index: usize) -> bool {
         self.manga_ttv_pending
             .get(&index)
@@ -15,6 +17,9 @@ impl ImageViewer {
             })
     }
 
+    /// Retry target side for `index` at `image_rect`: masonry uses the per-index nav-aware target
+    /// (autoscroll excluded); strip uses `max(w,h) * OVERSCAN * lod_scale` clamped to
+    /// `[MIN.min(strip_cap), strip_cap]`; finally clamped to source and `max_texture_side`.
     pub(crate) fn manga_retry_target_side_for_rect(
         &mut self,
         index: usize,
@@ -72,6 +77,12 @@ impl ImageViewer {
         )
     }
 
+    /// Pixel-growth LOD upgrade gate (never downgrades). Masonry static: side >= 1.15x or >=96 px
+    /// growth (avoids re-decoding 24 MP tiles for sub-pixel/DPI deltas); masonry video: larger
+    /// dimension AND (>=16 px side growth OR >10% pixels). Else ratio/delta thresholds: in masonry
+    /// dense view (visible >= 48) or moving media use 1.32x/128 px, other masonry uses the masonry
+    /// constants, strip uses strip constants; scaled by LOD hysteresis (ratio 1.05..2.0, delta
+    /// >=16 px), then more pixels AND desired_side >= max(ceil(existing_side*ratio), existing_side+delta).
     pub(crate) fn manga_texture_upgrade_needed(
         &self,
         existing_width: u32,
@@ -96,8 +107,6 @@ impl ImageViewer {
 
         if self.mode().is_masonry() {
             if media_type == MangaMediaType::StaticImage {
-                // Avoid re-decoding 24 MP tiles on trivial sub-pixel/DPI deltas: require >=15%
-                // side growth or >=96px delta before triggering a quality upgrade.
                 let side_growth = desired_side.saturating_sub(existing_side);
                 let meaningful_growth = (desired_side as f32 >= existing_side as f32 * 1.15)
                     || side_growth >= Self::MANGA_TEXTURE_UPGRADE_MASONRY_MIN_DELTA_SIDE;
@@ -145,6 +154,8 @@ impl ImageViewer {
         desired_pixels > existing_pixels && desired_side >= ratio_threshold.max(delta_threshold)
     }
 
+    /// Backend selection: Linear/RTree/Auto (rtree at >= `MANGA_VIRTUALIZATION_AUTO_RTREE_MIN_ITEMS`).
+    /// Strip forces linear during navigation (no spatial-index rebuild mid-nav); masonry ungated.
     pub(crate) fn manga_use_rtree_backend(&self) -> bool {
         let use_rtree = match self.config.manga_virtualization_backend {
             MangaVirtualizationBackend::Linear => false,
@@ -154,8 +165,6 @@ impl ImageViewer {
             }
         };
 
-        // Mirror masonry's smooth-navigation behavior: avoid rebuilding strip
-        // spatial indices while the user is actively zooming/panning/scrolling.
         if !self.mode().is_masonry() && self.manga_navigation_active_for_heavy_work() {
             return false;
         }
@@ -163,10 +172,11 @@ impl ImageViewer {
         use_rtree
     }
 
-    /// Upgrades settled visible textures whose mipmaps were suppressed mid-scroll.
-    /// Waits out the post-scroll settle debounce before starting re-decodes and is bounded
-    /// to at most one deferred-mipmap upgrade in flight or queued per frame.
-    /// Returns `(queued_retry_this_frame, any_visible_upgrade_pending)`.
+    /// Retry settled visible textures whose mipmap upload was deferred mid-scroll. Returns
+    /// `(queued_retry_this_frame, any_visible_upgrade_pending)`. Off during navigation, focused
+    /// strip video, masonry post-nav/quality-refine/metadata-preload, and settle debounce (arms
+    /// `manga_deferred_mipmap_wake_at`). Clears unwanted deferred flags (animated, unsupported
+    /// video thumb, retry-blocked, policy-off); queues <=1 retry/tick (none if one is in flight).
     pub(crate) fn manga_tick_deferred_mipmap_upgrades(
         &mut self,
         visible: &[usize],

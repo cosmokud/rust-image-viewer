@@ -10,12 +10,12 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
-    # SECURITY: Ensure this job strictly runs on tags
+    # SECURITY: contents: write release job; runs only on tag refs (defense-in-depth over `v*.*.*`).
     if: startsWith(github.ref, 'refs/tags/')
 
     steps:
-      # IDEMPOTENCY: Only run this strict check on the very first attempt.
-      # If you click "Re-run failed jobs", this skips so you can finish the release.
+      # IDEMPOTENCY: only on run_attempt 1. A re-run ("Re-run failed jobs") has attempt > 1 and
+      # skips this so a partially failed release can be finished instead of refused.
       - name: Fail if release already exists for tag
         if: github.run_attempt == '1'
         env:
@@ -49,21 +49,18 @@ jobs:
         env:
           GSTREAMER_VERSION: "1.28.9"
         run: |
-          # Since 1.28 the Windows packages ship as one Inno Setup installer that carries the
-          # runtime and the development headers together, where older releases split them into a
-          # runtime MSI and a devel MSI. There is no MSI for setup-gstreamer to fetch any more, so
-          # the installer is run here and the prefix it writes is exported for the rest of the
-          # job: pkg-config -- what gstreamer-sys resolves GStreamer through -- finds the .pc
-          # files from the prefix its own executable lives in.
+          # GStreamer >=1.28 Windows ships a single Inno Setup installer with runtime + devel
+          # headers (older releases split runtime/devel MSIs; setup-gstreamer has no MSI to fetch).
+          # /ALLUSERS /TYPE=devel lands in $prefix; export the root, PKG_CONFIG_PATH (gstreamer-sys
+          # resolves through pkg-config) and put $prefix\bin on PATH for the rest of the job.
           $prefix = 'C:\Program Files\gstreamer\1.0\msvc_x86_64'
           $version = $env:GSTREAMER_VERSION
           $installer = Join-Path $env:RUNNER_TEMP "gstreamer-$version.exe"
           $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$version/msvc/gstreamer-1.0-msvc-x86_64-$version.exe"
           $ProgressPreference = 'SilentlyContinue'
           Invoke-WebRequest -Uri $url -OutFile $installer
-          # One argument string rather than an array: Start-Process joins the elements of an array
-          # without quoting them, so a path with a space in it would arrive cut in two. The
-          # default directory of an /ALLUSERS install is the prefix above, so none is handed over.
+          # -ArgumentList is one string, not an array: Start-Process joins array elements
+          # unquoted (a space would split a path). No /DIR= needed: /ALLUSERS uses $prefix.
           $install = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS /TYPE=devel'
           if ($install.ExitCode -ne 0) { throw "the GStreamer $version installer exited $($install.ExitCode)" }
           $reported = (& (Join-Path $prefix 'bin\gst-inspect-1.0.exe') --version | Select-Object -First 1)
@@ -93,10 +90,9 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
-      # The version a running app reads. `releases/latest/download/version.txt` is
-      # GitHub's stable address for an asset of the newest release, so the check in the
-      # app is one fixed address instead of a query against the releases API: nothing to
-      # parse, and no rate limit to spend.
+      # The running app reads `releases/latest/download/version.txt` - GitHub's stable redirect
+      # to an asset of the latest release - so its update check is one fixed URL, no API query
+      # and no rate limit. Content is the tag's version without the leading `v`.
       - name: Prepare update assets
         shell: pwsh
         env:
@@ -126,8 +122,8 @@ jobs:
         run: |
           VERSION="${TAG_NAME#v}"
 
-          # Extract changelog section for the current version. The tag carries the `v` and the
-          # heading may or may not, so both shapes name the same section.
+          # Tag carries `v`, CHANGELOG heading may not: strip it and match both `## [X]` and
+          # `## [vX]`, stopping at the next `## [` heading. Empty output fails the step.
           awk -v version="$VERSION" '
             index($0, "## [" version "]") == 1 || index($0, "## [v" version "]") == 1 { flag=1; next }
             /^## \[/ { if (flag) exit; }

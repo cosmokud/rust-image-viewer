@@ -1,4 +1,5 @@
-//! RGBA first-frame payload shared by video thumbnails and cached image frames.
+//! RGBA first-frame payload for video thumbnails (solo video probe/placeholder, manga video
+//! tiles). Static/animated image frames use `image_loader::ImageFrame` instead.
 
 use std::sync::Arc;
 
@@ -9,11 +10,15 @@ pub struct FirstFrame {
     pub height: u32,
     pub original_width: u32,
     pub original_height: u32,
-    /// Pre-converted egui `ColorImage` built off the UI thread for zero-copy upload.
+    /// Pre-built egui `ColorImage` so upload can pass it as `PixelSource::ColorImage` without an
+    /// RGBA->Color32 conversion at upload time. `None` when width/height are 0 or `pixels.len()` is
+    /// not `width * height * 4` (checked mul); callers then fall back to uploading `pixels`.
     pub color_image: Option<Arc<egui::ColorImage>>,
 }
 
 impl FirstFrame {
+    /// Builds `color_image` only when dims are non-zero and the checked `width * height * 4`
+    /// equals `pixels.len()`; `pixels` is always retained for the RGBA fallback and downscale path.
     pub fn new(
         pixels: Vec<u8>,
         width: u32,

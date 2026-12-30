@@ -1,4 +1,8 @@
 //! Persistent folder-travel position cache for manga long-strip and masonry modes.
+//!
+//! redb file `<local_data>/folder_travel_cache.redb` (table `folder_travel_positions`, keys from
+//! `KeyScope::TravelLayout`, versioned records per `encode_position_record`). The UI thread reads
+//! (mirror + redb snapshot) and enqueues writes; one writer thread owns commits.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -46,6 +50,8 @@ pub struct FolderTravelPosition {
 struct FolderTravelCache {
     // Readers share this handle: redb read transactions never wait for the writer.
     db: Arc<Database>,
+    // In-process read cache: cleared wholesale at 256 entries (not LRU) and populated before the
+    // write is queued, so a lookup right after a store still sees the newest position.
     mirror: RwLock<HashMap<String, FolderTravelPosition>>,
 }
 
@@ -94,7 +100,7 @@ impl FolderTravelCache {
         mirror.insert(key, position);
     }
 
-    /// Writer thread only.
+    /// Writer thread only; insert/commit errors drop the record silently (cache is best-effort).
     fn store(&self, key: &str, encoded: &[u8]) {
         let Ok(write_txn) = self.db.begin_write() else {
             return;
@@ -128,6 +134,7 @@ fn global_folder_travel_cache_handle() -> Option<&'static Arc<FolderTravelCache>
         .as_ref()
 }
 
+// Lazily opens the cache and spawns the single writer thread; `None` is cached for the process.
 fn folder_travel_write_tx() -> Option<&'static crossbeam_channel::Sender<FolderTravelWriteOp>> {
     FOLDER_TRAVEL_WRITE_TX
         .get_or_init(|| {
@@ -189,6 +196,10 @@ fn folder_travel_key(directory: &Path, layout_mode: FolderTravelLayoutMode) -> O
     )
 }
 
+// Persisted record layout (little-endian): [u8 CACHE_SCHEMA_VERSION][u64 index]
+// [f32 scroll_offset][u32 path_len][path_len bytes of the UTF-8 bare key for current_path].
+// Version or length mismatch -> None (old/garbage records are ignored and later overwritten).
+// scroll_offset is clamped to >= 0 on encode and to finite/>= 0 on decode.
 fn encode_position_record(position: &FolderTravelPosition) -> Option<Vec<u8>> {
     let normalized_path = crate::cache_key::key(
         position.current_path.as_path(),
@@ -238,6 +249,8 @@ fn decode_position_record(raw: &[u8]) -> Option<FolderTravelPosition> {
     })
 }
 
+// Windows: `<local_data>/<app>/folder_travel_cache.redb` (`app_local_data_dir` is the per-pid
+// temp sandbox under cfg(test)); non-Windows or unavailable dir -> `<temp>/<app>/`.
 fn default_cache_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -260,6 +273,10 @@ fn io_other_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Other, message)
 }
 
+/// `redb::StorageBackend` wrapper that refuses to grow the cache file past `max_size_bytes`
+/// (`0` disables the limit). `current_len` is a tracked high-water mark refreshed by `len()` and
+/// `set_len()`; a `write`/`set_len` that would cross the limit fails with an I/O error, so redb
+/// commits fail instead of filling the disk.
 #[derive(Debug)]
 struct SizeLimitedFileBackend {
     inner: FileBackend,
@@ -325,6 +342,9 @@ impl StorageBackend for SizeLimitedFileBackend {
     }
 }
 
+// Self-healing open: an oversized file is deleted up front; a `Corrupted` redb file is deleted
+// and recreated once (truncate). Any other failure returns `None`, which the `OnceLock` caches
+// for the process (cache stays disabled).
 fn open_database_with_size_limit(path: &Path, max_size_bytes: u64) -> Option<Database> {
     if max_size_bytes > 0 {
         if let Ok(metadata) = std::fs::metadata(path) {
@@ -375,7 +395,9 @@ mod tests {
 
     #[test]
     fn travel_key_and_record_path_spelling_are_stable_on_disk() {
-        // Absolute on purpose: canonicalize would prepend `\\?\` and change the persisted bytes.
+        // Absolute on purpose: absolute paths skip canonicalize (a relative Windows path would
+        // canonicalize to a `\\?\`-prefixed key, changing persisted bytes); on Unix the
+        // nonexistent path fails canonicalize and keeps its spelling too.
         let directory = Path::new("D:/Images/Samples/Album");
 
         let key = folder_travel_key(directory, FolderTravelLayoutMode::LongStrip).unwrap();

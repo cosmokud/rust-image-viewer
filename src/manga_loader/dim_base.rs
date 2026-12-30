@@ -1,4 +1,4 @@
-//! Dimension probing inside the loader: queues, chunks, parking, warm-up.
+//! Dimension probing: request queues, chunked/parked results, application, fallback seeding.
 
 #![allow(unused_imports)]
 
@@ -33,8 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl MangaLoader {
-    /// `None` for a request whose generation has passed: folder switches must not keep the
-    /// dimension worker busy with obsolete probes.
+    /// `None` once the generation moved: folder switches must not keep the worker on obsolete probes.
     pub(crate) fn dim_request_ready(
         req: DimRequest,
         generation: &AtomicUsize,
@@ -42,12 +41,10 @@ impl MangaLoader {
         (req.generation == generation.load(Ordering::Acquire)).then_some(req)
     }
 
-    /// Probe one batch on the dedicated dimension-worker thread (never hijacking `decode_pool`)
-    /// and hand every chunk to the result channel, parking what it refuses.
-    ///
-    /// Checks `dim_generation` per item so Home/End jumps abort obsolete off-screen batches
-    /// immediately, and yields between off-screen items while urgent/visible thumbnail decodes
-    /// are queued or in-flight.
+    /// Probe one batch on the dedicated dimension-worker thread (never `decode_pool`), streaming
+    /// chunks to `dim_result_tx` and parking what the bounded channel refuses. Aborts when
+    /// `dim_generation` moves (Home/End jump, list change); off-screen items sleep 2ms while
+    /// urgent decodes run, and unprobeable off-screen videos go to `deferred` (no fake dims).
     pub(crate) fn run_dim_request(
         req: DimRequest,
         dim_result_tx: &Sender<DimResult>,
@@ -89,7 +86,6 @@ impl MangaLoader {
                 return;
             }
             if !req.is_visible && urgent_decode_active() {
-                // Yield briefly so visible thumbnail decodes keep full CPU/disk/probe priority.
                 std::thread::sleep(Duration::from_millis(2));
                 if req.generation != dim_generation.load(Ordering::Acquire) {
                     return;
@@ -108,7 +104,7 @@ impl MangaLoader {
                 MangaMediaType::StaticImage
             };
 
-            // Breadcrumb before a probe: same reason as the decode one.
+            // Diag breadcrumb so a hung probe names the file (same role as the decode path's).
             crate::diag::note_file(idx, "dim-probe", || {
                 format!(
                     "idx={} file={} bytes={} kind={}",
@@ -120,9 +116,8 @@ impl MangaLoader {
             });
 
             let dims = if is_video {
-                // While visible thumbnails are actively decoding, off-screen video dim probes
-                // use genuine non-gstreamer metadata if available, and otherwise defer rather than
-                // poisoning `dimension_cache` with fake `FALLBACK_VIDEO_DIMENSIONS`.
+                // Urgent decodes active: off-screen video probes take only real non-gstreamer
+                // metadata, else defer (released from `dim_pending`, no fake 16:9 fallback).
                 if !req.is_visible && urgent_decode_active() {
                     match Self::probe_video_dimensions_cheap_real(&path) {
                         Some((w, h)) => Some((w, h)),
@@ -188,9 +183,8 @@ impl MangaLoader {
         }
     }
 
-    /// Hand one chunk over, or park it in `parked` for the next pass. Never discards: the
-    /// dropped indices would leave `dim_pending` set until the stale-probe reaper fires, and
-    /// the tile would re-probe the file through gstreamer.
+    /// Hand one chunk over, or park it in `parked` for the next pass. Never discards while the
+    /// receiver lives: a dropped chunk strands `dim_pending` and re-probes via gstreamer.
     pub(crate) fn queue_dim_chunk(
         dim_result_tx: &Sender<DimResult>,
         mut chunk: DimResult,
@@ -222,7 +216,7 @@ impl MangaLoader {
         DimSend::Parked
     }
 
-    /// Re-emit parked chunks until the channel is full again.
+    /// Re-emit parked chunks FIFO until the channel fills; a refused chunk goes to front (`Parked`).
     pub(crate) fn flush_parked_dim_chunks(
         dim_result_tx: &Sender<DimResult>,
         parked: &mut std::collections::VecDeque<DimResult>,
@@ -290,7 +284,8 @@ impl MangaLoader {
         }
     }
 
-    /// Queue async dimension probes for currently visible indices FIRST (with `is_visible = true`).
+    /// Enqueue foreground-channel dimension probes for visible indices (`is_visible = true`, max
+    /// `DIM_REQUEST_BATCH_SIZE`); `dim_pending` is marked only when the send succeeds.
     pub(crate) fn queue_visible_dimension_indices(
         &mut self,
         image_list: &[PathBuf],
@@ -338,9 +333,8 @@ impl MangaLoader {
         }
     }
 
-    /// Queue async dimension probes for a range of indices.
-    ///
-    /// This does not block the UI thread. Results are applied when `take` runs.
+    /// Enqueue a bounded foreground-channel probe batch for `[start, end)` (non-blocking, sent
+    /// `is_visible: false`); results are applied by `take`/`apply_dimension_results`.
     pub(crate) fn queue_dimension_range(
         &mut self,
         image_list: &[PathBuf],
@@ -350,9 +344,8 @@ impl MangaLoader {
         self.enqueue_dimension_range(image_list, start, end, self.dim_request_tx.clone());
     }
 
-    /// Queue async background dimension probes for a range of indices.
-    ///
-    /// For non-interactive masonry warm-up: must not compete with visible media.
+    /// Enqueue background-channel dimension probes for `[start, end)` (non-interactive masonry
+    /// warm-up). The worker drains this channel only when no urgent decode is queued/in-flight.
     pub(crate) fn queue_background_dimension_range(
         &mut self,
         image_list: &[PathBuf],
@@ -379,7 +372,7 @@ impl MangaLoader {
             return;
         }
 
-        // Build a bounded batch of missing indices.
+        // Bounded batch: skip cached/pending/unsupported; mark `dim_pending` only on send success.
         let mut items: Vec<(usize, PathBuf)> = Vec::new();
         for idx in start..end {
             if items.len() >= DIM_REQUEST_BATCH_SIZE {
@@ -395,7 +388,6 @@ impl MangaLoader {
                 None => continue,
             };
 
-            // Only request for supported media.
             if !is_supported_image(&path) && !is_supported_video(&path) {
                 continue;
             }
@@ -420,10 +412,10 @@ impl MangaLoader {
                 }
             }
             Err(TrySendError::Full(_)) => {
-                // Backpressure: try again next frame/update.
+                // Mailbox full: nothing is marked pending, so a later pass retries.
             }
             Err(TrySendError::Disconnected(_)) => {
-                // Worker gone; ignore.
+                // Worker gone; ignore the warm-up request (index not marked pending).
             }
         }
     }
@@ -446,8 +438,8 @@ impl MangaLoader {
         }
     }
 
-    /// Drain async dimension results and apply them to `dimension_cache`.
-    /// Returns indices whose dimensions were updated.
+    /// Drain up to `max_messages` dimension results into `dimension_cache`; returns changed
+    /// indices. Stale results only release `dim_pending`; fallbacks never overwrite real dims.
     pub(crate) fn apply_dimension_results(&mut self, max_messages: usize) -> Vec<usize> {
         let mut updated: Vec<usize> = Vec::new();
 
@@ -457,8 +449,7 @@ impl MangaLoader {
                 Err(_) => break,
             };
 
-            // Drop stale results (e.g., after cancel/clear or Home/End jump) but release the
-            // probe bookkeeping so those indices are not stranded in `dim_pending`.
+            // Stale (cancel/clear or Home/End jump): drop without applying but release `dim_pending`.
             let active_dim_gen = self.current_dim_generation.max(self.current_generation);
             if res.generation != active_dim_gen {
                 for (idx, _, _, _) in res.items {
@@ -497,8 +488,7 @@ impl MangaLoader {
                                 return false;
                             }
 
-                            // Ignore tiny video-size jitter from probes to avoid
-                            // perpetual masonry relayout churn.
+                            // Ignore tiny video-size jitter from probes (masonry relayout churn).
                             if *old_mt == MangaMediaType::Video && mt == MangaMediaType::Video {
                                 let width_delta = old_w.abs_diff(w);
                                 let height_delta = old_h.abs_diff(h);
@@ -532,10 +522,9 @@ impl MangaLoader {
         updated
     }
 
-    /// Seed conservative fallback dimensions for uncached items in `[start, end)`.
-    ///
-    /// This is a recovery path for rare probe stalls: it keeps masonry warm-up moving
-    /// while higher-fidelity dimensions can still arrive later from decode/probe results.
+    /// Seed `FALLBACK_*` dims for up to `max_items` uncached supported items in `[start, end)`,
+    /// marking `fallback_dimension_indices` (real decode/probe results overwrite later). Every
+    /// visited index is cleared from `dim_pending` so a stalled probe cannot block re-queueing.
     pub(crate) fn seed_fallback_dimensions_for_range(
         &mut self,
         image_list: &[PathBuf],

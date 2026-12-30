@@ -1,4 +1,4 @@
-//! Prev/next navigation while a video is focused.
+//! Video-mode navigation, animation frame timing and track/FPS popup-open detection.
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// True while prev/next shortcuts should drive video/animation navigation: a live or
+    /// preview-mode video player, an animated image, or first-frame streaming in progress.
     pub(crate) fn video_navigation_mode_active(&self) -> bool {
         if self.video_player.is_some() || self.is_video_playback_preview_mode() {
             return true;
@@ -76,6 +78,8 @@ impl ImageViewer {
         }
     }
 
+    /// True while any solo or focused-manga audio/subtitle track popup or WebP-FPS popup is
+    /// open; Escape then closes the popup instead of triggering the Exit binding (`ui/texture.rs`).
     pub(crate) fn video_track_popup_active(&self, ctx: &egui::Context) -> bool {
         let solo_popup_open = self.video_player.is_some()
             && (egui::Popup::is_id_open(ctx, Self::solo_video_audio_popup_id())

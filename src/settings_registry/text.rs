@@ -1,4 +1,4 @@
-//! Value formatting, section names and cross-setting guards.
+//! Value text formatting, enum display labels, INI section mapping and cross-setting guards.
 
 #![allow(unused_imports)]
 
@@ -51,8 +51,7 @@ pub(crate) fn section_of(setting: &Setting) -> &'static str {
     }
 }
 
-/// Human-readable display label for an enum setting option in the Settings UI.
-/// Raw canonical INI values remain unchanged on disk and in `SettingKind::Enum`.
+/// Display label for an enum option; `SettingKind::Enum` and disk keep the raw value.
 pub fn format_enum_option<'a>(setting_key: &str, raw: &'a str) -> &'a str {
     match (setting_key, raw) {
         ("theme", "system") => "System (follow Windows)",
@@ -159,10 +158,9 @@ pub(crate) fn set_value(
     Ok(())
 }
 
-/// The value an integer setting actually stores for a requested `value`. Slider bounds clamp by
-/// default. A `slider_only` kind clamps its slider and nothing else: only `hard_min` holds a
-/// typed or hand-edited value, so `max_decode_megapixels = 10000` in `config.ini` means 10000.
-/// `f64` -> `u64` saturates, so a typed `1e30` lands on `u64::MAX` instead of wrapping to 0.
+/// Rounded value an integer setting stores. Slider bounds clamp by default; `slider_only` clamps
+/// only the slider, so a typed/INI value above `max` is honoured and only `hard_min` holds it
+/// (`max_decode_megapixels = 10000` means 10000). `f64` -> int saturates (`1e30` -> `u64::MAX`).
 pub(crate) fn int_setting_value(kind: SettingKind, value: f64) -> f64 {
     let rounded = value.round();
     if let SettingKind::Int {
@@ -180,8 +178,8 @@ pub(crate) fn int_setting_value(kind: SettingKind, value: f64) -> f64 {
     rounded
 }
 
-/// Keeps paired settings ordered: the autoscroll min/max pairs, and the masonry column count
-/// under its own cap. The key the caller just wrote wins.
+/// Keeps pairs ordered: autoscroll min/max let the key just written win (its partner follows);
+/// the masonry column count is always clamped under `_max` (the cap wins either way).
 pub(crate) fn enforce_cross_guards(config: &mut Config, key: &str) {
     match key {
         "manga_autoscroll_min_speed_multiplier" | "manga_autoscroll_max_speed_multiplier" => {
@@ -196,7 +194,7 @@ pub(crate) fn enforce_cross_guards(config: &mut Config, key: &str) {
             }
         }
         "masonry_items_per_row" | "masonry_items_per_row_max" => {
-            // The cap wins over the column count: lowering it pulls the current value down.
+            // Cap always wins: either key can pull `masonry_items_per_row` down.
             if config.masonry_items_per_row > config.masonry_items_per_row_max {
                 config.masonry_items_per_row = config.masonry_items_per_row_max;
             }

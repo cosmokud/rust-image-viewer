@@ -15,7 +15,9 @@ jobs:
       contents: write
 
     steps:
-      # SECURITY: Validate input to prevent someone from typing "main" or injecting shell commands
+      # SECURITY: rejects input not shaped `vX.Y.Z*` (e.g. "main") before later steps use it.
+      # The `.*` tail admits prerelease/build suffixes (and shell metacharacters); injection is
+      # prevented because the value is read from env:, never interpolated into run: source.
       - name: Validate tag format
         env:
           INPUT_TAG: ${{ inputs.tag_to_build }}
@@ -26,8 +28,9 @@ jobs:
             exit 1
           fi
 
-      # IDEMPOTENCY: Check if release already exists.
-      # Prevents you from accidentally overwriting a good release via a typo in the manual input.
+      # IDEMPOTENCY: 200 from releases/tags/<tag> refuses the run, so a typo in the manual input
+      # cannot overwrite a published release. No run_attempt guard: a re-run after the release
+      # exists is refused too (deploy.yml skips this check on re-run).
       - name: Fail if release already exists
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -62,21 +65,18 @@ jobs:
         env:
           GSTREAMER_VERSION: "1.28.9"
         run: |
-          # Since 1.28 the Windows packages ship as one Inno Setup installer that carries the
-          # runtime and the development headers together, where older releases split them into a
-          # runtime MSI and a devel MSI. There is no MSI for setup-gstreamer to fetch any more, so
-          # the installer is run here and the prefix it writes is exported for the rest of the
-          # job: pkg-config -- what gstreamer-sys resolves GStreamer through -- finds the .pc
-          # files from the prefix its own executable lives in.
+          # GStreamer >=1.28 Windows ships a single Inno Setup installer with runtime + devel
+          # headers (older releases split runtime/devel MSIs; setup-gstreamer has no MSI to fetch).
+          # /ALLUSERS /TYPE=devel lands in $prefix; export the root, PKG_CONFIG_PATH (gstreamer-sys
+          # resolves through pkg-config) and put $prefix\bin on PATH for the rest of the job.
           $prefix = 'C:\Program Files\gstreamer\1.0\msvc_x86_64'
           $version = $env:GSTREAMER_VERSION
           $installer = Join-Path $env:RUNNER_TEMP "gstreamer-$version.exe"
           $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$version/msvc/gstreamer-1.0-msvc-x86_64-$version.exe"
           $ProgressPreference = 'SilentlyContinue'
           Invoke-WebRequest -Uri $url -OutFile $installer
-          # One argument string rather than an array: Start-Process joins the elements of an array
-          # without quoting them, so a path with a space in it would arrive cut in two. The
-          # default directory of an /ALLUSERS install is the prefix above, so none is handed over.
+          # -ArgumentList is one string, not an array: Start-Process joins array elements
+          # unquoted (a space would split a path). No /DIR= needed: /ALLUSERS uses $prefix.
           $install = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS /TYPE=devel'
           if ($install.ExitCode -ne 0) { throw "the GStreamer $version installer exited $($install.ExitCode)" }
           $reported = (& (Join-Path $prefix 'bin\gst-inspect-1.0.exe') --version | Select-Object -First 1)
@@ -123,8 +123,8 @@ jobs:
         run: |
           VERSION="${TAG_NAME#v}"
 
-          # Extract changelog section for the current version. The tag carries the `v` and the
-          # heading may or may not, so both shapes name the same section.
+          # Tag carries `v`, CHANGELOG heading may not: strip it and match both `## [X]` and
+          # `## [vX]`, stopping at the next `## [` heading. Empty output fails the step.
           awk -v version="$VERSION" '
             index($0, "## [" version "]") == 1 || index($0, "## [v" version "]") == 1 { flag=1; next }
             /^## \[/ { if (flag) exit; }

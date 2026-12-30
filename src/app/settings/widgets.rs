@@ -1,4 +1,4 @@
-//! Slider/toggle/number widgets for settings rows.
+//! Settings row widgets: slider, toggle, number control, and the per-row dispatcher.
 
 #![allow(unused_imports)]
 
@@ -160,9 +160,9 @@ impl ImageViewer {
         let id = setting.id;
         let mut value = self.settings.values[id];
         let step = 10f64.powi(-(decimals as i32)) * 5.0;
-        // The number box is not limited to the slider range: typing 10000 into a slider-only
-        // setting (see `SettingKind::Int { slider_only }`) is how a value above the handy range is
-        // set. The registry clamps what the backend cannot hold, so the box can stay open.
+        // The number box is unbounded above for a slider-only setting (see
+        // `SettingKind::Int { slider_only }`): typing 10000 is how a value above the handy range
+        // is set; the registry only enforces `hard_min` (and u64 saturation) for those.
         let typed_max = if setting.slider_only() {
             f64::INFINITY
         } else {
@@ -249,9 +249,9 @@ impl ImageViewer {
         }
         let row_width = ui.available_width();
         // Fits the widest label of this tab, so labels are not cut while there is room. On a
-        // narrow dialog the label elides first, but only against what this row's control
-        // actually needs: holding the full controls minimum back for a 40 pt toggle elided
-        // labels while the space sat empty beside the toggle.
+        // narrow dialog the label elides first, but only against this row's control need:
+        // reserving SETTINGS_CONTROLS_MIN_WIDTH for a 40 px toggle elided labels while the
+        // space beside the toggle sat empty.
         let controls_min = match setting.control() {
             crate::settings_registry::RowControl::Toggle => 64.0,
             _ => SETTINGS_CONTROLS_MIN_WIDTH,

@@ -1,4 +1,5 @@
-//! Play/pause/volume vector icons.
+//! Video control button/glyph painting: primitive Play/Pause/Previous/Next vector icons,
+//! tile play and blocked-playback overlays, and the custom control button (Lucide volume/track art).
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Play/Pause/Previous/Next from rect-relative fractions via `fill_round_polygon`;
+    /// Volume*/AudioTracks/SubtitleTracks are a no-op here (Lucide-painted in the button).
     pub(crate) fn draw_video_control_vector_icon(
         painter: &egui::Painter,
         icon: VideoControlIcon,
@@ -75,9 +78,9 @@ impl ImageViewer {
         }
     }
 
-    /// Transparent monochrome play glyph for a video or animated-image tile: the transport
-    /// triangle alone, with no disc, tint or chrome behind it. `opacity_percent` (0-100) fades
-    /// the white glyph; the tile's own image is untouched.
+    /// Transparent monochrome play glyph centered on a video/animated-image tile: the transport
+    /// triangle alone (box side = min(w,h) * 0.28, clamped 32..72 px), no disc, tint or chrome.
+    /// `opacity_percent` clamps at 100 and scales the white alpha (rounded); tile image untouched.
     pub(crate) fn paint_tile_play_glyph(
         painter: &egui::Painter,
         rect: egui::Rect,
@@ -94,8 +97,8 @@ impl ImageViewer {
         );
     }
 
-    /// The play glyph's counterpart for a tile that must not play: an X in the same spot,
-    /// with a short reason under it when one is given and the tile is large enough.
+    /// Blocked-playback counterpart: a red `paint_unloadable_cross` X at tile center, plus an
+    /// optional grey `label` below it only when the tile is at least 96 px wide and 64 px high.
     pub(crate) fn paint_tile_playback_blocked_glyph(
         painter: &egui::Painter,
         rect: egui::Rect,
@@ -118,6 +121,9 @@ impl ImageViewer {
         }
     }
 
+    /// Custom-painted button: 18x18 icon slot (16 px Lucide rect), optional label after a 6 px
+    /// gap, min 32x24; visuals disabled / down or active / hovered / inactive. `active` = popup
+    /// open: picks active visuals and suppresses the tooltip.
     pub(crate) fn video_control_icon_button(
         ui: &mut egui::Ui,
         icon: VideoControlIcon,
@@ -181,8 +187,8 @@ impl ImageViewer {
             icon_size,
         );
 
-        // Volume and track buttons use Lucide artwork; every other transport
-        // glyph is drawn from primitives below.
+        // Volume/track icons are Lucide artwork; Play/Pause/Previous/Next come from the
+        // primitive drawing in `draw_video_control_vector_icon`.
         let text_color = visuals.fg_stroke.color;
         let lucide_rect = egui::Rect::from_center_size(
             icon_rect.center(),

@@ -1,4 +1,4 @@
-//! Public value types: seek mode, track info, subtitle selection, video frames.
+//! Public video value types: seek mode, tracks, selections, color, shared GPU handles, frames.
 
 #![allow(unused_imports)]
 
@@ -31,11 +31,14 @@ pub enum VideoSeekMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoTrackInfo {
+    /// 0-based dense track index (the legacy `current-audio`/`current-text` property value).
     pub index: i32,
     pub label: String,
+    /// playbin3 stream-collection id; `None` for legacy playbin tracks.
     pub(crate) stream_id: Option<String>,
 }
 
+/// Language group selecting a fallback `subtitle-font-desc` for playbin's text overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubtitleFontFallbackProfile {
     Cjk,
@@ -47,20 +50,18 @@ pub(crate) enum SubtitleFontFallbackProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoSubtitleSelection {
-    /// Subtitles hidden: `PLAY_FLAG_TEXT` is cleared. On legacy `playbin` that also tears the
-    /// text branch down, so the next `Embedded` pick rebuilds the pipeline.
+    /// Hidden. Clears `PLAY_FLAG_TEXT` when on: legacy `playbin` then drops the text streams,
+    /// so only a later bitmap `Embedded` pick rebuilds (`playbin3` keeps them; app-drawn never).
     Off,
-    /// Embedded track by its 0-based position in [`VideoPlayer::embedded_subtitle_tracks`].
+    /// Embedded track by its 0-based track index in [`VideoPlayer::embedded_subtitle_tracks`].
     Embedded(i32),
-    /// External sidecar file, parsed and drawn by the app against the frame clock. Selecting
-    /// one never rebuilds or flush-seeks the pipeline.
+    /// External sidecar, parsed/drawn by the app against the frame clock. Selecting one never
+    /// rebuilds or flush-seeks the pipeline (only switches playbin's text output off if on).
     External(PathBuf),
 }
 
-/// Audio output selection: `Off` (silenced) or one track by its 0-based index.
-///
-/// Replaces the overloaded `-1` sentinel, which meant "Off", "clear the property" and
-/// GStreamer's own "auto" at once.
+/// Audio output selection: `Off` (silenced) or one track's 0-based index. Replaces the
+/// overloaded `-1` sentinel that meant Off / clear the property / GStreamer auto at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoAudioSelection {
     Off,
@@ -106,13 +107,9 @@ pub enum SharedGpuBackend {
     D3D11,
 }
 
-/// Safe wrapper for an NT shared GPU texture handle backed by a live `gst::Sample`.
-///
-/// Keeping `sample` alive prevents GStreamer's buffer pool from recycling or overwriting the
-/// GPU texture while `wgpu` renders it. Both `gst_d3d12_memory_get_nt_handle` and
-/// `gst_d3d11_memory_get_nt_handle` return handles owned by `GstMemory` (caller must not
-/// `CloseHandle`), so `owns_handle` is `false` for those APIs and `Drop` closes the handle
-/// only when `owns_handle` is `true`.
+/// NT shared GPU texture handle backed by a live `gst::Sample` (keeps the buffer pool from
+/// recycling the texture while `wgpu` reads it). The D3D12/D3D11 getters return `GstMemory`-
+/// owned handles: in-tree producers set `owns_handle = false`; only `true` makes `Drop` close it.
 pub struct SharedGpuVideoFrame {
     pub backend: SharedGpuBackend,
     pub nt_handle: usize,
@@ -128,6 +125,10 @@ impl Drop for SharedGpuVideoFrame {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         if self.owns_handle && self.nt_handle != 0 {
+            // SAFETY: `Drop` runs once and `owns_handle` is the caller's promise that
+            // `nt_handle` is a live, owned, not-yet-closed Win32 handle (in-tree producers
+            // set it false so GStreamer keeps ownership); zero is excluded above,
+            // `CloseHandle` is thread-agnostic, and its failure is ignored.
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(
                     windows::Win32::Foundation::HANDLE(self.nt_handle as *mut _),
@@ -180,7 +181,7 @@ pub enum VideoPixelFormat {
     SharedGpu(Arc<SharedGpuVideoFrame>),
 }
 
-/// Video frame data extracted from GStreamer
+/// Decoded video frame; producers leave `pixels` empty for `SharedGpu` (data is in the handle).
 #[derive(Clone)]
 pub struct VideoFrame {
     pub pixels: Bytes,
@@ -190,12 +191,13 @@ pub struct VideoFrame {
     pub display_width: u32,
     /// Square-pixel display height (accounts for non-1:1 pixel aspect ratio).
     pub display_height: u32,
+    /// Stream-time PTS (container start/edit list applied by the sample segment), if any.
     pub pts: Option<Duration>,
     pub pixel_format: VideoPixelFormat,
 }
 
 impl VideoFrame {
-    /// Square-pixel display dimensions for layout and rendering.
+    /// Square-pixel display dimensions; falls back to `(width, height)` if either is 0.
     pub fn display_dimensions(&self) -> (u32, u32) {
         if self.display_width > 0 && self.display_height > 0 {
             (self.display_width, self.display_height)
@@ -204,8 +206,9 @@ impl VideoFrame {
         }
     }
 
-    /// Returns `true` when the frame holds a valid pixel payload or shared GPU texture handle
-    /// matching its declared `width`, `height`, and `pixel_format`.
+    /// Structural check before reading/uploading: RGBA `pixels.len() >= w*h*4`; NV12 both
+    /// last-row bounds fit (`y_stride >= w`, `uv_stride >= ceil(w/2)*2`, no plane-overlap
+    /// check); SharedGpu non-zero handle with matching `width`/`height` and BGRA format.
     pub fn has_valid_pixels(&self) -> bool {
         if self.width == 0 || self.height == 0 {
             return false;

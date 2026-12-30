@@ -9,8 +9,7 @@ use crate::prelude::*;
 /// tile squirm while dragging and then collapse the instant an extra column fitted.
 pub(crate) const STASH_TILE_SIDE: f32 = 176.0;
 
-/// Background thumbnail loads a single frame may start. They only queue a request; the decode
-/// happens on the thumbnail worker, so this just paces the queue while scrolling.
+/// Background thumbnail requests one frame may start (decode runs on the thumbnail worker).
 pub(crate) const STASH_THUMBNAIL_LOADS_PER_FRAME: usize = 4;
 
 /// Constant gap between tiles. It must not absorb the leftover width: gaping it out slid every
@@ -114,11 +113,10 @@ impl ImageViewer {
             if ctx.input(|input| input.viewport().close_requested()) {
                 close_window = true;
             }
-            // A reused viewport id ignores the builder size and position, so both are re-sent
-            // for a few frames until the native window settles on them. A remembered rectangle
-            // is written straight to the window in physical pixels instead: a point position
-            // would be converted with the scale of whichever monitor the window was created on,
-            // which is how a stash left on the second monitor came back on the first one.
+            // A reused viewport id ignores the builder size/position, so both are re-sent until
+            // the native window settles. A remembered rectangle goes straight to the native
+            // window in physical pixels: a point position takes the scale of whichever monitor
+            // created the window, which moved a stash left on another monitor back to this one.
             if 0 < self.stash.place_frames {
                 if self.place_stash_window_natively(&placement) {
                     // Written in physical pixels: nothing left to assert, and the next frame can
@@ -232,9 +230,9 @@ impl ImageViewer {
         }
     }
 
-    /// Filter box on the left, then the chips, file count and the details toggle on the right.
-    /// The buttons win the width fight: the filter box is measured against them and gives up its
-    /// pixels first, so the two groups never overlap at the minimum window width.
+    /// Filter box left; right-to-left on the right: Peek, Details toggle, file count, chips.
+    /// The right group is measured first and the filter box shrinks toward
+    /// `STASH_SEARCH_MIN_WIDTH`, so the groups do not overlap at the minimum window width.
     fn draw_stash_command_bar(&mut self, ui: &mut egui::Ui) {
         let chips = self.stash_chip_actions();
         let (details_label, details_kind) = if self.stash.details_open {
@@ -434,10 +432,9 @@ impl ImageViewer {
         let viewport_height = ui.available_height().max(64.0);
         let rows_visible = ((viewport_height + gap) / (tile + gap)).floor().max(1.0) as usize;
 
-        // Rubber band: press anywhere in the gallery, follow the pointer even outside it, and
-        // resolve against the tiles recorded by the previous frame. The scroll bar's slot is
-        // left out: a drag that starts on the thumb scrolls the gallery, and reading it as a
-        // band also cleared the selection the moment the thumb was pressed.
+        // Rubber band: press in the gallery (not the scrollbar slot: a press on the thumb
+        // scrolls, and reading it as a band cleared the selection), follow the pointer even
+        // outside it, resolve against the previous frame's tile rects.
         let mut marquee_rect = ui.available_rect_before_wrap();
         marquee_rect.max.x -= STASH_SCROLLBAR_ALLOWANCE;
         self.stash.box_swallowed_click = false;
@@ -570,7 +567,7 @@ impl ImageViewer {
             // The rows that were skipped below are reserved as one block of empty space, so the
             // scroll extent is the whole grid no matter which rows are built this frame. The
             // trailing gap is included because the last built row does not add one. Setting the
-            // height instead would do: egui measures a min rect from the content origin, so it
+            // height instead would not work: egui measures a min rect from the content origin, so it
             // added the skipped rows a second time and the scrollbar thumb stopped halfway down
             // while the grid had already reached its end.
             ui.add_space((total_rows - last_row) as f32 * row_stride + gap);
@@ -746,7 +743,7 @@ impl ImageViewer {
         rect
     }
 
-    /// Hover card: name, size/dimension chips, then the whole path and the extension.
+    /// Hover card: name, size and dimensions chips, then the full path (name + extension).
     fn draw_stash_tile_tooltip(&self, response: egui::Response, path: &PathBuf) {
         let info = self.stash_item_info(path);
 
@@ -814,10 +811,9 @@ impl ImageViewer {
                 let mut details_loads = 1usize;
                 let preview = self.stash_thumbnail_texture(&path, &mut details_loads, None);
 
-                // The image takes every pixel the column can give it and its height is capped
-                // at whatever is left of the window once the caption and the metadata are
-                // measured: growing the window grows the image, shrinking the window shrinks
-                // it, and the details never scroll out of reach.
+                // Image takes the column width; its height is capped at what remains after the
+                // caption reserve, so growing the window grows it and the caption never scrolls
+                // out of reach.
                 let layout_path = path.to_string_lossy().to_string();
                 let reserve = modal_details_caption_height(ui, &info, &layout_path);
                 let available = ui.available_size();
@@ -844,9 +840,8 @@ impl ImageViewer {
                     palette.content,
                     Some(palette.border),
                 );
-                // The tile thumbnail stretched over this rectangle is the blurry fallback; the
-                // sharp texture is decoded for this exact painted size and takes over once it
-                // is ready.
+                // The stretched tile thumbnail is the blurry fallback; the sharp texture for
+                // this painted size takes over once decoded.
                 let inner = preview_rect.shrink(8.0);
                 let sharp = self.ensure_stash_details_texture(ctx, &path, inner.size());
                 if let Some((texture_id, size)) = sharp.or(preview) {
@@ -867,12 +862,10 @@ impl ImageViewer {
     }
 }
 
-/// A path label whose directory is emphasised and whose file name stays as it is: everything up
-/// to and including the last separator is bold, the name and extension are not.
-///
-/// epaint ships no bold face, so the emphasis is painted the way print did it: a second pass of
-/// the same layout, a fraction of a point away. Only the directory is inked in that pass (the
-/// file name is transparent), and the characters are the same, so both passes wrap identically.
+/// Path label with the directory emphasised (everything through the last separator is inked,
+/// the name stays `text_dim`). epaint has no bold face: the directory is painted a second time
+/// 0.45/0.35 pt away with the name transparent, and both passes share the same characters and
+/// layout so they wrap identically.
 fn stash_path_label(ui: &mut egui::Ui, path: &str, size: f32) {
     let palette = ui_palette_for_ui(ui);
     let primary = path_layout_job(ui, path, size, palette.text_dim);
@@ -887,7 +880,8 @@ fn stash_path_label(ui: &mut egui::Ui, path: &str, size: f32) {
     );
 }
 
-/// One text run per path part, bold for the directory and `file_color` for the name.
+/// One text run per path part: directory (with its trailing separator) in `text_strong`, name
+/// in `file_color`.
 fn path_layout_job(
     ui: &egui::Ui,
     path: &str,
@@ -897,7 +891,7 @@ fn path_layout_job(
     let palette = ui_palette_for_ui(ui);
     let wrap_width = (ui.available_width() - ui.spacing().item_spacing.x).max(24.0);
     let font = egui::FontId::proportional(size);
-    // The separator belongs to the directory: `D:\Images\` rather than `D:\Images`.
+    // The split follows the last separator, so the separator belongs to the directory run.
     let split = path.rfind(['\\', '/']).map(|index| index + 1).unwrap_or(0);
 
     let mut job = egui::text::LayoutJob::default();
@@ -932,7 +926,8 @@ fn modal_details_caption_height(
     path_label: &str,
 ) -> f32 {
     let spacing = ui.spacing().item_spacing.y;
-    // Five gaps: the three explicit ones plus the item spacing every widget below adds.
+    // Three explicit gaps (10/7/4) plus 4 item spacings: preview, name, chips and path each
+    // advance the vertical cursor by `item_spacing.y`.
     let mut height = 10.0 + 7.0 + 4.0 + spacing * 4.0;
     height += wrapped_label_height(ui, &info.display_name, 13.5);
     height += metadata_chip_row_height(ui, &info.file_size_label, &info.dimensions_label);
@@ -988,7 +983,7 @@ fn wrapped_label_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
     ui.fonts_mut(|fonts| fonts.layout_job(job).rect.width())
 }
 
-/// Square icon chip for the command bar: the icon carries the action, the hover text explains
+/// Icon chip (28x24) for the command bar: the icon carries the action, the hover text explains
 /// it.
 fn stash_chip_button(ui: &mut egui::Ui, action: StashAction) -> egui::Response {
     let palette = ui_palette_for_ui(ui);

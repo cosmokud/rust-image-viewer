@@ -32,15 +32,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// What the viewer currently shows. One `demand` call replaces the hand-sequenced
-/// visible-count + dimension-probe + preload + cache-budget sequence that used to live in main.rs.
+/// What the viewer currently shows; one `MangaLoader::demand` call consumes it and derives the
+/// LOD, probe/preload windows and cache-capacity/pin plan.
 pub struct Demand<'a> {
     pub image_list: &'a [PathBuf],
     pub layout: MangaLayoutMode,
     /// Index at the viewport top; anchors the probe and preload windows.
     pub anchor_index: usize,
     pub visible_indices: &'a [usize],
-    /// Whole-page count for the viewport when it differs from `visible_indices` (strip fallback).
+    /// Viewport page count; `cache_capacity_target` uses `max(this, visible_indices.len())`.
     pub visible_page_count: usize,
     /// Long-strip fractional viewport coverage; None for grid layouts.
     pub strip_visible_item_equivalent: Option<f32>,
@@ -52,9 +52,11 @@ pub struct Demand<'a> {
     pub force_triangle_filters: bool,
     pub masonry_rows: usize,
     pub zoom: f32,
-    /// Scrolling up or backward velocity (probe window bias).
+    /// Viewport moving toward lower indices; biases preload direction and priorities.
     pub moving_up: bool,
+    /// Active scroll/navigation: skips stamp re-arm and uses the smaller NAV capacity budget.
     pub navigation_active: bool,
+    /// Floor the capacity hint at 7/8 of `previous_cache_capacity` (or visible count).
     pub preserve_recent_cache: bool,
     /// Capacity from the previous demand; used by the retain floor.
     pub previous_cache_capacity: usize,
@@ -64,19 +66,16 @@ impl Demand<'_> {
     /// Media items that fill one viewport: the unit the drop radius is measured in.
     pub(crate) fn screen_items(&self) -> usize {
         match self.strip_visible_item_equivalent {
-            // Strip: fractional coverage, so three half-visible tall pages count as ~1.5 screens.
+            // Strip: fractional coverage, so three half-visible tall pages (~1.5) ceil to 2 screens.
             Some(equivalent) if equivalent.is_finite() => equivalent.ceil().max(1.0) as usize,
             _ => self.visible_indices.len().max(1),
         }
     }
 }
 
-/// What the viewport shows, expressed for the decode scheduler.
-///
-/// This is the whole input of the screen-priority policy: which indices are on screen (in the
-/// order they should be decoded), which way the viewport is moving, and how far away is "too
-/// far". The loader turns it into priorities and into the keep window that pending work is
-/// dropped outside of.
+/// Screen-priority policy input: on-screen indices in serve order, movement direction, and the
+/// screen-size unit for the keep window. `priority_for` turns it into priorities and `keep_window`
+/// into the half-open range pending work is dropped outside of.
 pub(crate) struct ScreenView<'a> {
     /// On-screen indices in serve order: the tile the viewport needs next comes first.
     /// Empty for a jump prime, where only `anchor` matters.
@@ -123,12 +122,9 @@ impl ScreenView<'_> {
             .collect()
     }
 
-    /// Decode priority for `index`.
-    ///
-    /// On-screen tiles own the negative band, ordered by `rank`, so the tile the viewport is
-    /// about to need starts first. Everything else sits in the speculative band by distance from
-    /// the viewport edge, with the scroll direction breaking ties: the runway ahead beats the
-    /// region already passed.
+    /// Decode priority for `index`: on-screen tiles own the negative band ordered by `rank` (next-needed
+    /// first); speculative work is distance from the viewport edge, with the runway ahead beating the
+    /// region already passed as the scroll-direction tiebreak.
     pub(crate) fn priority_for(&self, index: usize, rank: &HashMap<usize, i32>) -> i32 {
         // A prime describes a destination the viewport is travelling to: it must beat even the
         // tiles still on screen, because those are about to be replaced.
@@ -174,10 +170,11 @@ impl ScreenView<'_> {
     }
 }
 
-/// Loader-side answers for `Demand`. main.rs applies them to its texture cache.
+/// Loader-side answers for `Demand`; the app applies them.
 pub struct DemandPlan {
-    /// Prefetch sizing hint only: it no longer bounds how many textures are retained.
+    /// Capacity hint for `visible_page_count`/retain floor; does not bound retained textures.
     pub cache_capacity: usize,
+    /// Visible indices the texture cache must pin.
     pub pinned_indices: Vec<usize>,
 }
 
@@ -200,13 +197,13 @@ pub struct Backlog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryRepair {
     None,
-    /// Quality upgrade: drop loaded bookkeeping but keep in-flight requests.
+    /// Quality upgrade: `forget_indices` clears loaded+retry state (and retry ceiling), keeps in-flight.
     ForceReload,
-    /// Stall heal: drop in-flight bookkeeping too so the placeholder can re-request.
+    /// Stall heal: `reset_index_state_for` clears loading/loaded/retry/probe; skipped during backoff.
     ResetState,
 }
 
-/// A visible-item repair request; the retry params every caller used to pass by hand.
+/// Visible-item repair request; retry params for `retry_visible` / `request_visible_retry`.
 pub struct VisibleRetry<'a> {
     pub image_list: &'a [PathBuf],
     pub index: usize,

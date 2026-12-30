@@ -1,4 +1,4 @@
-//! Breadcrumb segments and child-directory listings.
+//! Folder-navigation helpers: breadcrumb child-directory popups + drive roots, and history trimming.
 
 #![allow(unused_imports)]
 
@@ -87,7 +87,7 @@ impl ImageViewer {
         children
     }
 
-    /// Label a child-folder list shows for `dir`.
+    /// Leaf name for a child row; falls back to the full display path for drive roots / empty names.
     pub(crate) fn breadcrumb_child_label(dir: &Path) -> String {
         dir.file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -95,9 +95,9 @@ impl ImageViewer {
             .unwrap_or_else(|| dir.display().to_string())
     }
 
-    /// Width the child-folder list needs for `dirs`: its own longest label. The popup sets this
-    /// itself because egui keeps a popup area's width while it stays open, and a list that fits
-    /// its own names must not inherit another parent's width.
+    /// Width for a child-folder popup: widest label (or "No subfolders") + 2x button_padding.x.
+    /// Per-parent because egui keeps a popup's width while open; sharing one would leak the
+    /// widest parent into every list.
     pub(crate) fn breadcrumb_child_popup_width(ui: &egui::Ui, dirs: &[PathBuf]) -> f32 {
         let widest = if dirs.is_empty() {
             Self::breadcrumb_label_width(ui, "No subfolders")
@@ -108,7 +108,7 @@ impl ImageViewer {
                 .fold(0.0, f32::max)
         };
 
-        // Row padding. The list's scroll bar floats over the rows, so it needs no width.
+        // 2x button padding only: egui's default floating scroll bar overlays the rows and allocates no width.
         widest + ui.spacing().button_padding.x * 2.0
     }
 
@@ -127,6 +127,7 @@ impl ImageViewer {
             return;
         }
 
+        // Front-drain the oldest overflow entries and shift/clamp the cursor to the same entry.
         let overflow =
             self.folder_navigation_history.len() - Self::FOLDER_NAVIGATION_HISTORY_MAX_ENTRIES;
         self.folder_navigation_history.drain(0..overflow);

@@ -1,4 +1,5 @@
-//! Loader tests (decode limits, disposal, ordering).
+//! Loader tests: decode budgets and the large-decode gate, GIF/WebP/APNG animation paths,
+//! streaming, sanitizing and the direct zune-jpeg/zune-png decoders.
 
 #![allow(unused_imports)]
 #![allow(dead_code)]
@@ -39,9 +40,8 @@ pub(crate) fn unique_temp_dir(prefix: &str) -> PathBuf {
     path
 }
 
-/// Tests that publish the process-wide decode limits (ceiling, large-decode threshold, RAM guard)
-/// take this lock first. The limits are atomics shared by the whole test binary, so a sibling test
-/// running in parallel would otherwise decide whether a file is allowed or refused.
+/// Serializes tests that publish process-wide decode limits (ceiling, large-decode threshold,
+/// RAM guard); the atomics are shared, so parallel siblings could otherwise flip the outcome.
 pub(crate) fn decode_limit_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -69,7 +69,7 @@ pub(crate) fn decode_budget_rejects_bomb_dimensions_before_allocating() {
         decode_budget_error(16_000, 16_001).is_some(),
         "above the ceiling is not"
     );
-    // Header-derived alloc budget can never exceed the fixed ceiling.
+    // Header-derived alloc budget is clamped to the live RGBA ceiling (and the 256 MiB floor).
     assert!(decode_alloc_budget(20_000, 20_000) <= max_decoded_rgba_bytes());
     assert!(decode_alloc_budget(1, 1) >= 256 * 1024 * 1024);
 }
@@ -78,8 +78,7 @@ pub(crate) fn decode_budget_rejects_bomb_dimensions_before_allocating() {
 /// is clamped where it is published — a corrupt preset cannot unlock unlimited decoding.
 #[test]
 pub(crate) fn decode_budget_follows_the_configured_megapixel_ceiling() {
-    // The ceiling is process-wide, so this test restores it instead of reading it: whatever a
-    // sibling test left behind must not decide what this one asserts.
+    // The ceiling is process-wide: restore it, or whatever a sibling left decides this test.
     let _limits = decode_limit_guard();
     set_max_decoded_pixels(DEFAULT_MAX_DECODED_PIXELS);
 
@@ -105,8 +104,7 @@ pub(crate) fn decode_budget_follows_the_configured_megapixel_ceiling() {
         "200 MP is the boundary, not a suggestion"
     );
 
-    // A deliberately typed value is honoured too: the ceiling is whatever the setting says, so a
-    // 10000 MP limit allows a 10000 MP header (the fixed 4 GiB allocation cap is gone as well).
+    // The ceiling follows the setting: 10000 MP admits a 10000 MP header and budgets past 4 GiB.
     set_max_decoded_pixels(10_000 * MEGAPIXEL);
     let sized = decode_budget_error(100_000, 100_000);
     assert!(
@@ -126,7 +124,7 @@ pub(crate) fn decode_budget_follows_the_configured_megapixel_ceiling() {
         "the allocation ceiling must follow the setting, not a constant"
     );
 
-    // Only the absolute backstop clamps, and it sits far above the slider range.
+    // Only the absolute backstop (1,000,000 MP) clamps; it sits far above the slider range.
     assert_eq!(clamp_decoded_pixels(u64::MAX), ABSOLUTE_MAX_DECODED_PIXELS);
     assert_eq!(clamp_decoded_pixels(0), 1);
     assert_eq!(clamp_decoded_pixels(256 * MEGAPIXEL), 256 * MEGAPIXEL);
@@ -134,6 +132,42 @@ pub(crate) fn decode_budget_follows_the_configured_megapixel_ceiling() {
 
     set_max_decoded_pixels(DEFAULT_MAX_DECODED_PIXELS);
     assert_eq!(max_decoded_pixels(), DEFAULT_MAX_DECODED_PIXELS);
+}
+
+/// A published ceiling under ~34 MP puts `max_decoded_rgba_bytes()` below the 256 MiB floor;
+/// `decode_alloc_budget` must cap the floor at the ceiling rather than invert `u64::clamp`.
+#[test]
+pub(crate) fn decode_alloc_budget_caps_the_floor_at_a_low_ceiling() {
+    // Restore the shipped default even on panic: the ceiling is process-wide, so a leaked
+    // 1/8 MP limit would make sibling tests fail for the wrong reason.
+    struct RestoreDefaultDecodeLimit;
+    impl Drop for RestoreDefaultDecodeLimit {
+        fn drop(&mut self) {
+            set_max_decoded_pixels(DEFAULT_MAX_DECODED_PIXELS);
+        }
+    }
+
+    let _limits = decode_limit_guard();
+    let _restore = RestoreDefaultDecodeLimit;
+    set_max_decoded_pixels(DEFAULT_MAX_DECODED_PIXELS);
+
+    for megapixels in [1u64, 8] {
+        set_max_decoded_pixels(megapixels * MEGAPIXEL);
+        assert!(
+            max_decoded_rgba_bytes() < MIN_DECODE_ALLOC_BYTES,
+            "{megapixels} MP must put the ceiling below the 256 MiB floor"
+        );
+        assert_eq!(
+            decode_budget_error(1, 1),
+            None,
+            "{megapixels} MP must admit a 1x1 header"
+        );
+        assert_eq!(
+            decode_alloc_budget(1, 1),
+            max_decoded_rgba_bytes(),
+            "{megapixels} MP must cap the floor at the ceiling"
+        );
+    }
 }
 
 /// The oversized-decode gate must be a no-op for ordinary photos and bounded above the
@@ -178,7 +212,7 @@ pub(crate) fn large_decode_gate_only_covers_oversized_images() {
     );
     set_large_decode_threshold_megapixels(DEFAULT_LARGE_DECODE_THRESHOLD_MP);
 
-    // Default: one permit, so a second oversized decode waits.
+    // One permit: ordinary sizes take None; a gated size holds one running permit, freed on drop.
     let gate = Arc::new(LargeDecodeGate::new(1));
     assert!(
         gate.permit_for(1_000, 1_000).is_none(),
@@ -200,7 +234,7 @@ pub(crate) fn large_decode_gate_only_covers_oversized_images() {
     drop(second);
     assert_eq!(gate.running(), 0);
 
-    // A permit is released exactly once even when two threads let go together.
+    // A thread waiting on a full gate acquires and releases cleanly once the holder drops.
     let gate = Arc::new(LargeDecodeGate::new(1));
     let held = gate.permit_for(16_000, 16_000).expect("gated");
     std::thread::scope(|scope| {
@@ -213,8 +247,8 @@ pub(crate) fn large_decode_gate_only_covers_oversized_images() {
     assert_eq!(gate.running(), 0);
 }
 
-/// The RAM guard: a file that cannot fit in half of the available memory is refused with a
-/// message naming the setting, and a machine that cannot report memory never fails a load.
+/// The RAM guard: decodes whose RGBA+scratch exceeds half the available RAM (floor 384 MiB) are
+/// refused with a message naming the setting; unknown memory disables the guard.
 #[test]
 pub(crate) fn memory_guard_refuses_decodes_that_cannot_fit() {
     let _limits = decode_limit_guard();
@@ -222,21 +256,19 @@ pub(crate) fn memory_guard_refuses_decodes_that_cannot_fit() {
     set_memory_guard_enabled(true);
     set_available_memory_for_tests(Some(2 * 1024 * 1024 * 1024)); // 2 GiB free
 
-    // 174 MP needs ~665 MiB + scratch, comfortably inside half of 2 GiB.
+    // 174 MP: ~665 MiB RGBA + 64 MiB scratch = ~729 MiB, inside the 1 GiB allowance.
     assert_eq!(memory_budget_error(10_835, 16_097), None);
 
-    // 256 MP needs ~1 GiB of RGBA against a 1 GiB allowance: past it.
+    // 256 MP: ~977 MiB RGBA + 64 MiB scratch = ~1041 MiB > 1 GiB allowance.
     let err = memory_budget_error(16_000, 16_000).expect("1 GiB RGBA does not fit in 1 GiB");
     assert!(err.contains("Not enough free memory"), "{err}");
     assert!(err.contains("Settings -> Performance"), "{err}");
 
-    // Files at or below the threshold are never checked, however tight memory looks: a small
-    // decode is what the normal parallel path is for.
+    // 64 MiB available floors the allowance at 384 MiB; files <= 16 MP are never checked.
     set_available_memory_for_tests(Some(64 * 1024 * 1024));
     assert_eq!(memory_budget_error(4_000, 3_000), None);
     assert_eq!(memory_budget_error(4_000, 4_000), None);
-    // Above the threshold the floor (`MIN_DECODE_ALLOWANCE_BYTES`) still applies, so a 67 MP file
-    // is admitted and a 100 MP one (~464 MiB) is not.
+    // Above the threshold: 67 MP needs 320 MiB (admitted); 100 MP needs ~445 MiB (refused).
     assert_eq!(memory_budget_error(8_192, 8_192), None);
     assert!(
         memory_budget_error(10_000, 10_000).is_some(),
@@ -252,6 +284,7 @@ pub(crate) fn memory_guard_refuses_decodes_that_cannot_fit() {
     set_memory_guard_enabled(false);
     assert_eq!(memory_budget_error(16_000, 16_000), None);
 
+    // Restore the real memory query and guard for sibling tests.
     set_memory_guard_enabled(true);
     set_available_memory_for_tests(None);
 }
@@ -279,8 +312,7 @@ pub(crate) fn png_claiming_dimensions(width: u32, height: u32) -> (PathBuf, Path
 
 #[test]
 pub(crate) fn bomb_declared_png_is_rejected_without_decoding() {
-    // The bomb shape sits above the configured ceiling, so removing the fixed 4 GiB allocation cap
-    // cannot make it decode: the header check is what refuses it.
+    // 400 MP exceeds the 256 MP default ceiling: the header check refuses it before any decode.
     let _limits = decode_limit_guard();
     set_max_decoded_pixels(DEFAULT_MAX_DECODED_PIXELS);
 
@@ -326,13 +358,14 @@ pub(crate) fn large_but_allowed_image_still_decodes_and_resizes() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// A real GIF stream, encoded frame by frame, with a controllable tail cut.
+/// Write `frames` blank (all-zero RGBA) 32x32 GIF frames (infinite repeat); frame `i` delay
+/// `max(i,1)*4` cs.
 pub(crate) fn write_gif(path: &Path, frames: u16) {
     write_gif_sized(path, frames, 32);
 }
 
-/// [`write_gif`] at a chosen square size: large enough that the estimated decoded size
-/// crosses the full-decode budget and the loader picks windowed storage.
+/// [`write_gif`] at a chosen square side; callers use `side=1024, frames=130` (~1.02 GiB estimate)
+/// to exceed the 1 GiB full-decode budget and force GifWindow storage.
 pub(crate) fn write_gif_sized(path: &Path, frames: u16, side: u16) {
     let mut file = fs::File::create(path).unwrap();
     let mut encoder = gif::Encoder::new(&mut file, side, side, &[]).unwrap();
@@ -439,8 +472,8 @@ pub(crate) fn truncated_gif_window_reseek_does_not_turn_into_an_error() {
     let root = unique_temp_dir("image_loader_truncated_gif_window");
     fs::create_dir_all(&root).unwrap();
     let path = root.join("long_cut.gif");
-    // Sized so the estimated decoded size crosses the full-decode budget:
-    // `load_gif` picks windowed storage (130 frames x 1024x1024 x 8 B > 1 GiB).
+    // 130 frames x 1024x1024 x 8 B (~1.02 GiB) exceeds the 1 GiB full-decode budget, so the
+    // loader picks 72-frame GifWindow storage.
     write_gif_sized(&path, 130, 1024);
     truncate_tail(&path, 40);
 
@@ -467,8 +500,8 @@ pub(crate) fn gif_window_crossing_uses_background_prefetch() {
     let root = unique_temp_dir("image_loader_gif_window_prefetch");
     fs::create_dir_all(&root).unwrap();
     let path = root.join("prefetch.gif");
-    // Sized so the estimated decoded size crosses the full-decode budget:
-    // `load_gif` picks windowed storage (130 frames x 1024x1024 x 8 B > 1 GiB).
+    // 130 frames x 1024x1024 x 8 B (~1.02 GiB) exceeds the 1 GiB full-decode budget, so the
+    // loader picks 72-frame GifWindow storage.
     write_gif_sized(&path, 130, 1024);
 
     let mut loaded = LoadedImage::load_with_max_texture_side(
@@ -759,11 +792,9 @@ pub(crate) fn downscaled_static_load_keeps_source_display_dimensions() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// End-to-end proof for the reported bug: a JPEG whose header declares more than the old fixed
-/// 64 MP ceiling must decode, not fall back to the placeholder.
-///
-/// A real 150-200 MP photo cannot live in the repo, so the file is generated here: a flat 8216 x
-/// 8216 (67.5 MP) JPEG is enough to cross the ceiling and still encodes in well under a second.
+/// End-to-end proof that a JPEG above the old 64 MP ceiling decodes, not a placeholder. A flat
+/// 8216 x 8216 (67.5 MP) JPEG is generated: above the 16 MP gate and old ceiling, under the
+/// default 256 MP ceiling, and still encodes in well under a second.
 #[test]
 pub(crate) fn oversized_jpeg_decodes_and_downscales() {
     const SIDE: u32 = 8_216; // 67.5 MP: past the old 64 MP ceiling and past the gate threshold
@@ -772,8 +803,7 @@ pub(crate) fn oversized_jpeg_decodes_and_downscales() {
     fs::create_dir_all(&root).unwrap();
     let path = root.join("oversized.jpg");
 
-    // zune-* is what the app itself decodes JPEG with; using its sibling encoder keeps the
-    // fixture honest (no new dev-dependency) and avoids re-materialising the pixel buffer.
+    // zune-jpeg is the app's JPEG decoder; its sibling encoder keeps the fixture honest.
     {
         use zune_core::colorspace::ColorSpace;
         use zune_image::codecs::jpeg::JpegEncoder;
@@ -823,8 +853,7 @@ pub(crate) fn oversized_jpeg_decodes_and_downscales() {
 /// `RIV_BIG_SAMPLE=<path> cargo test real_oversized_sample -- --ignored --nocapture`
 ///
 /// The sample used while fixing this was a 10835 x 16097 (174 MP) baseline JPEG from Wikimedia
-/// Commons. It is not committed, so the test is `#[ignore]`d and skips silently without the env
-/// var.
+/// Commons (not committed). `#[ignore]`d; without the env var it prints a skip note and returns.
 #[test]
 #[ignore]
 pub(crate) fn real_oversized_sample_loads() {
@@ -904,7 +933,7 @@ pub(crate) fn rotate_updates_both_pixels_and_color_image() {
     );
 }
 
-/// A real animated WebP, built by libwebp's animation encoder at test time.
+/// A real animated WebP from libwebp's animation encoder at test time; `None` on encoder failure.
 fn animated_webp_bytes(frames: usize) -> Option<Vec<u8>> {
     use webp_animation::prelude::*;
 
@@ -920,7 +949,7 @@ fn animated_webp_bytes(frames: usize) -> Option<Vec<u8>> {
         .map(|data| data.to_vec())
 }
 
-/// Start offsets of every `ANMF` chunk in a WebP.
+/// Start offsets of every `ANMF` chunk header (fourcc + size + payload, even-padded) in a WebP.
 fn anmf_chunk_offsets(bytes: &[u8]) -> Vec<usize> {
     let mut offsets = Vec::new();
     let mut offset = 12usize;
@@ -1170,6 +1199,42 @@ pub(crate) fn apng_probe_distinguishes_static_png() {
         .save(&still)
         .unwrap();
     assert!(!LoadedImage::is_animated_png(&still));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Hostile `IHDR`/`acTL` chunks shorter than the 8 payload bytes the walker reads must be
+/// rejected instead of underflowing `len - 8`.
+#[test]
+pub(crate) fn apng_probe_rejects_short_ihdr_and_actl_chunks() {
+    const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    let root = unique_temp_dir("image_loader_apng_short_chunks");
+    fs::create_dir_all(&root).unwrap();
+
+    // len = 0 IHDR: the arm used to read 8 dummy bytes as dimensions and underflow len - 8.
+    let short_ihdr = root.join("short_ihdr.png");
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&[0u8; 16]);
+    fs::write(&short_ihdr, bytes).unwrap();
+    assert_eq!(LoadedImage::apng_canvas_info(&short_ihdr), None);
+    assert!(!LoadedImage::is_animated_png(&short_ihdr));
+
+    // Valid IHDR followed by len = 4 acTL: the acTL arm must reject the short chunk too.
+    let short_actl = root.join("short_actl.png");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&8u32.to_be_bytes());
+    ihdr.extend_from_slice(&8u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    bytes.extend_from_slice(&test_png_chunk(b"IHDR", &ihdr));
+    bytes.extend_from_slice(&4u32.to_be_bytes());
+    bytes.extend_from_slice(b"acTL");
+    bytes.extend_from_slice(&[0u8; 8]);
+    fs::write(&short_actl, bytes).unwrap();
+    assert_eq!(LoadedImage::apng_canvas_info(&short_actl), None);
+    assert!(!LoadedImage::is_animated_png(&short_actl));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1426,6 +1491,8 @@ fn write_test_png(
     fs::write(path, png).unwrap();
 }
 
+/// Compare direct jpeg/png decode with `zune_image_rgba_reference`; `expect_direct` says whether
+/// the direct path must return pixels or `None`. `decode_static_with_zune_limits` must match too.
 fn assert_direct_matches_reference(
     path: &Path,
     expect_direct: bool,

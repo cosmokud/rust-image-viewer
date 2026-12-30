@@ -41,18 +41,17 @@ pub struct VideoPlayer {
     pub(crate) original_height: u32,
     pub(crate) has_output_dimensions: bool,
     pub(crate) last_frame_pts: Option<Duration>,
-    // TTL cache for position queries: querying a GStreamer pipeline can block (wedged
-    // decoder), so we run queries on a helper thread and reuse the last good value for
-    // a short interval to keep per-frame UI polling cheap.
+    // TTL cache for position queries: querying GStreamer can block (a wedged decoder), so
+    // queries run on a helper thread and the last result (including `None`) is reused for
+    // 100 ms to keep per-frame UI polling cheap.
     pub(crate) last_position: Cell<Option<(Instant, Option<Duration>)>>,
-    /// Target of the most recent seek and when it was sent. While the seek flushes
-    /// and prerolls, pipeline position queries answer 0 or nothing, which flashed
-    /// seekbar thumbs to the left edge after every commit seek; `position()`
-    /// serves this target until a real query lands near it (or it ages out).
+    /// Target of the most recent seek and when it was sent. While the seek flushes and
+    /// prerolls, pipeline position queries answer 0 or nothing, which flashed seekbar thumbs
+    /// to the left edge after every commit seek; `position()` serves this target until a real
+    /// query lands within 1 s of it or 2.5 s pass (`seek_corrected_position`).
     pub(crate) seek_target: Cell<Option<(Duration, Instant)>>,
-    /// True once the wedged pipeline was reported to the UI, so it surfaces once instead of
-    /// raising the same notice every frame. The wedge itself lives on [`VideoState`], shared
-    /// with the control thread.
+    /// True once the wedged pipeline was reported to the UI, so it surfaces once. The wedge
+    /// itself lives on [`VideoState`], shared with the control thread.
     pub(crate) wedged_reported: bool,
     // Timestamps used by `mark_wedged_if_stalled` to detect a frozen decoder while the
     // pipeline is nominally playing.
@@ -67,14 +66,13 @@ pub struct VideoPlayer {
     pub(crate) eos_seen: bool,
     /// Audio selection: the single source of truth for `Off` vs a real track index.
     pub(crate) audio_selection: VideoAudioSelection,
-    /// True until the user (or a migration) picks an audio track: `playbin`'s own default is
-    /// then adopted once the stream is known, so a container that marks track 1 as default is
-    /// not reported (and migrated) as `Track(0)`.
+    /// True until the user (or a migration) picks audio: `playbin`'s default is then adopted
+    /// once known, so a container defaulting to a later track is not migrated as `Track(0)`.
     pub(crate) audio_selection_is_default: bool,
     /// Subtitle selection: the single source of truth for `Off`/`Embedded`/`External`.
     pub(crate) subtitle_selection: VideoSubtitleSelection,
-    /// True until the user (or a migration) picks subtitles: the first embedded track is then
-    /// adopted as the selection once the stream is actually known.
+    /// True until the user (or a migration) picks subtitles: the embedded default
+    /// (`current-text` if it names a known track, else the first track) is adopted once known.
     pub(crate) subtitle_selection_is_default: bool,
     /// The sidecar selected for app-side rendering. `playbin` never gets a `suburi`: the
     /// cues are parsed here and drawn against the frame clock.
@@ -88,9 +86,9 @@ pub struct VideoPlayer {
     /// Sparse extraction of this file's embedded text subtitles, on its own thread: an
     /// embedded pick is then the same in-memory swap as a sidecar one.
     pub(crate) embedded_subtitle_cache: EmbeddedSubtitleCache,
-    /// True once `Off` cleared `PLAY_FLAG_TEXT` on a legacy `playbin`: that tears the text branch
-    /// down for good, so the next `Embedded` pick needs a rebuilt pipeline to render again (see
-    /// [`VideoPlayer::needs_subtitle_rebuild`]).
+    /// True once a pick cleared `PLAY_FLAG_TEXT` on a legacy `playbin`: that tears the text
+    /// branch down for good, so a bitmap `Embedded` pick that `playbin` must render needs a
+    /// rebuild (see [`VideoPlayer::needs_subtitle_rebuild`]); app-drawn text picks never do.
     pub(crate) text_branch_disabled: bool,
     /// Track lists survived from the last successful enumeration: `n-text` can read 0 for a
     /// frame around a flag change, and an emptied list would make the popup lose its rows.
@@ -98,15 +96,15 @@ pub struct VideoPlayer {
     pub(crate) subtitle_track_cache: RefCell<CachedTrackList>,
     /// Bumped on every stream-collection update; part of the track cache key.
     pub(crate) stream_collection_generation: u64,
-    /// Everything [`VideoPlayer::new`] was called with, so a text-branch rebuild can recreate
-    /// the same pipeline shape.
+    /// [`VideoPlayer::new`]'s arguments, refreshed by `rebuild_create_params` (live
+    /// volume/mute) before a rebuild.
     pub(crate) create_params: VideoCreateParams,
     pub(crate) stream_collection: Option<gst::StreamCollection>,
     pub(crate) selected_stream_ids: Vec<String>,
-    // `None` once dropped, which ends the control thread so it exits before teardown.
+    // Set to `None` first thing in `Drop`, ending the control thread before pipeline teardown.
     pub(crate) control_queue: Option<ControlQueue>,
     pub(crate) control_events: crossbeam_channel::Receiver<ControlEvent>,
-    /// Last failure reported by the control thread; the UI polls it for the error popup.
+    /// Last failure polled via `take_control_error`: command failure, wedge, or preroll bus error.
     pub(crate) control_error: Option<String>,
     /// A `MessageView::Error` seen on the bus during normal polling. Unlike `control_error`
     /// this never tears the player down; the UI shows it as a transient notice.
@@ -118,10 +116,10 @@ pub struct VideoPlayer {
     pub(crate) pending_subtitle_rebuild: Option<PendingSubtitleRebuild>,
 }
 
-/// A replacement pipeline for an embedded text branch, being built off the UI thread.
+/// A replacement pipeline rebuilding playbin's text branch for an embedded track, off the UI thread.
 pub(crate) struct PendingSubtitleRebuild {
-    /// The subtitle selection the replacement is built with. Only recovering an embedded text
-    /// branch needs a rebuild; external sidecars never do.
+    /// The selection the replacement is built with; only an embedded bitmap track playbin
+    /// must render needs a rebuild (`Off`, sidecars and app-drawn text never do).
     pub(crate) target_subtitle: VideoSubtitleSelection,
     pub(crate) result: crossbeam_channel::Receiver<Result<VideoPlayer, String>>,
     /// Set when this rebuild is superseded (dropped): its thread stops at the next checkpoint
@@ -135,7 +133,8 @@ impl Drop for PendingSubtitleRebuild {
     }
 }
 
-/// The arguments [`VideoPlayer::new`] built the pipeline from.
+/// The pipeline-shape arguments [`VideoPlayer::new`] used (no sidecar: `playbin` never gets a
+/// `suburi`), kept so a text-branch rebuild can recreate the same pipeline.
 #[derive(Debug, Clone)]
 pub(crate) struct VideoCreateParams {
     pub(crate) path: PathBuf,

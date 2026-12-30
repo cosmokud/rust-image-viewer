@@ -45,10 +45,11 @@ pub(crate) fn io_other_error(message: &'static str) -> io::Error {
 #[derive(Debug)]
 pub(crate) struct SizeLimitedFileBackend {
     pub(crate) inner: FileBackend,
-    // Shared with `MetadataCache`: the size gate reads it instead of stat'ing the file.
+    // Shared with `MetadataCache.file_len`; updated on len/set_len/write so gates skip stat.
     pub(crate) current_len: Arc<AtomicU64>,
-    // Atomically shared with the global config so the gate can be tightened live;
-    // currently only read at open/prune time (see `configure_metadata_cache_size_limit`).
+    // Open-time cap snapshot (0 = unlimited), NOT the global METADATA_CACHE_MAX_SIZE_BYTES:
+    // `exceeds_limit` reads it on every write/set_len, so reconfigure only affects cache-level
+    // gates and new opens until this backend is reopened.
     pub(crate) max_size_bytes: Arc<AtomicU64>,
 }
 

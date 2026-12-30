@@ -1,4 +1,4 @@
-//! FPS/diag overlays and per-frame stats.
+//! FPS sampling (`fps`) and per-frame diag trace stats (`frame_stats`); FPS overlay lives in `manga/visible_index.rs`.
 
 #![allow(unused_imports)]
 

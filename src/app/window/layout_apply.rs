@@ -1,4 +1,5 @@
-//! Applying floating/maximized/fullscreen layout to the current image.
+//! Maximized/fullscreen fit and display-move refit for the current media, plus the floating
+//! zoom spring animation.
 
 #![allow(unused_imports)]
 
@@ -22,6 +23,9 @@ impl ImageViewer {
         ctx.content_rect().size()
     }
 
+    /// Fit the current media's height into the maximized work area (a height-only fit; width
+    /// follows the aspect) and reset pan + zoom spring, so a maximize entry does not depend on
+    /// the lagging viewport rect.
     pub(crate) fn apply_maximized_layout_for_current_image(&mut self, ctx: &egui::Context) {
         self.offset = egui::Vec2::ZERO;
         self.zoom_velocity = 0.0;
@@ -42,10 +46,12 @@ impl ImageViewer {
         self.zoom_target = fit_zoom;
     }
 
+    /// Apply the solo fullscreen camera in priority order: parked reopen view for this exact
+    /// path, carried floating view (unless `force_fit`), per-image fullscreen memory, else default
+    /// fit. `force_fit` is cleared after fitting; manga modes return early (they own their camera).
     pub(crate) fn apply_fullscreen_layout_for_current_image(&mut self, ctx: &egui::Context) {
-        // This fits one image to the screen, which is the solo view's layout. The strip and the
-        // grid have their own camera: running it there scaled their columns by a single image's
-        // fit factor and left a black band on the right.
+        // Fits one image to the screen, the solo view's layout. Manga layouts have their own camera:
+        // running it there scaled columns by one image's fit factor and left a black band on the right.
         if !self.mode().is_solo() {
             return;
         }
@@ -55,8 +61,7 @@ impl ImageViewer {
             .as_ref()
             .is_some_and(|path| self.strip_open_force_fit_path.as_ref() == Some(path));
 
-        // A viewer closed on this very file comes back to the camera it was closed at, before the
-        // per-image memory or the default fit gets a say.
+        // A viewer closed on this exact file comes back to its closed camera before per-image memory/default fit.
         if self.restore_parked_fullscreen_view_pending {
             self.restore_parked_fullscreen_view_pending = false;
             if let Some((path, state)) = self.parked_fullscreen_view.clone() {
@@ -67,17 +72,17 @@ impl ImageViewer {
             }
         }
 
-        // A freshly carried floating view takes precedence over a stale fullscreen map entry.
+        // A freshly carried floating view wins over a stale fullscreen map entry, unless the
+        // strip asked to force-fit this open.
         if !force_fit {
             if self.apply_pending_floating_fullscreen_view_state() {
                 return;
             }
         }
 
-        // Check if we have a saved view state for this image (fullscreen per-image memory).
+        // Per-image fullscreen camera memory (restore returns false when absent).
         if let Some(path) = current_path.as_ref() {
             if self.restore_fullscreen_view_state(path) {
-                // State was restored, don't apply default layout
                 return;
             }
         }
@@ -88,7 +93,8 @@ impl ImageViewer {
         }
     }
 
-    /// Fits the solo image to the display the window is on, ignoring every remembered camera.
+    /// Fits the solo media to the display the window is on, ignoring every remembered camera
+    /// (also clears the view memory flag, pan and precise rotation).
     ///
     /// The fullscreen entry paths restore the camera an image was last looked at, which is a
     /// camera for the display it was looked at on: a window carried to a display of another size
@@ -98,7 +104,6 @@ impl ImageViewer {
         self.offset = egui::Vec2::ZERO;
         self.reset_precise_rotation();
 
-        // Get dimensions from either image or video
         if let Some((img_w, img_h)) = self.media_display_dimensions() {
             if img_w > 0 && img_h > 0 {
                 let target_bounds = self.fullscreen_fit_target_bounds(ctx);
@@ -112,12 +117,10 @@ impl ImageViewer {
         }
     }
 
-    /// The bounds a fullscreen fit is computed against, in points.
-    ///
-    /// A natively maximized window (native fullscreen transition or maximized floating entry)
-    /// is at the work area; otherwise the fit uses the actual fullscreen target rectangle of the
-    /// current display (the work area for windowed fullscreen with a visible taskbar, the whole
-    /// display for borderless fullscreen and for an auto-hide taskbar).
+    /// The bounds a fullscreen fit is computed against, in points. A natively maximized window
+    /// (native fullscreen transition or maximized floating entry) is at the work area; otherwise
+    /// the actual fullscreen target rect of the current display (work area for windowed fullscreen
+    /// with a visible taskbar, whole display for borderless or auto-hide taskbar).
     pub(crate) fn fullscreen_fit_target_bounds(&self, ctx: &egui::Context) -> egui::Vec2 {
         #[cfg(target_os = "windows")]
         if let Some(display) = self.current_display(ctx) {
@@ -140,13 +143,10 @@ impl ImageViewer {
         )
     }
 
-    /// Fits the media to the display a Win+Shift+arrow carried the fullscreen window to.
-    ///
-    /// A solo image is fitted without its remembered camera, which belongs to the display it came
-    /// from. The strip and the grid carry their own camera — row heights and column widths come
-    /// from the viewport size — so after the window arrives at another size the camera is still
-    /// framing the old display. Each layout is fitted again from the same entry point that fits it
-    /// on the way in, keeping the item being viewed.
+    /// Refit after Win+Shift+arrow carries the fullscreen window to another display. Solo fits
+    /// without its remembered camera (it belongs to the old display). Manga layouts derive their
+    /// camera from the viewport: grid (Masonry/Gallery) resets zoom to 1 and scrolls to the current
+    /// item; LongStrip refits height/scroll to the current media. Item index stays.
     pub(crate) fn refit_view_after_display_move(&mut self, ctx: &egui::Context) {
         if self.image_list.is_empty() {
             return;
@@ -176,6 +176,8 @@ impl ImageViewer {
         self.manga_update_current_index();
     }
 
+    /// Advance the floating zoom spring toward `zoom_target`; returns true while it must keep
+    /// repainting. Fullscreen, resize, deferred layout and zoom-stage frames pin the spring.
     pub(crate) fn tick_floating_zoom_animation(&mut self, ctx: &egui::Context) -> bool {
         if self.mode().is_fullscreen() {
             self.zoom_target = self.zoom;
@@ -183,9 +185,9 @@ impl ImageViewer {
             return false;
         }
 
-        // While resizing, waiting for a deferred floating layout or driving the layered zoom
-        // stage, do not mutate zoom via spring (except during a 1-frame keyboard-interrupt
-        // handoff where the keyboard action owns `zoom_target`).
+        // Resizing, a deferred floating layout, or the layered zoom stage owns zoom: collapse
+        // zoom_target to zoom and stop the spring. The 1-frame keyboard-interrupt handoff is
+        // exempt so the keyboard action keeps ownership of `zoom_target`.
         if self.is_resizing
             || self.pending_floating_layout.is_some()
             || (self.floating_zoom_stage_active() && !self.floating_zoom_key_interrupt_pending())
@@ -197,7 +199,6 @@ impl ImageViewer {
 
         let error = self.zoom_target - self.zoom;
 
-        // Snap threshold - if we're very close, just snap to target
         const SNAP_THRESHOLD: f32 = 0.0005;
         const VELOCITY_THRESHOLD: f32 = 0.001;
 
@@ -208,18 +209,11 @@ impl ImageViewer {
             return false; // Animation complete, no repaint needed
         }
 
-        // Critically-damped spring system for snappy, responsive animation
-        // This eliminates overshoot while providing immediate response
-        //
-        // Physics: critically damped when damping_ratio = 1.0
-        // x'' = -omega^2 * (x - target) - 2 * omega * x'
-        //
-        // Higher omega = faster response (snappier)
-        // speed=0 means instant snap, speed=1-10 provides smooth animation
+        // Critically damped spring (damping ratio 1, omega = speed * 2): no overshoot, and
+        // speed <= 0 snaps instantly. Higher speed = stiffer/faster spring.
 
         let speed = self.config.zoom_animation_speed;
 
-        // Speed 0 = instant snap
         if speed <= 0.0 {
             self.zoom = self.zoom_target;
             self.zoom_velocity = 0.0;
@@ -227,29 +221,22 @@ impl ImageViewer {
             return false;
         }
 
-        // Scale omega: speed=5 gives omega~10 (smooth), speed=10 gives omega~20 (snappy)
-        // Lower values = slower/smoother animation
         let omega = speed * 2.0;
         let omega_sq = omega * omega;
 
         let dt = ctx.input(|i| i.stable_dt).min(0.033); // Cap at ~30fps minimum for stability
 
-        // Semi-implicit Euler integration for stability:
-        // 1. Update velocity with spring force and damping
-        // 2. Update position with new velocity
+        // Semi-implicit Euler (velocity first, then position) is stable at this dt cap.
         let spring_force = omega_sq * error;
         let damping_force = 2.0 * omega * self.zoom_velocity;
 
-        // Acceleration = spring force - damping (critically damped: damping = 2*omega)
         let acceleration = spring_force - damping_force;
 
         self.zoom_velocity += acceleration * dt;
         self.zoom += self.zoom_velocity * dt;
 
-        // Clamp zoom to valid range
         self.zoom = self.clamp_zoom(self.zoom);
 
-        // Return whether animation needs to continue
         error.abs() > SNAP_THRESHOLD || self.zoom_velocity.abs() > VELOCITY_THRESHOLD
     }
 }

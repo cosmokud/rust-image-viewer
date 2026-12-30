@@ -1,9 +1,15 @@
 //! ICC profile summary via `moxcms`.
+//!
+//! The structured values are display-only; `profile_bytes` keeps the original blob
+//! byte-identical because the pixel pipeline re-parses it with `moxcms`.
 
 use moxcms::{ColorProfile, DataColorSpace, ProfileClass, ProfileText, RenderingIntent};
 
 use super::types::IccSummary;
 
+/// Returns `None` for profiles shorter than the 128-byte ICC header or ones `moxcms`
+/// rejects. `fields` lists `Description` first (when present), then the fixed attributes,
+/// then optional `DeviceModel`/`DeviceManufacturer`/`Copyright`.
 pub fn parse_icc(bytes: &[u8]) -> Option<IccSummary> {
     if bytes.len() < 128 {
         return None;
@@ -47,6 +53,9 @@ pub fn parse_icc(bytes: &[u8]) -> Option<IccSummary> {
     })
 }
 
+/// Flattens a `moxcms` text field: `Description` prefers `unicode_string` when non-empty,
+/// falling back to `ascii_string`, trimmed of NUL/space padding; `Localizable` values are
+/// joined with `" / "` (untrimmed).
 fn profile_text(text: &ProfileText) -> String {
     match text {
         ProfileText::PlainString(value) => value.clone(),
@@ -83,7 +92,7 @@ fn data_color_space_name(space: DataColorSpace) -> &'static str {
         DataColorSpace::Color3 => "3-color",
         DataColorSpace::Color4 => "4-color",
         other => {
-            // Remaining variants are multi-channel ink spaces.
+            // Color5..=Color15 (N-colorant ink spaces) and any future variants.
             let _ = other;
             "Other"
         }

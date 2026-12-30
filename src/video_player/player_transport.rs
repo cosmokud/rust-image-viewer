@@ -1,4 +1,4 @@
-//! Play/pause, position/duration, volume-neutral transport reads.
+//! Transport: play/pause (blocking + queued), control errors, buffering suppression, time reads.
 
 #![allow(unused_imports)]
 
@@ -24,7 +24,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 impl VideoPlayer {
-    /// Start playback
+    /// Blocking `Playing` transition bounded by `STATE_CHANGE_TIMEOUT`: timeout marks the pipeline
+    /// wedged; errors append the bus error text; success clears buffering/eos, arms stall timing
+    /// and calls `update_duration()`.
     pub fn play(&mut self) -> Result<(), String> {
         let pipeline = self.pipeline.clone();
         let state_result = run_gst_with_timeout("state-playing", STATE_CHANGE_TIMEOUT, move || {
@@ -42,8 +44,7 @@ impl VideoPlayer {
             }
         };
         if let Err(err) = result {
-            // State-change errors are often just a symptom. Try to extract the *real* reason
-            // from the bus (missing demuxer/decoder, invalid URI, missing device/sink, etc.).
+            // State-change errors are symptoms: pull the real bus reason (decoder, URI, sink...).
             let details = self.drain_bus_error_string();
             let message = match details {
                 Some(d) => format!("Failed to start playback: {} ({})", err, d),
@@ -59,23 +60,22 @@ impl VideoPlayer {
         self.last_frame_at.set(None);
         self.play_started_at.set(Some(Instant::now()));
 
-        // Try to get duration after starting
         self.update_duration();
 
         Ok(())
     }
 
-    /// The alpha-path error this player hit, if any; `None` once taken.
+    /// Alpha-path bus error recorded by bus error drains, if any; `None` once taken.
     pub fn take_alpha_decode_error(&mut self) -> Option<String> {
         self.alpha_decode_error.take()
     }
 
-    /// Report the alpha-path failure that playbin posts *after* a successful state change.
+    /// Catch the alpha-path bus error playbin posts after a successful state change.
     ///
-    /// The only signal is the bus, and it arrives while the load is still being accepted, so a
-    /// pass-through sync handler records it without consuming any message (the app's own pumping
-    /// still sees everything). Polling stops at the first delivered frame, so a healthy stream
-    /// only pays its own pre-roll time.
+    /// A pass-through bus sync handler records the last matching Error without consuming it
+    /// (`Pass`: normal app bus pumping still sees every message). Polls every 5 ms until
+    /// `window` elapses, a sample is delivered (preroll counts), the stream is audio-only, or an
+    /// error is recorded; then leaves a no-op `Pass` handler behind (the binding cannot unset one).
     pub(crate) fn preroll_alpha_error(&mut self, window: Duration) -> Option<String> {
         let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let recorded = Arc::clone(&seen);
@@ -100,14 +100,13 @@ impl VideoPlayer {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Leave a no-op handler behind: the binding cannot unset one, and Pass keeps the app's
-        // message flow identical.
         bus.set_sync_handler(|_bus, _message| gst::BusSyncReply::Pass);
         let reason = seen.lock().take();
         reason
     }
 
-    /// Pause playback
+    /// Blocking `Paused` transition (`STATE_CHANGE_TIMEOUT`; timeout wedges the pipeline); errors
+    /// append the bus error text. Success clears buffering state and `last_frame_at` only.
     pub fn pause(&mut self) -> Result<(), String> {
         let pipeline = self.pipeline.clone();
         let state_result = run_gst_with_timeout("state-paused", STATE_CHANGE_TIMEOUT, move || {
@@ -125,8 +124,8 @@ impl VideoPlayer {
             }
         };
         if let Err(err) = result {
-            // Mirror `play()`: surface the real GStreamer bus error (and any alpha-path error)
-            // so zero-copy and alpha-opaque fallback retries see the underlying reason.
+            // Mirror `play()`: append the real bus error text (alpha errors also land in
+            // `alpha_decode_error`) so zero-copy/alpha-opaque retries see why.
             let details = self.drain_bus_error_string();
             let message = match details {
                 Some(d) => format!("Failed to pause playback: {} ({})", err, d),
@@ -141,8 +140,8 @@ impl VideoPlayer {
         Ok(())
     }
 
-    /// Wait up to `timeout` for the pipeline (both video and audio sinks) to finish
-    /// transitioning into `State::Paused` so playback starts cleanly from the prerolled frame.
+    /// Bounded preroll wait (`timeout + 250 ms` join): `pipeline.state(timeout).is_ok() && current
+    /// == Paused`. Timeout, error or any other state returns `false`.
     pub fn wait_for_paused_preroll(&mut self, timeout: Duration) -> bool {
         let pipeline = self.pipeline.clone();
         let gst_timeout =
@@ -155,15 +154,15 @@ impl VideoPlayer {
         .unwrap_or(false)
     }
 
-    /// `play()` without the wait: the state change runs on the control thread and the local state
-    /// is applied now, so the next frame already reports "playing". `false` = queue gone
-    /// (caller retries next frame); a failed state change arrives as `ControlEvent::Failed`.
+    /// Queue `Play` on the control thread and apply local playing state now. `false` = no control
+    /// queue / thread gone (caller retries next frame); failures arrive as `ControlEvent::Failed`,
+    /// timeouts as `Wedged("play")`.
     pub fn play_async(&mut self) -> bool {
         if !self.queue_state_change(ControlCommand::Play) {
             return false;
         }
 
-        // Duration comes from the per-frame poll: querying it here blocks for QUERY_TIMEOUT.
+        // Duration comes from the per-frame poll: querying here would block for QUERY_TIMEOUT.
         self.is_playing = true;
         self.buffering_paused = false;
         self.buffering_pause_suppressed_until = None;
@@ -174,7 +173,7 @@ impl VideoPlayer {
         true
     }
 
-    /// `pause()` without the wait. Same queue contract as `play_async`.
+    /// Queue `Pause` and clear local playing/buffering state now; same contract as `play_async`.
     pub fn pause_async(&mut self) -> bool {
         if !self.queue_state_change(ControlCommand::Pause) {
             return false;
@@ -186,16 +185,16 @@ impl VideoPlayer {
         true
     }
 
-    /// Enqueue a state change without touching `is_playing`: a buffering pause is not a user pause.
-    /// `false` = control thread gone or queue rejected it; the caller leaves its own flag alone and
-    /// retries on the next poll.
+    /// Enqueue a state change without touching `is_playing` (buffering pause != user pause).
+    /// `false` = no control queue or thread gone; unbounded latest-wins, never "full".
     pub(crate) fn queue_state_change(&self, command: ControlCommand) -> bool {
         self.control_queue
             .as_ref()
             .is_some_and(|queue| queue.send(command))
     }
 
-    /// `toggle_play_pause` without the wait: a user click must not freeze the frame for 5s.
+    /// User-click toggle (`pause_async` if playing, else `play_async`); a blocking state change
+    /// could freeze the frame for `STATE_CHANGE_TIMEOUT` (5 s).
     pub fn toggle_play_pause_async(&mut self) -> bool {
         if self.is_playing {
             self.pause_async()
@@ -204,11 +203,9 @@ impl VideoPlayer {
         }
     }
 
-    /// Take the last state-change failure reported by the control thread, if any.
-    ///
-    /// A pipeline can also wedge outside a queued command (a timed-out seek, position query or
-    /// a stalled decoder), so the wedge itself is surfaced here too: once, not every frame,
-    /// instead of leaving the UI with a silently frozen picture.
+    /// Take the pending control error (command failure, wedge, or preroll bus error).
+    /// Calls `report_wedged_once(None)` first so an uncommanded wedge (timed-out seek/query,
+    /// stalled decoder) surfaces once per player instead of freezing silently.
     pub fn take_control_error(&mut self) -> Option<String> {
         if self.is_wedged() {
             self.report_wedged_once(None);
@@ -216,11 +213,10 @@ impl VideoPlayer {
         self.control_error.take()
     }
 
-    /// Store one control error for a wedged pipeline, at most once per player.
-    ///
-    /// A subtitle rebuild in flight is the recovery: it replaces this player wholesale, so the
-    /// wedge is not reported while it runs (a teardown now would only discard the rebuild). If
-    /// that rebuild fails, the next poll reports the wedge.
+    /// Latch one wedge error per player (`wedged_reported` stays set even if `control_error`
+    /// already holds another message). A pending subtitle rebuild is the recovery and replaces
+    /// the player wholesale, so suppress the wedge while one runs; if it fails, the next poll
+    /// reports the wedge.
     pub(crate) fn report_wedged_once(&mut self, command: Option<&'static str>) {
         if self.wedged_reported || self.pending_subtitle_rebuild.is_some() {
             return;
@@ -234,42 +230,42 @@ impl VideoPlayer {
         }
     }
 
-    /// Check if currently playing
+    /// Local play intent; stays true while a BUFFERING dip paused the sinks.
     pub fn is_playing(&self) -> bool {
         self.is_playing
     }
 
-    /// True once a blocking GStreamer call timed out on this pipeline: it will not recover.
+    /// True once the pipeline stopped answering (timeout, control wedge or stall); never resets.
     pub fn is_wedged(&self) -> bool {
         self.state.is_wedged()
     }
 
-    /// Frames the appsink delivered since the player was created (`--probe-video` counter).
+    /// Samples processed from the appsink since creation (preroll included; monotonic).
     pub fn samples_delivered(&self) -> u64 {
         self.state.samples.load(Ordering::Relaxed)
     }
 
-    /// The live pipeline, for the `--probe-video` diagnostic only.
+    /// Borrow the live pipeline (decoder/stall probes, retry logic and diagnostics).
     pub fn pipeline(&self) -> &gst::Pipeline {
         &self.pipeline
     }
 
+    /// While playing, suppress buffering pauses for 1 s and queue `Play` if a dip had paused it.
     pub(crate) fn suppress_buffering_pause_for_track_switch(&mut self) {
         if !self.is_playing {
             return;
         }
 
         self.buffering_pause_suppressed_until = Some(Instant::now() + Duration::from_secs(1));
-        // Queued: the unpause used to block the UI thread for its full 1 s timeout.
+        // Queued: an inline unpause is a blocking state change (up to STATE_CHANGE_TIMEOUT).
         if self.buffering_paused && self.queue_state_change(ControlCommand::Play) {
             self.buffering_paused = false;
         }
     }
 
-    /// Keep `BUFFERING < 100` messages from pausing playback for `duration`.
-    ///
-    /// Applies whether or not the player is playing yet: a seek-time `BUFFERING` can land a frame
-    /// after `play_async()`, and pausing there freezes a pipeline that just went live.
+    /// Suppress `BUFFERING < 100` pauses for `duration`; queue `Play` if a buffering pause is
+    /// active. Works regardless of `is_playing`; call after `play_async()` (which clears the
+    /// deadline) to cover seek-time dips that arrive just after playback goes live.
     pub fn suppress_buffering_pause_for(&mut self, duration: Duration) {
         self.buffering_pause_suppressed_until = Some(Instant::now() + duration);
         if self.buffering_paused && self.queue_state_change(ControlCommand::Play) {
@@ -288,20 +284,20 @@ impl VideoPlayer {
         }
     }
 
-    /// Position of the newest frame returned to the renderer, falling back to pipeline time.
+    /// PTS of the newest rendered frame with a PTS (cleared by seek/restart), else `position()`
+    /// (TTL-cached, seek-corrected).
     pub fn displayed_position(&self) -> Option<Duration> {
         self.last_frame_pts.or_else(|| self.position())
     }
 
-    /// Get total duration
+    /// Cached total duration; `None` until `update_duration()` gets one.
     pub fn duration(&self) -> Option<Duration> {
         self.duration
     }
 
-    /// Update cached duration (call periodically)
+    /// Query and cache duration once (`None` retries); no-op if `pipeline_reads_allowed()` is false
+    /// (query blocks this caller up to `QUERY_TIMEOUT`; timeout marks the pipeline wedged).
     pub fn update_duration(&mut self) {
-        // Never query a wedged pipeline, nor refresh anything while a blocking command holds
-        // `playbin`: the query would block the calling (UI) thread for its whole timeout.
         if self.duration.is_some() || !self.pipeline_reads_allowed() {
             return;
         }
@@ -317,7 +313,7 @@ impl VideoPlayer {
         self.duration = query_result.flatten();
     }
 
-    /// Get current position as a fraction (0.0 to 1.0)
+    /// `position() / duration` as f64; 0.0 without both or when duration is 0; not clamped.
     pub fn position_fraction(&self) -> f64 {
         match (self.position(), self.duration) {
             (Some(pos), Some(dur)) if dur.as_nanos() > 0 => pos.as_secs_f64() / dur.as_secs_f64(),

@@ -1,4 +1,4 @@
-//! Native fullscreen transitions and the requests that start them.
+//! Fullscreen/floating transition layout — toggle/restore requests, deferred layout waits, sizing.
 
 #![allow(unused_imports)]
 
@@ -6,7 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Arms or clears the fullscreen layout wait, stamping the bounded fallback when armed.
+    /// Arms or clears the fullscreen layout wait; arming stamps
+    /// `pending_fullscreen_layout_armed_at` for the bounded fallback.
     pub(crate) fn set_pending_fullscreen_layout(&mut self, pending: bool) {
         self.mode_state.set_pending_fullscreen_layout(pending);
         self.pending_fullscreen_layout_armed_at = pending.then(Instant::now);
@@ -15,9 +16,9 @@ impl ImageViewer {
     pub(crate) fn fullscreen_layout_ready(&self, ctx: &egui::Context) -> bool {
         let viewport = ctx.content_rect().size();
 
-        // The window has to be the current display's actual target: the work area for a
-        // natively maximized window (native fullscreen transition / maximized floating layout),
-        // otherwise the borderless fullscreen rectangle its fullscreen mode asks for.
+        // The window must be the current display's actual target: work area when natively
+        // maximized (native fullscreen transition / maximized floating layout), else the borderless
+        // fullscreen rect for its mode. Compares `content_rect` (points) against it within 2 pt.
         #[cfg(target_os = "windows")]
         if let Some(display) = self.current_display(ctx) {
             let ppp = ctx.pixels_per_point();
@@ -106,9 +107,9 @@ impl ImageViewer {
 
     /// Diagnostic driver: toggles fullscreen by itself so one transition can be traced.
     ///
-    /// Off unless `RIV_FS_AUTOTOGGLE` is set. Enters fullscreen a second in, leaves it two seconds
-    /// later, and exits the process two seconds after that, so the trace in
-    /// `<exe dir>/.tmp/fs-trace/state.log` covers both directions of one toggle.
+    /// Off unless `RIV_FS_AUTOTOGGLE` is set (non-empty, not `0`). Enters fullscreen at 1 s, leaves
+    /// at 3 s and exits the process at 6 s; with `RIV_FS_TRACE` the log in
+    /// `<exe dir>/.tmp/fs-trace/state.log` covers both directions.
     #[cfg(target_os = "windows")]
     pub(crate) fn drive_fullscreen_trace(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,11 +134,9 @@ impl ImageViewer {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 
-    /// Whether a fullscreen toggle keeps the strip-return context latched.
-    ///
-    /// A title-bar restore from solo fullscreen exits to floating while remembering the strip it
-    /// came from: the snapshot, scroll and preserved cache stay intact so re-entering solo
-    /// fullscreen can still return to the exact strip state through right-click / layout buttons.
+    /// Whether a fullscreen toggle keeps the strip-return context latched: a title-bar restore
+    /// from solo fullscreen to floating keeps the snapshot, scroll and preserved cache, so
+    /// re-entering solo fullscreen can still return to the exact strip state.
     pub(crate) fn preserves_strip_return_on_fullscreen_toggle(
         &self,
         entering_fullscreen: bool,
@@ -220,9 +219,8 @@ impl ImageViewer {
 
         if !self.mode().is_fullscreen() || self.mode().is_manga() {
             self.mode_state.set_titlebar_pending_restore_layout(None);
-            // The titlebar restore is gone; an armed wait that was only waiting for a Solo
-            // fullscreen entry must not keep repainting forever. A genuine Solo fullscreen
-            // entry keeps its own wait.
+            // Restore is gone; an armed fullscreen wait that was only for a Solo fullscreen entry
+            // must not repaint forever, while a genuine Solo fullscreen entry keeps its own wait.
             if self.mode_state.pending_fullscreen_layout() && !self.mode().is_solo_fullscreen() {
                 self.set_pending_fullscreen_layout(false);
             }
@@ -261,8 +259,8 @@ impl ImageViewer {
         true
     }
 
-    /// Whether the fullscreen window's outer rectangle is on the current display's target
-    /// rectangle. The viewport size alone cannot tell a same-resolution second monitor apart.
+    /// Whether the fullscreen outer rect is within 2 px of the current display's target (size
+    /// alone cannot tell a same-resolution second monitor apart).
     #[cfg(target_os = "windows")]
     fn titlebar_restore_window_on_target(&self, ctx: &egui::Context) -> bool {
         let Some(display) = self.current_display(ctx) else {
@@ -282,10 +280,9 @@ impl ImageViewer {
             && (outer.height() - expected.height()).abs() <= 2
     }
 
-    /// Arms the layout wait for a fullscreen entry, including titlebar strip reentry.
-    ///
-    /// The fullscreen fit is deferred until the content rect matches the target rect: fitting
-    /// before the window moves crops the media inside the floating-sized window.
+    /// Arms the fullscreen layout wait for an entry (including titlebar strip reentry): the fit is
+    /// deferred until the content rect reaches the target, since fitting before the window moves
+    /// crops the media inside the floating-sized window.
     pub(crate) fn arm_fullscreen_entry_pending_layout(
         &mut self,
         ctx: &egui::Context,
@@ -309,16 +306,13 @@ impl ImageViewer {
         } else {
             self.set_pending_fullscreen_layout(true);
 
-            // Use borderless "pseudo-fullscreen" instead of OS fullscreen.
-            // This avoids a brief desktop flash on Windows caused by toggling window styles/swapchain.
-            // The rect comes from the display the window is on, in physical pixels, so a
-            // window moved to monitor 2 fills monitor 2 with no scale-derived gap.
+            // Borderless pseudo-fullscreen instead of OS fullscreen avoids the brief desktop flash
+            // from toggling window styles/swapchain. The rect comes from the window's display in
+            // physical px, so monitor 2 fills monitor 2 with no scale-derived gap.
             self.request_borderless_fullscreen_rect(ctx);
-            // Every floating-to-fullscreen toggle places behind the covered transition
-            // (screenshot cover or solid background fallback, with the main window
-            // cloaked only behind that cover) — solo, strip/manga, titlebar reentry
-            // and empty views alike. Nothing is cloaked while the screenshot cover is
-            // still being waited for.
+            // Covered transition for every layout (solo, strip/manga, titlebar reentry, empty
+            // views): screenshot cover or solid fallback, with main_hwnd cloaked only behind an
+            // opaque cover (never while the screenshot is still being waited for).
             #[cfg(target_os = "windows")]
             if self
                 .entry_transition_cloak_target(mode_before_toggle)
@@ -335,8 +329,8 @@ impl ImageViewer {
             return;
         }
         if self.mode_state.titlebar_pending_restore_layout().is_some() {
-            // The titlebar strip restore applies its own layout once the target rect lands;
-            // never fit the intermediate solo view against the floating-sized window.
+            // Titlebar strip restore applies its own layout once the target rect lands; never fit
+            // the intermediate solo view against the floating-sized window.
             ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
@@ -355,10 +349,9 @@ impl ImageViewer {
         let _ = self.apply_floating_layout_for_current_image_inner(ctx);
     }
 
-    /// Applies a floating layout's zoom and pan reset without placing the window.
-    ///
-    /// Deferred floating layouts use this once the window has reached the placement's target
-    /// size: the window is already where it belongs, so only the view switches to floating fit.
+    /// Sets the floating fit (pan reset, zoom/zoom_target, zero velocity, clears inside-window
+    /// lock and settled latch) without placing the window. Used by immediate floating layout and
+    /// by deferred layouts once the window has reached the placement's target size.
     pub(crate) fn apply_floating_zoom_only(&mut self, zoom: f32) {
         self.offset = egui::Vec2::ZERO;
         self.zoom = zoom;
@@ -368,8 +361,8 @@ impl ImageViewer {
         self.floating_zoom_settled_zoom = None;
     }
 
-    /// Puts back the exact floating view captured before fullscreen once the window has reached
-    /// the snapshot's rectangle.
+    /// Restores the exact floating view captured before fullscreen (zoom, pan, inside-window lock,
+    /// size cap; velocity zeroed, settled latch cleared) once the window reaches its rect.
     pub(crate) fn apply_floating_view_restore(&mut self, restore: FloatingViewRestore) {
         self.zoom = restore.zoom;
         self.zoom_target = restore.zoom_target;
@@ -380,8 +373,9 @@ impl ImageViewer {
         self.floating_zoom_settled_zoom = None;
     }
 
-    /// Applies a deferred floating view once the content rect reaches its target size (or the
-    /// bounded fallback expires).
+    /// Applies a deferred floating view — once the content rect is within tolerance of the target
+    /// size (or the timeout expires), then clears the pending layout and strip placeholder dims;
+    /// polls every 16 ms while waiting.
     pub(crate) fn drive_pending_floating_layout(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_floating_layout else {
             return;
@@ -404,9 +398,8 @@ impl ImageViewer {
         }
     }
 
-    /// The rectangle a fullscreen exit to floating should cover, when this transition has a
-    /// pending placement to land on. Every fullscreen mode takes the covered transition path —
-    /// solo, strip/manga, titlebar reentry and empty/no-media views alike.
+    /// Cover rect for leaving fullscreen/strip (`is_fullscreen()` also covers strip/manga) when a
+    /// placement is pending; floating-mode toggles return `None`.
     #[cfg(target_os = "windows")]
     pub(crate) fn exit_transition_cloak_target(
         &self,
@@ -419,9 +412,8 @@ impl ImageViewer {
         }
     }
 
-    /// The rectangle a floating-to-fullscreen entry should cover, when this transition has a
-    /// pending placement to land on. Every floating layout (solo, strip entry, titlebar reentry,
-    /// empty/no-media view) takes the covered transition path.
+    /// Cover rect for a floating-solo entry (any sticky layout, titlebar reentry, empty views)
+    /// when a placement is pending; fullscreen/strip modes return `None`.
     #[cfg(target_os = "windows")]
     pub(crate) fn entry_transition_cloak_target(
         &self,
@@ -434,13 +426,11 @@ impl ImageViewer {
         }
     }
 
-    /// Whether the frame just laid out may count as painted at the transition cloak's target.
-    ///
-    /// The floating layout must have been applied (its pending wait cleared), no fullscreen
-    /// layout refit may still be pending, a fullscreen destination must already be fitted, and
-    /// a solo view with media to show (and no error) must have renderable media or a retained
-    /// placeholder. Strip views need a valid grid layout (when gridded) and at least one
-    /// visible item with uploaded content; empty, no-file and error views never stall the cloak.
+    /// Whether the frame just laid out may count as painted at the transition cloak's target: no
+    /// pending floating/fullscreen layout wait; when fullscreen, no pending display refit and the
+    /// live display origin matches `fullscreen_display_origin`. Solo is ready when there is no
+    /// media type/file, an error, unavailable video playback, renderable media or a retained
+    /// placeholder; strip views use `has_renderable_strip_frame` (empty/error list returns true).
     #[cfg(target_os = "windows")]
     pub(crate) fn transition_cloak_frame_ready(&self) -> bool {
         if self.pending_floating_layout.is_some() || self.mode_state.pending_fullscreen_layout() {
@@ -469,10 +459,9 @@ impl ImageViewer {
         self.has_renderable_strip_frame()
     }
 
-    /// The floating layout the current media wants: `(zoom, inner_size, outer_position)`.
-    ///
-    /// Does not change the zoom or place the window; the caller decides whether this is applied
-    /// now or waits in `pending_floating_layout` for the window to reach its target size.
+    /// Floating layout the current media wants: `(zoom, inner_size, outer_position)`. Does not
+    /// touch zoom/offset or place the window, but stores `floating_size_cap` (raw media size when
+    /// unset); `None` for a hidden viewer or missing media dims. Caller applies now or defers it.
     pub(crate) fn floating_layout_target_for_current_image(
         &mut self,
         ctx: &egui::Context,
@@ -494,8 +483,8 @@ impl ImageViewer {
             return Some((zoom, size, position));
         }
 
-        // The first file of the session sets the ceiling the next/previous steps may grow to;
-        // a manual resize replaces it (`adopt_floating_resize_cap`).
+        // First floating layout stores raw media size as the cap; reset-view double-click and
+        // manual resize (`adopt_floating_resize_cap`) replace it.
         let cap = self
             .floating_size_cap
             .get_or_insert(egui::vec2(media_w, media_h));
@@ -505,12 +494,11 @@ impl ImageViewer {
         Some((zoom, size, position))
     }
 
-    /// Starts a floating layout whose zoom change waits for the window to reach its target size.
-    ///
-    /// `reset_fit` true fits the media and places the window to the floating layout rectangle;
-    /// false preserves the current zoom/pan and autosizes the window at that zoom (the
-    /// `fullscreen_reset_fit_on_mode_switch = false` behavior). Until the content rectangle
-    /// matches the target (or the bounded fallback expires) the current render is kept.
+    /// Starts a floating layout whose zoom/pan change waits for the window to reach its target
+    /// size. `reset_fit` fits the media and places the window (using the snapshot's outer centre
+    /// when present); `false` restores the snapshot's inner size/position and view, or autosizes
+    /// at the current zoom via `request_floating_autosize_inner`. Sets `cover_next_placement` when
+    /// a new placement was posted; `pending_floating_layout` holds the deferred zoom/pan.
     pub(crate) fn begin_deferred_floating_layout(&mut self, ctx: &egui::Context, reset_fit: bool) {
         let snapshot = self.floating_transition_snapshot.take();
         if self.viewer_window_hidden {
@@ -599,8 +587,9 @@ impl ImageViewer {
         }
     }
 
-    /// Lays out a media swap (next/previous load or the first video frame). A client-size change
-    /// arms the one-frame pre-distort placement in `arm_floating_resize_pre_distort`.
+    /// Lays out a media swap (next/previous load or first video frame): applies the floating
+    /// target immediately, then arms the pre-distort frame when the target client size differs
+    /// from the live one.
     pub(crate) fn apply_floating_layout_for_media_swap(&mut self, ctx: &egui::Context) {
         let target_client_size = self.apply_floating_layout_for_current_image_inner(ctx);
         if let Some(target_client_size) = target_client_size {
@@ -614,8 +603,8 @@ impl ImageViewer {
     ) -> Option<egui::Vec2> {
         self.offset = egui::Vec2::ZERO;
 
-        // A closed viewer is parked outside the desktop: laying it out would move it back on
-        // screen. The next open re-applies the layout.
+        // Parked/hidden viewer (Settings/Stash still open) sits off the desktop: laying it out
+        // would move it back on screen. The next open re-applies the layout.
         if self.viewer_window_hidden {
             return None;
         }
@@ -626,8 +615,8 @@ impl ImageViewer {
         let media_w = media_w_u as f32;
         let media_h = media_h_u as f32;
 
-        // A viewer reopened from the Stash keeps the size it was closed at: the file is fitted
-        // into that window instead of the window being resized to the file.
+        // Reopened from the Stash at the size it was closed with: fit the file into the existing
+        // window instead of resizing the window to the file (no placement; returns None).
         if self.restore_viewer_size_pending {
             self.restore_viewer_size_pending = false;
             if let Some(size) =
@@ -646,11 +635,9 @@ impl ImageViewer {
         Some(size)
     }
 
-    /// Arms a floating fit for a maximized floating window being restored from the titlebar.
-    ///
-    /// The OS restore returns the window to its pre-maximize rectangle, so the refit waits for
-    /// that restored size (derived from the maximize anchor) and fits the media into it without
-    /// re-placing the window.
+    /// Arms a floating fit for a maximized floating window restored from the titlebar: the OS
+    /// restore returns the pre-maximize rect (`maximize_restore_anchor`), so the fit waits for
+    /// that inner size and applies `fit_zoom.min(1.0)` without re-placing the window.
     pub(crate) fn arm_floating_refit_after_titlebar_restore(&mut self, ctx: &egui::Context) {
         let Some((media_w, media_h)) = self.media_display_dimensions() else {
             return;
@@ -684,7 +671,8 @@ impl ImageViewer {
         });
     }
 
-    /// The user finished dragging a window edge: that size is the new ceiling for next/previous.
+    /// End of a manual edge drag: stores the current inner size as the next/previous size cap
+    /// when `floating_mode_remember_position` is on and the window is not fullscreen.
     pub(crate) fn adopt_floating_resize_cap(&mut self, ctx: &egui::Context) {
         if !self.config.floating_mode_remember_position || self.mode().is_fullscreen() {
             return;

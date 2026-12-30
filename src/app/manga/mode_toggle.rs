@@ -1,4 +1,5 @@
-//! Strip/Masonry/Gallery toggles.
+//! Strip/Masonry/Gallery toggle transitions (session snapshot/restore, scroll anchoring) plus
+//! per-row cap updates and long-strip video-player eviction.
 
 #![allow(unused_imports)]
 
@@ -14,11 +15,13 @@ impl ImageViewer {
         self.toggle_strip_mode(MangaLayoutMode::Gallery);
     }
 
-    /// Upper bound the masonry column count may reach, from the `Max items per row` setting.
+    /// Upper bound for masonry columns from `masonry_items_per_row_max`, clamped 2..=100.
     pub(crate) fn masonry_items_per_row_cap(&self) -> usize {
         self.config.masonry_items_per_row_max.clamp(2, 100)
     }
 
+    /// Clamp + persist the column count; in masonry, captures the center anchor before
+    /// invalidating the layout and reapplies it after, then refreshes mirrors and queues.
     pub(crate) fn set_masonry_items_per_row(&mut self, items_per_row: usize) {
         let items_per_row = items_per_row.clamp(2, self.masonry_items_per_row_cap());
         if self.masonry_items_per_row == items_per_row {
@@ -46,6 +49,12 @@ impl ImageViewer {
         }
     }
 
+    /// Toggle into `layout_mode`; in manga mode, requesting the active layout toggles back to
+    /// solo. From solo, a grid target refreshes the media list first. Grid targets restore folder
+    /// metadata + session snapshot. Unrestored grid / strip: invalidate layout, reset pan, scroll
+    /// to the center-visible file (grid centered); a restored grid scrolls to the current viewed
+    /// item if the snapshot path differs. Starts startup metadata preload only for Masonry when
+    /// unrestored or its authoritative dimensions are not ready; forces a preload update.
     pub(crate) fn toggle_strip_mode(&mut self, layout_mode: MangaLayoutMode) {
         self.pending_masonry_solo_reentry = None;
 
@@ -72,7 +81,6 @@ impl ImageViewer {
 
         self.latch_bottom_overlays_hidden();
 
-        // Use the currently viewed file as the single source of truth when switching layouts.
         let target_index = self
             .manga_visible_index()
             .min(self.image_list.len().saturating_sub(1));
@@ -156,9 +164,9 @@ impl ImageViewer {
         self.manga_force_immediate_preload_update();
     }
 
-    /// When switching directly from a grid layout (`Masonry` / `Gallery`) into `LongStrip`,
-    /// evict any tile-scaled video players so LongStrip seamlessly upgrades them to native
-    /// resolution while keeping their last-frame textures/GPU surfaces visible on screen.
+    /// Grid -> LongStrip transition: clear pending manga video loads and evict scaled-output
+    /// players (`is_scaled_output`) so LongStrip upgrades them to native resolution. Last-frame
+    /// textures/GPU surfaces stay; matching paths record resume position and focused index clears.
     pub(crate) fn evict_scaled_manga_video_players_for_longstrip(&mut self) {
         self.clear_pending_manga_video_load();
 
@@ -186,6 +194,8 @@ impl ImageViewer {
         }
     }
 
+    /// Loader-only source dims (zero = absent); unlike `manga_item_source_dimensions` there is no
+    /// cached-slot fallback (a rebuild must not re-seed stale slots).
     pub(crate) fn masonry_slot_source_dimensions(&self, index: usize) -> Option<(u32, u32)> {
         self.manga_loader
             .as_ref()

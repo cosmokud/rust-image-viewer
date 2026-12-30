@@ -29,8 +29,8 @@ mod tests {
 
     #[test]
     pub(crate) fn load_seek_keyframes_ns_is_empty_for_unsupported_or_missing_sources() {
-        // Unsupported container extensions and a missing file fall back to an empty index
-        // rather than an error; a shared load is what keeps retries from re-parsing it.
+        // Unsupported extensions and unreadable/missing files yield an empty index, never an
+        // error; create.rs parses once and shares the Arc across decoder retries.
         assert!(load_seek_keyframes_ns(Path::new("sample.avi")).is_empty());
         assert!(load_seek_keyframes_ns(Path::new("sample.mp4")).is_empty());
     }
@@ -83,7 +83,6 @@ mod tests {
 
     #[test]
     pub(crate) fn gst_timeout_does_not_leak_inner_value() {
-        // Even when the closure never finishes, the caller must not observe a value.
         let result = run_gst_with_timeout("test-slow-value", Duration::from_millis(50), || {
             std::thread::sleep(Duration::from_millis(5000));
             "unreachable"
@@ -116,14 +115,13 @@ mod tests {
 
     #[test]
     pub(crate) fn decoder_fallback_tier_order_is_stable() {
-        // Guard against accidentally reordering the demotion tiers: d3d12 first, then
-        // d3d11/software. Any timeout beyond the tiers must not recurse.
+        // Guard the demotion tiers: each lists all six decoders, and the AV1 family must cover
+        // both hardware decoders plus the installed dav1d fallback a demotion is backed by.
         assert_eq!(D3D12_DECODER_FACTORIES.len(), 6);
         assert_eq!(D3D11_DECODER_FACTORIES.len(), 6);
         assert!(D3D12_DECODER_FACTORIES.contains(&"d3d12av1dec"));
         assert!(D3D11_DECODER_FACTORIES.contains(&"d3d11av1dec"));
 
-        // The AV1 family carries both hardware AV1 decoders and the software fallbacks.
         let av1 = family_of("d3d12av1dec").expect("AV1 is a known decoder family");
         assert!(av1.hardware.contains(&"d3d12av1dec"));
         assert!(av1.hardware.contains(&"d3d11av1dec"));
@@ -181,9 +179,9 @@ mod tests {
     #[test]
     pub(crate) fn decoder_rank_env_keeps_software_avdec_marginal_for_sw_thumbnails() {
         let _guard = RANK_ENV_TEST_LOCK.lock();
-        // Hardware-preferred mode must keep avdec_h265/avdec_h264 at positive MARGINAL rank (64)
-        // below D3D11 (512) and D3D12 (1024) so `force-sw-decoders=true` (first-frame thumbnails)
-        // can still autoplug software HEVC/H.264 decoders instead of falling back to Windows Shell.
+        // Hardware-preferred mode keeps every `avdec_*` at positive MARGINAL rank (64) below D3D11
+        // (512)/D3D12 (1024), so `force-sw-decoders=true` (first-frame thumbnails) can autoplug
+        // them instead of falling back to Windows Shell.
         let _env = RankEnvGuard::clear();
         apply_decoder_preference_windows(true, false, true);
         let ranks = std::env::var("GST_PLUGIN_FEATURE_RANK")
@@ -375,7 +373,6 @@ mod tests {
         assert!(!gate.video_seg_rewritten);
         assert!(!gate.audio_seg_rewritten);
 
-        // A stale generation never disarms a newer arm.
         gate.disarm_if_generation(6);
         assert!(gate.active, "stale generation wiped the armed gate");
         gate.disarm_if_generation(7);
@@ -442,7 +439,6 @@ mod tests {
         assert_eq!(rewritten.flags(), flags);
         assert_eq!(rewritten.position(), Some(position));
 
-        // Target at or before start: nothing to rewrite.
         assert!(rewrite_segment_event_for_target(&event, 10_000_000_000).is_none());
         assert!(rewrite_segment_event_for_target(&event, 5_000_000_000).is_none());
 
@@ -507,7 +503,6 @@ mod tests {
             segment_position_target_ns(&shifted, target_ns),
             target_ns + start_ns
         );
-        // Past-EOF target clamps to stop.
         assert_eq!(
             segment_position_target_ns(&shifted, 45_000_000_000),
             stop_ns
@@ -624,7 +619,6 @@ mod tests {
                 position: gst::ClockTime::from_seconds(20),
             }
         );
-        // Without an index the drag preview falls back to the demuxer keyframe snap.
         assert_eq!(
             plan_control_seek(target, VideoSeekMode::Keyframe, true, &[]),
             SeekExecution::Plain {
@@ -634,7 +628,6 @@ mod tests {
                 position: target,
             }
         );
-        // Audio-only files keep the plain accurate seek.
         assert_eq!(
             plan_control_seek(target, VideoSeekMode::Accurate, false, &keyframes),
             SeekExecution::Plain {
@@ -664,7 +657,6 @@ mod tests {
                 position: target,
             }
         );
-        // Audio-only stays plain accurate even if a gate is attached.
         assert_eq!(
             plan_sync_seek(target, VideoSeekMode::Accurate, true, true, &keyframes),
             SeekExecution::Plain {
@@ -672,7 +664,6 @@ mod tests {
                 position: target,
             }
         );
-        // Indexed drag previews seek to the preceding indexed keyframe even here.
         assert_eq!(
             plan_sync_seek(target, VideoSeekMode::Keyframe, false, true, &keyframes),
             SeekExecution::Plain {
@@ -680,7 +671,6 @@ mod tests {
                 position: gst::ClockTime::from_seconds(20),
             }
         );
-        // Unindexed drag previews keep the demuxer keyframe snap.
         assert_eq!(
             plan_sync_seek(target, VideoSeekMode::Keyframe, false, true, &[]),
             SeekExecution::Plain {
@@ -715,8 +705,8 @@ mod tests {
         let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
         let queue = test_control_queue(wake_tx);
 
-        // A track switch supersedes a playing seek and keeps pending resume for the control
-        // thread's post-switch restore.
+        // A track switch keeps the pending resume: it bumps the seek generation but must let the
+        // control thread restore playback after the switch.
         queue.state.set_pending_resume_after_seek(true);
         assert!(queue.send(queued_subtitle(0)));
         assert!(queue.state.has_pending_resume_after_seek());
@@ -934,8 +924,8 @@ mod tests {
         );
     }
 
-    /// Alphabet, exact strings taken from the failing bundle: `alphacombine` errors before the
-    /// first alpha buffer, and nothing else may claim to be an alpha failure.
+    /// Alpha-path classification: the `alphacombine` factory or `alpha buffer` wording
+    /// matches; ordinary stream/decoder errors must not.
     #[test]
     pub(crate) fn alpha_failure_is_recognised_by_factory_or_message_text() {
         assert!(is_alpha_decode_error(
@@ -1059,7 +1049,7 @@ mod tests {
     pub(crate) fn nv12_frame_to_rgba_handles_even_odd_and_strided_frames() {
         // Odd 5x3 NV12 frame with padded y_stride=8, uv_offset=32, uv_stride=8.
         let mut pixels = vec![0xAAu8; 32 + 16];
-        // Row 0..3 Y values: top row limited black (16), bottom two rows limited white (235).
+        // Y rows: row 0 limited black (16), rows 1-2 limited white (235).
         for col in 0..5 {
             pixels[col] = 16;
             pixels[8 + col] = 235;
@@ -1091,12 +1081,10 @@ mod tests {
 
         let rgba = nv12_frame_to_rgba(&frame);
         assert_eq!(rgba.len(), 5 * 3 * 4);
-        // Row 0: pure black
         for col in 0..5 {
             let base = col * 4;
             assert_eq!(&rgba[base..base + 4], &[0, 0, 0, 255]);
         }
-        // Rows 1..2: pure white
         for row in 1..3 {
             for col in 0..5 {
                 let base = (row * 5 + col) * 4;
@@ -1131,8 +1119,8 @@ mod tests {
         assert_eq!(&dst[..24], &src_y_tight[..]);
         assert_eq!(&dst[24..36], &src_uv_tight[..]);
 
-        // 2) Padded row stride (e.g. DXVA 128-byte aligned stride) + padded slice height (16 for 6px tall)
-        // with odd width 5x5 (UV width = 3 texels = 6 bytes per row, 3 UV rows).
+        // 2) Padded row stride (e.g. DXVA 128-byte aligned stride) + padded slice height (16 for
+        // 5px tall) with odd width 5x5 (UV width = 3 texels = 6 bytes per row, 3 UV rows).
         let y_stride = 128usize;
         let uv_stride = 128usize;
         let slice_h = 16usize;
@@ -1487,6 +1475,8 @@ mod tests {
             assert_ne!(api.memory_sync as usize, 0);
             assert_ne!(api.get_subresource_index as usize, 0);
             assert_ne!(api.get_nt_handle as usize, 0);
+            // SAFETY: `sys_mem_ptr` is a live non-null `GstMemory*` borrowed from `sys_buffer`
+            // (in scope for the call); `gst_is_d3d12_memory` only type-checks it, never retains it.
             assert_eq!(unsafe { (api.is_d3d12_memory)(sys_mem_ptr) }, 0);
         }
 
@@ -1497,6 +1487,8 @@ mod tests {
             assert_ne!(api.get_native_type as usize, 0);
             assert_ne!(api.get_subresource_index as usize, 0);
             assert_ne!(api.get_nt_handle as usize, 0);
+            // SAFETY: `sys_mem_ptr` is a live non-null `GstMemory*` borrowed from `sys_buffer`
+            // (in scope for the call); `gst_is_d3d11_memory` only type-checks it, never retains it.
             assert_eq!(unsafe { (api.is_d3d11_memory)(sys_mem_ptr) }, 0);
         }
     }
@@ -1522,7 +1514,6 @@ mod tests {
             crate::video_thumbnail::video_display_dimensions(1920, 1080, 1, 1, 270),
             (1080, 1920)
         );
-        // Invalid/zero PAR falls back to coded dimensions.
         assert_eq!(
             crate::video_thumbnail::video_display_dimensions(1920, 1080, 0, 1, 0),
             (1920, 1080)
@@ -1590,7 +1581,6 @@ mod tests {
             return;
         };
 
-        // Null pipeline that never started must not trigger silent-decoder fallback.
         assert!(!delivers_no_frames_with_timeout(
             &mut player,
             Duration::from_millis(25)
@@ -1607,7 +1597,6 @@ mod tests {
             Duration::from_millis(25)
         ));
 
-        // Once a preroll sample arrives, `delivers_no_frames` must pass immediately.
         player.push_test_frame(640, 360, Some(Duration::ZERO));
         assert!(!delivers_no_frames_with_timeout(
             &mut player,
@@ -1699,7 +1688,7 @@ mod tests {
         // Region subtags are ignored.
         assert_eq!(short_language_tag("pt-BR").as_deref(), Some("PT"));
 
-        // No linguistic content / undetermined / multiple must stay unlabelled.
+        // Undetermined / no linguistic content / multiple / uncoded stay unlabelled.
         for unknown in ["und", "zxx", "mul", "mis", "unc", "Klingon", ""] {
             assert_eq!(short_language_tag(unknown), None, "{unknown}");
         }
@@ -1978,7 +1967,6 @@ mod tests {
         let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
             return;
         };
-        // What this pipeline started with.
         assert_eq!(player.create_params.initial_volume, 1.0);
         assert!(!player.create_params.muted);
 
@@ -2155,9 +2143,9 @@ mod tests {
         player.subtitle_selection = VideoSubtitleSelection::Off;
         player.subtitle_selection_is_default = true;
 
-        // The first embedded track is what adoption would pick with no known track list, but a
-        // skip here would leave the default in place for a later adoption to override: the
-        // choice has to be applied, and that costs the reload.
+        // `Embedded(0)` is what a later adoption would pick once the track list lands, but
+        // leaving the default in place lets adoption override the carried choice; applying it
+        // here settles the default, and that costs the reload.
         player
             .apply_track_selection_snapshot(&VideoTrackSelectionSnapshot {
                 audio: VideoAudioSelection::Track(0),
@@ -2224,8 +2212,8 @@ mod tests {
         assert!(player.get_frame().is_some());
         let control = player.attach_test_control_queue();
 
-        // The outgoing pipeline's track list: only the counts and the offset make up the cache
-        // key, and this playbin has no stream of its own.
+        // Stand-in for this playbin's own track list, seeded under the key a live enumeration
+        // would produce (`n-audio`/`n-text` count + stream-collection generation).
         let tracks = audio_track_infos(&[0, 1]);
         player.audio_track_cache.borrow_mut().seed(
             TrackCacheKey {
@@ -2541,10 +2529,8 @@ mod tests {
         let Some(mut player) = VideoPlayer::new_test_stub((640, 360), false, false, None) else {
             return;
         };
-        // Idle: nothing pending.
         assert_eq!(player.poll_pending_subtitle_rebuild(), Ok(false));
 
-        // Pending but not finished: still no swap.
         let (sender, result) = crossbeam_channel::bounded(1);
         player.pending_subtitle_rebuild = Some(PendingSubtitleRebuild {
             target_subtitle: VideoSubtitleSelection::Off,
@@ -2647,7 +2633,8 @@ mod tests {
         assert!(!pspec.flags().contains(gst::glib::ParamFlags::READABLE));
         assert!(pspec.flags().contains(gst::glib::ParamFlags::WRITABLE));
 
-        // Every setter must refuse it on type alone, and none may panic doing so.
+        // Setters must never read it: string setters write it, wrong-typed ones skip by pspec
+        // type, and none may panic.
         set_optional_string_property(&playbin, "subtitle-font-desc", Some("Sans 20"));
         set_optional_string_property(&playbin, "subtitle-font-desc", None);
         set_optional_bool_property(&playbin, "subtitle-font-desc", true);
@@ -2982,7 +2969,7 @@ mod tests {
         );
     }
 
-    /// Sidecars of a synthesized test file, deleted when the test that made them ends.
+    /// Synthesized test media and its sidecars; the whole temp dir is deleted on drop.
     struct TempSubtitleMedia {
         dir: PathBuf,
         video: PathBuf,
@@ -2993,9 +2980,8 @@ mod tests {
 
     impl Drop for TempSubtitleMedia {
         fn drop(&mut self) {
-            // Windows can still hold the file it just wrote for a moment (a source element that
-            // is being torn down): retry rather than leave synthesized media in the temp
-            // directory.
+            // Windows may hold a just-written file while its source element is torn down:
+            // retry briefly instead of leaving synthesized media in the temp dir.
             for _ in 0..25 {
                 if std::fs::remove_dir_all(&self.dir).is_ok() {
                     return;
@@ -3008,7 +2994,8 @@ mod tests {
     const ENGLISH_SUBTITLES: &str = "1\n00:00:00,200 --> 00:00:01,200\nfirst english line\n\n2\n00:00:01,300 --> 00:00:02,000\nsecond english line\n";
     const THAI_SIDECAR_SUBTITLES: &str = "1\n00:00:00,200 --> 00:00:01,200\nsidecar line one\n\n2\n00:00:01,300 --> 00:00:02,000\nsidecar line two\n";
 
-    /// A 1080p file with two embedded subtitle tracks, plus a sidecar next to it.
+    /// A 1080p file with two embedded subtitle tracks, plus two sidecars next to it (one
+    /// also muxed as the second embedded track).
     ///
     /// Real media, built from the installed encoders at test time: nothing is committed, and a
     /// box without them skips instead of failing (`None`).
@@ -3374,7 +3361,7 @@ mod tests {
         player.adopt_default_audio_selection();
         assert!(!player.audio_selection_is_default);
 
-        // Once allowed again the live pipeline is enumerated and replaces the stale key.
+        // Once allowed again the live-keyed list replaces the stale key.
         let _ = player.audio_tracks();
         assert_ne!(
             player
@@ -3402,9 +3389,9 @@ mod tests {
         )
     }
 
-    /// The `Embedded`/`External`/`Off` sequence on a real 1080p file with two embedded text
-    /// subtitles and a sidecar: every pick is an in-memory cue swap, with no pipeline rebuild,
-    /// no flush seek and no frame starvation, and the app gets each track's exact cues.
+    /// `Embedded`/`External`/`Off` on a real 1080p file with two embedded text tracks and two
+    /// sidecars: every pick is an in-memory cue swap (no rebuild, no flush seek, no starvation)
+    /// drawing the track's exact cues.
     #[test]
     pub(crate) fn subtitle_switches_stay_live_on_a_1080p_multi_subtitle_file() {
         if VideoPlayer::ensure_init().is_err() {
@@ -3889,7 +3876,6 @@ mod tests {
             .is_empty());
         assert!(!player.active_subtitle_needs_cjk_fonts());
 
-        // Off draws nothing at all.
         player.subtitle_selection = VideoSubtitleSelection::Off;
         assert!(player
             .active_subtitle_cues(Duration::from_millis(500))

@@ -1,19 +1,12 @@
-//! The rectangles of the app's own side windows (Stash, Settings), remembered across a close and
-//! across a restart.
+//! Remembered rectangles of the app's own side windows (Stash, Settings), persisted across a
+//! close/restart in `<config dir>/stash_window.tsv` and `settings_window.tsv`.
 //!
-//! They live in `<config dir>/stash_window.tsv` and `settings_window.tsv`, in **physical pixels**:
-//! the outer top-left (where the OS puts the title bar), the outer size, and whether the window
-//! was maximized. A maximized window reports the work area rather than the rectangle the user
-//! chose, so the rectangle kept for restore is always the un-maximized one.
-//!
-//! Physical pixels are the invariant of a multi-monitor desktop. Points are not: each display has
-//! its own scale, and a rectangle converted through the wrong one was placed with the viewer's
-//! scale on the viewer's display, no matter which monitor the window was left on. The rectangle
-//! is therefore read from the window itself (`GetWindowRect`) and written back with the same
-//! `SetWindowPos`, the way the viewer window is placed.
-//!
-//! The files are read once at startup and rewritten after the window has stopped moving, so a
-//! drag or a resize ends in a single write instead of one per frame.
+//! Records are in **physical pixels** (outer top-left/size + maximized flag), read from the native
+//! window (`GetWindowRect`) and written back with `SetWindowPos`: each display has its own point
+//! scale, and converting through the wrong one placed a window left on another monitor onto the
+//! viewer's display. A maximized window reports the work area, so the kept rectangle for restore
+//! is always the un-maximized one. Files are read once at startup and rewritten
+//! `STASH_GEOMETRY_SAVE_DELAY` after the last change (one write per drag, not one per frame).
 
 #![allow(unused_imports)]
 
@@ -120,7 +113,7 @@ impl StashWindowGeometry {
         Some(Self::new(left, top, width, height, maximized))
     }
 
-    /// Same window, up to the rounding of a pixel and the file's one decimal.
+    /// Same window up to pixel rounding and `GEOMETRY_EPSILON` tolerance.
     fn same_window(&self, other: &Self) -> bool {
         (self.left - other.left).abs() <= GEOMETRY_EPSILON
             && (self.top - other.top).abs() <= GEOMETRY_EPSILON
@@ -140,7 +133,7 @@ pub(crate) struct StashWindowPlacement {
     /// True when the rectangle came from disk: its corner is then exact, not the estimate a
     /// fresh window needs until the native title bar has been measured.
     pub(crate) restored: bool,
-    /// Physical rectangle to place the native window at, when the recreation used a record.
+    /// Physical rectangle to place the native window at; `None` for a fresh (centred) open.
     pub(crate) native_rect: Option<crate::window_geometry::Rect>,
 }
 
@@ -238,12 +231,10 @@ pub(crate) fn stash_window_placement(
 
 /// The native window the stash is drawn in.
 ///
-/// The rectangle is asserted only while the window is being placed. `eframe` diffs this
-/// builder every frame and turns any change into a native move or resize, and the remembered
-/// rectangle follows the live window on every settled frame, so putting it back into the
-/// builder re-sent `InnerSize`/`OuterPosition` during a drag or a resize: the window fought the
-/// user, snapped back to the previous frame's rectangle and left a doubled, slightly offset
-/// frame behind (worst on a second display, where the point/pixel conversion differs).
+/// The rectangle is asserted only while `placing`: `eframe` diffs this builder every frame and
+/// turns changes into native moves/resizes, so re-asserting a remembered rectangle that follows
+/// the live window fought drags/resizes and left a doubled, offset frame (worst on a second
+/// display, where the point/pixel conversion differs).
 pub(crate) fn stash_viewport_builder(
     placement: StashWindowPlacement,
     placing: bool,
@@ -556,6 +547,8 @@ impl ImageViewer {
             self.stash.geometry_save_due = Some(Instant::now() + STASH_GEOMETRY_SAVE_DELAY);
         }
 
+        // Unlike the Settings window, no `request_repaint_after` is issued for the due time:
+        // an idle stash viewport flushes on its next frame (close and exit also save).
         if self
             .stash
             .geometry_save_due
@@ -791,8 +784,8 @@ mod tests {
             egui::vec2(560.0, 400.0),
         );
 
-        // The record's physical size is the outer size, so the fallback builder size is at least
-        // the remembered window and never the dialog's half-screen default.
+        // The record's physical size is the outer size: the builder gets it in points, raised to
+        // the minimum, never the dialog's half-screen default.
         assert!(placement.inner_size.x >= 560.0);
         assert_eq!(placement.outer_position, egui::pos2(300.0, 200.0));
     }

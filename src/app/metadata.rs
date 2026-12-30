@@ -1,4 +1,4 @@
-//! Metadata options and the cache invalidation a change to them requires.
+//! Config-derived metadata options and the cache invalidation a toggle change requires.
 
 #![allow(unused_imports)]
 
@@ -7,27 +7,24 @@ use crate::image_metadata::MetadataOptions;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// The metadata standards the viewer currently probes and applies.
-    ///
-    /// Derived from the `Settings -> Image -> Apply Metadata` toggles, so every load path that asks
-    /// for options sees a live change without restarting.
+    /// Standards currently probed/applied, derived live from `Settings -> Image -> Apply Metadata`
+    /// (`MetadataOptions::from_config` already gates XMP sub-toggles on `metadata_xmp`).
     pub(crate) fn metadata_options(&self) -> MetadataOptions {
         MetadataOptions::from_config(&self.config)
     }
 
-    /// Applies a change to [`Self::metadata_options`].
-    ///
-    /// Every cache that stored dimensions or pixels under the old standards is dropped: the
-    /// summary cache, the solo decode/probe caches, the draw-path dimension memo, the manga
-    /// loader's in-RAM dimensions, the texture cache and the masonry layout. What is on screen
-    /// is then queued for reload so it repaints with the new options.
+    /// Drops every cache built under the previous metadata standards and queues repaint/reload.
+    /// Call AFTER `self.config` holds the new toggles (reads `metadata_options()` once and hands
+    /// that `opts` to the manga loader). Cleared: summary cache; solo decoded/texture caches, LRU,
+    /// `image_cached_dims_memo`, `solo_dim_memo` and decode failures; manga loader options/runtime
+    /// caches (`clear_manga_runtime_cache(false)`); masonry metadata cache/layout/spatial indexes,
+    /// manga offsets/dim caches. Solo video/audio untouched (metadata only changes pictures).
     pub(crate) fn invalidate_for_metadata_change(&mut self) {
         let opts = self.metadata_options();
 
         // Summaries of what a file carries (also feeds the View Metadata dialog).
         crate::image_metadata::clear_metadata_summary_cache();
 
-        // Solo: decoded neighbours, uploaded textures and the per-frame dimension memo.
         self.decoded_image_cache.invalidate_all();
         self.solo_image_texture_cache.clear();
         self.solo_image_texture_cache_order.clear();
@@ -35,8 +32,7 @@ impl ImageViewer {
         self.clear_solo_dim_memo();
         self.clear_solo_decode_failures();
 
-        // Strip/grid: dimension cache, textures, mailbox and layout geometry all derive from
-        // the options the loader probed with.
+        // Strip/grid: loader options, textures, mailbox, dims and layout all derive from the probe options.
         if let Some(loader) = self.manga_loader.as_mut() {
             loader.set_metadata_options(opts);
         }
@@ -61,13 +57,13 @@ impl ImageViewer {
         self.manga_strip_spatial_index = None;
         self.manga_dimension_cache_list_signature = 0;
 
-        // The image keeps its path but not its pixels: reload it with the new options. The
-        // floating window re-autosizes on the frames after the new dimensions land.
+        // Keep path, drop pixels: reload with the new options. Clearing `pending_window_resize`
+        // cancels an in-flight resize so the floating window re-autosizes when new dims land.
         self.image_changed = true;
         self.pending_media_layout = true;
         self.pending_window_resize = None;
-        // Strip/masonry tiles re-request from the cleared caches on their own; a solo view
-        // holds its decoded image, so it has to be loaded again.
+        // Strip/grid/masonry re-request from cleared caches; a solo still image (not a folder
+        // entry) must reload. Solo video is untouched.
         if self.mode().is_solo() {
             if let Some(path) = self.current_media_path() {
                 if matches!(self.current_media_type, Some(MediaType::Image))

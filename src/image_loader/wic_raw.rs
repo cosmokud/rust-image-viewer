@@ -1,13 +1,14 @@
-//! Windows WIC decode path for camera RAW files.
+//! Windows WIC decode path for camera RAW files. Pixels come only from installed WIC codecs
+//! (Microsoft Raw Image Extension), chosen by container signature in `CreateDecoderFromFilename`;
+//! a missing/unsupported codec is a descriptive `Err`, not "not media". On Windows,
+//! `load_wic_raw_rgba` tries the embedded JPEG preview when WIC cannot open the container;
+//! non-Windows builds `Err` on decode/probe entries and return default metadata.
 //!
-//! RAW pixels come from the system codecs, never from a bundled decoder: WIC picks the codec
-//! by container signature, so a machine without the Microsoft Raw Image Extension (or without
-//! a codec for one vendor) gets a descriptive `Err` instead of a silent "not media".
-//!
-//! Everything here runs on decode worker threads, so COM is initialized per thread
-//! (`COINIT_MULTITHREADED`) and torn down by a thread-local guard. WIC is also where RAW
-//! orientation metadata lives: the decoder leaves pixels in stored orientation, and the
-//! EXIF orientation is reported separately for the display path to apply exactly once.
+//! Any-thread safe: `ComGuard` initializes COM per thread (`COINIT_MULTITHREADED`, or reuses an
+//! existing apartment on `RPC_E_CHANGED_MODE`) and thread-local `THREAD_COM` caches one factory.
+//! Frame decodes return stored orientation (`frame_already_oriented` is always false);
+//! `wic_orientation` reports the tag for the display path to apply once, and
+//! `thumbnail_already_oriented` flags maker pre-rotated WIC thumbnails.
 
 #![allow(unused_imports)]
 
@@ -18,10 +19,9 @@ use crate::image_resize::resize_rgba;
 use image::imageops::FilterType;
 use std::path::{Path, PathBuf};
 
-/// RGBA pixels plus the frame geometry a caller needs to lay them out.
-///
-/// Some fields are for the metadata/display issues that consume RAW next; they are filled
-/// here so the decode never has to be repeated to learn them.
+/// RGBA8 pixels plus geometry/metadata. `width`/`height` are the buffer size after preview/
+/// thumbnail substitution, codec scaling and clamping; `source_*` are the layout dims (full frame,
+/// or the preview's own dims when `embedded_preview_only` ran).
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct WicDecodedRaw {
@@ -33,13 +33,11 @@ pub struct WicDecodedRaw {
     pub used_thumbnail: bool,
     pub icc_profile: Option<Vec<u8>>,
     pub wic_orientation: Option<u8>,
-    /// `true` when the thumbnail WIC returned was already rotated/flipped by the codec.
     pub thumbnail_already_oriented: bool,
-    /// `true` when the decoded frame was already rotated/flipped by the codec.
+    /// Always `false` from WIC (stored orientation); kept for uniform decoder flags.
     pub frame_already_oriented: bool,
 }
 
-/// Metadata WIC can expose for containers our own parsers cannot read.
 #[derive(Clone, Debug, Default)]
 pub struct WicRawMetadata {
     pub orientation: Option<u8>,
@@ -48,7 +46,7 @@ pub struct WicRawMetadata {
     pub iptc_fields: Vec<(String, String)>,
     pub icc_profile: Option<Vec<u8>>,
     pub color_space: Option<u32>,
-    /// Query paths the container exposed, capped; diagnostics only.
+    /// Query paths the container exposed (cap 256); source for IPTC discovery and diagnostics.
     pub available_paths: Vec<String>,
 }
 
@@ -65,10 +63,7 @@ pub(crate) fn probe_wic_raw_dimensions(path: &Path) -> Result<(u32, u32), String
     }
 }
 
-/// Frame dimensions plus the container orientation, from one WIC decoder open.
-///
-/// `want_orientation == false` skips the metadata query entirely: when the container's own
-/// EXIF/XMP already carries an orientation, asking the codec again is pure overhead.
+/// Stored frame dimensions plus the container orientation, from one WIC decoder open.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WicRawFrameInfo {
     pub width: u32,
@@ -76,6 +71,8 @@ pub(crate) struct WicRawFrameInfo {
     pub orientation: Option<u8>,
 }
 
+/// [`probe_wic_raw_dimensions`] plus the container orientation when `want_orientation` is true
+/// (`false` skips the metadata query when the container's own EXIF/XMP already has one).
 pub(crate) fn probe_wic_raw_dim_and_orientation(
     path: &Path,
     want_orientation: bool,
@@ -93,9 +90,10 @@ pub(crate) fn probe_wic_raw_dim_and_orientation(
 
 /// Decode a RAW file to RGBA8.
 ///
-/// `max_texture_side == 0` means no limit. When `prefer_thumbnail_or_scaled` is set (grid tiles,
-/// placeholders, thumbnails), the embedded thumbnail or a codec-scaled decode is tried before the
-/// full demosaic; otherwise the full frame is decoded, scaled only if it exceeds the limit.
+/// `max_texture_side == 0` means no limit. With `prefer_thumbnail_or_scaled` and a limit, tries
+/// WIC `GetThumbnail` (<= 768), the embedded JPEG preview, WIC thumbnail again (`.dcr` skips),
+/// then `IWICBitmapSourceTransform` before the full frame (clamped). If WIC cannot open the
+/// container (Windows), the embedded JPEG preview is used alone and its dims become `source_*`.
 pub(crate) fn load_wic_raw_rgba(
     path: &Path,
     max_texture_side: u32,
@@ -114,7 +112,8 @@ pub(crate) fn load_wic_raw_rgba(
 
 /// Query WIC metadata, strictly limited to what `opts` enables.
 ///
-/// Never fails: a RAW container WIC cannot open simply yields the default (empty) result.
+/// Never fails (default result). ICC is still read when `opts.icc` is set without a query reader;
+/// `orientation` is filled only under `opts.exif` (XMP-only orientation gets `None` here).
 pub(crate) fn probe_wic_raw_metadata(path: &Path, opts: &MetadataOptions) -> WicRawMetadata {
     #[cfg(target_os = "windows")]
     {
@@ -137,8 +136,8 @@ pub(crate) struct WicRawBench {
     pub transform_dims: Vec<Option<(u32, u32)>>,
 }
 
-/// Time the thumbnail fetch and the codec-scaled decodes at `targets`, without the
-/// full-frame demosaic: exactly the pieces a thumbnail/grid fast path would pay for.
+/// Time the thumbnail fetch (`thumbnail_source` + `source_dims`, no pixel decode) and the
+/// codec-scaled `decode_transform` at each target, without the full-frame demosaic.
 #[cfg(test)]
 pub(crate) fn bench_wic_raw_ops(path: &Path, targets: &[u32]) -> Result<WicRawBench, String> {
     #[cfg(target_os = "windows")]
@@ -152,7 +151,7 @@ pub(crate) fn bench_wic_raw_ops(path: &Path, targets: &[u32]) -> Result<WicRawBe
     }
 }
 
-/// Aspect-preserving size inside `max_side` (`max_side == 0` keeps the size).
+/// Aspect-preserving rounded size in `max_side`; 0/zero-side/fitting pass through, sides >= 1.
 pub(crate) fn fit_within(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     if max_side == 0 || width == 0 || height == 0 || (width <= max_side && height <= max_side) {
         return (width, height);
@@ -164,11 +163,9 @@ pub(crate) fn fit_within(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     )
 }
 
-/// Whether an embedded thumbnail is worth decoding for a `max_side` request.
-///
-/// A postage-stamp preview upscaled to a tile is worse than the real decode, and a preview with
-/// a different aspect ratio is a letterboxed or orientation-mismatched image, not a thumbnail of
-/// this frame. Orientation-swapped source dims are accepted because makers rotate previews.
+/// Whether an embedded thumbnail is worth decoding: rejects zero sizes/limits; long side must be
+/// >= `max_side` for <= 512 (no tile upscaling) or >= `max_side/2` above (2x max); aspect within
+/// 25% in stored or orientation-swapped dims (makers rotate previews for 5..=8).
 pub(crate) fn thumbnail_is_useful(
     thumb_width: u32,
     thumb_height: u32,
@@ -229,21 +226,21 @@ mod platform {
         },
     };
 
-    /// One thread's COM initialization. `uninitialize` is only set when this thread actually
-    /// made the init (`S_OK` or `S_FALSE`); `RPC_E_CHANGED_MODE` means someone else did.
+    /// One thread's COM init. `uninitialize` is set only when this thread made the init (`S_OK`
+    /// or `S_FALSE`, both needing `CoUninitialize`); `RPC_E_CHANGED_MODE` is not undone.
     struct ComGuard {
         uninitialize: bool,
     }
 
     impl ComGuard {
         fn init() -> Result<Self, String> {
-            // SAFETY: COM init is per thread and paired on the same thread in `Drop`.
+            // SAFETY: ComGuard lives only in this thread's THREAD_COM, so Drop's
+            // CoUninitialize runs on the same thread and balances this init (S_OK/S_FALSE).
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if hr.is_ok() {
                 Ok(Self { uninitialize: true })
             } else if hr == RPC_E_CHANGED_MODE {
-                // The thread is already in another apartment (the UI thread is STA): WIC works
-                // there, but that initialization is not ours to undo.
+                // Already in another apartment (UI thread is STA): WIC works there; not undone.
                 Ok(Self {
                     uninitialize: false,
                 })
@@ -256,16 +253,16 @@ mod platform {
     impl Drop for ComGuard {
         fn drop(&mut self) {
             if self.uninitialize {
-                // SAFETY: balanced with the successful CoInitializeEx in `init`.
+                // SAFETY: runs on the thread whose THREAD_COM owns this guard (never moved off
+                // it) and balances the successful CoInitializeEx in `init`.
                 unsafe { CoUninitialize() }
             }
         }
     }
 
-    /// One thread's COM apartment plus the WIC factory created inside it. The factory is
-    /// created once per thread instead of once per WIC call: `CoCreateInstance` activation
-    /// overhead adds up across probes and decodes. Both live in one value so the factory is
-    /// always released before `CoUninitialize` runs.
+    /// One thread's COM apartment plus its cached WIC factory (`CoCreateInstance` overhead adds up
+    /// across probes/decodes). `Drop` clears the factory while `_guard` still holds the apartment
+    /// (Rust field drop order would drop `_guard` first).
     struct ThreadCom {
         _guard: ComGuard,
         factory: OnceCell<Result<IWICImagingFactory, String>>,
@@ -282,7 +279,8 @@ mod platform {
         fn factory(&self) -> Result<IWICImagingFactory, String> {
             self.factory
                 .get_or_init(|| {
-                    // SAFETY: this thread's COM apartment is initialized by `_guard`.
+                    // SAFETY: THREAD_COM ran ThreadCom::init (`_guard`) before this cell on the
+                    // same thread, so COM is initialized; in-proc server, null outer, AddRef'd.
                     unsafe {
                         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                     }
@@ -294,8 +292,7 @@ mod platform {
 
     impl Drop for ThreadCom {
         fn drop(&mut self) {
-            // Release the factory while the apartment is still initialized: field drop
-            // order is not something to rely on.
+            // Drop body runs before fields: release the factory while `_guard` still holds COM.
             let _ = self.factory.take();
         }
     }
@@ -322,7 +319,9 @@ mod platform {
     fn open_decoder(path: &Path) -> Result<IWICBitmapDecoder, String> {
         let factory = create_factory()?;
         let wide = wide_path(path);
-        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer outliving the call, `factory` is a
+        // live in-proc COM object; null vendor GUID lets WIC choose the codec by container
+        // signature; GENERIC_READ + metadata cached on demand.
         unsafe {
             factory.CreateDecoderFromFilename(
                 PCWSTR(wide.as_ptr()),
@@ -341,7 +340,8 @@ mod platform {
     }
 
     fn first_frame(decoder: &IWICBitmapDecoder) -> Result<IWICBitmapFrameDecode, String> {
-        // SAFETY: the decoder is a live COM object.
+        // SAFETY: `decoder` is a live COM object; index 0 is queried and any codec/range error
+        // becomes `Err` (no pointer arguments).
         unsafe { decoder.GetFrame(0) }
             .map_err(|err| format!("WIC RAW decoder returned no first frame: {err}"))
     }
@@ -349,7 +349,8 @@ mod platform {
     fn source_size(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32), String> {
         let mut width = 0_u32;
         let mut height = 0_u32;
-        // SAFETY: out-params are valid stack slots; `frame` derefs to IWICBitmapSource.
+        // SAFETY: `frame` is a live COM object (derefs to IWICBitmapSource); `width` and
+        // `height` are valid stack out-slots that WIC writes on success; zero dims are rejected.
         unsafe { frame.GetSize(&mut width, &mut height) }
             .map_err(|err| format!("WIC RAW frame size query failed: {err}"))?;
         if width == 0 || height == 0 {
@@ -361,7 +362,8 @@ mod platform {
     fn source_dims(source: &IWICBitmapSource) -> Option<(u32, u32)> {
         let mut width = 0_u32;
         let mut height = 0_u32;
-        // SAFETY: out-params are valid stack slots.
+        // SAFETY: `source` is a live COM object; `width`/`height` are valid stack out-slots; Err
+        // and zero dims map to `None`.
         unsafe { source.GetSize(&mut width, &mut height) }.ok()?;
         (width > 0 && height > 0).then_some((width, height))
     }
@@ -385,10 +387,12 @@ mod platform {
         let stride = width
             .checked_mul(4)
             .ok_or_else(|| "WIC RAW frame stride overflow".to_string())?;
-        // SAFETY: factory is live.
+        // SAFETY: `factory` is live (in-proc COM); CreateFormatConverter takes no pointers and
+        // returns an AddRef'd converter.
         let converter: IWICFormatConverter = unsafe { factory.CreateFormatConverter() }
             .map_err(|err| format!("WIC failed to create a format converter: {err}"))?;
-        // SAFETY: converter is live; `source` outlives the call; no palette is needed for RGBA.
+        // SAFETY: `converter`/`source` are live COM objects and `source` outlives the call;
+        // non-indexed 32bppRGBA makes dithering/palette args ignored and a null palette valid.
         unsafe {
             converter.Initialize(
                 source,
@@ -402,7 +406,8 @@ mod platform {
         .map_err(|err| format!("WIC failed to convert RAW pixels to RGBA: {err}"))?;
 
         let mut buffer = vec![0_u8; len];
-        // SAFETY: null rect = whole source; `buffer` is exactly stride * height bytes.
+        // SAFETY: null `prc` = full source; the slice wrapper passes buffer.len()
+        // (= width*height*4) as cbBufferSize, equal to stride * height; WIC writes <= that.
         unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut buffer) }
             .map_err(|err| format!("WIC failed to copy RAW pixels: {err}"))?;
         Ok(buffer)
@@ -412,7 +417,8 @@ mod platform {
         frame: &IWICBitmapFrameDecode,
         decoder: &IWICBitmapDecoder,
     ) -> Option<IWICBitmapSource> {
-        // SAFETY: both objects are live; a missing thumbnail is an error, not a crash.
+        // SAFETY: `frame` and `decoder` are live COM objects; `GetThumbnail` returns Err when
+        // absent (mapped to None), never crashes; frame thumbnail preferred, decoder fallback.
         unsafe { frame.GetThumbnail().ok() }.or_else(|| unsafe { decoder.GetThumbnail().ok() })
     }
 
@@ -439,7 +445,8 @@ mod platform {
         clamp_to_max_side(thumb_width, thumb_height, rgba, max_side).ok()
     }
 
-    /// Codec-scaled decode (`IWICBitmapSourceTransform`) straight into RGBA8.
+    /// Codec-scaled decode (`IWICBitmapSourceTransform`) to RGBA8; `None` if `max_side == 0`,
+    /// target not smaller, transform fails, or closest size invalid (may snap up; caller clamps).
     fn decode_transform(
         frame: &IWICBitmapFrameDecode,
         source_width: u32,
@@ -456,7 +463,8 @@ mod platform {
         let transform: IWICBitmapSourceTransform = frame.cast().ok()?;
         let mut closest_width = want_width.max(1);
         let mut closest_height = want_height.max(1);
-        // SAFETY: in/out params are valid stack slots.
+        // SAFETY: `transform` is a live COM interface cast from `frame`; the two dims are valid
+        // in/out stack slots (desired size in, codec's closest out).
         unsafe { transform.GetClosestSize(&mut closest_width, &mut closest_height) }.ok()?;
         if closest_width == 0
             || closest_height == 0
@@ -470,8 +478,9 @@ mod platform {
         let stride = closest_width.checked_mul(4)?;
         let len = rgba_buffer_len(closest_width, closest_height).ok()?;
         let mut buffer = vec![0_u8; len];
-        // SAFETY: null rect = whole source; buffer is stride * height bytes and the format is
-        // the one requested below (the codec returns an error instead of an unsupported one).
+        // SAFETY: null `prc` = full source; output is closest_width*closest_height 32bppRGBA with
+        // no rotation; stride is 4*closest_width and buffer.len() (cbBufferSize) equals
+        // stride*height; WIC writes <= that and returns Err on unsupported format/transform.
         unsafe {
             transform.CopyPixels(
                 std::ptr::null(),
@@ -516,20 +525,19 @@ mod platform {
         max_side: u32,
         allow_transform: bool,
     ) -> Result<(u32, u32, Vec<u8>), String> {
-        // Header dims are attacker-controlled: refuse a bomb before WIC allocates.
+        // Header dims come from the file: pixel ceiling + RAM guard before the RGBA buffer alloc.
         if let Some(err) = decode_budget_error(source_width, source_height) {
             return Err(err);
         }
-        // A full RAW demosaic is seconds of CPU even at a few megapixels: every one of
-        // them holds a permit, so a masonry sweep cannot run six demosaics at once.
+        // A full RAW demosaic costs seconds even at a few megapixels: every decode here (even a
+        // codec-scaled attempt) holds the process-wide large-decode permit, bounding concurrency.
         let _permit = LargeDecodePermit::for_raw_demosaic();
 
         if allow_transform {
             if let Some((width, height, rgba)) =
                 decode_transform(frame, source_width, source_height, max_side)
             {
-                // GetClosestSize may snap *up*, so the codec result is not guaranteed to fit
-                // the texture limit the caller asked for.
+                // GetClosestSize may snap *up*, so the codec result can still exceed the limit.
                 return clamp_to_max_side(width, height, rgba, max_side);
             }
         }
@@ -586,8 +594,8 @@ mod platform {
         })
     }
 
-    /// The WIC objects one decode needs, opened together so a caller knows exactly which
-    /// open failed before deciding what to fall back to.
+    /// The WIC objects one decode needs, opened together. `open_frame`'s error string identifies
+    /// the failed step; `load_rgba` falls back to the embedded JPEG preview on any failure.
     struct WicFrame {
         factory: IWICImagingFactory,
         decoder: IWICBitmapDecoder,
@@ -623,8 +631,7 @@ mod platform {
             source_height,
         } = match open_frame(path) {
             Ok(opened) => opened,
-            // A pure-Rust embedded preview still renders containers this machine's codec
-            // rejects; the preview's own size is then the source geometry.
+            // Embedded preview still renders containers WIC rejects; preview dims become source_*.
             Err(wic_err) => return embedded_preview_only(path, max_texture_side, wic_err),
         };
         let orientation = query_orientation(&frame);
@@ -638,15 +645,13 @@ mod platform {
             ..WicDecodedRaw::default()
         };
         if !prefer_thumbnail_or_scaled {
-            // Full-image consumers are the ones that can apply a color profile; grid tiles
-            // must not pay a profile read each.
+            // Only full-image consumers can apply ICC; grid tiles must not pay a profile read.
             decoded.icc_profile = read_color_contexts(&frame).0;
         }
 
         if prefer_thumbnail_or_scaled && max_texture_side > 0 {
-            // WIC's own thumbnail, except Kodak DCR where fetching it costs seconds. A
-            // preview whose long side follows the orientation-swapped frame was pre-rotated
-            // by the maker; report it so no display path rotates it twice.
+            // WIC thumbnail, except Kodak DCR (slow fetch). Orientation 5..=8 thumbnails matching
+            // the swapped source aspect but not stored are maker pre-rotated; don't rotate twice.
             let wic_thumbnail = || {
                 if extension_is(path, "dcr") {
                     return None;
@@ -665,8 +670,8 @@ mod platform {
                 Some((width, height, rgba, already_oriented))
             };
 
-            // 0. Small grid/gallery tiles: GetThumbnail is a 0.1-2 ms read, while the
-            // maker's JPEG preview can be a 24MP decode for the same few hundred pixels.
+            // 0. Small grid/gallery tiles (<= 768): GetThumbnail is a cheap preview read; accept
+            // only if long side >= min(max_side, 512) (the maker's JPEG preview may be full-res).
             if max_texture_side <= 768 {
                 if let Some((width, height, rgba, already_oriented)) = wic_thumbnail() {
                     if width.max(height) >= max_texture_side.min(512) {
@@ -680,8 +685,9 @@ mod platform {
                 }
             }
 
-            // 1. The maker's embedded JPEG preview: one ordinary JPEG decode instead of a
-            // demosaic, and it is the only path that works for every container.
+            // 1. The maker's embedded JPEG preview: one JPEG decode instead of a demosaic, the only
+            // path for every container; assumed stored orientation, so
+            // `thumbnail_already_oriented` stays false here.
             let min_long_side = max_texture_side.min(1024);
             if let Ok(Some(preview)) =
                 decode_raw_embedded_preview(path, max_texture_side, min_long_side)
@@ -717,8 +723,8 @@ mod platform {
         Ok(decoded)
     }
 
-    /// Decode a RAW whose WIC codec cannot open it from its embedded JPEG preview; keeps
-    /// the original WIC error when there is no preview either.
+    /// Decode a RAW whose WIC codec cannot open it from its embedded JPEG preview (min side 0 =
+    /// any); keeps the WIC error when there is none, and uses preview dims as `source_*`.
     fn embedded_preview_only(
         path: &Path,
         max_texture_side: u32,
@@ -746,22 +752,27 @@ mod platform {
     fn query_string(reader: &IWICMetadataQueryReader, name: &str) -> Option<String> {
         let name = wide_query_name(name);
         let mut variant = PROPVARIANT::default();
-        // SAFETY: `name` is a valid HSTRING and `variant` is a valid out slot.
+        // SAFETY: `reader` is live; `name` is a live HSTRING (Param<PCWSTR>, NUL-terminated for
+        // the call); `variant` is a valid, zero-initialized out slot WIC may fill.
         let read = unsafe { reader.GetMetadataByName(&name, &mut variant) }.is_ok();
         let value = if read {
-            // SAFETY: a successful query filled `variant`; the helper converts and we clear it.
+            // SAFETY: GetMetadataByName succeeded, so `variant` holds an initialized
+            // PROPVARIANT; the helper only reads it, and it is cleared below on every path.
             unsafe { propvariant_to_string(&variant) }
         } else {
             None
         };
-        // SAFETY: `variant` is either zero-initialized or was filled by GetMetadataByName.
+        // SAFETY: zero-initialized PROPVARIANT is VT_EMPTY (clear is a no-op); a filled variant
+        // is released here, on success and failure alike, so no value leaks.
         unsafe {
             let _ = PropVariantClear(&mut variant);
         }
         value
     }
 
-    /// SAFETY: `variant` must hold an initialized PROPVARIANT.
+    /// SAFETY: `variant` must point to an initialized `PROPVARIANT` valid for the call (never
+    /// bare or partially initialized memory); it is only read, not mutated or cleared. The COM
+    /// string from `PropVariantToStringAlloc` is freed with `CoTaskMemFree` on every path.
     unsafe fn propvariant_to_string(variant: &PROPVARIANT) -> Option<String> {
         let ptr = PropVariantToStringAlloc(variant).ok()?;
         let text = if ptr.is_null() {
@@ -777,6 +788,8 @@ mod platform {
         query_string(reader, name).and_then(|value| value.trim().parse::<u32>().ok())
     }
 
+    /// Tried in order, first 1..=8 wins: `System.Photo.Orientation`, TIFF tag 274 in
+    /// IFD0/APP1/SubIFD, XMP `tiff:Orientation`.
     const ORIENTATION_QUERY_PATHS: &[&str] = &[
         "System.Photo.Orientation",
         "/ifd/{ushort=274}",
@@ -786,7 +799,7 @@ mod platform {
     ];
 
     fn query_orientation(frame: &IWICBitmapFrameDecode) -> Option<u8> {
-        // SAFETY: the frame is live; a container without metadata is an error, not a crash.
+        // SAFETY: `frame` is live; a frame without metadata returns Err (None), never crashes.
         let reader = unsafe { frame.GetMetadataQueryReader() }.ok()?;
         for path in ORIENTATION_QUERY_PATHS {
             if let Some(value) = query_u32(&reader, path) {
@@ -798,55 +811,129 @@ mod platform {
         None
     }
 
-    /// All metadata paths the container exposes, capped so a pathological file cannot loop
-    /// forever. Each PWSTR is COM-allocated and freed here.
+    /// A batch of `IEnumString::Next` output slots. Every non-null PWSTR left in it is freed
+    /// with `CoTaskMemFree` when the batch drops: the success, `cap` early-return, failing
+    /// `Next` and unwind paths all free the COM strings exactly once, since each freed slot is
+    /// nulled as it is freed and the batch is rebuilt inside every loop iteration.
+    struct PwstrBatch([PWSTR; 16]);
+
+    impl PwstrBatch {
+        /// Frees every non-null slot and nulls it. Split out of `Drop` so the test can run the
+        /// free loop twice on the same batch and prove the second pass frees nothing.
+        fn free_all(&mut self) {
+            for slot in &mut self.0 {
+                if !slot.is_null() {
+                    // SAFETY: `slot` is a non-null COM string from `IEnumString::Next` that has
+                    // not been freed yet; freeing it once and nulling the slot rules out a
+                    // second free when the array is inspected or dropped again.
+                    unsafe { CoTaskMemFree(Some(slot.0 as *const c_void)) };
+                    *slot = PWSTR::null();
+                }
+            }
+        }
+    }
+
+    impl Drop for PwstrBatch {
+        fn drop(&mut self) {
+            self.free_all();
+        }
+    }
+
+    /// All metadata paths the container exposes, capped at `cap`. Every non-null PWSTR COM
+    /// string `Next` writes is owned by the local `PwstrBatch` guard, whose `Drop` frees
+    /// whatever remains on a failing `Next`, the `cap` early return or an unwind.
     fn enumerate_paths(reader: &IWICMetadataQueryReader, cap: usize) -> Vec<String> {
-        // SAFETY: the reader is live; enumerators hand out COM strings we free below.
+        // SAFETY: `reader` is live; on success the enumerator yields COM-allocated PWSTRs owned
+        // by that iteration's `PwstrBatch`; Err maps to an empty list.
         let Ok(enumerator) = (unsafe { reader.GetEnumerator() }) else {
             return Vec::new();
         };
         let mut paths = Vec::new();
         loop {
-            let mut items = [PWSTR::null(); 16];
+            let mut batch = PwstrBatch([PWSTR::null(); 16]);
             let mut fetched = 0_u32;
-            // SAFETY: `items` and `fetched` are valid for the duration of the call.
-            let hr = unsafe { enumerator.Next(&mut items, Some(&mut fetched)) };
+            // SAFETY: `enumerator` is live; `batch.0` is 16 null PWSTR slots passed as celt, and
+            // `fetched` is a valid out slot; S_FALSE (fewer) is detected via `fetched < 16`.
+            // `batch` is rebuilt every iteration and owns every non-null slot `Next` writes, so
+            // `break`, `return` or unwind frees them all exactly once via `PwstrBatch::drop`.
+            let hr = unsafe { enumerator.Next(&mut batch.0, Some(&mut fetched)) };
             if hr.is_err() || fetched == 0 {
                 break;
             }
-            for item in items.iter().take(fetched as usize) {
+            let count = (fetched as usize).min(batch.0.len());
+            for item in &batch.0[..count] {
                 if !item.is_null() {
-                    // SAFETY: the enumerator returned a NUL-terminated COM string.
+                    // SAFETY: a non-null PWSTR from IEnumString::Next is a NUL-terminated COM
+                    // string borrowed from `batch` (invalid UTF-16 returns Err); it is freed
+                    // once by `PwstrBatch::drop` when this iteration ends or unwinds.
                     if let Ok(text) = unsafe { item.to_string() } {
                         paths.push(text);
                     }
-                    // SAFETY: the string came from the enumerator's COM allocation.
-                    unsafe { CoTaskMemFree(Some(item.0 as *const c_void)) };
                 }
                 if paths.len() >= cap {
                     return paths;
                 }
             }
-            if fetched < items.len() as u32 {
+            if fetched < batch.0.len() as u32 {
                 break;
             }
         }
         paths
     }
 
+    #[cfg(test)]
+    mod pwstr_batch_tests {
+        use super::PwstrBatch;
+        use windows::core::PWSTR;
+        use windows::Win32::System::Com::CoTaskMemAlloc;
+
+        /// A COM-allocated NUL-terminated UTF-16 copy of `text`, freed by `PwstrBatch::drop`.
+        fn com_wide(text: &str) -> PWSTR {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = wide.len() * std::mem::size_of::<u16>();
+            // SAFETY: `CoTaskMemAlloc` with a non-zero byte count returns an uninitialized block
+            // of that size (or null, asserted below); the block is written in full before read.
+            let raw = unsafe { CoTaskMemAlloc(bytes) } as *mut u16;
+            assert!(!raw.is_null(), "CoTaskMemAlloc failed");
+            // SAFETY: `raw` points to `bytes` bytes of freshly allocated, uninitialized memory
+            // and `wide` holds `wide.len()` initialized u16s; the ranges do not overlap and the
+            // block is large enough for the copy.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len()) };
+            PWSTR(raw)
+        }
+
+        #[test]
+        fn pwstr_batch_drop_frees_every_non_null_slot_once() {
+            let mut batch = PwstrBatch([PWSTR::null(); 16]);
+            batch.0[0] = com_wide("alpha");
+            batch.0[5] = com_wide("beta");
+            batch.0[15] = com_wide("gamma");
+            // `free_all` is exactly what `Drop` runs; every freed slot is nulled, so running it
+            // a second time (and the automatic `Drop` when `batch` goes out of scope) must free
+            // nothing. Explicit `PwstrBatch::drop` is rejected by rustc (E0040), hence the split.
+            batch.free_all();
+            assert!(batch.0.iter().all(|slot| slot.is_null()));
+            batch.free_all();
+            assert!(batch.0.iter().all(|slot| slot.is_null()));
+            drop(batch);
+        }
+    }
+
+    /// Up to 4 WIC color contexts -> `(last ICC bytes <= 8 MiB, last non-zero ExifColorSpace)`.
     fn read_color_contexts(frame: &IWICBitmapFrameDecode) -> (Option<Vec<u8>>, Option<u32>) {
         const MAX_CONTEXTS: usize = 4;
         const MAX_ICC_BYTES: u32 = 8 * 1024 * 1024;
         let mut contexts: [Option<IWICColorContext>; MAX_CONTEXTS] = Default::default();
         let mut count = 0_u32;
-        // SAFETY: array and count are valid out params.
+        // SAFETY: `frame` is live; the wrapper passes contexts.len()=4 as cCount and WIC fills
+        // owned Option<IWICColorContext> slots (initial None) plus the count; first `count` read.
         if unsafe { frame.GetColorContexts(&mut contexts, &mut count) }.is_err() {
             return (None, None);
         }
         let mut profile = None;
         let mut color_space = None;
         for context in contexts.iter_mut().take(count as usize).flatten() {
-            // SAFETY: the context is live.
+            // SAFETY: `context` is live; GetExifColorSpace takes no pointers; Err is ignored.
             if let Ok(space) = unsafe { context.GetExifColorSpace() } {
                 if space != 0 {
                     color_space = Some(space);
@@ -855,7 +942,8 @@ mod platform {
             let mut actual = 0_u32;
             // The generated binding always passes a buffer pointer, but WIC only reports the
             // profile size when the buffer pointer is NULL, so ask the vtable directly.
-            // SAFETY: `context` is a live COM object and `actual` is a valid out slot.
+            // SAFETY: `context` is live with its vtable; as_raw is `this`; cbBuffer=0 + NULL
+            // pbBuffer asks only for the required size in `actual`, per the vtable signature.
             let hr = unsafe {
                 let vtable = Interface::vtable(context);
                 (vtable.GetProfileBytes)(
@@ -869,7 +957,8 @@ mod platform {
                 continue;
             }
             let mut buffer = vec![0_u8; actual as usize];
-            // SAFETY: `buffer` is `actual` bytes, exactly what WIC reported.
+            // SAFETY: `context` is live; `buffer` is `actual` bytes from the sizing call and its
+            // length is cbBuffer; WIC updates `actual` and truncate() clamps it.
             if unsafe { context.GetProfileBytes(&mut buffer, &mut actual) }.is_ok() {
                 buffer.truncate(actual as usize);
                 profile = Some(buffer);
@@ -929,9 +1018,12 @@ mod platform {
             out.push("decoder: ERR".to_string());
             return out;
         };
+        // SAFETY: `decoder` is live; GetFrameCount takes no pointers and Err maps to 0.
         let count = unsafe { decoder.GetFrameCount() }.unwrap_or(0);
         out.push(format!("frame_count={count}"));
         for index in 0..count.min(8) {
+            // SAFETY: `decoder` is live and `index < count.min(8) <= count`; out-of-range would
+            // return Err, not UB; `frame` stays alive through the loop body.
             let Ok(frame) = (unsafe { decoder.GetFrame(index) }) else {
                 out.push(format!("frame{index}: ERR"));
                 continue;
@@ -944,7 +1036,7 @@ mod platform {
                     out.push(format!("  frame{index}_thumb={width}x{height}"));
                 }
             }
-            // SAFETY: the frame is live; missing metadata is an error, not a crash.
+            // SAFETY: `frame` is live; a frame without a metadata reader returns Err (skipped).
             if let Ok(reader) = unsafe { frame.GetMetadataQueryReader() } {
                 for query in [
                     "/ifd/{ushort=256}",
@@ -977,7 +1069,7 @@ mod platform {
         let Ok(frame) = first_frame(&decoder) else {
             return out;
         };
-        // SAFETY: the frame is live.
+        // SAFETY: `frame` is live; no reader returns Err (None); only ICC still runs.
         let reader = unsafe { frame.GetMetadataQueryReader() }.ok();
         if let Some(reader) = &reader {
             if opts.exif || opts.xmp || opts.iptc {
@@ -1003,8 +1095,7 @@ mod platform {
                 }
             }
             if opts.iptc {
-                // IPTC lives under different container paths per format; enumerate and keep
-                // only the string values whose path names it.
+                // IPTC paths differ per format; keep string values whose path names it.
                 let mut count = 0_usize;
                 for query in out.available_paths.iter().filter(|query| {
                     let lower = query.to_ascii_lowercase();
@@ -1091,9 +1182,9 @@ mod tests {
         assert!(is_supported_image(Path::new("photo.tif")));
     }
 
-    /// Real-sample harness. Samples are CC0 RAW files downloaded from raw.pixls.us into the
-    /// untracked `.scratch/test-samples/raw/` directory; nothing here runs in a normal test
-    /// sweep. Run with: `cargo test --bin rust-image-viewer wic_raw -- --ignored --nocapture`.
+    /// Real-sample harness: CC0 RAW files from raw.pixls.us in `.scratch/test-samples/raw/`
+    /// (override `RIV_RAW_SAMPLES_DIR`). Run:
+    /// `cargo test --bin rust-image-viewer wic_raw -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs real RAW samples in .scratch/test-samples/raw (download from raw.pixls.us)"]
     fn wic_raw_real_samples() {
@@ -1172,6 +1263,8 @@ mod tests {
             for path_name in metadata.available_paths.iter().take(12) {
                 println!("    path: {path_name}");
             }
+            // Probe and full load must agree on failure. Caveat: `load_wic_raw_rgba` can still
+            // succeed via `embedded_preview_only`, so a preview-only sample trips this assertion.
             assert!(dimensions.is_ok() || full.is_err());
         }
         println!("\ndecoded {decoded}/{} samples", paths.len());
@@ -1238,9 +1331,8 @@ mod tests {
         );
     }
 
-    /// Orientation behavior can only be observed on a file that has a non-1 orientation.
-    /// This copies the first sample and patches its TIFF Orientation tag to 6, then reports
-    /// whether WIC's frame and thumbnail dimensions follow the tag.
+    /// Copies the first DNG sample, patches its IFD0 Orientation tag to 6, and checks WIC frame
+    /// dims plus orientation applied once (unchanged off, swapped dims with EXIF on).
     #[test]
     #[ignore = "needs real RAW samples in .scratch/test-samples/raw (download from raw.pixls.us)"]
     fn wic_raw_orientation_behavior() {
@@ -1264,7 +1356,7 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(&sample).expect("read sample");
-        // Find the little-endian TIFF Orientation tag (0x0112) with a SHORT value of 1.
+        // Patch the IFD0 TIFF Orientation entry (tag 0x0112, SHORT) to 6 (II/MM both handled).
         let patched = patch_tiff_orientation(&bytes, 6);
         let Some(patched) = patched else {
             eprintln!("orientation tag not found in {}", sample.display());
@@ -1342,6 +1434,8 @@ mod tests {
         );
     }
 
+    /// Rewrite the first classic-TIFF IFD0 Orientation entry (tag 0x0112, SHORT) to `value`;
+    /// `None` if missing. Test-only: no BigTIFF, assumes a well-formed 4-byte value field.
     fn patch_tiff_orientation(bytes: &[u8], value: u16) -> Option<Vec<u8>> {
         let mut out = bytes.to_vec();
         let le = out.starts_with(b"II*\0");

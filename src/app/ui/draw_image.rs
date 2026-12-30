@@ -1,4 +1,5 @@
-//! The solo image draw.
+//! Solo-mode draw: view reset, main `draw_image` pass, media quad painter, overlays and
+//! error UI.
 
 #![allow(unused_imports)]
 
@@ -6,8 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Resets view zoom/rotation/offset on double-click (fullscreen fit or floating reset+center).
-    /// Shared by normal egui double-click and lossless zoom-stage direct/split double-click handoff.
+    /// Resets zoom/rotation/offset and pan/resize/zoom-stage state on double-click (fullscreen
+    /// fit or floating reset+centre); shared by egui and zoom-stage double-click paths.
     pub(crate) fn reset_view_on_double_click(
         &mut self,
         ctx: &egui::Context,
@@ -26,7 +27,6 @@ impl ImageViewer {
         self.pan_last_cursor_phys = None;
         self.reset_floating_window_drag_anchor();
 
-        // Get dimensions from current media (image or video)
         if let Some((img_w_u, img_h_u)) = self.media_display_dimensions() {
             let img_w = img_w_u as f32;
             let img_h = img_h_u as f32;
@@ -43,7 +43,8 @@ impl ImageViewer {
                 }
                 self.clear_current_fullscreen_view_memory();
             } else {
-                // Floating mode: reset to 100% size, or fit to screen if needed.
+                // Floating mode: reset to 100% zoom (fit to monitor when larger) and the layout
+                // size floor (200x150 from `floating_layout_size_for_media`).
                 let monitor = self.monitor_size_points(ctx);
                 if let Some((fit_zoom, desired)) =
                     self.floating_layout_size_for_media(img_w, img_h, monitor)
@@ -112,10 +113,10 @@ impl ImageViewer {
             return self.draw_manga_mode(root_ui);
         }
 
-        // Floating media swap changing the client size: this one frame is painted full-client
-        // for the new rectangle and placed before Present, so the compositor never scales a
-        // frame drawn for the old client. No interaction/chrome on this frame — the next frame
-        // has the resized surface and lays everything out at the new size.
+        // One-frame pre-distort for a floating media swap that changes the client size: paints
+        // the media full-client into the old surface, then the native placement lands before
+        // Present, so the compositor's scale to the new client lands on the media's target
+        // aspect. No input/chrome on this frame — the next frame lays out at the new size.
         if self.floating_resize_pre_distort_frame.is_some() {
             self.draw_floating_resize_pre_distort_frame(root_ui);
             return false;
@@ -154,10 +155,10 @@ impl ImageViewer {
                 .unwrap_or(false)
         };
 
-        // Floating mode: when the image fits the window, ease any residual offset back to center.
-        // (No bounce, no fade; just a smooth settle.) Skip during resize/seeking to avoid fighting.
-        // A pending floating layout keeps the frame frozen until the window reaches its target
-        // size, so the transition screenshot matches the frame it was cropped from.
+        // Floating mode, media fits the window: ease residual offset back to centre (exp decay
+        // 12/s, dt <= 33 ms), skipped while a pending layout/pan/resize/seek/autoscroll/zoom stage
+        // is active or offset < 0.1 pt. A pending layout keeps the frame frozen until the target
+        // size lands so the transition screenshot matches the frame it was cropped from.
         if !self.mode().is_fullscreen()
             && self.pending_floating_layout.is_none()
             && !self.is_panning
@@ -180,18 +181,18 @@ impl ImageViewer {
 
         // Filled from the pointer state inside the input block below.
         let pointer_pos;
-        // The settings window is detached, so viewer input is never frozen — except while a
-        // Shortcuts capture modal owns the keyboard/mouse: then wheel zoom/pan, drag-panning,
-        // resizing and double-click reset are all held off so the captured chord cannot move
-        // or alter the viewer.
+        // Settings/Stash are detached viewports, so viewer input stays live — except while a
+        // Settings "Capture Input" row capture (`settings.capture`, via `input_capture_active`)
+        // owns the keyboard/mouse: wheel zoom/pan, drag-panning, resizing and double-click reset
+        // are gated off so the chord being recorded cannot also move or alter the viewer.
         {
             if capture_armed {
                 self.stop_manga_autoscroll();
                 self.manga_shift_wheel_pan_velocity_x = 0.0;
             }
-            // Handle modifier-wheel pan/zoom input (not in manga mode - that's handled in draw_manga_mode).
-            // Ctrl+wheel may be routed to `zoom_delta` on some platforms, so we support both raw wheel and
-            // zoom-delta fallback for direction when Ctrl is held.
+            // Modified wheel pan/zoom (strip modes handle wheel in `draw_manga_mode`). Ctrl+wheel
+            // can arrive as `zoom_delta` on some platforms, so synth a ctrl-wheel step from its
+            // sign when no raw ctrl-wheel token came through.
             let (ctrl_held, shift_held, alt_held) =
                 ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
             let zoom_delta = ctx.input(|i| i.zoom_delta());
@@ -212,9 +213,9 @@ impl ImageViewer {
                 })
             });
 
-            // Only modified wheel tokens are handled in this block: plain wheel actions
-            // other than zoom run through the discrete tick path in `handle_input`, and
-            // plain zoom is handled by the regular wheel block below.
+            // Only modified wheel buckets: plain y/x are zeroed above; unmodified wheel actions
+            // run through `handle_input`'s discrete tick path, and unmodified zoom is the block
+            // below.
             let mut modifier_wheel = WheelSteps {
                 y: 0.0,
                 x: 0.0,
@@ -292,7 +293,9 @@ impl ImageViewer {
                             #[cfg(not(target_os = "windows"))]
                             let handled_by_stage = false;
                             if !handled_by_stage {
-                                // Fallback when layered stage is unavailable (maximized, rotated, non-Windows).
+                                // Fallback when the Windows layered stage did not take it: non-Windows,
+                                // or ineligible (e.g. maximized, rotated, menu/modal, pan/resize/seek,
+                                // placeholder, startup hidden).
                                 let old_zoom = self.zoom;
                                 self.zoom_target = self.clamp_zoom(self.zoom_target * factor);
                                 self.zoom = self.clamp_zoom(self.zoom * factor);
@@ -326,8 +329,8 @@ impl ImageViewer {
             {
                 let raw_unmodified_wheel = ctx.input(|i| {
                     self.wheel_steps_from_input(i, |unit, value, points| match unit {
-                        // Zoom keeps its existing feel: one line notch counts as three
-                        // lines, Page passes through, Point is normalized per line.
+                        // Zoom feel: three Line units (wheel notches) make one zoom step;
+                        // Page passes through; Point is normalized by points-per-line.
                         egui::MouseWheelUnit::Line => value / 3.0,
                         egui::MouseWheelUnit::Page => value,
                         egui::MouseWheelUnit::Point => value / points,
@@ -355,10 +358,10 @@ impl ImageViewer {
                         .input(|i| i.pointer.hover_pos())
                         .or_else(|| self.live_cursor_pos_in_window(ctx, screen_rect))
                     {
-                        // Only suppress zoom when the pointer is on the title *text* (or window buttons),
-                        // not on the empty title bar area.
+                        // `title_ui_blocking` = title text, window buttons, active title-text
+                        // drag, or title-bar/breadcrumb menu; the empty title bar does not block.
                         if title_ui_blocking {
-                            // Intentionally ignore scroll for zoom while selecting/copying title text.
+                            // Ignore wheel zoom while title UI owns the pointer.
                         } else {
                             let step = self.config.zoom_step;
                             let factor = if dir > 0.0 { step } else { 1.0 / step };
@@ -379,9 +382,9 @@ impl ImageViewer {
                                     } else if self.floating_zoom_stage_active()
                                         || self.is_floating_zoom_stage_eligible(ctx)
                                     {
-                                        // Suppress residual egui smooth_scroll_delta tail whenever
-                                        // the Windows layered stage is active or eligible for this
-                                        // floating solo media view.
+                                        // Swallow residual egui smooth_scroll_delta tail while the
+                                        // Windows layered stage is active or eligible for this
+                                        // floating solo view.
                                         handled_by_stage = true;
                                     }
                                 }
@@ -407,8 +410,9 @@ impl ImageViewer {
                 }
             }
 
-            // Get pointer state (fall back to live client-space cursor when focused or clicking so
-            // stationary-cursor clicks right after an overlay hides are never dropped).
+            // Pointer state: without an egui pointer position, `pointer_activity` (focused or any
+            // press/down/release/click) falls back to the live OS cursor so stationary clicks right
+            // after an overlay hides are not dropped.
             let pointer_activity = ctx.input(|i| {
                 i.focused
                     || i.pointer.any_pressed()
@@ -428,10 +432,10 @@ impl ImageViewer {
                 });
             let primary_clicked =
                 ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary));
-            // egui only knows the pointer while it holds it: a `PointerGone` (cursor left the
-            // window) clears `hover_pos()` and with it the button state, which made a lagging
-            // floating-window drag read as released. Ask the OS instead, but only while a
-            // drag/resize that began inside this window is running.
+            // `PointerGone` (cursor left the window) drops `hover_pos()`/`interact_pos()`;
+            // egui 0.37 keeps its button state, and a zoom-stage handoff press never reached
+            // egui. While a pan/resize started in this window runs, OR in the OS left-button
+            // state, so a lagging out-of-window drag is not read as released.
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary))
                 || ((self.is_panning || self.is_resizing)
                     && global_mouse_button_down(GLOBAL_MOUSE_LEFT));
@@ -454,22 +458,22 @@ impl ImageViewer {
                 let ctrl = input.modifiers.ctrl;
                 let shift = input.modifiers.shift;
                 let alt = input.modifiers.alt;
-                // Held, not event-driven, once the drag is running: egui drops the pointer when
-                // the cursor leaves the window, and a window drag that outruns the cursor must
-                // not read as a release.
+                // Held, not event-driven, once the drag is running: `action_binding_held` reads
+                // OS button state for mouse bindings, so a window drag that outruns the cursor
+                // (egui loses the pointer when it leaves the window) still reads as held.
                 (self.is_panning && self.action_binding_held(Action::Pan, input))
                     || self.action_binding_down(Action::Pan, input, ctrl, shift, alt)
             });
 
-            // Title bar gesture suppression:
-            // Allow click-through on the empty title bar; only suppress when the pointer is on
-            // selectable title text (or window buttons), or while a title-text selection drag is active.
+            // Visible title-bar band (auto-hide clears it). The empty stretch keeps click-through:
+            // gestures are gated by `title_ui_blocking`/`mouse_over_title_text` (title text,
+            // buttons, selection drag, title menu) or `over_title_bar_buttons`, not this band alone.
             let over_title_bar =
                 self.show_controls && pointer_pos.map_or(false, |p| p.y <= title_bar_height);
 
-            // Never start a window drag from the title-bar button strip, even when the bar is
-            // hidden (auto-hide means `over_title_bar` is false then, which used to turn a press
-            // on a button into a window drag: the four-arrow move cursor, and a lost click).
+            // Never start a window drag from the title-bar button strip, even when auto-hide
+            // hides the bar (`over_title_bar` is false then): otherwise a press on a button
+            // becomes a window drag (four-arrow move cursor, lost click).
             let over_title_bar_buttons = pointer_pos.map_or(false, |pos| {
                 self.title_bar_buttons_pointer_zone(ctx, screen_rect)
                     .contains(pos)
@@ -486,8 +490,8 @@ impl ImageViewer {
                 ResizeDirection::None
             };
 
-            // Check if pointer is over the video controls bar area (bottom of screen when visible)
-            // Important: give resize edges priority over the overlay so bottom/bottom-corner resizing works.
+            // Bottom 56 pt video-controls band when the bar is visible; resize edges win over
+            // it (`hover_resize_direction == None` here) so bottom/bottom-corner resizing works.
             let over_video_controls =
                 self.show_video_controls && hover_resize_direction == ResizeDirection::None && {
                     let bar_height = 56.0;
@@ -566,12 +570,12 @@ impl ImageViewer {
                 animation_active = true;
             }
 
-            // Unified native Win32 + zoom-stage primary double-click detection in floating mode:
-            // Tracks raw Win32 primary button events on `main_hwnd` (unified with any click handed
-            // off from `zoom_hwnd`) so stationary-cursor double-clicks immediately after zoom
-            // ALWAYS trigger reliably without depending on egui `hover_pos()` / `PointerMoved`,
-            // while respecting modals, titlebar buttons/text, video seekbar, folder cards, and
-            // modifier keys.
+            // Unified native Win32 + zoom-stage primary double-click detection in floating solo:
+            // drains raw primary events from `main_hwnd` (seeded by clicks handed off from
+            // `zoom_hwnd`) so stationary-cursor double-clicks right after zoom fire without
+            // relying on egui `hover_pos()`/`PointerMoved`. The tracker rejects modified presses
+            // and blocked UI: modals/viewer menu, title text/buttons, folder cards, seeking or
+            // volume drags, the bottom video-controls strip, and shortcut-blocking overlays.
             let current_item_is_folder_card = self
                 .image_list
                 .get(self.current_index)
@@ -626,8 +630,8 @@ impl ImageViewer {
                                 Some(crate::windows_env::MainPrimaryMouseEvent::PrimaryDown { .. })
                             ));
                     if pending_down_needs_synthetic_up {
-                        // Handle a press handed off from `zoom_hwnd` whose release completed
-                        // before `main_hwnd` received `WM_LBUTTONUP`.
+                        // Synthesize the Up for a zoom-stage handoff press when no release
+                        // arrived: queue empty and button up, or a new PrimaryDown precedes any Up.
                         if let Some(down_pt) = tracker.pending_down {
                             let release_pt =
                                 crate::windows_zoom_stage::cursor_screen_point().unwrap_or(down_pt);
@@ -700,9 +704,10 @@ impl ImageViewer {
                 crate::windows_env::clear_main_primary_mouse_events();
             }
 
-            // Handle resize start (but not if over video controls, and never from the
-            // title-bar button cluster: a resize moves/resizes the window under the cursor and
-            // swallows the button click, which made Close unreachable in floating mode).
+            // Resize start: only on a floating resize edge (a non-edge press over the bottom
+            // video controls has `hover_resize_direction == None`), never over the title-bar
+            // buttons (`mouse_over_window_buttons`): a resize would swallow the click, which made
+            // Close unreachable in floating mode.
             if primary_pressed
                 && !capture_armed
                 && !split_double_click_triggered
@@ -715,22 +720,22 @@ impl ImageViewer {
                 self.is_resizing = true;
                 self.resize_direction = hover_resize_direction;
                 self.last_mouse_pos = pointer_pos;
-                // Clear any stale resize state - it will be captured fresh on first resize call
+                // Clear stale resize state; it is captured fresh by the first resize call.
                 self.resize_start_outer_pos = None;
                 self.resize_start_inner_size = None;
                 self.resize_start_cursor_screen = None;
                 self.resize_last_size = None;
             }
 
-            // Handle resizing
             if self.is_resizing && primary_down && !capture_armed {
                 self.resize_floating_keep_aspect(ctx, self.resize_direction);
                 ctx.set_cursor_icon(self.get_resize_cursor(self.resize_direction));
             } else if self.is_resizing {
-                // Safety: release events can occasionally be missed while dragging near/outside
-                // the window edge. Stop resizing as soon as the button is no longer held.
+                // Release events can be missed while dragging near/outside the window edge;
+                // `primary_down` also checks OS button state, so stop once released (or capture arms).
                 self.is_resizing = false;
-                // A manual resize is the new ceiling next/previous files may grow to.
+                // A finished manual resize becomes the new ceiling for next/previous files
+                // (`floating_mode_remember_position`).
                 self.adopt_floating_resize_cap(ctx);
                 self.resize_direction = ResizeDirection::None;
                 self.last_mouse_pos = None;
@@ -740,19 +745,18 @@ impl ImageViewer {
                 self.resize_start_cursor_screen = None;
                 self.resize_last_size = None;
             } else if !self.is_resizing {
-                // Handle panning/window dragging (only if not resizing, not seeking, and not over video controls).
-                // A drag this code started stays alive while the button that started it is still
-                // held. Every hover-derived gate below (resize edge, title-bar button strip, overlays)
-                // is computed from the cursor position *inside* the window, which goes stale the moment
-                // the window lags behind the cursor and the cursor leaves it: re-evaluating those
-                // mid-drag is exactly what used to drop the drag.
+                // Pan / window drag. A drag already started survives while its latched button is
+                // held (`drag_continues`): every hover-derived gate below (resize edge, button
+                // strip, overlays) reads the cursor position *inside* the window, which goes stale
+                // once the window lags behind the cursor and the cursor leaves it; re-evaluating
+                // them mid-drag is what used to drop the drag.
                 let cursor_delta = ctx.input(|i| i.pointer.delta());
                 let drag_continues = !capture_armed
                     && self.is_panning
                     && self.pan_drag_button.is_some()
                     && self.pan_drag_button_held(ctx);
-                // A new drag still needs the cursor inside the window: pressing something and
-                // then yanking the cursor out of it must not start moving the window.
+                // A new drag requires `pointer_pos` inside the window: pressing something and
+                // yanking the cursor out before the drag latches must not move the window.
                 let drag_can_start = pan_down_action
                     && !self.any_modal_dialog_open()
                     && !split_double_click_triggered
@@ -776,11 +780,11 @@ impl ImageViewer {
                     self.manga_shift_wheel_pan_velocity_x = 0.0;
 
                     if !self.is_panning {
-                        // Latch the drag mode at press time, while the cursor is still over the
-                        // window and the title-bar test is trustworthy. The chrome bar is a drag
-                        // handle wherever it holds no title text and no window button, the way a
-                        // native title bar is; `mouse_over_title_bar_drag_handle` counts exactly
-                        // that and stays true even while auto-hide has hidden the bar.
+                        // Latch drag mode at press time while the cursor is still in-window.
+                        // This frame's `draw_controls` set `mouse_over_title_bar_drag_handle` only
+                        // while the bar is visible, for the bar minus window buttons (not excluding
+                        // title labels; `drag_can_start` refuses when `mouse_over_title_text` is
+                        // set). Continuation uses latched `is_panning`/`pan_drag_button_held`.
                         self.is_panning = true;
                         self.pan_drag_button = self.pan_button_for_action(Action::Pan);
                         self.pan_drag_moves_window = Self::drag_moves_window(
@@ -793,9 +797,9 @@ impl ImageViewer {
                         self.reset_floating_window_drag_anchor();
                     }
 
-                    // Re-sample the cursor: once it has left the window egui has no position for
-                    // it, and window and cursor can diverge by a long way, so a pointer delta
-                    // there would be a stale, too-small step.
+                    // Re-sample the cursor: once it leaves the window egui has no position for it
+                    // and window/cursor can diverge far, so egui's delta would be a stale, too-small
+                    // step; fall back to the physical cursor converted to logical points.
                     let cursor_points = match (pointer_pos, get_global_cursor_pos()) {
                         (Some(pos), _) => Some(pos),
                         (None, Some(screen_pos)) => {
@@ -824,9 +828,9 @@ impl ImageViewer {
                         }
                     } else if self.pan_drag_moves_window {
                         self.pan_last_cursor_phys = None;
-                        // In floating mode, bypass native StartDrag to avoid Win11 top-edge snap;
-                        // on Windows a primary-button drag hands off to the OS native move loop
-                        // once the deadzone is crossed.
+                        // Floating drag: on Windows the app moves the window itself until the 4 px
+                        // deadzone, then a primary-button drag hands off to the OS native move loop
+                        // (no StartDrag -> no Win11 top-edge snap); no global cursor query: StartDrag once.
                         if self.drag_floating_window_without_native_snap(ctx) {
                             // The OS owns the move from here: drop the app drag state and skip
                             // Grabbing/repaint below so the render loop goes idle while the
@@ -842,10 +846,10 @@ impl ImageViewer {
                         }
                     } else {
                         self.reset_floating_window_drag_anchor();
-                        // In floating mode when zoomed past window, pan image freely inside window.
-                        // Prefer OS physical cursor coordinates so panning works seamlessly even if the press was
-                        // handed off from the layered zoom stage (without egui seeing WM_LBUTTONDOWN) or if the
-                        // cursor leaves the window without Win32 capture.
+                        // Floating pan of media zoomed past the window (a title-bar-handle press
+                        // moved the window above). Prefer OS physical cursor coordinates: the press
+                        // may come from the layered zoom stage (egui never saw WM_LBUTTONDOWN) or
+                        // the cursor can leave the window without Win32 capture.
                         if let Some(current_phys) = get_global_cursor_pos() {
                             if let Some(prev_phys) = self.pan_last_cursor_phys {
                                 let (ox, oy) = apply_floating_pan_step_phys(
@@ -882,8 +886,8 @@ impl ImageViewer {
                     self.pan_drag_moves_window = false;
                     self.reset_floating_window_drag_anchor();
 
-                    // Set cursor based on hover state
-                    // Don't fight egui's cursor when the pointer is over title-bar UI (text selection, buttons).
+                    // Hover cursor: resize arrow on edges, default otherwise. Skip while title-bar
+                    // UI owns the pointer (`title_ui_blocking` in the visible bar) so egui's cursor wins.
                     if !(title_ui_blocking && over_title_bar) {
                         if hover_resize_direction != ResizeDirection::None {
                             ctx.set_cursor_icon(self.get_resize_cursor(hover_resize_direction));
@@ -951,14 +955,14 @@ impl ImageViewer {
                 }
             }
 
-            // Floating mode: autosize the window to match the current zoomed media size.
-            // Called after resize handling to avoid fighting with resize on first click frame.
+            // Floating mode: autosize the window to the current zoomed media size. Runs after
+            // resize handling so the two do not fight on the first click frame.
             self.request_floating_autosize(ctx);
 
-            // Reset view (zoom/pan/rotation) through the configured reset_zoom binding
-            // (default mouse_left_double). Suppress egui's matching release double-click
-            // when the native Win32/split tracker already fired on click 2 press so a
-            // single double-click never double-fires.
+            // Reset view (zoom/pan/rotation) through the configured ResetZoom binding (default
+            // MouseLeftDouble). `accept_egui_double_click` consumes egui's matching release
+            // double-click when the native/split tracker already fired on click 2 press, so one
+            // double-click never double-fires.
             let reset_action_triggered = !capture_armed
                 && ctx.input(|input| {
                     let ctrl = input.modifiers.ctrl;
@@ -1004,12 +1008,12 @@ impl ImageViewer {
                 if let Some((final_rect, (img_w, img_h))) =
                     self.paint_solo_media_quad(ctx, ui, false)
                 {
-                    // Subtitles (external sidecars and embedded text tracks) are drawn by the
-                    // app, locked to the uploaded frame's stream_time, and clipped to the
-                    // visible part of a zoomed/panned video.
+                    // Subtitles (external/embedded) are drawn by the app, clocked to the uploaded
+                    // frame's stream_time (`solo_video_frame_pts`, else player.displayed_position())
+                    // and clipped to the visible part of a zoomed/panned video.
                     if matches!(self.current_media_type, Some(MediaType::Video)) {
-                        // The exact ASS overlay is opt-in: turning it off frees its pipeline
-                        // and texture, and every failure falls back to the text overlay.
+                        // Opt-in exact ASS overlay: when off, reset the shared renderer (frees pipeline
+                        // + frame cache) and drop the solo texture; failures fall back to the text overlay.
                         if !self.config.subtitle_exact_ass {
                             self.ass_overlay_renderer.reset();
                             self.ass_overlay_texture = None;
@@ -1194,16 +1198,17 @@ impl ImageViewer {
         animation_active
     }
 
-    /// Paints the frozen solo media (image or video) while the layered zoom stage is
-    /// `Travelling` and `main_hwnd` is DWM-cloaked.
+    /// Paints frozen solo media (image or video) while the layered zoom stage is `Travelling`
+    /// and `main_hwnd` is DWM-cloaked.
     ///
-    /// `eframe`/`egui-wgpu` always clears and presents both `FLIP_DISCARD` backbuffers, so a
-    /// clear-only `Travelling` frame leaves solid `background_rgb` that DWM can expose for a
-    /// frame during a cloak/MPO/G-Sync transition. Painting the existing media texture or GPU
-    /// surface at the frozen `zoom`/`offset`/flip keeps both backbuffers on the media frame.
-    /// `ensure_current_solo_image_texture_uploaded` may perform a one-shot upload when
-    /// `self.texture` is `None`; no chrome, subtitles, ASS, overlays, input, zoom/offset or
-    /// video state is mutated.
+    /// `eframe`/`egui-wgpu` clears and presents both `FLIP_DISCARD` backbuffers, so a clear-only
+    /// `Travelling` frame leaves solid `background_rgb` that DWM can expose for a frame during a
+    /// cloak/MPO/G-Sync transition. Painting the existing texture or GPU surface at the frozen
+    /// `zoom`/`offset`/flip keeps both backbuffers on the media frame. State touched: the
+    /// `ensure_current_solo_image_texture_uploaded` one-shot image upload when `self.texture` is
+    /// `None` (updates the image-texture fields) and the one-shot `first_travelling_media_paint`
+    /// trace; `paint_solo_media_quad` runs `frozen_media_only`, so chrome, subtitles, ASS,
+    /// overlays, input, zoom/offset, `video_texture` and error-panel state are untouched.
     pub(crate) fn paint_solo_media_only(&mut self, root_ui: &mut egui::Ui) {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
@@ -1218,12 +1223,12 @@ impl ImageViewer {
         self.note_floating_zoom_travelling_media_paint(painted_media);
     }
 
-    /// Shared solo media quad renderer for normal `draw_image` and the cloaked `Travelling`
-    /// media-only paint. Returns `(final_rect, (img_w, img_h))` for overlays/subtitles.
+    /// Shared solo media quad renderer for `draw_image` and the cloaked `Travelling`
+    /// media-only paint; returns `(final_rect, (img_w, img_h))` for overlays/subtitles.
     ///
-    /// When `frozen_media_only` is true, only existing textures / GPU video surfaces are read:
-    /// no uploads happen and `video_texture` / error-panel state is not mutated. A failed or
-    /// unavailable GPU video surface falls back to painting the existing `video_texture`.
+    /// `frozen_media_only = true` reads existing textures/GPU video surfaces only: no uploads,
+    /// and `video_texture`/`solo_error_panel_rect` are left untouched. A failed/unavailable GPU
+    /// video surface falls back to painting the existing `video_texture`.
     fn paint_solo_media_quad(
         &mut self,
         ctx: &egui::Context,
@@ -1236,12 +1241,10 @@ impl ImageViewer {
         let video_gpu_active = self.video_texture.is_none() && solo_gpu_dims.is_some();
         let (active_texture, display_dims, is_video_texture) =
             if video_gpu_active || self.video_texture.is_some() {
-                // Video mode (or video placeholder while the next video is loading)
-                // Once the real player is active, size/center against the source dimensions
-                // so high-resolution videos that are decoded to a smaller working texture
-                // still fill their intended floating window without apparent black bars.
-                // While we are still showing a retained placeholder, stick to the placeholder
-                // texture dimensions so the temporary frame does not jump/stretch.
+                // Video mode (or video placeholder): a retained placeholder sizes from the
+                // placeholder dims (`video_texture_dims`/`solo_gpu_dims`) so it does not
+                // jump/stretch; otherwise player source dims win so a high-res video decoded to
+                // a smaller working texture fills the window without apparent black bars.
                 let video_texture = self.video_texture.as_ref().map(|t| (t.id(), t.size()));
                 let texture_dims = video_texture.map(|(_, size)| (size[0] as u32, size[1] as u32));
                 let dims = if self.retained_media_placeholder_visible {
@@ -1307,7 +1310,6 @@ impl ImageViewer {
         // from frame timing mismatches when window position changes.
         let center = if self.is_resizing {
             if let Some(commanded_size) = self.resize_last_size {
-                // Use the commanded size as the stable reference for centering
                 let base_center = egui::pos2(commanded_size.x / 2.0, commanded_size.y / 2.0);
                 let keep_pan_offset = !self.mode().is_fullscreen()
                     && (display_size.x > commanded_size.x + 0.5
@@ -1436,9 +1438,9 @@ impl ImageViewer {
         Some((final_rect, (img_w, img_h)))
     }
 
-    /// True when `texture_dims` match the current frame exactly, or match the deterministic
-    /// downscale the uploader applies when the frame itself exceeds `max_texture_side`.
-    /// The exact match comes first so a stale previous-image texture is never accepted.
+    /// True when `texture_dims` match the current frame exactly, or (only when `max_texture_side`
+    /// is non-zero and the frame exceeds it) match the deterministic `LoadedImage::target_dimensions`
+    /// downscale; frames within the limit accept exact dims only.
     fn solo_texture_dims_match_frame_with_limit(
         texture_dims: Option<(u32, u32)>,
         frame: &ImageFrame,
@@ -1458,12 +1460,10 @@ impl ImageViewer {
         dims == LoadedImage::target_dimensions(frame.width, frame.height, Some(max_texture_side))
     }
 
-    /// Paints the one frame a floating media swap spends changing the client size.
-    ///
-    /// The surface this frame paints into is still the old client's. Drawing the media over the
-    /// whole old client makes the compositor's landscape/portrait scale into the new client land
-    /// exactly on the media's target aspect: the new window and the new picture arrive in the
-    /// same composition, with no CPU resample of the frame and no intermediate aspect.
+    /// Paints the one frame a floating media swap spends changing the client size: the
+    /// surface is still old-client-sized, so painting the media full-client lets the
+    /// compositor's scale into the new client land on the media's target aspect (no CPU
+    /// resample, no intermediate aspect). Non-media placements never arm this frame.
     fn draw_floating_resize_pre_distort_frame(&mut self, root_ui: &mut egui::Ui) {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
@@ -1630,9 +1630,9 @@ impl ImageViewer {
             });
     }
 
-    /// Paint the exact ASS overlay for `payload` over `rect`, uploading a new texture only
-    /// when a new frame was rendered. Returns whether it painted; `false` means the caller
-    /// keeps its text overlay.
+    /// Paints the exact ASS overlay for `payload` over `rect`, caching the uploaded texture by
+    /// `frame.generation` (upload only on a new rendered frame) and clipping to
+    /// `ui.clip_rect()` intersected with `rect`. `false` means the caller keeps its text overlay.
     pub(crate) fn paint_ass_overlay(
         &mut self,
         ui: &egui::Ui,
@@ -1697,8 +1697,8 @@ impl ImageViewer {
         true
     }
 
-    /// Pending load info eligible for the visible loading overlay: foreground open/navigation
-    /// loads only. Silent video upgrades and background zoom LOD refreshes are excluded.
+    /// Pending info for the visible loading overlay: requires `show_loading_overlay` (foreground
+    /// open/navigation; zoom LOD never sets it) and excludes the in-flight silent solo video upgrade.
     pub(crate) fn solo_pending_overlay_info(&self) -> Option<(Duration, PendingMediaLoadKind)> {
         self.pending_media_load
             .as_ref()
@@ -1709,8 +1709,8 @@ impl ImageViewer {
             .map(|pending| (pending.started_at.elapsed(), pending.kind))
     }
 
-    /// Loading text shown by the solo pending overlay: navigation loads name the next media
-    /// type, while a cold open keeps the generic label.
+    /// Solo pending-overlay label: navigation (retained previous media visible) names the next
+    /// media type ("Loading next image/video..."); a cold open keeps the generic label.
     pub(crate) fn solo_loading_overlay_text(
         kind: PendingMediaLoadKind,
         retained_previous_visible: bool,
@@ -1723,13 +1723,12 @@ impl ImageViewer {
         }
     }
 
-    /// Decides whether Solo Fullscreen / FloatingSolo should paint the pending loading overlay
-    /// and when to schedule the next repaint.
+    /// Whether solo should paint the pending loading overlay and the next repaint delay.
     ///
-    /// When a previous image/video is retained on screen, nothing is painted below `threshold`
-    /// (default 500 ms) so fast navigation swaps silently; once the threshold passes the subtle
-    /// spinner + text overlay appears over the still-playing previous frame. Without a retained
-    /// previous frame the centered loading state appears immediately, as before.
+    /// With a retained previous frame nothing paints below `threshold` (config
+    /// `solo_navigation_loading_delay_ms`, default 500 ms), so fast navigation swaps silently; at
+    /// or after it, or with no retained frame, paint now and schedule the spinner repaint if
+    /// `show_loading_spinners`.
     pub(crate) fn solo_pending_load_overlay_state(
         show_loading_spinners: bool,
         pending_elapsed: Option<Duration>,
@@ -1774,7 +1773,8 @@ impl ImageViewer {
         None
     }
 
-    /// Builds the full verbose, copy-pasteable error text shown below the solo `X` icon.
+    /// Builds the verbose copy-pasteable error text shown below the solo `X` icon: the error,
+    /// plus `File: <path>` (if not already in it) and `Size: <bytes>` when metadata is available.
     pub(crate) fn solo_verbose_error_display_text(&self, error_text: &str) -> String {
         let trimmed = error_text.trim();
         let current_path = self
@@ -1843,8 +1843,8 @@ impl ImageViewer {
                 // Centered X error icon matching the unloadable-media cross across the app.
                 let (icon_rect, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(icon_slot_size), egui::Sense::hover());
-                // `paint_unloadable_cross` scales the cross to 26% of its rect (clamped to 40px),
-                // so pass a generous centered rect for a crisp full-size solo X icon.
+                // `paint_unloadable_cross` draws at 26% of the rect's min side (clamped 8-40 px),
+                // so pass a rect much larger than the icon slot for a full-size solo X.
                 let cross_bounds = egui::Rect::from_center_size(
                     icon_rect.center(),
                     egui::Vec2::splat((icon_slot_size * 2.6).max(140.0)),

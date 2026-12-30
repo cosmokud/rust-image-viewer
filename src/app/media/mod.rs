@@ -1,4 +1,5 @@
-//! Single-media loading and displayed-size maths.
+//! Single-media viewer: open/async load + HQ upgrade handoff, swap placeholders/view freeze,
+//! solo texture-cache LRU, animated playback/FPS controls, and displayed-size maths.
 
 #![allow(unused_imports)]
 

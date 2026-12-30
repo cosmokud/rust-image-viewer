@@ -10,18 +10,18 @@ $manifestPath = Join-Path $repoRoot "$manifestDirName\THIRD-PARTY.md"
 $sectionBegin = "<!-- gstreamer-runtime:begin -->"
 $sectionEnd = "<!-- gstreamer-runtime:end -->"
 
-# Every third-party text lives under LICENSES/, so the manifest's links stay relative to it:
-# notices/ carries what crates ship (cargo-tribute's `notices-dir`), extra/ the texts nothing
-# in the dependency tree references. extra/ is a subfolder and not a flat file because
-# cargo-tribute prunes any file in LICENSES/ named after an SPDX id it does not itself use
-# (verified: a flat LGPL-2.1-or-later.txt is deleted on the next run).
+# All third-party texts live under LICENSES/, so manifest links stay relative to it: notices/
+# holds NOTICE files crates ship (cargo-tribute `notices-dir`), extra/ holds texts no dependency
+# declares. extra/ must stay a subfolder because cargo-tribute prunes any flat LICENSES/ file
+# named after an SPDX id it does not use (verified: flat LGPL-2.1-or-later.txt is deleted on the
+# next run).
 $noticesDir = "$manifestDirName/notices"
 $extraDir = "$manifestDirName/extra"
 $lgplText = "$extraDir/LGPL-2.1-or-later.txt"
 
 function Get-ManifestLink {
-    # cargo-tribute emits links relative to the repository root; the manifest sits inside
-    # LICENSES/, so everything it points at drops that prefix ("LICENSES/MIT.txt" -> "MIT.txt").
+    # cargo-tribute emits links relative to the repo root; the manifest sits inside LICENSES/,
+    # so strip that prefix ("LICENSES/MIT.txt" -> "MIT.txt").
     param(
         [Parameter(Mandatory = $true)]
         [string]$RepoRelative
@@ -36,13 +36,12 @@ function Get-ManifestLink {
 }
 
 function Convert-ManifestLinks {
-    # Rewrites cargo-tribute's root-relative links to be relative to the manifest's own folder,
-    # since the manifest now sits inside it. Runs on the manifest alone and is idempotent, so a
-    # rerun stays byte-identical.
+    # Rewrite cargo-tribute's root-relative links relative to the manifest's own folder (the
+    # manifest lives inside LICENSES/). Manifest-only and idempotent: reruns stay byte-identical.
     $text = [System.IO.File]::ReadAllText($manifestPath)
     $rewritten = $text
 
-    # The generated intro names the folder from outside it; state it from the inside instead.
+    # The generated intro names LICENSES/ from outside; state it from inside the folder instead.
     $rewritten = $rewritten.Replace(
         'full texts are in [`LICENSES/`](LICENSES), NOTICE files shipped by dependencies in [`LICENSES/notices/`](LICENSES/notices)',
         'full texts are in this folder, NOTICE files shipped by dependencies in [`notices/`](notices)')
@@ -56,9 +55,9 @@ function Convert-ManifestLinks {
     }
 }
 
-# The runtime's own `License` field is a bare string, not an SPDX expression: this is how
-# each one is attributed and which shipped text it points at. `BSD` names no variant and
-# the three plugins that declare it do not say which, so both variants ship.
+# gst-inspect's `License` field is a bare string, not an SPDX expression: map each value to the
+# SPDX label and the shipped text(s) it points at. `BSD` names no variant and the plugins
+# declaring it do not say which, so both BSD variants ship.
 $gstreamerLicenseMap = @{
     "LGPL"    = @{ Spdx = "LGPL-2.1-or-later"; Texts = @($lgplText) }
     "MPL"     = @{ Spdx = "MPL-2.0"; Texts = @("LICENSES/MPL-2.0.txt") }
@@ -99,9 +98,9 @@ function Get-PluginGroups {
         throw "GStreamer plugin directory is missing: $pluginDir"
     }
 
-    # The staged bundle is this directory minus the exclusions, so the notices list it the
-    # same way rather than from gst-inspect alone: plugins that register no elements print
-    # no section there and would otherwise drop out of the notices entirely.
+    # The staged bundle is this directory minus the exclusions, so list plugins the same way
+    # rather than from gst-inspect alone: plugins registering no elements print no section there
+    # and would otherwise drop out of the notices entirely.
     $groups = @{}
     $dlls = Get-ChildItem -LiteralPath $pluginDir -Filter "*.dll" -File
     foreach ($file in $dlls) {
@@ -154,7 +153,8 @@ function New-GStreamerSection {
         [object]$Census
     )
 
-    # A stale exclusion list would quietly stop dropping a plugin that went GPL.
+    # Guard a stale exclusion list: a listed DLL absent from this runtime warns (inert); one the
+    # runtime no longer declares GPL throws.
     foreach ($excludedDll in $GStreamerExcludedPluginDlls) {
         $entry = $Census.ByDll[$excludedDll]
         if (-not $entry) {
@@ -257,8 +257,8 @@ function New-GStreamerSection {
 
 function Write-ManifestSection {
     param(
-        # not Mandatory: PowerShell 5.1 refuses to bind a mandatory [string[]] whose
-        # blank separator lines are empty strings
+        # Not Mandatory: PowerShell 5.1 cannot bind a mandatory [string[]] containing empty
+        # strings (the blank separator lines).
         [string[]]$SectionLines
     )
 
@@ -267,8 +267,8 @@ function Write-ManifestSection {
         $existing = [System.IO.File]::ReadAllText($manifestPath)
     }
 
-    # cargo-tribute rewrites the whole manifest, so its output stays untouched here: only
-    # everything from our own marker onwards is replaced, which keeps reruns byte-identical.
+    # cargo-tribute rewrites the whole manifest, so keep its output untouched and replace only
+    # from our marker (`$sectionBegin`) onward; TrimEnd + a blank line keeps reruns byte-identical.
     $cut = $existing.IndexOf($sectionBegin)
     if ($cut -ge 0) {
         $existing = $existing.Substring(0, $cut)
@@ -278,12 +278,11 @@ function Write-ManifestSection {
     [System.IO.File]::WriteAllText($manifestPath, $text, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-# LICENSES/ (texts, notices/, manifest) is generated from the dependency tree rather than
-# kept by hand, so this is what refreshes it along with the section for the GStreamer
-# runtime the bundled installer ships: run it after anything changes Cargo.lock or that
-# runtime, and commit what it writes. The script is idempotent, so a second run on a current
-# checkout reports nothing to commit -- that, not `cargo tribute --check`, is the gate to
-# use: the check compares against the unrewritten manifest and always reports it as stale.
+# Refreshes LICENSES/ (texts, notices/, manifest) from the dependency tree plus the GStreamer
+# runtime section the bundled installer ships. Run after any Cargo.lock or runtime change and
+# commit the output. Idempotent: a second run on a current checkout reports nothing to commit.
+# Use that -- not `cargo tribute --check`, which compares against the unrewritten manifest and
+# always reports stale -- as the gate.
 if (-not (Get-Command cargo-tribute -ErrorAction SilentlyContinue)) {
     Write-Host "cargo-tribute not found. Installing with cargo..."
     cargo install cargo-tribute --locked
@@ -299,9 +298,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 Convert-ManifestLinks
 
-# cargo-tribute only writes what the dependency tree declares: the LGPL text GStreamer and
-# GLib are attributed with is not a crate's license, so it is kept here and restored if a
-# run ever removes it.
+# cargo-tribute writes only what the dependency tree declares; the LGPL text GStreamer and GLib
+# are attributed with is not a crate license, so it lives by hand in LICENSES/extra/. This check
+# fails loudly if a cargo-tribute run ever prunes it rather than emit a dangling link.
 $lgplSource = Join-Path $repoRoot $lgplText
 if (-not (Test-Path -LiteralPath $lgplSource)) {
     throw "Missing license text referenced by the GStreamer section: $lgplText"

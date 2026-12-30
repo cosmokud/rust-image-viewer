@@ -1,4 +1,5 @@
-//! Wheel/trackpad scroll input and its animation.
+//! Manga vertical scroll physics: wheel impulse/target springs (f64 integration), inertial lerp,
+//! frame-dt seeding, `current_index` sync, and the bottom-right layout-mode toggle stack.
 
 #![allow(unused_imports)]
 
@@ -7,17 +8,21 @@ use crate::prelude::*;
 
 impl ImageViewer {
     #[inline]
+    /// Edge-overscroll allowance in scroll px: 12% of viewport height, clamped to [36, 180].
     pub(crate) fn manga_wheel_max_overscroll(&self) -> f32 {
         (self.screen_size.y * 0.12).clamp(36.0, 180.0)
     }
 
     #[inline]
     pub(crate) fn manga_wheel_spring_omega(decay_rate: f32) -> f32 {
-        // Soft natural frequency (~16 rad/s at default 11.0) so slow wheel ticks glide
-        // across consecutive clicks instead of halting harshly between ticks.
+        // Target-spring omega = decay_rate * 1.45, clamped to [8, 36] rad/s (~16 rad/s at the
+        // default decay of 11.0) so slow wheel ticks glide across consecutive clicks.
         (decay_rate.clamp(0.5, 40.0) * 1.45).clamp(8.0, 36.0)
     }
 
+    /// Feed `wheel_steps` notches (positive = wheel up) into the wheel spring. Interior input shifts
+    /// `manga_scroll_target` by `-steps * impulse / decay` px (exact per-notch travel); at the top/
+    /// bottom edge it becomes an edge-spring velocity nudge scaled by remaining overscroll headroom.
     pub(crate) fn manga_apply_wheel_scroll_input(&mut self, wheel_steps: f32) -> bool {
         if self.mode().is_solo() || !wheel_steps.is_finite() || wheel_steps == 0.0 {
             return false;
@@ -133,10 +138,10 @@ impl ImageViewer {
         (1.0 / hz).clamp(1.0 / 500.0, 1.0 / 30.0)
     }
 
-    /// Monotonic wall-clock `dt` for strip/masonry vertical scroll physics.
-    /// When starting from idle (`last_manga_scroll_tick` is `None` or elapsed > 50ms),
-    /// seeds `dt` from the hosting monitor's actual frame period `1.0 / current_monitor_hz`
-    /// so frame 1 never jumps at 60Hz (`16.67ms`) on 144Hz/200Hz+ displays.
+    /// Per-frame wall-clock `dt` for strip/masonry scroll physics, cached in `manga_scroll_frame_dt_s`
+    /// for all callers that frame. From idle (None or > 50 ms) seeds 1/`fps_display_refresh_hz`
+    /// (fallback 60 Hz) so frame 1 doesn't jump on 144/200 Hz+ displays; with vsync, elapsed within
+    /// [0.55, 1.45] frame periods snaps to the frame period; other dt clamps to [0, 1/30] s.
     pub(crate) fn advance_manga_scroll_dt_at(&mut self, now: Instant) -> f32 {
         if let Some(dt) = self.manga_scroll_frame_dt_s {
             return dt;
@@ -188,8 +193,8 @@ impl ImageViewer {
         self.advance_manga_scroll_dt_at(Instant::now())
     }
 
-    /// Scroll position integrated at f64 precision, resynced from `manga_scroll_offset`
-    /// whenever something else wrote that f32 field (layout clamp, scrollbar drag, tests).
+    /// Scroll offset integrated in f64; the cached exact value is reused only while it still round-trips
+    /// to `manga_scroll_offset`, so external writers of that f32 (clamp, drag, tests) resync it.
     #[inline]
     fn manga_exact_scroll_offset(&self) -> f64 {
         match self.manga_scroll_exact_offset {
@@ -202,9 +207,9 @@ impl ImageViewer {
         const INTERIOR_SNAP_POSITION_EPSILON: f64 = 0.05;
         const INTERIOR_SNAP_VELOCITY_EPSILON: f64 = 0.5;
 
-        // Everything below runs in f64: at deep offsets (f32 exponent octaves 2^16..2^19) one
-        // f32 ULP is coarser than the settle epsilon, so an f32 spring stalls one ULP away from
-        // the target with velocity `~omega * ULP / 2` and never settles.
+        // Everything below runs in f64: at deep offsets (>= 2^19 px, where one f32 ULP is
+        // 0.0625) f32 cannot represent the 0.05 px settle epsilon, so an f32 spring stalls one
+        // ULP from the target and never settles.
         let dt = dt.clamp(0.0, 1.0 / 30.0) as f64;
         let impulse_per_step = self
             .config
@@ -335,8 +340,8 @@ impl ImageViewer {
         true
     }
 
-    /// Add a delta to the manga scroll target, clamped to valid scroll range.
-    /// Returns true if the target changed.
+    /// Add `delta` px to `manga_scroll_target` clamped to `[0, max_scroll]`, cancelling any active wheel
+    /// spring so the inertial lerp takes over. Returns true if the target changed.
     pub(crate) fn manga_add_scroll_target_delta(&mut self, delta: f32) -> bool {
         if self.mode().is_solo() || !delta.is_finite() || delta == 0.0 {
             return false;
@@ -357,11 +362,10 @@ impl ImageViewer {
         (next_target - prev_target).abs() > f32::EPSILON
     }
 
-    /// Update manga scroll animation.
-    ///
-    /// Mouse-wheel scrolling updates `manga_scroll_target` and chases it via an exact
-    /// analytical critically-damped spring (`zeta = 1.0`, `C^1` continuous velocity),
-    /// while keyboard/page/autoscroll inputs use the existing dt-independent inertial lerp.
+    /// Advance vertical scroll by `dt` (clamped to [0, 1/30] s). While the wheel spring is
+    /// active this dispatches to the f64 wheel integrator (`zeta = 1.0`, C^1 velocity); otherwise
+    /// keyboard/page/autoscroll targets use a dt-independent inertial lerp toward
+    /// `manga_scroll_target`. Returns false once settled/at rest.
     pub(crate) fn manga_tick_scroll_animation(&mut self, dt: f32) -> bool {
         if self.mode().is_solo() {
             return false;
@@ -398,12 +402,9 @@ impl ImageViewer {
             return true;
         }
 
-        // Convert a "per-60fps-frame" friction into a dt-independent alpha.
-        // If friction=0.12 and dt=1/60, alpha=0.12.
-        //
-        // Premium feel: when the target is far away (big wheel flick / momentum),
-        // temporarily boost the effective friction so we catch up quickly; when close,
-        // fall back to the base friction for a gentle settle.
+        // Convert per-60fps-frame friction into a dt-independent alpha. Friction blends from
+        // base_friction (`manga_inertial_friction`) at diff 0 toward 0.25 at |diff| >= 800 px,
+        // then alpha = 1 - (1 - friction)^(dt*60) with dt_60 clamped to 0..=10.
         let base_friction = self.config.manga_inertial_friction.clamp(0.01, 0.5) as f64;
         let catchup_t = (diff.abs() / 800.0).clamp(0.0, 1.0);
         let friction = base_friction + (0.25 - base_friction) * catchup_t;
@@ -420,7 +421,6 @@ impl ImageViewer {
         self.manga_scroll_exact_offset = Some(next_offset);
         self.manga_scroll_offset = next_offset as f32;
 
-        // Update current_index based on scroll position (lightweight, no I/O)
         self.manga_update_current_index();
 
         self.manga_tick_scroll_cooldown();
@@ -428,7 +428,7 @@ impl ImageViewer {
         true
     }
 
-    /// Update current_index based on manga scroll position
+    /// Sync `current_index` to the Masonry focused item, or the strip page at the viewport center; no I/O.
     pub(crate) fn manga_update_current_index(&mut self) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
@@ -446,7 +446,8 @@ impl ImageViewer {
         }
     }
 
-    /// Draw layout mode toggle buttons (bottom-right in fullscreen)
+    /// Fullscreen bottom-right layout toggle stack (Gallery / Masonry / Long Strip), lifted above the
+    /// zoom HUD panels and video-control bar. Clicking the active layout OFF opens the visible tile in solo.
     pub(crate) fn draw_manga_toggle_button(&mut self, ctx: &egui::Context) {
         if !self.mode().is_fullscreen() {
             self.show_manga_toggle = false;
@@ -464,14 +465,14 @@ impl ImageViewer {
         let scrollbar_padding = Self::BOTTOM_RIGHT_OVERLAY_SCROLLBAR_PADDING; // Padding to avoid scrollbar
         let margin = Self::BOTTOM_RIGHT_OVERLAY_MARGIN;
 
-        // If video controls are visible, lift the manga button above them.
+        // Lift above the 56 px video-control bar + 8 px gap while controls are visible (as in chrome.rs).
         let video_controls_offset = if self.show_video_controls {
             56.0 + 8.0
         } else {
             0.0
         };
 
-        // Position: bottom-right, above the zoom bar if it's visible, with scrollbar padding
+        // y_offset clears the visible zoom HUD: Masonry draws both the "Cols" and zoom panels.
         let y_offset = if self.show_manga_zoom_bar {
             if self.mode().is_masonry() {
                 Self::MANGA_HUD_PANEL_VERTICAL_STEP * 2.0
@@ -501,9 +502,8 @@ impl ImageViewer {
                     ("Long Strip", long_strip_on, MangaLayoutMode::LongStrip),
                 ];
 
-                // The stack draws the HUD's own colours here rather than egui widgets, so it has
-                // to take the palette from the frame it is drawn into: these read as translucent
-                // near-black bars on a light theme otherwise.
+                // Hand-drawn panels: palette comes from the frame's UI, else default colours read
+                // as near-black bars on a light theme.
                 let chrome = chrome_palette_for_ui(ui);
 
                 for (idx, (name, is_on, target_layout)) in buttons.iter().enumerate() {
@@ -542,8 +542,8 @@ impl ImageViewer {
                         && !self.mode_state.pending_fullscreen_layout()
                         && self.pending_viewer_rect.is_none()
                     {
-                        // When solo fullscreen was opened from strip mode, route button-based
-                        // returns through the same strip-return path as center right-click.
+                        // Solo fullscreen opened from strip: button returns go through the same
+                        // strip-return path as center right-click, retargeting the strip layout.
                         if self.mode().is_fullscreen()
                             && self.mode().is_solo()
                             && self.mode_state.strip_return_layout().is_some()
@@ -551,8 +551,8 @@ impl ImageViewer {
                             self.mode_state.set_strip_return_layout(*target_layout);
                             self.return_to_strip_mode_from_fullscreen_toggle();
                         } else if self.mode().is_manga() && *is_on {
-                            // Toggling OFF the currently active strip layout should preserve
-                            // exact strip position for immediate ON re-entry (no cumulative drift).
+                            // Toggling the active layout OFF opens solo at the visible item; the grid session
+                            // snapshot stays captured for immediate ON re-entry (no drift).
                             self.stop_manga_autoscroll();
                             let target_index = if (*target_layout).is_grid() {
                                 self.pending_masonry_solo_reentry_index()

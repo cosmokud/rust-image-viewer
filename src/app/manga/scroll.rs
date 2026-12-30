@@ -1,4 +1,5 @@
-//! Scroll offsets and anchors.
+//! Scroll anchors/offsets (top/center/pointer), mode-switch placeholder handoff (GPU surface or
+//! texture), zoom-interaction noting, and the full manga runtime-cache clear.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Scroll offset that vertically centers `target_index` in Masonry; `None` outside
+    /// Masonry/empty list or when the layout item is missing.
     pub(crate) fn masonry_scroll_offset_for_index_centered(
         &mut self,
         target_index: usize,
@@ -22,15 +25,9 @@ impl ImageViewer {
         Some((item_center_y - self.screen_size.y * 0.5).clamp(0.0, max_scroll))
     }
 
-    /// Capture the current manga scroll position as a stable "top-of-viewport" anchor.
-    ///
-    /// This is used to prevent jitter when page heights change as we lazily discover
-    /// dimensions for previously-uncached images (common in large folders).
-    ///
-    /// IMPORTANT: we store the anchor as a *fraction within the page*, not an absolute
-    /// pixel offset. When an image's true height becomes known (or changes), preserving
-    /// the fraction keeps the same visual content row at the top of the viewport.
-    /// Returns (page_index, fraction_within_page_0_to_1).
+    /// Top-of-viewport anchor `(page_index, fraction_within_page)`. Stores a fraction, not a
+    /// pixel offset, so lazily discovered page heights keep the same content row pinned.
+    /// `None` in solo/empty. Re-apply with `manga_apply_scroll_anchor`.
     pub(crate) fn manga_capture_scroll_anchor(&mut self) -> Option<(usize, f32)> {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return None;
@@ -45,6 +42,8 @@ impl ImageViewer {
         Some((idx, fraction))
     }
 
+    /// Removal hook for a dropped placeholder: frees the `VideoSurfaceKey::Transition` GPU
+    /// surface (texture handles drop with the placeholder).
     pub(crate) fn cleanup_unused_mode_switch_placeholder(
         &self,
         placeholder: &ModeSwitchPlaceholder,
@@ -69,6 +68,9 @@ impl ImageViewer {
         }
     }
 
+    /// Build the mode-switch placeholder for item `index` before leaving manga mode, in order: video
+    /// GPU surface (moved to `VideoSurfaceKey::Transition`; no wgpu render state counts as done),
+    /// video texture, cached image texture, then a downscaled tiled-strip placeholder. Clears first.
     pub(crate) fn prepare_mode_switch_placeholder_from_manga_index(
         &mut self,
         index: usize,
@@ -158,10 +160,10 @@ impl ImageViewer {
         }
     }
 
-    /// Builds an aspect-preserved, downscaled full-page placeholder from a tiled strip entry.
-    ///
-    /// Returns `None` when the item is not tiled, incompatible with `target_media_type`, has
-    /// degenerate source dimensions/slots, or no egui context is available to upload with.
+    /// Aspect-preserved downscaled placeholder from a vertically tiled strip entry. `None` unless
+    /// the item has tiled texture + mipmap info, is compatible with `target_media_type`, an egui
+    /// context exists, and `tiled_strip_placeholder_image` produced pixels; dims prefer
+    /// `manga_item_source_dimensions` over tex dims.
     fn build_tiled_strip_mode_switch_placeholder(
         &self,
         index: usize,
@@ -204,8 +206,9 @@ impl ImageViewer {
         Some((texture, dims))
     }
 
-    /// Downscales a vertically tiled page into one aspect-preserving `ColorImage` capped at
-    /// `TILED_PLACEHOLDER_MAX_SIDE` on its longest side.
+    /// Downscale a vertically tiled page into one aspect-preserving `ColorImage` capped at 1024
+    /// on its longest side (nearest-neighbour resample, gray-30 background where no slot writes).
+    /// `None` on zero dims, empty slots, or when no pixel was written.
     pub(crate) fn tiled_strip_placeholder_image(
         tiled: &crate::manga_loader::TiledMangaTexture,
         tex_w: u32,
@@ -278,11 +281,8 @@ impl ImageViewer {
         Some(egui::ColorImage::new([out_w_usize, out_h_usize], pixels))
     }
 
-    /// Capture the current manga scroll position as a stable **center-of-viewport** anchor.
-    ///
-    /// This is specifically designed for zooming operations, where we want the image at
-    /// the center of the screen to remain visually stable as zoom changes.
-    /// Returns (page_index, fraction_within_page) where fraction is 0.0-1.0.
+    /// Center-of-viewport anchor `(page_index, fraction_within_page)` for zoom stability;
+    /// `None` in solo/empty. Re-apply with `manga_apply_center_anchor`.
     pub(crate) fn manga_capture_center_anchor(&mut self) -> Option<(usize, f32)> {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return None;
@@ -296,10 +296,8 @@ impl ImageViewer {
         Some((idx, fraction))
     }
 
-    /// Re-apply a previously captured center-of-viewport anchor after a zoom change.
-    ///
-    /// Places the same fractional position of the same image at the center of the viewport.
-    /// This provides perfectly stable zooming even when images have widely varying dimensions.
+    /// Put the anchor point back at the viewport center, clamped to `[0, max_scroll]`; zeroes
+    /// scroll momentum.
     pub(crate) fn manga_apply_center_anchor(&mut self, anchor: (usize, f32)) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
@@ -315,7 +313,7 @@ impl ImageViewer {
         let anchor_h = self.manga_page_height_cached(anchor_idx).max(0.0001);
         let anchor_abs_y = start_y + anchor_fraction.clamp(0.0, 1.0) * anchor_h;
 
-        // The scroll offset that places this anchor point at the center of the viewport
+        // Offset that places the anchor at the viewport center.
         let new_offset = anchor_abs_y - self.screen_size.y * 0.5;
 
         let max_scroll = (total_height - self.screen_size.y).max(0.0);
@@ -326,11 +324,9 @@ impl ImageViewer {
         self.manga_scroll_velocity = 0.0;
     }
 
-    /// Re-apply a previously captured manga scroll anchor.
-    /// Keeps the same page/position at the top of the viewport even if page heights changed.
-    ///
-    /// We preserve any in-flight scroll momentum by keeping the target/velocity deltas,
-    /// since async load/dimension updates should not cancel the user's scrolling.
+    /// Put a top-of-viewport anchor back at the viewport top, preserving in-flight scroll momentum
+    /// (velocity + target lead) so async dimension updates don't cancel scrolling. While the wheel
+    /// spring is active, wheel overscroll is kept: an already out-of-range offset stays put.
     pub(crate) fn manga_apply_scroll_anchor(&mut self, anchor: (usize, f32)) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
@@ -366,17 +362,12 @@ impl ImageViewer {
             clamped
         };
 
-        // Preserve the user's current scroll intention/momentum symmetrically across
-        // normal interior anchors as well as top/bottom edge overscroll.
         self.manga_scroll_target = (effective_offset + delta_to_target).clamp(0.0, max_scroll);
         self.manga_scroll_velocity = preserved_velocity;
     }
 
-    /// Capture the manga scroll position at a specific screen Y coordinate as a stable anchor.
-    ///
-    /// This is used for pointer-anchored zooming (Ctrl+scroll wheel), where the content
-    /// under the mouse pointer should remain stationary during zoom.
-    /// Returns (page_index, fraction_within_page, screen_y_position).
+    /// Pointer-anchored zoom capture at `screen_y`: `(page_index, fraction_within_page,
+    /// screen_y)`. `None` in solo/empty.
     pub(crate) fn manga_capture_anchor_at_screen_y(
         &mut self,
         screen_y: f32,
@@ -393,10 +384,8 @@ impl ImageViewer {
         Some((idx, fraction, screen_y))
     }
 
-    /// Re-apply a previously captured anchor at a specific screen Y position after zoom.
-    ///
-    /// Places the same fractional position of the same image at the same screen Y position.
-    /// This provides perfectly stable pointer-anchored zooming.
+    /// Put the captured point back at the same `screen_y`, clamped to `[0, max_scroll]`;
+    /// zeroes scroll momentum.
     pub(crate) fn manga_apply_anchor_at_screen_y(&mut self, anchor: (usize, f32, f32)) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
@@ -412,7 +401,7 @@ impl ImageViewer {
         let anchor_h = self.manga_page_height_cached(anchor_idx).max(0.0001);
         let anchor_abs_y = start_y + anchor_fraction.clamp(0.0, 1.0) * anchor_h;
 
-        // The scroll offset that places this anchor point at the specified screen Y
+        // Offset that places the anchor at screen_y.
         let new_offset = anchor_abs_y - screen_y;
 
         let max_scroll = (total_height - self.screen_size.y).max(0.0);
@@ -423,12 +412,16 @@ impl ImageViewer {
         self.manga_scroll_velocity = 0.0;
     }
 
+    /// Zoom counts as navigation: `masonry_navigation_was_active` keeps the recent-cache budget
+    /// (`demand.rs`), and clearing the scheduled quality refine keeps refine work off mid-zoom.
     pub(crate) fn masonry_note_zoom_interaction(&mut self) {
         self.masonry_navigation_was_active = true;
         self.masonry_quality_refine_due_at = None;
         self.masonry_quality_refine_frames_remaining = 0;
     }
 
+    /// Post-direct-zoom bookkeeping: refresh `current_index`, and in Masonry mark the zoom
+    /// interaction so deferred heavy work waits.
     pub(crate) fn manga_finish_direct_zoom_change(&mut self) {
         self.manga_update_current_index();
         if self.mode().is_masonry() {
@@ -436,8 +429,10 @@ impl ImageViewer {
         }
     }
 
+    /// Full runtime-cache reset (textures, loader, video/anim workloads, scroll/upload metrics).
+    /// `preserve_dimensions` keeps the loader's dimension cache and its list signature so
+    /// strip/Masonry do not re-probe; resume-by-path maps (video/anim) always survive.
     pub(crate) fn clear_manga_runtime_cache(&mut self, preserve_dimensions: bool) {
-        // Clear the texture cache
         self.manga_texture_cache.clear();
         self.masonry_runtime_cache_signature = 0;
         self.clear_masonry_authoritative_dimension_lock();
@@ -469,7 +464,7 @@ impl ImageViewer {
         self.masonry_quality_refine_due_at = None;
         self.masonry_quality_refine_frames_remaining = 0;
 
-        // Clear and reset the parallel loader
+        // Reset the loader: dimension cache kept only when `preserve_dimensions`.
         if let Some(ref mut loader) = self.manga_loader {
             if preserve_dimensions {
                 loader.clear_preserving_dimensions();

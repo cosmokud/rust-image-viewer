@@ -1,4 +1,4 @@
-//! Window title composition and truncation.
+//! Window title composition/truncation, character-budget estimation and file-size formatting.
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// `FullPath`/`Filename` from config; `Auto` shows the full path outside floating mode
+    /// (fullscreen and manga layouts) and only the filename in floating mode.
     pub(crate) fn should_show_full_path_in_window_title(&self) -> bool {
         match self.config.window_title_show_full_path {
             WindowTitlePathMode::FullPath => true,
@@ -32,6 +34,7 @@ impl ImageViewer {
         }
     }
 
+    /// Character budget for `width_px` (7.2 px/glyph, clamped 24..=260); invalid width -> `fallback`.
     pub(crate) fn title_char_budget_from_width(width_px: f32, fallback: usize) -> usize {
         const MIN_CHARS: usize = 24;
         const MAX_CHARS: usize = 260;
@@ -46,6 +49,7 @@ impl ImageViewer {
         estimated.clamp(MIN_CHARS, MAX_CHARS)
     }
 
+    /// Inner viewport width minus 220 px chrome reserve; 96-char fallback when the rect is unknown.
     pub(crate) fn window_title_char_budget(ctx: &egui::Context) -> usize {
         const FALLBACK_CHARS: usize = 96;
         const RESERVED_CHROME_WIDTH_PX: f32 = 220.0;
@@ -97,6 +101,8 @@ impl ImageViewer {
         format!("{}...", prefix)
     }
 
+    /// Truncate a path-like title to `max_chars` by keeping trailing segments behind a `...<sep>`
+    /// prefix (`\` if present, else `/`), or the last chars when none fit; falls back to prefix ellipsis.
     pub(crate) fn truncate_path_for_window_title(path_text: &str, max_chars: usize) -> String {
         if path_text.chars().count() <= max_chars {
             return path_text.to_string();

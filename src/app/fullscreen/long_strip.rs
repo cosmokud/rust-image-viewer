@@ -1,4 +1,4 @@
-//!
+//! Long Strip view reset and fullscreen per-image view-state restore/update (zoom, pan, rotation, flip).
 
 #![allow(unused_imports)]
 
@@ -7,6 +7,8 @@ use crate::prelude::*;
 
 impl ImageViewer {
     pub(crate) fn reset_long_strip_view_to_current_media(&mut self) {
+        // Long Strip reset (enter-from-solo with reset_fit_on_exit, or display move): refit zoom
+        // to media height, zero pan, scroll to clamped current index, stop wheel momentum.
         if let Some((_w, h)) = self.media_display_dimensions() {
             if let Some(new_zoom) = self.long_strip_fit_zoom_for_media_height(h as f32) {
                 self.zoom = new_zoom;
@@ -30,8 +32,8 @@ impl ImageViewer {
         self.stop_manga_wheel_scroll();
     }
 
-    /// Restore the saved view state for a given image path (fullscreen only).
-    /// Returns true if state was restored, false if no saved state exists.
+    /// Restore the saved camera for `path`; true only in solo fullscreen with
+    /// `fullscreen_remember_view_state_in_ram` enabled and an entry present (false otherwise).
     pub(crate) fn restore_fullscreen_view_state(&mut self, path: &PathBuf) -> bool {
         if !self.mode().is_fullscreen()
             || !self.mode().is_solo()
@@ -49,7 +51,8 @@ impl ImageViewer {
         }
     }
 
-    /// Puts the camera, rotation and flips of a saved view state back on the current image.
+    /// Restore zoom/pan/rotation/flip from a saved state: zero velocities, re-apply discrete
+    /// rotation steps to the decoded image (texture rebuild), and mark the view as having memory.
     pub(crate) fn apply_fullscreen_view_state(&mut self, state: &FullscreenViewState) {
         self.zoom = state.zoom;
         self.zoom_target = state.zoom_target;
@@ -62,7 +65,8 @@ impl ImageViewer {
         self.flip_horizontal = state.flip_horizontal;
         self.flip_vertical = state.flip_vertical;
 
-        // Apply saved rotations if image was reloaded
+        // Decoded images arrive unrotated: re-apply saved discrete steps to `self.image`, and
+        // drop the cached texture only when steps > 0 so the next draw rebuilds it.
         if let Some(ref mut img) = self.image {
             for _ in 0..state.rotation_steps {
                 img.rotate_clockwise();
@@ -75,8 +79,8 @@ impl ImageViewer {
         self.current_fullscreen_view_has_memory = true;
     }
 
-    /// Update the discrete 90° rotation count for the current image.
-    /// When fullscreen is active, also sync it into the per-image fullscreen state cache.
+    /// Advance the discrete 90° rotation count (±1 mod 4; callers rotate `self.image` and drop
+    /// its texture themselves). In fullscreen sync the per-image state cache; strip modes no-op.
     pub(crate) fn update_fullscreen_rotation(&mut self, clockwise: bool) {
         if clockwise {
             self.current_rotation_steps = (self.current_rotation_steps + 1) % 4;

@@ -1,4 +1,4 @@
-//! Modal dialogs and their thumbnail previews.
+//! Detached dialog modules and shared helpers (`exit` here only holds `key_to_help_label`, not an exit dialog).
 
 #![allow(unused_imports)]
 

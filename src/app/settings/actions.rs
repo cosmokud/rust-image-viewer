@@ -1,4 +1,4 @@
-//! Opening the settings window, presets and applying changes.
+//! Preset loading/reloading, debounced saves, and live app consequences of registry writes.
 
 #![allow(unused_imports)]
 
@@ -103,8 +103,8 @@ impl ImageViewer {
                     crate::image_loader::set_memory_guard_enabled(self.config.decode_memory_guard)
                 }
                 crate::settings_registry::AppConsequence::TextureCacheBudget => {
-                    // A lowered limit must release immediately, and released indices have to lose
-                    // their loaded-level bookkeeping or their tiles would never be re-requested.
+                    // A lowered limit must release now; evicted indices need their loaded/retry
+                    // bookkeeping forgotten or their tiles are never re-requested.
                     let evicted = self.manga_texture_cache.set_max_bytes(
                         crate::manga_loader::texture_cache_budget_bytes(
                             self.config.texture_cache_vram_limit_mb,
@@ -351,8 +351,8 @@ impl ImageViewer {
         }
     }
 
-    /// Tooltip body for one settings row: the help text, the ini key, and why a change may not
-    /// show up (restart pending, or no reader at all).
+    /// Row tooltip: help text, ini key, status hint (restart pending / no reader), and the
+    /// read-only note when the preset cannot be edited.
     pub(crate) fn settings_row_tooltip(
         setting: &'static crate::settings_registry::Setting,
         read_only: bool,

@@ -1,4 +1,5 @@
-//! Masonry metadata preload pipeline.
+//! Masonry metadata preload pipeline: resume/cancel, modal "warming layout" overlay, scroll
+//! restore, runtime-workload clear, plus the idle Long Strip dimension warmup.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,7 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Stop preloading, keeping total/loaded/cursor when the list is unchanged and incomplete; else reset.
     pub(crate) fn pause_masonry_metadata_preload(&mut self) {
         let total = self.masonry_metadata_preload_total;
         let can_resume = total > 0
@@ -27,6 +29,8 @@ impl ImageViewer {
         }
     }
 
+    /// Start/resume the warmup for the current list (resume keeps `loaded`/`cursor`). When active:
+    /// clears drag/pan/hover/zoom/seek/scroll momentum, arms a 220 ms overlay hold, defers first tick.
     pub(crate) fn begin_masonry_metadata_preload(&mut self) {
         let total = self.image_list.len();
         let resume_preload = self.masonry_metadata_preload_total == total
@@ -196,6 +200,9 @@ impl ImageViewer {
         }
     }
 
+    /// One warmup step: queue dim probes for the cursor window (max(96, cols * 48)) unless navigating.
+    /// Stalled progress waits 4 s (probes/results in flight) or 2 s, then seeds up to 24 fallback dims
+    /// and needs a fresh threshold to retry. Completion flushes dims, locks and restores scroll.
     pub(crate) fn tick_masonry_metadata_preload(&mut self) {
         if !self.masonry_metadata_preload_active {
             return;
@@ -267,8 +274,8 @@ impl ImageViewer {
         } else {
             let stall_since = self.masonry_metadata_preload_stall_since.get_or_insert(now);
             let stall_elapsed = now.saturating_duration_since(*stall_since);
-            // Allow active video dimension probes enough time to complete instead of stamping
-            // fake 16:9 fallback dimensions after 900ms.
+            // Give active dimension probes time to land instead of stamping fake 16:9
+            // `FALLBACK_VIDEO_DIMENSIONS`: wait 4 s while probes/results are in flight, else 2 s.
             let stall_threshold = if pending_probe_count > 0 || pending_result_count > 0 {
                 Duration::from_millis(4000)
             } else {
@@ -341,19 +348,18 @@ impl ImageViewer {
         }
     }
 
-    /// Cancel masonry layout generation and continue in Gallery mode instead.
+    /// Cancel layout generation and continue in Gallery mode.
     ///
-    /// Probing is paused, not discarded: `pause_masonry_metadata_preload` keeps the
-    /// preload total/loaded/cursor for the current list, and the partial dimensions are
-    /// persisted to the folder RAM snapshot, so re-entering Masonry resumes the warmup
-    /// where it left off (`begin_masonry_metadata_preload`'s resume path).
+    /// Probing is paused, not discarded: partial dims are persisted to the folder RAM snapshot
+    /// and `pause_masonry_metadata_preload` keeps total/loaded/cursor for this list, so
+    /// re-entering Masonry resumes the warmup (`begin_masonry_metadata_preload`).
     pub(crate) fn cancel_masonry_metadata_preload_to_gallery(&mut self) {
         self.persist_current_masonry_folder_metadata_snapshot();
         if self.mode().layout() == MangaLayoutMode::Masonry {
             self.toggle_gallery_mode();
         }
         // The Gallery switch already pauses via `maybe_begin_masonry_metadata_preload`;
-        // pause again so the overlay hold is always cleared here.
+        // pausing again guarantees the overlay hold is cleared here.
         self.pause_masonry_metadata_preload();
     }
 
@@ -507,9 +513,10 @@ impl ImageViewer {
         self.manga_focused_anim_index = None;
     }
 
-    /// Non-blocking Long Strip dimension pre-probing: slowly sweeps missing supported media
-    /// dimensions across the folder in idle periods so diverse aspect ratios settle early
-    /// without stalling scroll or showing a modal overlay.
+    /// Non-blocking Long Strip dimension pre-probing: every 60 ms queues up to 32 missing items
+    /// from `strip_dim_warmup_cursor` while idle (skipped during heavy navigation or focused
+    /// video playback) and defers while the loader backlog is busy (>= 32 probes / >= 8 results).
+    /// Marks `strip_dim_warmup_complete` after a full sweep with nothing missing.
     pub(crate) fn tick_strip_background_dimension_warmup(&mut self) {
         if self.mode().is_solo() || self.mode().is_masonry() || self.image_list.is_empty() {
             return;

@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Texture-side buckets used for masonry/strip LOD requests.
-/// Requests are rounded up to the next bucket to avoid churn from tiny deltas.
+/// Texture-side buckets for masonry/strip LOD requests (ascending). `quantize_target_texture_side`
+/// rounds up to the next bucket <= `max_side` (else clamps to `max_side`) to avoid churn from tiny deltas.
 pub const LOD_SIDE_BUCKETS: &[u32] = &[
     96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 6144,
 ];
@@ -43,10 +43,10 @@ pub(crate) const FALLBACK_IMAGE_DIMENSIONS: (u32, u32) = (1200, 1600);
 
 pub(crate) const FALLBACK_VIDEO_DIMENSIONS: (u32, u32) = (1920, 1080);
 
-/// Sanity ceiling for a probed pixel count and side length; real pages stay far below.
+/// Sanity ceilings for `sanitize_probed_dimensions`: pixel product and side length; real pages stay far below.
 pub(crate) const MAX_PROBED_PIXELS: u64 = 400_000_000;
 
 pub(crate) const MAX_PROBED_SIDE: u32 = 65535;
 
-/// Aspect ceiling (long:short); a corrupt header outside it poisons masonry layout.
+/// Aspect ceiling: reject `long > short * MAX_PROBED_ASPECT`; corrupt headers otherwise poison masonry.
 pub(crate) const MAX_PROBED_ASPECT: u32 = 100;

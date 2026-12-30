@@ -6,7 +6,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Draw images in manga (vertical strip) mode
+    /// Fullscreen strip/masonry frame: input + scroll/zoom/pan, pending upload drain, video
+    /// focus/texture ticks, tile painting, HUD, and the demand pump. Returns true when another
+    /// repaint is needed (animation, pending video load, visible retry, or withheld tile upload).
     pub(crate) fn draw_manga_mode(&mut self, root_ui: &mut egui::Ui) -> bool {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
@@ -61,8 +63,9 @@ impl ImageViewer {
         let mut masonry_scroll_animation_moved_this_frame = false;
         let masonry_preload_input_blocked = self.mode().is_masonry()
             && (self.masonry_metadata_preload_active || self.folder_loading_overlay_visible());
-        // A Shortcuts capture modal owns the keyboard/mouse app-wide: freeze every pointer,
-        // wheel, drag, and scrollbar interaction in the strip/masonry viewport while it is armed.
+        // Pointer input is frozen while masonry metadata preload / the folder loading overlay
+        // is up, or while a Settings row "Capture Input" (`settings.capture`) is armed (it owns
+        // input app-wide).
         let input_blocked = masonry_preload_input_blocked || self.input_capture_active();
         let mode_scroll_up_action = if self.mode().is_masonry() {
             Action::MasonryScrollUp
@@ -105,11 +108,10 @@ impl ImageViewer {
             Action::MangaPanRight
         };
 
-        // Get input states
         let (ctrl_held, shift_held, alt_held) =
             ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
-        // NOTE: In egui/eframe, Ctrl+mouse-wheel is commonly routed into `zoom_delta` (not `scroll_delta`).
-        // We support both so Ctrl+wheel zoom works reliably across platforms/devices.
+        // egui folds Ctrl+wheel into `zoom_delta()` on some backends instead of exposing a raw
+        // wheel event; read both and synthesize the ctrl token below so Ctrl+wheel works everywhere.
         let zoom_delta = if input_blocked {
             1.0
         } else {
@@ -188,17 +190,16 @@ impl ImageViewer {
                     )
             });
 
-        // Avoid triggering manga interactions while selecting/copying title-bar text.
-        // IMPORTANT: allow click-through on the empty title bar area.
+        // Title-bar chrome (window buttons, title text, drag, menu) blocks strip interactions;
+        // the empty title-bar drag handle stays click-through (not in `title_bar_ui_blocking`).
         let title_ui_blocking = self.title_bar_ui_blocking();
         let pointer_over_shortcut_ui =
             self.pointer_over_shortcut_blocking_ui(pointer_pos, screen_rect);
 
-        // Wheel normalization (mouse vs trackpad):
-        // - Mouse wheels are usually "line" deltas (1.0 per notch)
-        // - Trackpads are usually "point" deltas (many small pixel-ish deltas)
-        // Vertical and horizontal axes share the same normalization, modifier split and
-        // per-event clamp so scroll_left/scroll_right behave exactly like scroll_up/scroll_down.
+        // Wheel units: mice report Line detents (1.0/notch), trackpads many small Point deltas
+        // (divided by points-per-tick) and Page events scale by viewport height; both axes use
+        // the same normalization, modifier split and per-event clamp so scroll_left/right match
+        // scroll_up/down.
         let raw_wheel = ctx.input(|i| {
             self.wheel_steps_from_input(i, |unit, value, points| match unit {
                 egui::MouseWheelUnit::Line => value,
@@ -336,11 +337,9 @@ impl ImageViewer {
             && !title_ui_blocking
             && !pointer_over_shortcut_ui
         {
-            // Check if we have a focused video
             if let Some(video_idx) = self.manga_focused_video_index {
                 self.try_toggle_manga_video_play_pause(video_idx);
             } else {
-                // Check if focused item is an animated GIF/WebP
                 let focused_idx = self.manga_get_focused_media_index();
                 let is_animated = self
                     .manga_loader
@@ -354,7 +353,6 @@ impl ImageViewer {
             }
         }
 
-        // Calculate scrollbar metrics for interaction
         let total_height = self.manga_total_height();
         let scrollbar_height = 100.0;
         let scrollbar_width = 12.0; // Wider for easier clicking
@@ -380,8 +378,8 @@ impl ImageViewer {
             egui::Vec2::new(scrollbar_width, scrollbar_height),
         );
 
-        // Hover-only visibility zone for scrollbar.
-        // Scrollbar: show when hovering near the right edge (or while dragging).
+        // Scrollbar + page indicator stay hidden until the pointer is near the right edge or
+        // the thumb is being dragged.
         let scrollbar_hover_zone = egui::Rect::from_min_max(
             egui::pos2(
                 (screen_width - (scrollbar_width + scrollbar_margin + 40.0)).max(0.0),
@@ -390,13 +388,11 @@ impl ImageViewer {
             egui::pos2(screen_width, screen_height),
         );
 
-        // Check if pointer is over scrollbar
         let over_scrollbar = pointer_pos.map_or(false, |p| scrollbar_track_rect.contains(p));
         let show_scrollbar = total_height > screen_height
             && (self.manga_scrollbar_dragging
                 || over_scrollbar
                 || pointer_pos.map_or(false, |p| scrollbar_hover_zone.contains(p)));
-        // Show page indicator whenever scrollbar is visible (same visibility logic)
         let show_page_indicator = show_scrollbar;
 
         let mark_selection_allowed = ctrl_held
@@ -473,7 +469,7 @@ impl ImageViewer {
             }
         }
 
-        // Bottom-center page label: show when hovering near bottom of screen
+        // Bottom-center page label shows only while the pointer is in the bottom 100 px.
         let page_label_hover_zone = egui::Rect::from_min_max(
             egui::pos2(0.0, (screen_height - 100.0).max(0.0)),
             egui::pos2(screen_width, screen_height),
@@ -481,7 +477,6 @@ impl ImageViewer {
         let show_bottom_page_label =
             pointer_pos.map_or(false, |p| page_label_hover_zone.contains(p));
 
-        // Handle scrollbar dragging
         if show_scrollbar {
             if over_scrollbar && primary_pressed && !title_ui_blocking {
                 self.manga_scrollbar_dragging = true;
@@ -498,7 +493,6 @@ impl ImageViewer {
             {
                 animation_active = true;
                 if let Some(pos) = pointer_pos {
-                    // Calculate scroll position from mouse Y
                     let relative_y = (pos.y - 10.0 - scrollbar_height / 2.0)
                         / (scrollbar_track_height - scrollbar_height);
                     let new_scroll = relative_y.clamp(0.0, 1.0) * max_scroll;
@@ -519,7 +513,7 @@ impl ImageViewer {
                         }
                     }
 
-                    // Only update preload queue if we've settled (throttled inside)
+                    // Self-throttled; sync demand to the jump immediately.
                     self.manga_update_preload_queue();
 
                     if scroll_changed {
@@ -552,11 +546,10 @@ impl ImageViewer {
         .iter()
         .any(|&action| self.action_uses_ctrl_wheel(action));
 
-        // Handle scroll/pan/zoom unless the user is actively dragging the scrollbar thumb.
+        // Skip scroll/pan/zoom while title-bar chrome or the scrollbar thumb owns the pointer.
         if !title_ui_blocking && !self.manga_scrollbar_dragging {
             let mut effective_wheel = wheel;
-            // NOTE: In egui/eframe, Ctrl+mouse-wheel is commonly routed into `zoom_delta`
-            // (not a raw wheel event); synthesize the vertical ctrl token when that happens.
+            // egui may report Ctrl+wheel only as `zoom_delta`; synthesize the ctrl token.
             let raw_ctrl_wheel = effective_wheel.y_ctrl != 0.0 || effective_wheel.x_ctrl != 0.0;
             if !raw_ctrl_wheel && ctrl_held && !shift_held && !alt_held && zoom_delta != 1.0 {
                 effective_wheel.y_ctrl =
@@ -730,8 +723,9 @@ impl ImageViewer {
                         };
 
                         if (new_zoom - old_zoom).abs() > 0.0001 {
-                            // CRITICAL FIX: Use index-based anchoring for stable zooming with varying image sizes.
-                            // Anchor the zoom at the pointer Y if available, otherwise at screen center.
+                            // Index-based anchor (`manga_capture_anchor_at_screen_y`): page heights
+                            // vary, so a pixel offset does not survive zoom; re-apply the same
+                            // index + fraction under the pointer Y (or screen center).
                             let anchor_screen_y = pointer_pos
                                 .map(|p| (p.y - screen_rect.min.y).clamp(0.0, screen_height))
                                 .unwrap_or(screen_height * 0.5);
@@ -760,7 +754,7 @@ impl ImageViewer {
             }
         }
 
-        // Handle drag panning (when not interacting with scrollbar, video controls, or seekbars)
+        // Drag-pan only when no chrome/HUD/selection/seek interaction owns the press.
         let panning_allowed = !title_ui_blocking
             && !pointer_over_shortcut_ui
             && !self.manga_scrollbar_dragging
@@ -905,7 +899,6 @@ impl ImageViewer {
             }
         }
 
-        // Tick scroll animation
         let masonry_previous_visible_index = if self.mode().is_masonry() {
             Some(self.current_index)
         } else {
@@ -964,9 +957,8 @@ impl ImageViewer {
         let masonry_navigation_active_for_visible_retry =
             self.mode().is_masonry() && strip_navigation_active_for_visible_retry;
 
-        // Process decoded images from background threads and upload to GPU.
-        // This is now non-blocking - images are decoded in parallel on background threads.
-        // We always call this to keep uploading decoded images even while scrolling.
+        // Drain loader results / upload textures inline (skipped only while a strip video plays
+        // and the background tick is not due; the upload pass is time + byte bounded).
         let masonry_prev_scroll = self.manga_scroll_offset;
         let masonry_prev_target_delta = self.manga_scroll_target - self.manga_scroll_offset;
         let masonry_prev_velocity = self.manga_scroll_velocity;
@@ -1077,28 +1069,25 @@ impl ImageViewer {
         let gstreamer_available = gstreamer_runtime_available();
 
         if gstreamer_available {
-            // Update video focus - ensures only one video plays at a time (the focused one)
+            // Order matters: focus (at most one playing) -> LOD policy -> apply completed
+            // startup before polling textures.
             self.manga_update_video_focus(ctx);
 
-            // Long-strip playback keeps source-quality decode; this hook is intentionally
-            // a no-op there and remains available for masonry-specific policy.
+            // Long-strip playback keeps source-quality decode; hook is a no-op there and
+            // exists for masonry-specific policy.
             self.manga_maybe_refresh_focused_video_lod();
 
-            // Apply any completed focused-video startup before texture polling.
             self.poll_pending_manga_video_load(ctx);
 
-            // Update video textures for the focused video
             self.manga_update_video_textures(ctx);
         } else {
             self.clear_pending_manga_video_load();
             self.manga_focused_video_index = None;
         }
 
-        // Update animated images (GIF, animated WebP)
         let has_active_animation = self.manga_update_animated_textures(ctx);
 
-        // Check if there is any pending work in the background loader.
-        // Use the authoritative counters instead of the cached stats (which can lag).
+        // Authoritative backlog counters, not cached stats (which can lag).
         let has_pending_loads = self
             .manga_loader
             .as_ref()
@@ -1124,8 +1113,8 @@ impl ImageViewer {
             self.manga_collect_visible_indices_into(&mut visible_indices_buf);
         }
 
-        // Long-strip fast-path: start drawing from the first visible index.
-        // Masonry mode uses its own per-item visibility checks below.
+        // Non-rtree strip scan starts at the first visible index; rtree and masonry iterate
+        // their own collected/layout sets instead.
         let first_visible_idx = if self.mode().is_masonry() || use_rtree_for_draw {
             0
         } else {
@@ -1137,7 +1126,6 @@ impl ImageViewer {
             self.manga_page_start_y(first_visible_idx)
         };
 
-        // Draw images in vertical strip
         let mut requested_visible_retry = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.background_color32()))
@@ -1220,19 +1208,16 @@ impl ImageViewer {
                         for idx in first_visible_idx..self.image_list.len() {
                             let img_height = self.manga_get_image_display_height(idx);
 
-                            // Skip images that are completely above the viewport
                             if y_offset + img_height < 0.0 {
                                 y_offset += img_height;
                                 continue;
                             }
 
-                            // Stop drawing if we're past the viewport
                             if y_offset > screen_height {
                                 break;
                             }
                             visible_indices_buf.push(idx);
 
-                            // Get display dimensions first (uses manga_loader, not texture cache)
                             let display_height = img_height;
                             let display_width = self.manga_get_image_display_width(idx);
                             let x = (screen_width - display_width) / 2.0 + self.offset.x;
@@ -1255,16 +1240,13 @@ impl ImageViewer {
                     }
                 }
 
-                // Draw scrollbar track and thumb (hover-only)
                 if show_scrollbar {
-                    // Track background
                     ui.painter().rect_filled(
                         scrollbar_track_rect,
                         6.0,
                         egui::Color32::from_rgba_unmultiplied(50, 50, 50, 150),
                     );
 
-                    // Thumb
                     let thumb_color = if self.manga_scrollbar_dragging || over_scrollbar {
                         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200)
                     } else {
@@ -1274,20 +1256,19 @@ impl ImageViewer {
                         .rect_filled(scrollbar_thumb_rect, 6.0, thumb_color);
                 }
 
-                // Draw page indicator (current image / total) - positioned near scrollbar
+                // HUD page pills (`current_index + 1 / len`, already updated by
+                // `manga_update_current_index`): right-edge pill tied to scrollbar visibility,
+                // plus a bottom-center hover label.
                 if !self.image_list.is_empty() && show_page_indicator {
                     let chrome = chrome_palette_for_ui(ui);
-                    // Use the already-updated current_index (maintained by manga_update_current_index)
                     let visible_idx = self.current_index;
 
                     let indicator_text = format!("{} / {}", visible_idx + 1, self.image_list.len());
 
-                    // Position to the left of the scrollbar, vertically centered
                     let indicator_x = screen_width - scrollbar_width - scrollbar_margin - 60.0;
                     let indicator_y = screen_height / 2.0;
                     let indicator_pos = egui::pos2(indicator_x, indicator_y);
 
-                    // Background pill
                     let text_galley = ui.painter().layout_no_wrap(
                         indicator_text.clone(),
                         egui::FontId::proportional(13.0),
@@ -1307,7 +1288,6 @@ impl ImageViewer {
                         );
                     }
 
-                    // Text
                     ui.painter().text(
                         indicator_pos,
                         egui::Align2::CENTER_CENTER,
@@ -1317,14 +1297,12 @@ impl ImageViewer {
                     );
                 }
 
-                // Draw bottom-center page label (hover-only at bottom of screen)
                 if !self.image_list.is_empty() && show_bottom_page_label {
                     let chrome = chrome_palette_for_ui(ui);
                     let visible_idx = self.current_index;
                     let indicator_text = format!("{} / {}", visible_idx + 1, self.image_list.len());
                     let indicator_pos = egui::pos2(screen_width / 2.0, screen_height - 40.0);
 
-                    // Background pill
                     let text_galley = ui.painter().layout_no_wrap(
                         indicator_text.clone(),
                         egui::FontId::proportional(14.0),
@@ -1344,7 +1322,6 @@ impl ImageViewer {
                         );
                     }
 
-                    // Text
                     ui.painter().text(
                         indicator_pos,
                         egui::Align2::CENTER_CENTER,
@@ -1397,8 +1374,8 @@ impl ImageViewer {
             animation_active = true;
         }
 
-        // Only a visible spinner needs this cadence: a placeholder screen otherwise repaints idle.
-        // When placeholders are waiting to cross the 300ms threshold, wake right at the deadline.
+        // A painted spinner needs 16 ms cadence; otherwise a placeholder screen repaints idle,
+        // waking once at `MANGA_PLACEHOLDER_SPINNER_AFTER` (300 ms) if tiles are waiting.
         if self.manga_placeholder_spinners_left < Self::MANGA_PLACEHOLDER_SPINNER_MAX_PER_FRAME {
             ctx.request_repaint_after(Self::MANGA_PLACEHOLDER_SPINNER_REPAINT);
         } else if let Some(wake) = self.manga_placeholder_spinner_wake() {
@@ -1455,7 +1432,11 @@ impl ImageViewer {
             || self.manga_tile_uploads_pending_repaint
     }
 
-    /// Whether the strip view has at least one visible item with uploaded content ready to paint.
+    /// Windows cloak readiness (`transition_cloak_frame_ready`): true when the last draw pass's
+    /// visible set has at least one tile that paints immediately. Empty/error states are
+    /// vacuously true; folder cards, unloadable X cards, blocked grid videos, resident single
+    /// textures, tiled slots with a visible uploaded tile (requires layout bounds), strip-entry
+    /// solo fallbacks with live texture/surface, and matched video surfaces/textures count.
     #[cfg(target_os = "windows")]
     pub(crate) fn has_renderable_strip_frame(&self) -> bool {
         if self.image_list.is_empty() || self.error_message.is_some() {
@@ -1553,7 +1534,9 @@ impl ImageViewer {
         false
     }
 
-    /// Draw rect bounds used by the strip readiness check for a tiled item.
+    /// Draw rect (content-rect-local points) for a tiled item, used by the readiness check:
+    /// masonry item rect (requires valid layout) or strip page bounds from `manga_layout_offsets`
+    /// minus scroll offset, letterboxed to the texture aspect in Gallery mode.
     #[cfg(target_os = "windows")]
     fn strip_ready_tiled_draw_rect(
         &self,
@@ -1591,8 +1574,9 @@ impl ImageViewer {
         }
     }
 
-    /// Evict GPU tile handles on any cached tiled page far outside the viewport
-    /// (`> MANGA_TILE_EVICT_VIEWPORT_PADDING` viewport heights away) to keep VRAM bounded.
+    /// Post-draw VRAM bound for tiled pages: drop GPU tile handles outside the viewport
+    /// widened by `MANGA_TILE_EVICT_VIEWPORT_PADDING` viewport heights plus
+    /// `MANGA_TILE_PREFETCH_MARGIN` tiles; CPU tile sources stay cached.
     fn manga_evict_distant_tiled_gpu_handles(&mut self, screen_height: f32) {
         let tiled_indices = self.manga_texture_cache.tiled_indices();
         if tiled_indices.is_empty() {

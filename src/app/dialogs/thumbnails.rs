@@ -1,4 +1,6 @@
-//! Modal thumbnail textures and folder placeholder thumbnail loads.
+//! Modal/folder/stash thumbnail textures (`modal_thumbnail_cache` is shared). Dialog cards decode
+//! synchronously in `ensure_modal_thumbnail_texture`; folder/stash thumbnails use a prioritised
+//! `WorkQueue` + workers drained in `poll_pending_folder_placeholder_thumbnail_loads`.
 
 #![allow(unused_imports)]
 
@@ -6,6 +8,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// TTL cache (`FOLDER_PLACEHOLDER_STAMP_CACHE_TTL` = 2 s) for `FileStamp` lookups while
+    /// painting; expired entries re-stat (stamp None = missing/unreadable).
     pub(crate) fn cached_file_stamp(&mut self, path: &Path, ttl: Duration) -> Option<FileStamp> {
         if let Some(cached) = self.folder_placeholder_stamp_cache.get(path) {
             if cached.checked_at.elapsed() <= ttl {
@@ -48,15 +52,14 @@ impl ImageViewer {
         None
     }
 
-    /// Priority for a folder thumbnail: the painted cards own the top band, ordered by the
-    /// on-screen top of the card, so the next row the viewport needs is decoded first.
+    /// `PRIORITY_ON_SCREEN_BASE` (-100_000) + clamp(screen_y, 0..60_000); lower = served first, None -> 0.
     pub(crate) fn folder_placeholder_thumbnail_priority(screen_y: Option<f32>) -> i32 {
         let y = screen_y.unwrap_or(0.0).clamp(0.0, 60_000.0) as i32;
         PRIORITY_ON_SCREEN_BASE.saturating_add(y)
     }
 
-    /// Ask for one folder thumbnail. `screen_y` is the on-screen top of the card that wants it
-    /// (`None` when the caller has no geometry, e.g. a dialog preview).
+    /// Asks for one folder thumbnail (`screen_y` = card top, None without geometry). True if
+    /// queued/in flight, false if cached/suppressed (unloadable pin or 3 s backoff).
     pub(crate) fn request_folder_placeholder_thumbnail_load(
         &mut self,
         path: &PathBuf,
@@ -66,17 +69,14 @@ impl ImageViewer {
             return false;
         }
 
-        // A worker is decoding it already: nothing to re-queue, and an in-flight decode is never
-        // retargeted (it is not in the queue any more). A card that is still queued falls
-        // through so the paint re-keys it to the top band and refreshes its touch time.
+        // Worker already decoding (`pending` set, not in queue): don't re-queue; queued cards fall through to submit.
         if self.folder_placeholder_thumbnail_pending.contains(path)
             && !self.folder_placeholder_thumbnail_scheduler.contains(path)
         {
             return true;
         }
 
-        // A file that already failed is only re-read once its stamp changes: a corrupt image
-        // must not be decoded again every three seconds while its card stays on screen.
+        // Pinned unloadable: retry only once the stamp changes (missing stamp -> stay false); clear marks to re-queue.
         if self.unloadable_files.contains_key(path) {
             let stamp = self.unloadable_files.get(path).copied().flatten();
             let current = FileStamp::of_path(path.as_path());
@@ -123,18 +123,14 @@ impl ImageViewer {
             self.folder_placeholder_thumbnail_pending
                 .insert(path.clone());
             self.folder_placeholder_thumbnail_failures.remove(path);
-            // A visible card never waits for a stale queue: when the budget is full the furthest
-            // pending thumbnails are dropped to make room for this one.
+            // Visible card jumps the queue: trim below drops least-urgent queued entries (new entries only).
             self.trim_folder_placeholder_thumbnail_queue();
         }
 
         true
     }
 
-    /// Re-key a thumbnail that is already queued because its card is painted again.
-    ///
-    /// Separate from `request_...` so a caller with a per-frame load budget (the stash gallery)
-    /// can keep an in-flight card at the top of the queue without spending a decode on it.
+    /// Re-keys + re-touches a queued entry without new work (`touch` false if absent/in flight); keeps painted tiles placed.
     pub(crate) fn touch_folder_placeholder_thumbnail(
         &mut self,
         path: &PathBuf,
@@ -145,8 +141,8 @@ impl ImageViewer {
             .touch(path, priority);
     }
 
-    /// Bound the queued thumbnails to the pending budget, dropping the ones furthest from the
-    /// viewport first. They are re-requested when their card is painted again.
+    /// Trims queued entries to `folder_placeholder_thumbnail_pending_soft_limit()` (48, 24 during
+    /// heavy work) via `WorkQueue::trim_to` (least-urgent: highest numeric priority, newest seq first).
     fn trim_folder_placeholder_thumbnail_queue(&mut self) {
         let limit = self.folder_placeholder_thumbnail_pending_soft_limit();
         if self.folder_placeholder_thumbnail_scheduler.len() <= limit {
@@ -157,12 +153,8 @@ impl ImageViewer {
         }
     }
 
-    /// Demote folder thumbnails that stopped being painted, and drop the ones that have been off
-    /// screen long enough to be more than the drop radius away.
-    ///
-    /// The draw path only requests a card while it paints it, so "not touched recently" is
-    /// exactly "not on screen". A demoted card keeps its place at the bottom (it is re-promoted
-    /// the moment it is painted again); a dropped one hands its budget to the visible cards.
+    /// Priority pass per poll: idle >= VISIBLE_TTL (200 ms; `submit`/`touch` refresh touched_at,
+    /// `rekey` does not) demotes to OFF_SCREEN_BASE + idle_ms; idle >= 1500 ms drops (None).
     pub(crate) fn folder_placeholder_thumbnail_refresh_priority(&mut self) {
         if self.folder_placeholder_thumbnail_scheduler.is_empty() {
             return;
@@ -190,14 +182,15 @@ impl ImageViewer {
         }
     }
 
-    /// A worker finished `path`: drop the pending mark unless the card was re-requested while the
-    /// decode was in flight, in which case the queue owns a fresh entry.
+    /// Clears pending after a worker result unless the queue already holds a fresh entry (old mark
+    /// can be pruned mid-decode and a repaint re-submits; the new entry owns the mark).
     fn release_folder_placeholder_thumbnail_pending(&mut self, path: &PathBuf) {
         if !self.folder_placeholder_thumbnail_scheduler.contains(path) {
             self.folder_placeholder_thumbnail_pending.remove(path);
         }
     }
 
+    /// Drains up to 48 (8 when heavy work deferred) folder-scan results per frame; repaints now or wakes in 66 ms.
     pub(crate) fn poll_pending_folder_placeholder_preview_scans(&mut self, ctx: &egui::Context) {
         let max_scan_results_per_frame = if self.folder_placeholder_heavy_work_deferred() {
             8
@@ -248,6 +241,7 @@ impl ImageViewer {
         }
     }
 
+    /// True when `fps_last_dt_s` >= 18 ms (~55 FPS); 0.0 after the idle reset means not tight.
     pub(crate) fn folder_placeholder_upload_frame_budget_tight(&self) -> bool {
         self.fps_last_dt_s.is_finite()
             && self.fps_last_dt_s > 0.0
@@ -264,18 +258,22 @@ impl ImageViewer {
         }
     }
 
+    /// Policy for one placeholder kind: `base_upload_policy_inputs` (filters/mipmap masters);
+    /// `display_min_side`/`navigation_active` stay neutral.
     pub(crate) fn folder_placeholder_upload_policy(
         &self,
         media_kind: FolderPlaceholderThumbnailMediaKind,
     ) -> crate::texture_upload::UploadPolicy {
         let mut inputs = base_upload_policy_inputs(self);
-        // Both placeholder vetoes collapse into one flag: assembly is deferred while the
-        // preview scan or the frame budget is busy.
+        // Fold the >= 18 ms frame budget and active manga/masonry navigation into frame_budget_tight:
+        // per UploadKind rules this blocks mipmap assembly for static/video placeholders only.
         inputs.frame_budget_tight = self.folder_placeholder_upload_frame_budget_tight()
             || self.folder_placeholder_heavy_work_deferred();
         inputs.policy(manga_placeholder_kind(media_kind))
     }
 
+    /// Per-frame drain: refresh priority, process up to `upload_limit()` results (Ready matching
+    /// stamp -> upload + caches; missing/changed stamp -> drop cache; Failed -> pin + backoff).
     pub(crate) fn poll_pending_folder_placeholder_thumbnail_loads(&mut self, ctx: &egui::Context) {
         // Screen priority heartbeat: cards that stopped being painted are demoted (or dropped)
         // before their decodes can compete with the ones the viewport shows now.
@@ -298,6 +296,7 @@ impl ImageViewer {
                     self.release_folder_placeholder_thumbnail_pending(&decoded.path);
 
                     let Some(current_stamp) = file_stamp_for_path(decoded.path.as_path()) else {
+                        // Vanished/unreadable since decode: drop cached texture + apply 3 s backoff.
                         self.modal_thumbnail_cache.remove(&decoded.path);
                         self.folder_placeholder_thumbnail_failures
                             .insert(decoded.path, Instant::now());
@@ -349,9 +348,7 @@ impl ImageViewer {
                 }
                 FolderPlaceholderThumbnailLoadResult::Failed { path } => {
                     self.release_folder_placeholder_thumbnail_pending(&path);
-                    // The worker reports failure only when the decode produced no thumbnail,
-                    // so this file is undrawable: paint the X and stop queueing decodes for
-                    // it until its stamp changes.
+                    // Failed = no thumbnail producible (missing stamp/media type/decode error): pin unloadable until stamp changes.
                     let stamp = FileStamp::of_path(path.as_path());
                     self.unloadable_files.insert(path.clone(), stamp);
                     self.folder_placeholder_thumbnail_failures
@@ -367,6 +364,8 @@ impl ImageViewer {
         }
     }
 
+    /// Synchronous UI-thread modal thumbnail: stamp-validated cache -> unloadable pin -> preview
+    /// image/video decode -> upload -> cache. Decode failure pins `unloadable_files`; missing stamp/type returns None.
     pub(crate) fn ensure_modal_thumbnail_texture(
         &mut self,
         ctx: &egui::Context,
@@ -375,8 +374,7 @@ impl ImageViewer {
         if let Some(texture) = self.try_get_cached_modal_thumbnail_texture(path) {
             return Some(texture);
         }
-        // A failed decode is remembered, so a dialog reopened on a corrupt file paints the X
-        // instead of decoding the same bytes again on every frame.
+        // A failed decode is remembered: a reopened dialog paints the X instead of decoding every frame.
         if self.modal_thumbnail_is_unloadable(path.as_path()) {
             return None;
         }
@@ -399,7 +397,7 @@ impl ImageViewer {
                     self.config.downscale_filter.to_image_filter(),
                     self.config.gif_resize_filter.to_image_filter(),
                     &self.metadata_options(),
-                    // Dialog thumbnail: a preview-grade decode.
+                    // Preview-grade decode: `true` prefers embedded RAW thumbnail / codec-scaled decode over demosaic.
                     true,
                 ) {
                     Some(cached) => cached,
@@ -408,6 +406,7 @@ impl ImageViewer {
                         return None;
                     }
                 };
+                // GIF/WebP count as animated even without delay/stream metadata; AnimatedFrame picks animated filter.
                 let animated = cached.first_frame.delay_ms > 0
                     || cached.stream_kind.is_some()
                     || animated_by_ext;
@@ -482,6 +481,7 @@ impl ImageViewer {
         })
     }
 
+    /// First `LOD_SIDE_BUCKETS` entry >= 192 (currently 192); part of cache keys/upload names.
     pub(crate) fn modal_thumbnail_target_side(&self) -> u32 {
         LOD_SIDE_BUCKETS
             .iter()

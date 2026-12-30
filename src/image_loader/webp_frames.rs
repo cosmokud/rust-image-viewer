@@ -1,4 +1,5 @@
-//! Animated WebP frame buffers and frame timing.
+//! Animated WebP: truncated-file sanitising, full-animation frame decode and frame timing
+//! (streaming lives in `webp_stream`).
 
 #![allow(unused_imports)]
 
@@ -36,11 +37,12 @@ use zune_image::image::Image as ZuneImage;
 /// disk still decode.
 ///
 /// A partial download or a copy cut short leaves the RIFF header declaring the original full
-/// length while the bytes stop inside a chunk. `libwebp`'s animation decoder has partial
-/// decoding off and refuses the whole file, which silently falls back to a static first frame.
-/// Keeping only the complete chunks (and fixing the declared length) turns it into a valid,
-/// shorter animation. `None` when the bytes are not truncated, not an animation, or hold fewer
-/// than two complete `ANMF` frames.
+/// length while the bytes stop inside a chunk. `webp_animation::Decoder::new` validates the
+/// bitstream with libwebp `WebPGetFeatures` and demuxes with partial parsing off, so it
+/// refuses the whole file and callers silently fall back to a static first frame. Keeping
+/// only the complete chunks (and fixing the declared length) turns it into a valid, shorter
+/// animation. `None` when the bytes are not RIFF/WEBP, not truncated, not flagged animated by
+/// `is_animated_webp_bytes`, or fewer than two complete `ANMF` frames survive.
 pub(crate) fn sanitize_truncated_animated_webp(bytes: &[u8]) -> Option<Vec<u8>> {
     // RIFF layout: "RIFF", total size minus 8, "WEBP".
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -105,6 +107,8 @@ pub(crate) fn sanitize_truncated_animated_webp(bytes: &[u8]) -> Option<Vec<u8>> 
 }
 
 impl LoadedImage {
+    /// Full synchronous decode of every frame into `FullyDecoded` storage (default options);
+    /// `Err` when not animated. The loader calls `load_animated_webp_with_options`.
     #[allow(dead_code)]
     pub(crate) fn load_animated_webp(
         path: &Path,
@@ -119,6 +123,9 @@ impl LoadedImage {
         )
     }
 
+    /// Decode all frames with `visual` metadata and texture-side limit; `original_*` are the
+    /// first frame's display dims; truncated files are sanitised first. Stops after the frame
+    /// that reaches 512 MiB cumulative `ImageFrame::memory_bytes`, or at 1000 frames.
     pub(crate) fn load_animated_webp_with_options(
         path: &Path,
         max_texture_side: Option<u32>,
@@ -140,9 +147,9 @@ impl LoadedImage {
 
         let mut frames = Vec::new();
 
-        // Use a memory budget instead of a hard frame-count cap so that
-        // long animations (common in WebP – often 100-500+ frames) can
-        // play from start to finish without being truncated.
+        // The memory budget, not a frame cap, is the real limit so long animations (common
+        // in WebP – often 100-500+ frames) play from start to finish without truncation; the
+        // 1000-frame cap below is only a guard against a corrupt/pathological frame count.
         const MAX_ANIMATION_MEMORY: usize = 512 * 1024 * 1024; // 512 MiB
         const MAX_FRAMES_SAFETY: usize = 1000; // generous hard cap
         let mut total_decoded_bytes: usize = 0;

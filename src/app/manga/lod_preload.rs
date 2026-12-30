@@ -1,4 +1,5 @@
-//! Preload target sides and navigation priming.
+//! Preload/navigation priming: destination prime, strip window counts, visible-item coverage
+//! estimate, and the full manga layout-cache invalidation.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,12 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Prime the loader for an upcoming navigation destination (`target` clamped to the list):
+    /// target texture side from `manga_target_texture_side_for_preload(target, &[])`, strip
+    /// decode filters (forced Triangle when `manga_should_force_triangle_filters`), then
+    /// `loader.prime` (same window/priority as a demand there, without retargeting). Resets the
+    /// preload cooldown, backdates `manga_last_preload_update` by 100 ms and updates the preload
+    /// queue. No-op in solo or on an empty list.
     pub(crate) fn manga_prime_navigation_destination(&mut self, target: usize) {
         if self.mode().is_solo() || self.image_list.is_empty() {
             return;
@@ -33,6 +40,8 @@ impl ImageViewer {
         self.manga_update_preload_queue();
     }
 
+    /// Strip `(behind, ahead)` loader window for a fractional visible-item coverage signal
+    /// (delegates to `MangaLoader::strip_window_for_visible_equivalent`).
     pub(crate) fn manga_strip_preload_window_counts(
         &self,
         visible_item_equivalent: f32,
@@ -40,6 +49,9 @@ impl ImageViewer {
         MangaLoader::strip_window_for_visible_equivalent(visible_item_equivalent)
     }
 
+    /// Fractional visible-item count for strip window sizing: sum over visible indices of
+    /// (viewport overlap / page height) clamped to 0..1, floored at 1.0. Masonry or empty input
+    /// falls back to `visible_indices.len().max(1)`.
     pub(crate) fn manga_strip_visible_item_equivalent(
         &mut self,
         visible_indices: &[usize],
@@ -62,6 +74,10 @@ impl ImageViewer {
         visible_item_equivalent.max(1.0)
     }
 
+    /// Drop all layout-derived caches: strip total-height/offset cache + strip spatial index;
+    /// masonry layout validity/signature/gallery flag/deferred flag + masonry spatial index;
+    /// pending masonry dimension updates; deferred strip dim-min index; demand last-visible set.
+    /// Dimension caches, textures and preload pacing state are left intact.
     pub(crate) fn invalidate_manga_layout_cache(&mut self) {
         self.manga_total_height_cache_valid = false;
         self.manga_layout_offsets.clear();

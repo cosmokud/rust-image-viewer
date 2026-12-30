@@ -1,24 +1,22 @@
-//! Auto-update UI: the title-bar chip and the themed update dialog.
+//! Auto-update UI: the title-bar chip, the periodic check schedule and the themed update dialog.
 //!
-//! The network half lives in [`crate::updater`]; this module only asks it what it
-//! found, schedules the periodic check, and draws the chip and dialog in the
-//! same monochrome palette as the rest of the app.
+//! The network half lives in [`crate::updater`]. This module polls what it found, asks it to
+//! check, download, open the release page or start a finished installer, and draws the chip and
+//! dialog in the same monochrome palette as the rest of the app.
 //!
-//! Nothing is downloaded before the user clicks the chip and then **Download &
-//! Install**: a check costs one small `version.txt` request, and a chip nobody
-//! clicks costs nothing more. The installer is the variant this copy was
-//! installed from, so an AVX2 build stays on the AVX2 line, a legacy build stays
-//! on the legacy line, and the bundled GStreamer runtime is kept or not kept the
-//! way it already is.
+//! Nothing is downloaded before the user clicks the chip and then **Download & Install**: a check
+//! costs one small `version.txt` request, and a chip nobody clicks costs nothing more. The
+//! installer is the variant this copy was installed from, so an AVX2 build stays on the AVX2
+//! line, a legacy build stays on the legacy line, and the bundled GStreamer runtime is kept or
+//! not kept the way it already is.
 
 use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// The pill's height.
     pub(crate) const UPDATE_CHIP_HEIGHT: f32 = 22.0;
-    /// Inset from the pill's two ends: the status dot's centre on the left, the label's
-    /// edge on the right, so the pill is exactly as wide as its text.
+    /// Inset from the pill's two ends: the status dot's centre on the left, the label's trailing
+    /// edge on the right. `update_chip_size` adds it twice plus `UPDATE_CHIP_DOT_GAP` and the text.
     const UPDATE_CHIP_PAD: f32 = 11.0;
     /// Gap between the status dot's centre and the first glyph.
     const UPDATE_CHIP_DOT_GAP: f32 = 8.0;
@@ -42,8 +40,8 @@ impl ImageViewer {
         })
     }
 
-    /// Size of the pill for `label`: as wide as its text plus the two insets and the
-    /// dot, so it grows and shrinks with the version string (or the download percentage).
+    /// Size of the pill for `label`: text width plus both insets and the dot gap, so it grows and
+    /// shrinks with the version string (or the download percentage).
     pub(crate) fn update_chip_size(ctx: &egui::Context, label: &str) -> egui::Vec2 {
         let text_width = ctx.fonts_mut(|fonts| {
             fonts

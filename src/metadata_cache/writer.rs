@@ -1,4 +1,4 @@
-//! The background writer loop: batching, dropping, shutdown poke.
+//! Background writer loop: batched commits, idle prune, queue-full drops, shutdown without flush.
 
 #![allow(unused_imports)]
 
@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
+/// Writer thread loop. Idle timeout is the only prune site; shutdown breaks before
+/// resolving/applying pending ops (queued stores discarded), while a started commit finishes.
 pub(crate) fn cache_write_loop(
     cache: Arc<MetadataCache>,
     rx: crossbeam_channel::Receiver<CacheWriteOp>,
@@ -58,8 +60,8 @@ pub(crate) fn cache_write_loop(
             break;
         }
 
-        // Resolve outside any transaction: this opens the media files, and readers must never
-        // be queued behind it (they no longer share a lock with the writer at all).
+        // Resolve before opening the write transaction: this opens media files, and holding
+        // a redb write txn across that I/O would stall the writer slot.
         let batch: Vec<(String, CachedRecord)> = pending
             .into_iter()
             .filter_map(|op| {
@@ -81,6 +83,7 @@ pub(crate) fn cache_write_loop(
     }
 }
 
+/// Counts a write section for shutdown's wait loop; re-checking the flag under the count decides wait vs skip.
 pub(crate) fn run_cache_write_active(write: impl FnOnce()) {
     CACHE_WRITE_ACTIVE.fetch_add(1, Ordering::AcqRel);
     if !CACHE_WRITE_SHUTDOWN.load(Ordering::Acquire) {
@@ -97,9 +100,8 @@ pub(crate) fn enqueue_dimension_write(
         return true;
     }
 
-    // Queue full: a cache entry is a derived value recomputed on the next miss. Storing it
-    // inline here ran a redb commit (plus file opens and an fsync) on the caller's thread,
-    // which on the UI thread froze the window while the disk was saturated.
+    // Queue full: drop (entries are derived, recomputed next miss) rather than an inline redb
+    // commit + file opens + fsync on the caller's frame-loop thread, which froze the UI.
     DIMENSION_WRITE_DROPS.fetch_add(1, Ordering::Relaxed);
     false
 }

@@ -1,14 +1,22 @@
-//! Safe vendor maker-note probing for the EXIF `MakerNote` tag (`0x927C`).
+//! Safe, bounded vendor maker-note probing for the EXIF `MakerNote` tag (`0x927C`), plus the
+//! TIFF helper that locates the raw blob and its TIFF-absolute offset.
 
 use std::collections::HashSet;
 
 use super::types::{MakerNoteBlob, MakerNotesSummary};
 
+// Caps against malformed/cyclic IFD chains and absurd entry counts.
 const MAX_IFDS: usize = 32;
 const MAX_ENTRIES_PER_IFD: usize = 512;
 const MAX_FIELDS: usize = 64;
 
-/// Locates the EXIF MakerNote inside a TIFF blob (IFD0 or ExifIFD).
+/// Locates the EXIF MakerNote inside a TIFF blob, starting at IFD0 and following 0x8769
+/// ExifIFD pointers (DFS with a visited set, first 0x927C entry wins).
+///
+/// `tiff_offset` is the TIFF-absolute offset of the returned bytes (the entry value field for
+/// inline <= 4-byte blobs, else the data offset), which `resolve_entry_data` needs to test
+/// note-relative offsets. Unlike `parse_maker_notes`, a malformed IFD aborts the whole search
+/// (`?`).
 pub fn locate_maker_note(tiff: &[u8]) -> Option<MakerNoteBlob> {
     let (le, ifd0) = tiff_header(tiff)?;
     let mut offsets = vec![ifd0 as usize];
@@ -50,6 +58,7 @@ pub fn locate_maker_note(tiff: &[u8]) -> Option<MakerNoteBlob> {
     None
 }
 
+// Accepts classic TIFF (42) plus RAW magics 0x4F52 (IIRO/ORF), 0x5352 (IIRS) and 0x55 (IIU).
 fn tiff_header(data: &[u8]) -> Option<(bool, u32)> {
     if data.len() < 8 {
         return None;
@@ -79,6 +88,7 @@ struct MakerEntry {
 }
 
 impl MakerEntry {
+    // Standard TIFF field-type widths (types 1..=13); 14+ (IFD8/LONG8) unsupported -> None.
     fn type_size(&self) -> Option<usize> {
         match self.field_type {
             1 | 2 | 6 | 7 => Some(1),
@@ -89,6 +99,7 @@ impl MakerEntry {
         }
     }
 
+    // Caps count * width at 16 MiB so a bogus count cannot force a huge allocation.
     fn data_size(&self) -> Option<usize> {
         self.type_size()?
             .checked_mul(self.count as usize)
@@ -104,6 +115,8 @@ impl MakerEntry {
     }
 }
 
+// Requires 1..=MAX_ENTRIES_PER_IFD entries and the whole 2 + count*12 table in bounds; the
+// next-IFD pointer is deliberately not followed.
 fn read_ifd(data: &[u8], offset: usize, le: bool) -> Option<IfdEntries> {
     let count = read_u16(data, offset, le)? as usize;
     if count == 0 || count > MAX_ENTRIES_PER_IFD {
@@ -150,11 +163,16 @@ fn read_u32(data: &[u8], offset: usize, le: bool) -> Option<u32> {
     })
 }
 
-/// Vendor signature plus where its IFD starts.
+/// Vendor signature plus `(vendor, ifd_start, little_endian)`; offsets are relative to the
+/// start of the maker-note blob.
+///
+/// Fujifilm IFDs are always little-endian; Canon (no header) and Unknown start at 0 with the
+/// inherited TIFF byte order. Nikon type 2 embeds a complete TIFF stream at offset 10, with
+/// its IFD offset (bytes 14..18) relative to that stream, hence `10 + off`; otherwise Nikon
+/// type 1 uses offset 8.
 fn detect_vendor(bytes: &[u8], inherited_le: bool) -> (String, usize, bool) {
     let has = |prefix: &[u8]| bytes.starts_with(prefix);
     if has(b"Nikon\0") {
-        // Nikon type 2 embeds a complete TIFF stream at offset 10.
         if bytes.len() >= 18 && (bytes[10..12] == *b"II" || bytes[10..12] == *b"MM") {
             let le = bytes[10..12] == *b"II";
             let off = read_u32(bytes, 14, le).unwrap_or(8) as usize;
@@ -201,8 +219,10 @@ fn detect_vendor(bytes: &[u8], inherited_le: bool) -> (String, usize, bool) {
     ("Unknown".to_string(), 0, inherited_le)
 }
 
-/// Best-effort entry payload resolution. Value offsets are either relative to the maker
-/// note, TIFF-absolute, or (Nikon) relative to an embedded TIFF stream; try each safely.
+/// Best-effort entry payload resolution. Size <= 4 lives inline; larger payloads try offset
+/// candidates `[raw - blob.tiff_offset, raw, raw + 10, raw - 6]` against the blob and return
+/// the first in-bounds slice. The heuristics cover note-relative, TIFF-absolute and Nikon
+/// embedded-TIFF (+10) offsets, but a wrong candidate can still win when several fit.
 fn resolve_entry_data(
     bytes: &[u8],
     blob: &MakerNoteBlob,
@@ -229,6 +249,8 @@ fn resolve_entry_data(
     None
 }
 
+// Type 2 = lossy UTF-8 text, 3 = u16 list (max 8), 4|9 = u32 list (max 8), every other type
+// = hex bytes (max 16); all forms are then capped at 80 chars + "...".
 fn display_value(field_type: u16, count: u32, data: &[u8], le: bool) -> String {
     const MAX_CHARS: usize = 80;
     let mut text = match field_type {
@@ -268,6 +290,7 @@ fn display_value(field_type: u16, count: u32, data: &[u8], le: bool) -> String {
     text
 }
 
+// Tag 0x0112 is Orientation for every vendor; unknown tags render as "Tag 0xNNNN".
 fn maker_tag_name(vendor: &str, tag: u16) -> String {
     let name = match (vendor, tag) {
         (_, 0x0112) => "Orientation",
@@ -307,6 +330,14 @@ fn maker_tag_name(vendor: &str, tag: u16) -> String {
     }
 }
 
+/// Parses a located maker note into a summary; `None` only when the blob is shorter than 8
+/// bytes.
+///
+/// Byte order is inherited from the TIFF unless a plausible IFD table exists only in the
+/// flipped order (falls back to inherited if neither is plausible). DFS over IFD pointers
+/// (0x8769/0x927C/0x8825/0xA005) with a visited set, so self/cyclic pointers terminate.
+/// `vendor_orientation` is a SHORT 0x0112 inside the maker note, clamped to 1..=8 (first
+/// wins), and is informational only - it is not merged into the visual orientation.
 pub fn parse_maker_notes(blob: &MakerNoteBlob) -> Option<MakerNotesSummary> {
     let bytes = &blob.bytes;
     if bytes.len() < 8 {
@@ -314,7 +345,8 @@ pub fn parse_maker_notes(blob: &MakerNoteBlob) -> Option<MakerNotesSummary> {
     }
     let (vendor, ifd_start, inherited_le) = detect_vendor(bytes, blob.little_endian);
 
-    // Pick the byte order that yields a plausible IFD at the detected start.
+    // Pick the byte order that yields a plausible IFD at the detected start; if neither does,
+    // keep the inherited order so vendor/byte_len are still reported.
     let plausible = |le: bool| -> bool {
         read_u16(bytes, ifd_start, le)
             .map(|count| {
@@ -349,9 +381,12 @@ pub fn parse_maker_notes(blob: &MakerNoteBlob) -> Option<MakerNotesSummary> {
         };
         for entry in &entries.entries {
             summary.tag_count += 1;
+            // Inner break only: the outer loop still drains queued IFDs, each adding one count.
             if summary.tag_count > MAX_ENTRIES_PER_IFD * MAX_IFDS {
                 break;
             }
+            // 0x927C is the MakerNote tag itself (not an IFD pointer) but is followed here as
+            // a heuristic; only in-blob pointers are queued.
             match entry.tag {
                 0x8769 | 0x927C | 0x8825 | 0xA005 => {
                     if let Some(ptr) = entry.inline_u32(le) {
@@ -360,6 +395,8 @@ pub fn parse_maker_notes(blob: &MakerNoteBlob) -> Option<MakerNotesSummary> {
                         }
                     }
                 }
+                // SHORT 0x0112 only; clamp(1, 8) turns 0 into 1 and >8 into 8 (EXIF parsing
+                // drops out-of-range instead); the first value wins.
                 0x0112 if entry.field_type == 3 => {
                     if let Some(value) = entry.inline_u16(le) {
                         let value = value.clamp(1, 8) as u8;

@@ -1,4 +1,4 @@
-//! Settings tab strip and confirm dialog.
+//! Settings dialog: detached viewport, header/body/footer layout, confirm overlay, close sequence.
 
 #![allow(unused_imports)]
 
@@ -111,7 +111,7 @@ impl ImageViewer {
                     .display()
                     .to_string()
             });
-        // The built-in Default preset is a read-only reference: every control is disabled.
+        // Read-only: confirm/capture dialog owns the window, no preset selected, or built-in `Default`.
         let read_only = self.settings.pending_confirm.is_some()
             || capture_armed
             || !self
@@ -635,8 +635,8 @@ impl ImageViewer {
             // Written now, not on the debounce: the window is about to be gone.
             self.settings.geometry_save_due = None;
             self.save_settings_window_geometry();
-            // Dropping the viewport closes the window in this frame instead of leaving an empty
-            // dialog on screen until the next pass.
+            // Close the native window in this frame instead of leaving an empty dialog on
+            // screen until the next pass.
             ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Close);
             self.settings.open = false;
             // The native window is gone: its handle must not be read for the next one, and the

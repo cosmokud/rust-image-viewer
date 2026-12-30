@@ -1,4 +1,4 @@
-//! Title-bar text/button layout maths.
+//! Title-bar left-stretch layout: priority-ordered metadata selection and remaining filename width.
 
 #![allow(unused_imports)]
 
@@ -34,13 +34,10 @@ pub(crate) struct TitleBarLeftLayout {
     pub(crate) details_width: f32,
 }
 
-/// Splits the title bar's left stretch: metadata first, file name with whatever is left.
-///
-/// The window buttons own a separate strip outside this budget, so they never lose.
-/// Nothing drops while the bar can still hold all the metadata plus
-/// `TITLE_BAR_MIN_FILENAME_WIDTH`: the file name shrinks with an ellipsis instead. Only once it
-/// cannot keep that much does the name disappear and, if the metadata still does not fit, the
-/// lowest `priority` segments after it.
+/// Splits the title bar's left stretch: metadata first, filename with whatever is left; the
+/// window buttons own a separate strip outside this budget. While all metadata plus
+/// `TITLE_BAR_MIN_FILENAME_WIDTH` fits, nothing drops and the filename ellipsizes; then the
+/// filename goes and metadata drops lowest-priority first (ties keep the lower index).
 pub(crate) fn title_bar_left_layout(
     available_width: f32,
     has_filename: bool,
@@ -95,8 +92,7 @@ pub(crate) fn title_bar_left_layout(
         };
     }
 
-    // The name goes first and the metadata takes the whole stretch; only what still does not
-    // fit after that drops, lowest priority first.
+    // Filename goes first; metadata takes the whole stretch, dropping lowest-priority first.
     let (details, details_width) = select(available);
     TitleBarLeftLayout {
         filename_width: None,

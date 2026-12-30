@@ -1,10 +1,10 @@
 //! wgpu device-loss detection.
 //!
 //! A lost device — a TDR, a driver reset, or GPU memory exhaustion — makes every later
-//! buffer creation come back empty. `egui-wgpu` then panics on its staging-buffer
-//! assertion, and `panic = "abort"` turns that into an unexplained process kill.
-//! Recording the reason and leaving the frame loop before the next frame uploads
-//! through the dead device turns that into a diagnosable, orderly exit.
+//! buffer creation return `None`. `egui-wgpu`'s renderer then panics on its staging-buffer
+//! assertion, and `panic = "abort"` kills the process before the device-loss reason can be
+//! named. Recording the reason from the wgpu callbacks and leaving the frame loop before the
+//! next frame uploads through the dead device turns that into a diagnosable, orderly exit.
 
 #![allow(unused_imports)]
 
@@ -14,22 +14,24 @@ use crate::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Set from wgpu's device-lost callback; read once at the top of every frame.
+/// Set once by `record_loss` (device-lost callback or OOM uncaptured-error arm); polled at
+/// the top of every frame and by the manga video-playback guard.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 
-/// The first loss message, kept for the log line the frame loop writes.
+/// The first loss message, kept for the closing log lines `handle_gpu_device_loss` writes.
 static LOSS_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
 
-/// Whether the frame loop has already acted on the loss.
+/// Whether `handle_gpu_device_loss` has already written its closing trace/eprintln.
 static LOSS_REPORTED: AtomicBool = AtomicBool::new(false);
 
-/// Watch the device a `wgpu` render state draws through, for the rest of the process.
+/// Watch `render_state`'s device for the rest of the process. Both callbacks are `'static`
+/// and hold `Arc` clones of the device/adapter, so the hooks outlive this call.
 pub(crate) fn install(render_state: &eframe::egui_wgpu::RenderState) {
     use eframe::wgpu;
 
-    // The loss line carries DXGI's own verdict and the VRAM picture at that instant. wgpu
-    // only forwards the HAL error ("Device is lost"), which says nothing about whether a
-    // driver reset, a hung decoder or an exhausted budget took the device down.
+    // The loss line adds DXGI's own verdict and the VRAM picture at that instant: wgpu only
+    // forwards the HAL error ("Device is lost"), which does not say whether a driver reset, a
+    // hung decoder or an exhausted budget took the device down.
     let device = render_state.device.clone();
     let adapter = render_state.adapter.clone();
     render_state
@@ -43,9 +45,9 @@ pub(crate) fn install(render_state: &eframe::egui_wgpu::RenderState) {
             ));
         });
 
-    // Out-of-memory is the other way to lose the device without a validation panic;
-    // keeping it out of the default handler is what makes it reachable as a log line
-    // instead of another process kill. Every other error keeps the default panic.
+    // The default uncaptured-error handler panics on every error. Route `OutOfMemory` into
+    // the same loss path (a log line instead of another process kill); every other error
+    // keeps a panic.
     let oom_adapter = render_state.adapter.clone();
     render_state
         .device
@@ -60,7 +62,8 @@ pub(crate) fn install(render_state: &eframe::egui_wgpu::RenderState) {
         }));
 }
 
-/// The loss line: wgpu's message and reason, DXGI's removal reason, and the VRAM numbers.
+/// The loss line: wgpu's message and reason, plus (Windows/DX12 only) DXGI's removal
+/// reason and the VRAM numbers.
 fn describe_loss(
     message: String,
     reason: String,
@@ -79,14 +82,20 @@ fn describe_loss(
 
 /// `ID3D12Device::GetDeviceRemovedReason` decoded: the only place the driver names why.
 ///
-/// `DXGI_ERROR_DEVICE_HUNG` is a TDR (a command ran past the watchdog), `DRIVER_INTERNAL_ERROR`
-/// is the driver faulting on its own, and `DEVICE_REMOVED` without a cause is what a driver
-/// returns when it refuses an allocation it cannot make resident. `S_OK` means nobody removed
-/// it, so the HAL failure came from somewhere else.
+/// `DXGI_ERROR_DEVICE_HUNG` is a TDR (a command ran past the watchdog),
+/// `DRIVER_INTERNAL_ERROR` is the driver faulting on its own, and plain `DEVICE_REMOVED` is
+/// the driver refusing to give a more specific cause. `S_OK` means nobody removed the device,
+/// so the HAL failure came from somewhere else. `None` off Windows or on a non-DX12 device.
 pub(crate) fn dx12_removal_reason(device: &eframe::wgpu::Device) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
+        // SAFETY: `as_hal` only downcasts to the Dx12 backend (None on any other backend);
+        // the returned guard keeps the hal device alive for this borrow, we never destroy the
+        // raw device, and no wgpu-hal invariant is relied on beyond reading the raw pointer.
         let hal_device = unsafe { device.as_hal::<eframe::wgpu::hal::api::Dx12>() }?;
+        // SAFETY: `hal_device` is the live guard from the line above, so its raw
+        // `ID3D12Device` is valid; `GetDeviceRemovedReason` takes no pointers and is valid to
+        // call on a removed device.
         let reason = unsafe { hal_device.raw_device().GetDeviceRemovedReason() };
         return Some(match reason {
             Ok(()) => "device removed reason: S_OK (no removal recorded)".to_string(),
@@ -117,7 +126,9 @@ fn removal_reason_name(code: u32) -> &'static str {
         0x887A0007 => "DXGI_ERROR_DEVICE_RESET",
         0x887A0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
         0x8007000E => "E_OUTOFMEMORY",
-        0x887A000A => "DXGI_ERROR_DEVICE_REMOVED (subdevice)",
+        // `DXGI_ERROR_WAS_STILL_DRAWING` is a status HRESULT, not a removal reason that
+        // `GetDeviceRemovedReason` normally returns; named for completeness.
+        0x887A000A => "DXGI_ERROR_WAS_STILL_DRAWING",
         _ => "unknown reason",
     }
 }
@@ -125,7 +136,8 @@ fn removal_reason_name(code: u32) -> &'static str {
 /// DXGI's local (VRAM) and non-local (shared memory) budget and usage for this process.
 ///
 /// A removal right at the budget is memory pressure; one far below it is the driver or a
-/// hung command.
+/// hung command. `None` off Windows, on a non-DX12 adapter, or when both queries fail; if
+/// only one segment's query succeeds the other is still printed as zeroed.
 pub(crate) fn dx12_memory_summary(adapter: &eframe::wgpu::Adapter) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -134,13 +146,19 @@ pub(crate) fn dx12_memory_summary(adapter: &eframe::wgpu::Adapter) -> Option<Str
             DXGI_QUERY_VIDEO_MEMORY_INFO,
         };
 
+        // SAFETY: `as_hal` only downcasts to the Dx12 backend (None on any other backend),
+        // and the guard keeps the hal adapter alive for the calls below.
         let hal_adapter = unsafe { adapter.as_hal::<eframe::wgpu::hal::api::Dx12>() }?;
         let dxgi: &IDXGIAdapter3 = hal_adapter.as_raw();
         let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let local_ok =
+            // SAFETY: `dxgi` is a live COM interface borrowed from the hal adapter guard, and
+            // `local` is a valid stack out-param for the duration of the call.
             unsafe { dxgi.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local) }
                 .is_ok();
+        // SAFETY: same live `dxgi` pointer (guard still alive); `non_local` is a distinct
+        // valid stack out-param. An invalid node index returns an error, not UB.
         let non_local_ok = unsafe {
             dxgi.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
         }
@@ -166,7 +184,8 @@ pub(crate) fn dx12_memory_summary(adapter: &eframe::wgpu::Adapter) -> Option<Str
     }
 }
 
-/// True once the device is gone. Cheap enough to read every frame.
+/// True once the device is gone. Cheap enough to read every frame: an Acquire load paired
+/// with `record_loss`'s AcqRel swap.
 pub(crate) fn device_lost() -> bool {
     DEVICE_LOST.load(Ordering::Acquire)
 }
@@ -176,6 +195,8 @@ fn loss_message() -> Option<String> {
 }
 
 fn record_loss(message: String) {
+    // First loss wins: the swap doubles as the one-shot guard for the trace line, temp file
+    // and stored message.
     if DEVICE_LOST.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -195,8 +216,10 @@ fn record_loss(message: String) {
 impl ImageViewer {
     /// Leave before another frame is uploaded through the dead device.
     ///
-    /// The close commands are what end `run_native`: returning from the frame without
-    /// them would have the loop re-enter and fail on the same loss.
+    /// `send_fast_close_viewport_commands` (`ViewportCommand::Close` + repaint) is what ends
+    /// eframe's event loop and `run_native`; `begin_fast_app_exit` sets `should_exit` but
+    /// sends no close command, so returning without the close commands would let the loop
+    /// present another frame through the dead device.
     pub(crate) fn handle_gpu_device_loss(&mut self, ctx: &egui::Context) {
         if !LOSS_REPORTED.swap(true, Ordering::AcqRel) {
             let reason = loss_message().unwrap_or_else(|| "<no reason reported>".to_string());
@@ -209,5 +232,26 @@ impl ImageViewer {
 
         self.begin_fast_app_exit();
         Self::send_fast_close_viewport_commands(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_reason_name_decodes_dxgi_codes() {
+        assert_eq!(
+            removal_reason_name(0x887A000A),
+            "DXGI_ERROR_WAS_STILL_DRAWING"
+        );
+        assert_eq!(removal_reason_name(0x887A0005), "DXGI_ERROR_DEVICE_REMOVED");
+        assert_eq!(removal_reason_name(0x887A0006), "DXGI_ERROR_DEVICE_HUNG");
+        assert_eq!(
+            removal_reason_name(0x887A0020),
+            "DXGI_ERROR_DRIVER_INTERNAL_ERROR"
+        );
+        assert_eq!(removal_reason_name(0x8007000E), "E_OUTOFMEMORY");
+        assert_eq!(removal_reason_name(0xDEADBEEF), "unknown reason");
     }
 }

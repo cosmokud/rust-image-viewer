@@ -1,13 +1,13 @@
-//! Build script for rust-image-viewer
-//! Stamps build metadata, embeds the Windows icon, and configures GStreamer delay-loading.
+//! Build script: stamps `RIV_COMMIT` and `cfg(riv_legacy_build)`, embeds the Windows icon and
+//! VersionInfo via winres (MSVC only), and /DELAYLOADs the GStreamer DLLs.
 
 use std::env;
 use std::process::{Command, Stdio};
 
-/// Whether this build is the legacy one (x86-64-v2), stamped into the binary so
-/// the updater can install the matching legacy artifact. `.cargo/config.toml`
-/// asks for x86-64-v3 for every build; `build-installers.ps1` builds the legacy
-/// set with `RUSTFLAGS`, which replaces that list rather than adding to it.
+/// Sets `cfg(riv_legacy_build)` when RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS ask for
+/// `target-cpu=x86-64-v2` or `generic`; `src/updater.rs` reads the cfg to install the matching
+/// legacy artifact. `.cargo/config.toml` sets x86-64-v3 for every build; `build-installers.ps1`
+/// builds the legacy set with `RUSTFLAGS`, which replaces that list rather than adding to it.
 fn emit_legacy_build_flag() {
     println!("cargo:rustc-check-cfg=cfg(riv_legacy_build)");
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
@@ -28,21 +28,19 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src");
-    // No process-killing here: ending a running app belongs to the scripts that build
-    // the final binary (`scripts/build-release.ps1`, `build-installers.ps1`). A build
-    // script cannot tell `cargo test --release` from `cargo build --release` — both
-    // arrive as `PROFILE=release` — so killing here would murder the app on tests too.
-    // The commit this build is of, stamped into the executable so a binary can be
-    // told from the one another checkout linked over it at the shared target dir
-    // (see `scripts/build-release.ps1`). Asked for here, where every recompile of
-    // this crate passes through, and `cargo:rerun-if-changed=src` above is what
-    // brings the script back for one: the file the stamp is written into is
-    // relinked with the crate, so the two can never disagree.
+    // No process-killing here: killing a running app belongs to the scripts that produce the
+    // final binary (`scripts/build-release.ps1`, `build-installers.ps1`). A build script cannot
+    // tell `cargo test --release` from `cargo build --release` — both arrive as
+    // `PROFILE=release` — so killing here would murder the app on tests too.
+    // Commit stamp: with a shared target dir (`git config riv.targetDir`), the exe is whichever
+    // checkout linked last, and `scripts/build-release.ps1` reads this stamp back
+    // (`VersionInfo.Comments`) to reject a foreign one. `cargo:rerun-if-changed=src` above is
+    // what re-runs this script on every relink, so the stamp cannot disagree with the crate.
     let commit = the_commit();
     println!("cargo:rustc-env=RIV_COMMIT={commit}");
 
-    // Embed Windows icon into PE resources when building for windows-msvc
-    // This makes Explorer and shortcuts show the app icon
+    // PE icon (Explorer/shortcuts) + VersionInfo via winres; MSVC only. A compile failure is
+    // downgraded to a cargo warning.
     #[cfg(target_os = "windows")]
     {
         println!("cargo:rerun-if-changed=assets/icon.ico");
@@ -54,26 +52,23 @@ fn main() {
                 res.set("ProductName", "Rust Image Viewer");
                 res.set("FileDescription", "Rust Image Viewer");
                 res.set("LegalCopyright", "Copyright 2026");
-                // Read back as `(Get-Item <exe>).VersionInfo.Comments`, which is how the
-                // build tells a binary of this checkout from one another checkout left
-                // at the same path.
+                // Read back as `(Get-Item <exe>).VersionInfo.Comments` by
+                // scripts/build-release.ps1 to detect an exe another checkout linked over.
                 res.set("Comments", commit.as_str());
                 if let Err(e) = res.compile() {
                     println!("cargo:warning=Failed to embed assets/icon.ico: {}", e);
                 }
 
-                // ---- Idle RAM optimization (Windows/MSVC): delay-load GStreamer DLLs ----
-                //
-                // Even if the app never opens a video, linking against gstreamer-sys means
-                // Windows will eagerly load the imported DLLs at process start by default.
-                // Using /DELAYLOAD keeps idle memory low; the DLLs load on first actual use
-                // (i.e., when a video is opened and we call into GStreamer).
-                //
-                // This does not change image/video quality; it only changes when the
-                // dependencies are mapped into the process.
+                // ---- Idle RAM (Windows/MSVC): delay-load the GStreamer DLLs ----
+                // Linking gstreamer-sys would otherwise make Windows map every imported DLL at
+                // process start even if no video is ever opened. `/DELAYLOAD` moves the map to
+                // first call into GStreamer (when a video opens); image/video output is unchanged.
+                // `delayimp` (delayimp.lib) provides the load stubs. Any imported DLL missing
+                // from the list below still loads eagerly at startup. gstaudio/gstpbutils are
+                // listed ahead of any gstreamer-audio/-pbutils dep (none in Cargo.lock today).
                 println!("cargo:rustc-link-lib=delayimp");
 
-                // Core GStreamer runtime
+                // Core GStreamer runtime (gstreamer-sys / -base-sys / -app-sys / -video-sys)
                 for dll in [
                     "gstreamer-1.0-0.dll",
                     "gstbase-1.0-0.dll",
@@ -81,7 +76,7 @@ fn main() {
                     "gstvideo-1.0-0.dll",
                     "gstaudio-1.0-0.dll",
                     "gstpbutils-1.0-0.dll",
-                    // GLib/GObject stack (pulled in by GStreamer)
+                    // GLib/GObject stack pulled in by the GStreamer crates
                     "glib-2.0-0.dll",
                     "gobject-2.0-0.dll",
                     "gmodule-2.0-0.dll",
@@ -91,15 +86,16 @@ fn main() {
                     println!("cargo:rustc-link-arg=/DELAYLOAD:{}", dll);
                 }
             } else {
-                // Non-MSVC Windows targets don't use winres in the same way; skip silently.
+                // Non-MSVC Windows target (gnu): no winres PE resource stamping here.
             }
         }
     }
 }
 
-/// The commit this build is of, or `"unknown"` where git cannot say: a source tarball has no
-/// git and still has to build, and a stamp nobody can read has to compare unequal to every
-/// HEAD.
+/// Commit this build is of (`git rev-parse --short HEAD` from CARGO_MANIFEST_DIR), or
+/// `"unknown"` where git can't say (source tarball, git missing/failing). A source tarball
+/// still has to build, and a stamp nobody can read must compare unequal to every real HEAD so
+/// scripts/build-release.ps1 rebuilds rather than shipping a foreign binary.
 fn the_commit() -> String {
     let commit = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])

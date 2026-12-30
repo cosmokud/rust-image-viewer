@@ -1,4 +1,4 @@
-//! Layout cache invalidation.
+//! Zoom-driven layout-cache rescale/invalidation and the long-strip layout toggle helper.
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,12 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Update the strip layout cache for a zoom change. Masonry returns immediately (its layout
+    /// is zoom-independent; the spatial index keys unscaled rects). Strip rescales every cached
+    /// offset (and the total) by `zoom / cached_zoom` only when the cache is valid for the same
+    /// list length and rounded `screen_y` (1e-6), both zooms are finite, and zoom actually
+    /// changed (> 1e-6); the strip spatial index is dropped. Any other state (including a no-op
+    /// zoom) falls through to a full `invalidate_manga_layout_cache`.
     pub(crate) fn invalidate_manga_layout_cache_for_zoom(&mut self) {
         if self.mode().is_masonry() {
             return;
@@ -44,6 +50,8 @@ impl ImageViewer {
         self.invalidate_manga_layout_cache();
     }
 
+    /// Switch to LongStrip layout through `toggle_strip_mode` (full solo<->strip transition with
+    /// session snapshot/cache restore).
     pub(crate) fn toggle_long_strip_mode(&mut self) {
         self.toggle_strip_mode(MangaLayoutMode::LongStrip);
     }

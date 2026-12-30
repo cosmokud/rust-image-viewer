@@ -16,8 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
+/// Process-wide cache handle; a failed open stays `None` for the process lifetime (no retry).
 pub(crate) static GLOBAL_CACHE: OnceLock<Option<Arc<MetadataCache>>> = OnceLock::new();
 
+/// Writer queue, lazily created with the single writer thread on first store; `shutdown` uses `.get()` (no init).
 pub(crate) static CACHE_WRITE_TX: OnceLock<Option<crossbeam_channel::Sender<CacheWriteOp>>> =
     OnceLock::new();
 

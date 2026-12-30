@@ -1,4 +1,4 @@
-//! Masonry density/zoom-quality LOD targets.
+//! Manga LOD target-side selection: Masonry density/nav caps, strip caps, source clamps, bucket quantisation.
 
 #![allow(unused_imports)]
 
@@ -90,6 +90,7 @@ impl ImageViewer {
         (base * density_scale * navigation_scale).clamp(0.72f32, 1.12f32)
     }
 
+    /// Layout target-side scale: solo `solo_lod_target_scale`; Masonry column/density/screen factors [0.88, 1.18].
     pub(crate) fn manga_lod_target_scale_factor(&self) -> f32 {
         if !self.mode().is_masonry() {
             Self::solo_lod_target_scale(self.screen_size.x)
@@ -160,6 +161,9 @@ impl ImageViewer {
             .max(1.0)
     }
 
+    /// Dynamic-media target side: display long side * overscan (static 1.35; video/animated 1.05-1.12)
+    /// * LOD scale, clamped to [min_side, max_texture_side] and source dims. Masonry's fill/navigation
+    /// cap is lifted for the active hover/focus preview but never goes below `cached_side_floor`.
     pub(crate) fn manga_target_texture_side_for_dynamic_media(
         &mut self,
         index: usize,
@@ -239,6 +243,7 @@ impl ImageViewer {
         target_side
     }
 
+    /// Static non-GIF strip image whose loader dims satisfy `should_tile_vertically`; false in solo/Masonry.
     pub(crate) fn manga_index_uses_vertical_tiling(&self, index: usize) -> bool {
         if self.mode().is_solo() || self.mode().is_masonry() {
             return false;
@@ -263,6 +268,7 @@ impl ImageViewer {
             .is_some_and(|(w, h)| should_tile_vertically(w, h, self.max_texture_side))
     }
 
+    /// Cap `target_side` by loader source dims: long side normally, width only for vertically tiled pages.
     pub(crate) fn manga_clamp_target_side_to_source(&self, index: usize, target_side: u32) -> u32 {
         let tiled = self.manga_index_uses_vertical_tiling(index);
         self.manga_loader
@@ -275,6 +281,8 @@ impl ImageViewer {
             .unwrap_or(target_side)
     }
 
+    /// Output dims for `bucket_side` keeping source aspect: tiled pages via `compute_tall_tiled_dimensions`
+    /// (width-capped, byte budget); others long side = min(bucket, max_texture_side, source long).
     pub(crate) fn manga_bucket_dimensions_for_side(
         &self,
         index: usize,
@@ -324,6 +332,8 @@ impl ImageViewer {
         }
     }
 
+    /// Bucket whose output pixel count is nearest `rect area * area_scale` (0.25 = quarter-area fill
+    /// pass); ties prefer at/above target, then the smaller side.
     pub(crate) fn manga_bucket_side_nearest_pixels_for_rect(
         &self,
         index: usize,
@@ -403,10 +413,9 @@ impl ImageViewer {
         last_side
     }
 
-    /// Fast path for [`Self::draw_manga_item`]: when the cached texture for `index` is
-    /// already at full source resolution, the three 15-bucket LOD scans (nearest-pixels,
-    /// covering, and the per-bucket dimension math) can only conclude "keep it", so
-    /// return the source side/dims directly instead of walking every bucket.
+    /// Fast path for `draw_manga_item`: cached texture is already full-resolution (upload flag, or
+    /// tex dims >= loader source dims), so both 15-bucket scans in `manga_retry_target_sides_for_rect`
+    /// only keep it. Returns `(side, side, (tex_w, tex_h))`, `side = max(tex_w, tex_h)`.
     pub(crate) fn manga_full_source_retry_targets(
         &self,
         index: usize,
@@ -426,8 +435,8 @@ impl ImageViewer {
             let side = tex_w.max(tex_h).max(1);
             return Some((side, side, (tex_w, tex_h)));
         }
-        // The flag is only set on the upload path; a texture that already covers the
-        // loader's source dimensions is full-resolution whatever the flag says.
+        // Flag is only written on the upload path; tex dims that already cover the loader's
+        // source dims count as full-resolution regardless.
         let (src_w, src_h) = self
             .manga_loader
             .as_ref()
@@ -439,6 +448,10 @@ impl ImageViewer {
         None
     }
 
+    /// `(fill_side, final_side)` targets: Masonry video = covering bucket; other non-static = single
+    /// `manga_retry_target_side_for_rect`; tiled static = quantized width-driven side
+    /// (>= `manga_target_texture_side`); other static = quarter-area nearest then covering
+    /// (fill <= final), `manga_strip_lod_side_cap`-capped in strip.
     pub(crate) fn manga_retry_target_sides_for_rect(
         &mut self,
         index: usize,

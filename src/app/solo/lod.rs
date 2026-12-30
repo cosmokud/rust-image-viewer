@@ -1,4 +1,5 @@
-//! Solo-mode LOD target-side computation.
+//! Solo LOD: expected display size, bucketed target texture side, current-zoom refresh,
+//! decode-failure memo, probe window sizing, and upload-policy display min-side prediction.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Viewport the LOD math fits against: fullscreen uses `screen_size`; floating uses monitor
+    /// bounds (`floating_monitor_bounds_for_layout(None, screen_size, last_known_monitor_size)`),
+    /// each axis floored at 1 px.
     pub(crate) fn solo_viewport_size_for_lod(&self) -> egui::Vec2 {
         let viewport = if self.mode().is_fullscreen() {
             self.screen_size
@@ -20,6 +24,8 @@ impl ImageViewer {
         egui::vec2(viewport.x.max(1.0), viewport.y.max(1.0))
     }
 
+    /// [`Self::solo_expected_display_size_for_dims`] for a path, using
+    /// `solo_known_media_dimensions` (which only probes synchronously when allowed).
     pub(crate) fn solo_expected_display_size_for_path(
         &self,
         path: &PathBuf,
@@ -32,6 +38,11 @@ impl ImageViewer {
 
     /// Same as [`Self::solo_expected_display_size_for_path`] for dimensions the caller already
     /// fetched: the LOD path must not pay a second lookup for the same file.
+    ///
+    /// Missing/zero dims -> viewport size. Fullscreen zoom: forced fit (`strip_open_force_fit_path`)
+    /// -> fit zoom; else saved `fullscreen_view_states` max(zoom, zoom_target); else fit to the
+    /// viewport. Floating zoom: `floating_layout_size_for_media` zoom, else 1.0. Result axes are
+    /// floored at 1 px.
     pub(crate) fn solo_expected_display_size_for_dims(
         &self,
         source_dims: Option<(u32, u32)>,
@@ -70,6 +81,7 @@ impl ImageViewer {
         egui::vec2((img_w * zoom).max(1.0), (img_h * zoom).max(1.0))
     }
 
+    /// Bucket-quantize a desired texture side against this viewer's adapter ceiling.
     pub(crate) fn solo_quantize_target_texture_side(
         &self,
         target_texture_side: u32,
@@ -170,6 +182,8 @@ impl ImageViewer {
         Self::solo_quantize_target_texture_side_pure(target, source_dims, max_texture_side)
     }
 
+    /// LOD target side for a solo path: expected display size -> strip target-side formula
+    /// (solo branch is uncapped by the strip cap) -> bucket quantize.
     pub(crate) fn solo_target_texture_side_for_path(
         &self,
         path: &PathBuf,
@@ -181,6 +195,7 @@ impl ImageViewer {
         self.solo_target_texture_side_for_dims(source_dims, path)
     }
 
+    /// [`Self::solo_target_texture_side_for_path`] for dimensions the caller already has.
     pub(crate) fn solo_target_texture_side_for_dims(
         &self,
         source_dims: Option<(u32, u32)>,
@@ -192,6 +207,7 @@ impl ImageViewer {
         self.solo_quantize_target_texture_side(target, source_dims)
     }
 
+    /// Display size (px, min 1) = source dims * max(zoom, zoom_target, 0.0001).
     pub(crate) fn solo_lod_display_size_for_zoom(
         source_dims: (u32, u32),
         zoom: f32,
@@ -204,6 +220,8 @@ impl ImageViewer {
         )
     }
 
+    /// Current-zoom LOD target for `path`: dims from the RAM dim memo/metadata cache, else the
+    /// loaded image's display dims; None when neither is available.
     pub(crate) fn solo_target_texture_side_for_current_zoom(&self, path: &PathBuf) -> Option<u32> {
         let source_dims = self
             .solo_known_media_dimensions(path, MediaType::Image, false)
@@ -211,6 +229,8 @@ impl ImageViewer {
         Some(self.solo_target_texture_side_for_current_zoom_with_dimensions(source_dims))
     }
 
+    /// Target side for the current zoom / zoom_target display size, then bucket-quantized
+    /// against the source dimensions.
     pub(crate) fn solo_target_texture_side_for_current_zoom_with_dimensions(
         &self,
         source_dims: (u32, u32),
@@ -223,12 +243,15 @@ impl ImageViewer {
         self.solo_quantize_target_texture_side(target, Some(source_dims))
     }
 
+    /// Background/preserved-view loads must not re-apply the layout; normal loads do.
     pub(crate) fn solo_image_load_completion_should_apply_layout(
         preserve_view_on_complete: bool,
     ) -> bool {
         !preserve_view_on_complete
     }
 
+    /// Texture side to load with: the LOD target clamped to the adapter ceiling when non-zero,
+    /// else the ceiling itself.
     pub(crate) fn solo_image_load_texture_side(target_lod_side: u32, max_texture_side: u32) -> u32 {
         let max_texture_side = max_texture_side.max(1);
         if target_lod_side > 0 {
@@ -238,6 +261,9 @@ impl ImageViewer {
         }
     }
 
+    /// Refresh target when the resident texture is below `desired_target_side` and no pending
+    /// load already covers it: Some(desired) iff current max dim < desired and pending is None
+    /// or smaller; otherwise None.
     pub(crate) fn solo_image_lod_refresh_target_side(
         current_texture_dims: Option<(u32, u32)>,
         desired_target_side: u32,
@@ -254,25 +280,32 @@ impl ImageViewer {
         (current_side < desired_target_side).then_some(desired_target_side)
     }
 
+    /// Decode-failure memo key: `(path, metadata options mask)` so toggling metadata options
+    /// retries a file that failed under the old option set.
     pub(crate) fn solo_decode_failure_key(&self, path: &Path) -> (PathBuf, u16) {
         (path.to_path_buf(), self.metadata_options().options_mask())
     }
 
+    /// True while `path` is in the decode-failure memo (cleared on a successful load/dim probe,
+    /// metadata-option change or list change).
     pub(crate) fn solo_decode_is_known_failed(&self, path: &Path) -> bool {
         self.failed_decode_memo
             .contains(&self.solo_decode_failure_key(path))
     }
 
+    /// Remember a decode failure so probes/zoom ticks stop resubmitting the file.
     pub(crate) fn memoize_solo_decode_failure(&mut self, path: &Path) {
         let key = self.solo_decode_failure_key(path);
         self.failed_decode_memo.insert(key);
     }
 
+    /// Drop one path's decode-failure memo (successful load/decode).
     pub(crate) fn clear_solo_decode_failure(&mut self, path: &Path) {
         let key = self.solo_decode_failure_key(path);
         self.failed_decode_memo.remove(&key);
     }
 
+    /// Clear the whole decode-failure memo (list or metadata-option change).
     pub(crate) fn clear_solo_decode_failures(&mut self) {
         self.failed_decode_memo.clear();
     }
@@ -293,7 +326,9 @@ impl ImageViewer {
         sides
     }
 
-    /// A decoded frame already at least as sharp as `desired_side`, if one is cached.
+    /// Smallest candidate side whose decoded-cache entry is already at least `desired_side`
+    /// sharp (checked in [`Self::solo_lod_candidate_sides`] order), if any. The returned side is
+    /// itself a cache key side that can be passed straight to `try_load_image_from_decoded_cache`.
     pub(crate) fn solo_lod_reusable_cached_side(
         &self,
         path: &Path,
@@ -312,6 +347,12 @@ impl ImageViewer {
             })
     }
 
+    /// Re-request the current solo image at the zoom-derived LOD target when the resident texture
+    /// is below it. Skipped in manga mode, for non-images, and while a retained placeholder is
+    /// visible (its dims are not the image's texels). GIFs/animations are skipped too (their stream
+    /// owns the pixels). Reuses any sharper cached frame instead of decoding; RAW jumps directly to
+    /// the adapter ceiling (one demosaic); an in-flight pending load suppresses smaller targets.
+    /// On success schedules a probe window; otherwise starts an async LOD refresh.
     pub(crate) fn maybe_refresh_current_solo_image_lod(&mut self) {
         if self.mode().is_manga()
             || self.current_media_type != Some(MediaType::Image)
@@ -407,6 +448,9 @@ impl ImageViewer {
         );
     }
 
+    /// Viewport-heights covered by this item's expected display height (floored at 1.0), used
+    /// to size the probe/preload window. With `allow_sync_image_probe == false` (frame path) the
+    /// lookup is RAM-only; a miss falls back to the viewport size.
     pub(crate) fn solo_visible_item_equivalent_for_path(
         &self,
         path: &PathBuf,
@@ -425,6 +469,8 @@ impl ImageViewer {
         (viewport.y / display_size.y.max(1.0)).max(1.0)
     }
 
+    /// Strip window `(behind, ahead)` for a solo path from its visible-item equivalent
+    /// (1.0 when the path's media type is unknown/unsupported).
     pub(crate) fn solo_probe_window_counts_for_path(
         &self,
         path: &PathBuf,
@@ -438,6 +484,9 @@ impl ImageViewer {
         self.manga_strip_preload_window_counts(visible_item_equivalent)
     }
 
+    /// Current display min dimension (px, >= 1) for the upload policy's `display_min_side`:
+    /// image uses `image_display_size_at_zoom`; other media uses `media_display_dimensions` *
+    /// zoom; fallback is the current path's expected display size, then the viewport min side.
     pub(crate) fn solo_current_display_min_side(&self) -> f32 {
         let current_display = if matches!(self.current_media_type, Some(MediaType::Image)) {
             self.image_display_size_at_zoom()
@@ -546,7 +595,11 @@ impl ImageViewer {
         Some(display.x.min(display.y).max(1.0))
     }
 
-    /// Zoom that `apply_floating_layout_for_media_swap` will apply to the current image.
+    /// Zoom that `apply_floating_layout_for_media_swap` will apply to the current image: None when
+    /// the window is hidden/parked (zoom left untouched); a pending restore-size fits the current
+    /// inner rect when available; otherwise fits the media into monitor bounds, capped by
+    /// `floating_size_cap` (or the media's own size when no cap is stored yet, matching
+    /// `floating_layout_target_for_current_image`).
     fn solo_floating_layout_swap_zoom(
         &self,
         ctx: &egui::Context,
@@ -575,6 +628,8 @@ impl ImageViewer {
             .map(|(zoom, _)| zoom)
     }
 
+    /// Upload policy for solo video thumbnails: base inputs with the current display min side
+    /// and `UploadKind::VideoThumbnail`.
     pub(crate) fn solo_video_thumbnail_policy(&self) -> crate::texture_upload::UploadPolicy {
         let mut inputs = base_upload_policy_inputs(self);
         inputs.display_min_side = self.solo_current_display_min_side();

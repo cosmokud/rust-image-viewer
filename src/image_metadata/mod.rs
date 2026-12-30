@@ -2,9 +2,11 @@
 //!
 //! A single gated pipeline: [`extract`] pulls raw chunks out of the container, the
 //! per-standard parsers summarize them, and [`apply`] turns orientation, XMP
-//! adjustments and ICC profiles into display-ready pixels.
+//! adjustments and ICC profiles into display-ready pixels. Each standard is only extracted
+//! and parsed when its toggle is on; `probe_metadata_from_path` additionally merges the WIC
+//! RAW fallback.
 
-// Wired into the app by a later issue; keep the module's surface warning-free until then.
+// Some exports are only referenced from tests today; keep the module warning-free.
 #![allow(dead_code, unused_imports)]
 
 mod apply;
@@ -41,7 +43,8 @@ pub use types::{
 
 use std::path::Path;
 
-/// Probes all enabled metadata standards from a file.
+/// Probes all enabled metadata standards from a file: returns the empty default when no toggle
+/// is enabled, otherwise extracts chunks, summarizes them, and merges the WIC RAW fallback.
 pub fn probe_metadata_from_path(path: &Path, opts: &MetadataOptions) -> ImageMetadataSummary {
     if !opts.any_enabled() {
         return ImageMetadataSummary::default();
@@ -54,7 +57,11 @@ pub fn probe_metadata_from_path(path: &Path, opts: &MetadataOptions) -> ImageMet
 
 /// Proprietary RAW containers (CR3, RAF, X3F, IIQ, ...) hide their EXIF/XMP/ICC where our
 /// container parsers cannot reach it. WIC exposes it through the installed codec, so it fills
-/// only the enabled standards that are still missing, and only for RAW extensions.
+/// only enabled standards for RAW extensions and only gaps: an existing EXIF summary missing
+/// orientation gets it filled; missing XMP/IPTC/ICC summaries are created from non-empty WIC
+/// fields. An XMP summary's `tiff_orientation` mirrors `wic.orientation` only when
+/// `opts.xmp_orientation` is on. MakerNotes are never filled here, and the WIC call is skipped
+/// entirely when nothing is missing.
 fn merge_wic_raw_fallback(summary: &mut ImageMetadataSummary, path: &Path, opts: &MetadataOptions) {
     if !crate::image_loader::is_raw_image(path) {
         return;
@@ -113,7 +120,7 @@ fn merge_wic_raw_fallback(summary: &mut ImageMetadataSummary, path: &Path, opts:
 }
 
 /// Container parsers only, without the WIC codec fallback. RAW probing that opens WIC itself
-/// uses this so the file is opened once.
+/// uses this so the file is opened once. Returns the empty default when no toggle is enabled.
 pub(crate) fn probe_metadata_from_path_without_wic(
     path: &Path,
     opts: &MetadataOptions,
@@ -125,7 +132,8 @@ pub(crate) fn probe_metadata_from_path_without_wic(
     summarize_chunks(&chunks, opts)
 }
 
-/// Probes all enabled metadata standards from an in-memory container.
+/// Probes all enabled metadata standards from an in-memory container (container parsers only,
+/// no WIC RAW fallback; empty default when no toggle is enabled).
 pub fn probe_metadata_from_bytes(bytes: &[u8], opts: &MetadataOptions) -> ImageMetadataSummary {
     if !opts.any_enabled() {
         return ImageMetadataSummary::default();
@@ -134,7 +142,8 @@ pub fn probe_metadata_from_bytes(bytes: &[u8], opts: &MetadataOptions) -> ImageM
     summarize_chunks(&chunks, opts)
 }
 
-/// The orientation/crop/ICC subset used for display, from a file.
+/// The orientation/crop/ICC subset used for display, from a file (default visual when no
+/// toggle is enabled; includes the WIC RAW fallback via `probe_metadata_from_path`).
 pub fn probe_effective_visual_from_path(
     path: &Path,
     opts: &MetadataOptions,
@@ -146,7 +155,8 @@ pub fn probe_effective_visual_from_path(
     effective_from_summary(&summary, opts)
 }
 
-/// The orientation/crop/ICC subset used for display, from memory.
+/// The orientation/crop/ICC subset used for display, from memory (default visual when no
+/// toggle is enabled; container parsers only).
 pub fn probe_effective_visual_from_bytes(
     bytes: &[u8],
     opts: &MetadataOptions,
@@ -158,6 +168,10 @@ pub fn probe_effective_visual_from_bytes(
     effective_from_summary(&summary, opts)
 }
 
+// Runs the enabled per-standard parsers in fixed order: EXIF, MakerNotes, IPTC, XMP, C2PA,
+// ICC. XMP is also asked for IPTC Core when `opts.iptc` is on; that result is merged into
+// `summary.iptc` with native IIM taking precedence (see `merge_iptc`). If XMP has no
+// properties at all, `parse_xmp` returns None and no IPTC Core merge happens.
 fn summarize_chunks(chunks: &RawMetadataChunks, opts: &MetadataOptions) -> ImageMetadataSummary {
     let mut summary = ImageMetadataSummary::default();
 
@@ -199,6 +213,9 @@ fn summarize_chunks(chunks: &RawMetadataChunks, opts: &MetadataOptions) -> Image
     summary
 }
 
+// Merges the secondary (XMP IPTC Core) into the primary (native IIM): IIM scalar fields win
+// and only `None` fields are filled, keywords are appended when new, and `(key, value)` field
+// pairs are appended unless already present. `None` on either side passes the other through.
 fn merge_iptc(primary: Option<IptcSummary>, secondary: Option<IptcSummary>) -> Option<IptcSummary> {
     match (primary, secondary) {
         (None, None) => None,
@@ -246,6 +263,12 @@ fn fill_iptc(target: &mut IptcSummary, source: &IptcSummary) {
     );
 }
 
+// Orientation: EXIF first, then XMP overrides it when `opts.xmp_orientation` is on
+// (`tiff:Orientation` preferred over `crs:Orientation` degrees); the final clamp(1, 8) turns
+// an out-of-range tiff:Orientation (e.g. 9) into 8, whereas `summary_orientations` filters it
+// to 0. EXIF orientation is used whenever the summary carries one (it relies on the summary
+// having been probed with `opts.exif`, not on re-checking opts here); `xmp_adjustments` and
+// `icc_profile` are gated by their own flags.
 fn effective_from_summary(
     summary: &ImageMetadataSummary,
     opts: &MetadataOptions,
@@ -275,7 +298,8 @@ fn effective_from_summary(
     visual
 }
 
-/// The display-affecting subset of a probed summary, gated by `opts`.
+/// The display-affecting subset of a probed summary, gated by `opts` (see
+/// `effective_from_summary` for exactly which flags are re-checked here).
 pub fn effective_visual_metadata(
     summary: &ImageMetadataSummary,
     opts: &MetadataOptions,
@@ -285,8 +309,9 @@ pub fn effective_visual_metadata(
 
 /// The orientation a summary describes, without applying it.
 ///
-/// Returns `(exif_orientation, xmp_orientation)` where `0` means absent and EXIF wins unless
-/// XMP orientation is enabled in `opts`.
+/// Returns `(exif_orientation, xmp_orientation)` in `1..=8`, or `0` when absent, disabled or
+/// out of range (`opts.exif` gates EXIF; `opts.xmp && opts.xmp_orientation` gates XMP). The
+/// tuple is not resolved here: callers let a nonzero XMP orientation override EXIF.
 pub fn summary_orientations(summary: &ImageMetadataSummary, opts: &MetadataOptions) -> (u8, u8) {
     let exif = summary
         .exif
@@ -312,8 +337,9 @@ pub fn summary_orientations(summary: &ImageMetadataSummary, opts: &MetadataOptio
     (exif, xmp)
 }
 
-/// The crop rectangle a summary carries, as final `(width, height)` after orientation,
-/// or `None` when no usable crop is present (or XMP adjustments are disabled).
+/// The crop rectangle a summary carries, as final `(width, height)` after orientation, or
+/// `None` when `opts.xmp_adjustments` is off, the summary has no XMP adjustments, or they
+/// carry no usable crop. Orientation comes from [`effective_from_summary`].
 pub fn summary_crop_display_dims(
     summary: &ImageMetadataSummary,
     opts: &MetadataOptions,
@@ -328,12 +354,13 @@ pub fn summary_crop_display_dims(
     xmp_crop_display_dims(raw_w, raw_h, orientation, adjustments)
 }
 
-/// Maps a `crs:Orientation` rotation in degrees onto an EXIF orientation.
+/// Maps a `crs:Orientation` rotation in degrees onto an EXIF orientation: 90 -> 6, 180 -> 3,
+/// quarter-turn values 1/2/3 -> 6/3/8 (270 cannot be stored in a u8, so some writers emit
+/// quarter turns), anything else -> 1.
 pub fn orientation_from_degrees(degrees: u8) -> u8 {
     match u16::from(degrees) {
         90 => 6,
         180 => 3,
-        // 270 cannot be stored in a u8; some writers use quarter turns instead.
         1 => 6,
         2 => 3,
         3 => 8,

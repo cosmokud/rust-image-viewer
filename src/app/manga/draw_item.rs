@@ -28,9 +28,9 @@ impl ImageViewer {
                 let tex_aspect = width as f32 / height as f32;
                 let rect_aspect = rect.width() / rect.height();
                 let rel_diff = (tex_aspect - rect_aspect).abs() / tex_aspect.max(rect_aspect);
-                // Normal masonry tiles match their slot aspect ratio within rounding tolerance;
-                // only letterbox if a fallback/transient slot disagrees significantly so a
-                // thumbnail or live video is never visibly squished or stretched.
+                // Non-gallery tiles (strip/masonry) normally match their slot aspect within
+                // rounding tolerance; only letterbox when fallback/transient dims disagree by
+                // >5% so a thumbnail or live video is never visibly squished or stretched.
                 if rel_diff <= 0.05 {
                     return rect;
                 }
@@ -79,14 +79,13 @@ impl ImageViewer {
             .as_ref()
             .and_then(|loader| loader.get_media_type(idx));
 
-        // Check if this item is a video
         let is_video = cached_media_type.map_or(false, |mt| mt == MangaMediaType::Video);
 
         let is_animated_image = cached_media_type
             .map_or(false, |mt| mt == MangaMediaType::AnimatedImage)
             || probably_animated_by_path;
 
-        // Also check by file extension as a fallback
+        // Loader media type first; extension is the fallback until the loader classifies it.
         let is_video = is_video
             || self
                 .image_list
@@ -128,8 +127,8 @@ impl ImageViewer {
             && !self.manga_video_texture_matches(idx);
 
         // Grid tiles autoplay on hover only when the safety gate clears them. A blocked tile
-        // keeps its poster and says why on the X card instead of offering a play glyph.
-        // Tiles that already own a resident player (e.g. handed off from solo) are never gated.
+        // paints the X + reason glyph over its poster instead of a play glyph; tiles that
+        // already own a resident player (e.g. handed off from solo) are never gated.
         let playback_block =
             if is_video && self.mode().is_masonry() && !self.manga_video_players.contains_key(&idx)
             {
@@ -144,7 +143,6 @@ impl ImageViewer {
             // nothing here touches the loader or keeps spinning.
             self.paint_unloadable_media_placeholder(ui, image_rect, "Can't load");
         } else if is_video {
-            // Video item: prioritize live video texture, fall back to first-frame thumbnail
             if !self.manga_video_texture_matches(idx) {
                 self.remove_manga_video_texture(idx);
             }
@@ -167,7 +165,6 @@ impl ImageViewer {
                     egui::Color32::WHITE,
                 )
             } else if let Some((texture, tex_w, tex_h)) = self.manga_video_textures.get(&idx) {
-                // Live video frame available - use it
                 let draw_rect = gallery_fit_rect(image_rect, *tex_w, *tex_h);
                 ui.painter().image(
                     texture.id(),
@@ -357,7 +354,7 @@ impl ImageViewer {
                         .get_texture_info_for_path(idx, path)
                 })
             {
-                // First-frame thumbnail from texture cache - use it as a preview
+                // Cached first-frame thumbnail as poster while the live player starts.
                 let draw_rect = gallery_fit_rect(image_rect, tex_w, tex_h);
                 ui.painter().image(
                     texture_id,
@@ -394,8 +391,7 @@ impl ImageViewer {
                         retry_media_type,
                     );
                 if thumbnail_upgrade_pending {
-                    // Keep the loading spinner continuous across grey placeholder -> low-res
-                    // preview until the full-quality thumbnail lands.
+                    // Keep the spinner continuous from placeholder -> low-res -> full quality.
                     self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                     requested_retry |= self.manga_request_retry_for_visible_item(
                         idx,
@@ -408,8 +404,8 @@ impl ImageViewer {
                     self.manga_texture_missing_since.remove(&idx);
                 }
             } else {
-                // Video not yet loaded: an empty placeholder plus the loading spinner. No
-                // clapperboard icon, so a loading tile never shows two glyphs at once.
+                // Video not yet loaded: grey placeholder + spinner only, so a loading tile
+                // never shows two glyphs at once (no play/clapperboard glyph here).
                 ui.painter()
                     .rect_filled(image_rect, 0.0, egui::Color32::from_gray(25));
                 if let Some(block) = playback_block {
@@ -440,7 +436,8 @@ impl ImageViewer {
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
         } else {
-            // Image item: use regular texture cache
+            // Image order: single texture -> tiled (lazy tile GPU upload) -> strip-entry
+            // placeholder from the solo texture -> grey placeholder + spinner.
             if let Some((texture_id, tex_w, tex_h)) = self.image_list.get(idx).and_then(|path| {
                 self.manga_texture_cache
                     .get_texture_info_for_path(idx, path)
@@ -515,8 +512,7 @@ impl ImageViewer {
                 }
 
                 if texture_upgrade_pending {
-                    // Keep the loading spinner continuous across grey placeholder -> low-res
-                    // preview until the full-quality thumbnail lands.
+                    // Keep the spinner continuous from placeholder -> low-res -> full quality.
                     if !painted_anim_spinner {
                         self.manga_paint_placeholder_spinner(ui, idx, image_rect);
                     }
@@ -644,6 +640,12 @@ impl ImageViewer {
         requested_retry
     }
 
+    /// Paint a vertically tiled tall image: upload GPU tiles for the strict visible range first,
+    /// then the `MANGA_TILE_PREFETCH_MARGIN` margin, under the per-frame
+    /// `manga_tile_uploads_left` budget; evict handles outside the padded keep range; paint the
+    /// uploaded visible tiles; request a visible retry + spinner while the texture is still below
+    /// target. Rects are content-rect-local points (viewport top = 0). Returns whether a visible
+    /// retry was requested.
     #[allow(clippy::too_many_arguments)]
     fn draw_tiled_manga_image_item(
         &mut self,
@@ -674,6 +676,8 @@ impl ImageViewer {
         let viewport_top = 0.0f32;
         let viewport_bottom = ctx.content_rect().height().max(1.0);
 
+        // Tile windows: draw = strict visible; upload = visible + prefetch margin; keep =
+        // viewport widened by `MANGA_TILE_EVICT_VIEWPORT_PADDING` viewport heights + margin.
         let strict_visible = visible_tile_range(
             draw_rect.top(),
             draw_rect.height(),
@@ -735,6 +739,7 @@ impl ImageViewer {
                         return;
                     }
                     if uploads_left == 0 {
+                        // Budget exhausted: leave the slot for the next frame; repaint below.
                         any_pending = true;
                         return;
                     }
@@ -769,6 +774,7 @@ impl ImageViewer {
                 }
             }
 
+            // Slots with no GPU handle yet paint a grey rect until a later frame uploads them.
             if let (Some(visible_range), Some(tiled)) = (
                 strict_visible.as_ref(),
                 self.manga_texture_cache.peek_tiled_for_path(idx, path),
@@ -817,6 +823,8 @@ impl ImageViewer {
         }
 
         self.manga_tile_uploads_left = uploads_left;
+        // Withheld uploads need another frame; `manga_tile_uploads_pending_repaint` also keeps
+        // `draw_manga_mode`'s return value true.
         if any_pending {
             self.manga_tile_uploads_pending_repaint = true;
             ctx.request_repaint();

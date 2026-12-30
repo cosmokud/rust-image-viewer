@@ -1,4 +1,5 @@
-//! Floating zoom / rotation animation ticks.
+//! Solo precise-rotation spring tick (`tick_fullscreen_precise_rotation_animation`), Windows
+//! frame-theme sync, and the background color helper.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Critically damped spring (omega=24, dt<=33 ms) on the shortest wrapped target error;
+    /// snaps and returns false once |error| and |velocity| are both < 0.01. Strip/no-media resets.
     pub(crate) fn tick_fullscreen_precise_rotation_animation(
         &mut self,
         ctx: &egui::Context,
@@ -47,12 +50,11 @@ impl ImageViewer {
         error.abs() > SNAP_THRESHOLD || self.precise_rotation_velocity.abs() > VELOCITY_THRESHOLD
     }
 
-    /// Keeps the native frame of every one of the app's windows on the app's own theme.
-    ///
-    /// The app owns this instead of egui: egui's automatic per-viewport sync
-    /// (`Options::sync_window_theme`) is turned off at startup, because it drives only the
-    /// composition attribute and re-sends it per viewport per pass, so it kept overriding the
-    /// app's choice and left a themed caption bar flipping back to the OS theme.
+    /// Keeps the main viewer's native frame on the app theme (`ctx.theme() == Dark`); detached
+    /// Settings/Stash/dialog windows sync their own HWND. egui's `Options::sync_window_theme` is
+    /// disabled in `decode.rs`: it drives winit's `SetWindowTheme`/`WCA_USEDARKMODECOLORS` path
+    /// without the DWM attribute, and winit re-themes every window to the OS theme on
+    /// `WM_SETTINGCHANGE`; the app writes all three switches via `set_window_dark_titlebar`.
     #[cfg(target_os = "windows")]
     pub(crate) fn sync_main_window_frame_theme(&mut self, ctx: &egui::Context) {
         if self.main_hwnd == 0 {
@@ -67,8 +69,8 @@ impl ImageViewer {
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn sync_main_window_frame_theme(&mut self, _ctx: &egui::Context) {}
 
-    /// Drops every window's frame-theme record, so the next sync writes all three switches.
-    /// Called when the OS re-themes the windows behind the app (a system app-theme change).
+    /// Clears every window's frame-theme latch so the next sync rewrites all three switches
+    /// (+ Win11 caption colors); called on `take_frame_theme_dirty()` after `WM_SETTINGCHANGE`.
     #[cfg(target_os = "windows")]
     pub(crate) fn forget_all_window_frame_themes(&mut self) {
         crate::windows_env::forget_all_window_frame_themes();
@@ -77,6 +79,7 @@ impl ImageViewer {
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn forget_all_window_frame_themes(&mut self) {}
 
+    /// Config background RGB as an opaque egui color.
     pub(crate) fn background_color32(&self) -> egui::Color32 {
         let [r, g, b] = self.config.background_rgb;
         egui::Color32::from_rgb(r, g, b)

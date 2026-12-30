@@ -32,8 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Maximum number of decoded images to hold in memory awaiting GPU upload.
-/// This bounds memory usage even if the main thread is slow to consume results.
+/// Max decoded images buffered awaiting GPU upload (bounds memory if the main thread is slow).
 pub(crate) const MAX_PENDING_UPLOADS: usize = 128;
 
 /// Decode priorities: lower is served first, and the bands are what make the viewport win.
@@ -51,19 +50,16 @@ pub(crate) const PRIORITY_ON_SCREEN_BASE: i32 = -100_000;
 
 pub(crate) const PRIORITY_OFF_SCREEN_BASE: i32 = 0;
 
-/// How many viewports of runway stay queued around the visible band.
-///
-/// Pending work beyond this is dropped instead of decoded: it is "way too far" to compete with
-/// the screen, and it is re-requested the moment it comes back. Two viewports keeps a small
-/// reversal instant while a fling stops paying for the region it left behind.
+/// Viewports of runway kept queued around the visible band. Pending work beyond this is dropped
+/// and re-requested if it returns: two viewports keep a small reversal instant while a fling
+/// stops paying for the region it left behind.
 pub(crate) const SCREEN_DROP_RADIUS_SCREENS: usize = 2;
 
-/// Hard bound on queued (not yet started) decodes. The keep window normally bounds this; the
-/// cap is the insurance against a pathological layout.
+/// Hard bound on queued (not started) decodes: insurance against a pathological layout.
 pub(crate) const MAX_PENDING_REQUESTS: usize = 512;
 
-/// Directional preload window multipliers derived from the actual number of visible items.
-/// The scroll direction gets 2x visible items ahead; the reverse direction gets 1x behind.
+/// Directional preload window multipliers from the visible item count: 2x in the scroll direction
+/// and 1x against it (`prefetch` swaps ahead/behind by `scroll_direction`).
 pub(crate) const PRELOAD_LOOK_AHEAD_MULTIPLIER: usize = 2;
 
 pub(crate) const PRELOAD_LOOK_BEHIND_MULTIPLIER: usize = 1;
@@ -74,7 +70,8 @@ pub(crate) const STRIP_PRELOAD_LOOK_AHEAD_MULTIPLIER: f32 = PRELOAD_LOOK_AHEAD_M
 
 pub(crate) const STRIP_PRELOAD_LOOK_BEHIND_MULTIPLIER: f32 = PRELOAD_LOOK_BEHIND_MULTIPLIER as f32;
 
-/// Clamp the directional preload windows to keep memory usage bounded.
+/// Directional preload window bounds: floors avoid gaps at small visible counts, ceilings keep
+/// memory bounded.
 pub(crate) const MIN_PRELOAD_AHEAD: usize = 12;
 
 pub(crate) const MIN_PRELOAD_BEHIND: usize = 6;
@@ -83,11 +80,10 @@ pub(crate) const MAX_PRELOAD_AHEAD: usize = 256;
 
 pub(crate) const MAX_PRELOAD_BEHIND: usize = 128;
 
-/// Maximum number of dimension probe items to include in a single request.
-/// Larger values increase background throughput but can increase burstiness.
+/// Maximum number of dimension probe items in a single `DimRequest` (batching and burstiness cap).
 pub(crate) const DIM_REQUEST_BATCH_SIZE: usize = 64;
 
-/// Maximum number of dimension results bundled into a single result message.
+/// Maximum number of items bundled into a single `DimResult` message.
 pub(crate) const DIM_RESULT_CHUNK_SIZE: usize = 64;
 
 /// Bounded tries for handing a dimension chunk to the (64-slot) result channel before the

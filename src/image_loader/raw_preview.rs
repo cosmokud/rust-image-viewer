@@ -1,14 +1,14 @@
 //! Pure-Rust embedded JPEG preview extraction from camera RAW containers.
 //!
-//! RAW files almost always carry a full-size JPEG preview next to the sensor data. Decoding
-//! that JPEG is 10-100x cheaper than demosaicing the RAW frame, and it is the only way to
-//! render containers the installed WIC codec rejects. Candidates are collected from the
-//! TIFF IFD tree (JPEG-compressed strips, `JPEGInterchangeFormat`, vendor preview tags), from
-//! format-specific pointers (RAF's directory, CR3's `PRVW`/`mdat` boxes) and from a bounded
-//! marker scan of the header; the largest structurally valid JPEG wins.
+//! RAW files almost always carry a full-size JPEG preview next to the sensor data; decoding it
+//! is far cheaper than demosaicing and is the only way to render containers WIC rejects.
+//! Candidates come from the TIFF IFD tree (JPEG-compressed strips, `JPEGInterchangeFormat`,
+//! Sony's preview tags), format pointers (RAF's header, CR3's `PRVW`/`THMB`/`mdat` boxes) and a
+//! bounded header marker scan; they are deduped by offset, sorted by area then length, capped at
+//! `MAX_DECODE_ATTEMPTS`, and the first that decodes wins.
 //!
-//! Every read is bounded and every offset is checked against the file length, so a truncated
-//! or hostile file yields `None`, never a panic or a giant allocation.
+//! Every read is bounded and every offset is checked against the file length, so a truncated or
+//! hostile file yields `None`, never a panic or a giant allocation.
 
 #![allow(unused_imports)]
 
@@ -23,8 +23,8 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::codecs::jpeg::JpegDecoder;
 
-/// How much of a file the initial marker scan reads: enough for TIFF IFD0, maker
-/// previews and CR3's early boxes without touching the sensor data of a huge file.
+/// Read window for the marker scan and `PRVW`/`THMB`/`mdat` payloads: enough for TIFF IFD0,
+/// maker previews and CR3's early boxes without touching a huge file's sensor data.
 const SCAN_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 /// Smallest preview worth showing: anything under this is a postage stamp.
 const MIN_PREVIEW_WIDTH: u32 = 320;
@@ -33,10 +33,10 @@ const MIN_PREVIEW_HEIGHT: u32 = 240;
 const MAX_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 /// JPEG headers end at the first SOF, far before this; a bigger probe buys nothing.
 const HEADER_PROBE_BYTES: usize = 256 * 1024;
-/// Bounds that keep the marker scan linear on crafted data.
+/// Marker-scan bounds: total SOI pushes and nested-open-SOI stack depth.
 const MAX_SCAN_SOI: usize = 4096;
 const MAX_SCAN_DEPTH: usize = 8;
-/// Bounds on the TIFF IFD walk (cycles and absurd entry counts are rejected).
+/// TIFF IFD walk bounds: visited IFDs (cycles also rejected via `visited`), entries/IFD, candidates.
 const MAX_TIFF_IFDS: usize = 32;
 const MAX_TIFF_ENTRIES: usize = 512;
 const MAX_TIFF_CANDIDATES: usize = 128;
@@ -82,8 +82,7 @@ impl PreviewCandidate {
     }
 }
 
-/// Reads exactly `len` bytes at `offset`, failing instead of panicking when the file is
-/// shorter than the caller believed.
+/// Reads exactly `len` bytes at `offset`; `None` on seek/short-read instead of panicking.
 fn read_at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut data = vec![0_u8; len];
@@ -91,8 +90,8 @@ fn read_at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// Validates one (offset, length) pointer: it must start with a JPEG SOI and its header
-/// must parse to a preview-sized image.
+/// Validates one (offset, length) pointer: a JPEG SOI start, a header parsing to a
+/// preview-sized image, and `len` clamped to the remaining file and `MAX_PREVIEW_BYTES`.
 fn inspect_candidate(
     file: &mut File,
     file_len: u64,
@@ -123,8 +122,8 @@ fn inspect_candidate(
     })
 }
 
-/// Records a pointer if it is a usable preview. `None` length means the length is unknown,
-/// which is never accepted: a preview must be bounded before it is read.
+/// Records a pointer when it yields a usable preview; dedups by offset and stops at
+/// `MAX_TIFF_CANDIDATES`. Callers must supply a known length: previews are never read unbounded.
 fn push_pointer(
     file: &mut File,
     file_len: u64,
@@ -144,9 +143,8 @@ fn push_pointer(
 // Bounded JPEG marker scan
 // ---------------------------------------------------------------------------
 
-/// Walks a JPEG header inside `data[start..end]`: every segment must fit the range, and a
-/// SOF marker supplies the dimensions. Random `FF D8 FF` byte runs in sensor data almost
-/// never pass this, which is what makes the scan trustworthy.
+/// Walks a JPEG header in `data[start..end]`: every segment must fit the range, a SOF marker
+/// supplies the dimensions. Random `FF D8 FF` runs in sensor data almost never pass this.
 fn jpeg_dimensions(data: &[u8], start: usize, end: usize) -> Option<(u32, u32)> {
     if start >= end || end > data.len() {
         return None;
@@ -197,9 +195,8 @@ fn jpeg_dimensions(data: &[u8], start: usize, end: usize) -> Option<(u32, u32)> 
     None
 }
 
-/// Finds JPEG SOI..EOI pairs in `data` by pairing markers on a stack, so a thumbnail nested
-/// inside a preview still yields both. Only streams whose first marker is a plausible start
-/// (APP0/APP1/DQT/SOF0) are considered, matching what camera previews look like.
+/// Pairs SOI..EOI markers on a stack (a nested thumbnail still yields both). Only streams whose
+/// first marker is APP0/APP1/DQT/SOF0 qualify; depth <= `MAX_SCAN_DEPTH`, pushes <= `MAX_SCAN_SOI`.
 fn scan_jpeg_candidates(data: &[u8], base: u64, out: &mut Vec<PreviewCandidate>) {
     let mut open: Vec<usize> = Vec::new();
     let mut soi_seen = 0_usize;
@@ -305,6 +302,7 @@ fn tiff_u32(file: &mut File, offset: u64, file_len: u64, le: bool) -> Option<u32
     })
 }
 
+/// Reads one IFD's 12-byte entries; `None` for empty/oversized counts or entries past `file_len`.
 fn read_tiff_ifd(file: &mut File, file_len: u64, offset: u64, le: bool) -> Option<Vec<TiffEntry>> {
     let count = tiff_u16(file, offset, file_len, le)? as usize;
     if count == 0 || count > MAX_TIFF_ENTRIES {
@@ -363,9 +361,8 @@ fn tiff_entry_u32_at(
     tiff_u32(file, array_offset, file_len, le)
 }
 
-/// Walks IFD0, its chain, the Exif IFD and the SubIFDs, collecting every pointer that can
-/// name a JPEG preview: JPEG-compressed strips, the classic JPEG interchange pair, and
-/// Sony's preview pair.
+/// Walks IFD0, its chain, the Exif IFD and up to 8 SubIFDs for preview pointers: JPEG-compressed
+/// strips (6/7, first 4), the JPEG interchange pair, and Sony's preview pair.
 fn collect_tiff_candidates(file: &mut File, file_len: u64, out: &mut Vec<PreviewCandidate>) {
     let Some(header) = read_at(file, 0, 8) else {
         return;
@@ -380,7 +377,7 @@ fn collect_tiff_candidates(file: &mut File, file_len: u64, out: &mut Vec<Preview
     } else {
         u16::from_be_bytes([header[2], header[3]])
     };
-    // 42 is plain TIFF; ORF and RW2 are TIFF variants with their own magic numbers.
+    // 42 = TIFF; 0x4F52 / 0x5352 = ORF variants, 0x55 = Panasonic RW2 TIFF-based magics.
     if !matches!(magic, 42 | 0x4F52 | 0x5352 | 0x55) {
         return;
     }
@@ -402,7 +399,7 @@ fn collect_tiff_candidates(file: &mut File, file_len: u64, out: &mut Vec<Preview
         };
         let find = |tag: u16| entries.iter().find(|entry| entry.tag == tag);
 
-        // A JPEG-compressed strip is the sensor-sized preview most TIFF RAWs store.
+        // Compression 6 (old-style JPEG) or 7 (JPEG) strips typically hold a full-size preview.
         let compression = find(TIFF_TAG_COMPRESSION).map(|entry| entry.inline_u32(le));
         if matches!(compression, Some(6) | Some(7)) {
             if let (Some(offsets), Some(counts)) = (
@@ -434,7 +431,7 @@ fn collect_tiff_candidates(file: &mut File, file_len: u64, out: &mut Vec<Preview
             }
         }
 
-        // Follow the next IFD in the chain, the Exif IFD, and every SubIFD.
+        // Follow the next IFD in the chain, the Exif IFD, and up to 8 SubIFDs.
         let next_offset = offset
             .checked_add(2)
             .and_then(|start| start.checked_add((entries.len() as u64).checked_mul(12)?));
@@ -459,7 +456,7 @@ fn collect_tiff_candidates(file: &mut File, file_len: u64, out: &mut Vec<Preview
 // ---------------------------------------------------------------------------
 
 /// Fujifilm RAF: the JPEG preview offset and length are documented big-endian fields of the
-/// directory header, so this is an O(1) seek instead of a scan.
+/// directory header (bytes 84..88 and 88..92), so this is an O(1) seek instead of a scan.
 fn collect_raf_candidates(file: &mut File, file_len: u64, out: &mut Vec<PreviewCandidate>) {
     let Some(header) = read_at(file, 0, 92) else {
         return;
@@ -475,8 +472,8 @@ fn collect_raf_candidates(file: &mut File, file_len: u64, out: &mut Vec<PreviewC
     push_pointer(file, file_len, u64::from(offset), u64::from(len), out);
 }
 
-/// Canon CR3: an ISO-BMFF container. `PRVW` boxes hold a JPEG preview, and the `mdat`
-/// payload starts with the largest one, so both are scanned within a bounded window.
+/// Canon CR3 (ISO-BMFF): marker-scans `PRVW`/`THMB` boxes and the leading `SCAN_WINDOW_BYTES`
+/// of `mdat`, recursing into `moov`/`trak`/`mdia`/`minf`/`stbl` and the `uuid` vendor tree.
 fn collect_cr3_candidates(file: &mut File, file_len: u64, out: &mut Vec<PreviewCandidate>) {
     let mut boxes = 0_usize;
     walk_cr3_boxes(file, 0, file_len, 0, &mut boxes, out);
@@ -533,7 +530,7 @@ fn walk_cr3_boxes(
             b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
                 walk_cr3_boxes(file, content_start, content_end, depth + 1, boxes, out)
             }
-            // Canon stores its preview box tree inside a vendor uuid box.
+            // Canon stores its preview box tree inside a vendor uuid box (16-byte UUID first).
             b"uuid" => walk_cr3_boxes(
                 file,
                 content_start.saturating_add(16).min(content_end),
@@ -560,8 +557,8 @@ fn walk_cr3_boxes(
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// The largest embedded JPEG preview in `path`, undecoded. Kept as the raw-bytes half of
-/// the preview API even where only the decoded form is used.
+/// The largest embedded JPEG preview in `path`, undecoded (`None` if none). Only tests and
+/// corpus benches use the raw bytes; production paths call `decode_raw_embedded_preview`.
 #[allow(dead_code)]
 pub(crate) fn extract_raw_embedded_preview_jpeg(path: &Path) -> Option<Vec<u8>> {
     let (mut file, candidates) = collect_preview_candidates(path)?;
@@ -569,8 +566,7 @@ pub(crate) fn extract_raw_embedded_preview_jpeg(path: &Path) -> Option<Vec<u8>> 
     read_at(&mut file, best.offset, usize::try_from(best.len).ok()?)
 }
 
-/// Every usable preview candidate in `path`, largest first, capped so a decode attempt is
-/// never repeated for a file full of them.
+/// Usable preview candidates in `path` (RAF/CR3, TIFF IFDs, marker scan), largest first, deduped, capped.
 fn collect_preview_candidates(path: &Path) -> Option<(File, Vec<PreviewCandidate>)> {
     let mut file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -594,8 +590,8 @@ fn collect_preview_candidates(path: &Path) -> Option<(File, Vec<PreviewCandidate
     collect_scan_candidates(&mut file, file_len, &mut candidates);
 
     candidates.sort_by(|a, b| b.area().cmp(&a.area()).then(b.len.cmp(&a.len)));
-    // The same bytes can be found by both the IFD walk and the marker scan at different
-    // sizes, so collapse by offset explicitly.
+    // The IFD walk and the marker scan can both find the same bytes (at different sizes);
+    // collapse by offset explicitly.
     let mut unique: Vec<PreviewCandidate> = Vec::new();
     for candidate in candidates {
         if !unique.iter().any(|known| known.offset == candidate.offset) {
@@ -606,11 +602,10 @@ fn collect_preview_candidates(path: &Path) -> Option<(File, Vec<PreviewCandidate
     (!unique.is_empty()).then_some((file, unique))
 }
 
-/// The largest embedded JPEG preview decoded to RGBA and scaled to `max_texture_side`.
-///
-/// `Ok(None)` when the file has no preview whose long side is at least
-/// `min_acceptable_long_side` (`0` accepts any preview); `Err` when previews were found but
-/// none could be decoded (e.g. a lossless-JPEG sensor strip).
+/// Largest embedded JPEG preview decoded to RGBA and scaled to fit `max_texture_side` (`0` =
+/// no limit), largest candidate first, up to `MAX_DECODE_ATTEMPTS`. `Ok(None)` if no preview's
+/// long side reaches `min_acceptable_long_side` (`0` accepts any); `Err` if previews existed
+/// but none decoded (e.g. a lossless-JPEG sensor strip).
 pub(crate) fn decode_raw_embedded_preview(
     path: &Path,
     max_texture_side: u32,
@@ -650,8 +645,8 @@ pub(crate) fn decode_raw_embedded_preview(
     }
 }
 
-/// Decodes an embedded preview JPEG straight to RGBA with zune-jpeg, then bounds it to the
-/// texture side. Preview JPEGs are ordinary baseline/progressive files, unlike the RAW data.
+/// Decodes an embedded preview JPEG to RGBA with zune-jpeg, then bounds its long side to
+/// `max_texture_side` (`0` = no limit) via Triangle resize. Previews are baseline/progressive.
 fn decode_preview_jpeg(jpeg: &[u8], max_texture_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let options = DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGBA);
     // A slice reader needs `Seek`, which `Cursor` provides; zune's decoder seeks in the stream.
@@ -670,6 +665,7 @@ fn decode_preview_jpeg(jpeg: &[u8], max_texture_side: u32) -> Result<(u32, u32, 
     if let Some(err) = decode_budget_error(width, height) {
         return Err(err);
     }
+    // Oversized previews hold a process-wide large-decode permit across decode and resize.
     let _permit = LargeDecodePermit::for_dimensions(width, height);
     let pixels = decoder
         .decode()
@@ -868,9 +864,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Real-corpus report for the embedded preview path: extraction and decode timings next
-    /// to the size it recovered. Files come from `RIV_RAW_CORPUS_DIR`; nothing runs in a
-    /// normal sweep.
+    /// Real-corpus report for the embedded preview path: extraction and decode timings with the
+    /// recovered size. Files come from `RIV_RAW_CORPUS_DIR`; nothing runs in a normal sweep.
     ///
     /// Run with: `RIV_RAW_CORPUS_DIR=<dir> cargo test --release bench_embedded_raw_preview -- --ignored --nocapture`
     #[test]

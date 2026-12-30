@@ -1,20 +1,18 @@
 #!/bin/sh
-# A path in a commit message reaches every clone the way a path in a fixture does,
-# and the message becomes a commit before any workflow exists to look at it. This is
-# the only check that stands between the two.
+# Prepare-commit-msg path-leak guard: rejects a commit message naming a profile directory,
+# which would otherwise reach every clone once committed.
 #
-# git does not let --no-verify past this hook. Verified on 2.50.0: a commit-msg hook
-# is suppressed by it and this one is not, which is the whole reason for choosing it.
+# `git commit --no-verify` suppresses `commit-msg` hooks but not this one (verified on 2.50.0),
+# which is why the check lives in this hook.
 #
-# $1 is the file holding the message being written. It runs before the editor opens,
-# so a message typed by hand walks straight past here and is caught by pre-push
-# instead, which reads the tracked tree rather than the file in front of it.
+# $1 is the message file git is preparing. The hook runs before the editor opens, so `-m`/`-F`
+# messages (already in $1) are checked here; a hand-typed message is not yet in $1 and is only
+# caught by the workflow guard in `test-deploy.yml`, which scans commit messages behind the ref.
 
 set -eu
 
-# Each shape is two quoted halves that the shell joins, so that this file does not
-# match the guard that reads it: a pattern written whole is a literal string, and a
-# literal string written whole is found in the very line that writes it.
+# Split each pattern into two quoted halves the shell joins, so this file never contains a whole
+# literal pattern: a pattern written whole here would be found by the very guard it defines.
 SHAPES=$(printf '%s\n' \
   '[:\\/]Users''[:\\/]' \
   ':/Us''ers/' \

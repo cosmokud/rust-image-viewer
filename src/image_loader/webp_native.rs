@@ -10,11 +10,15 @@ use std::mem::MaybeUninit;
 use std::os::raw::c_int;
 use std::path::Path;
 
+/// RAII cleanup: `WebPFreeDecBuffer` on every exit path after `WebPInitDecoderConfig`
+/// succeeded. Declared after `config` so it drops before `config`'s storage.
 struct DecBufferGuard(*mut WebPDecBuffer);
 
 impl Drop for DecBufferGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` points to an initialized `WebPDecBuffer` owned by the caller.
+        // SAFETY: `self.0` is `&mut config.output` (initialized by `WebPInitDecoderConfig`);
+        // `config` outlives the guard, and `is_external_memory` is 1 so libwebp only nulls
+        // `private_memory` (never touches the already-dropped `pixels` buffer).
         unsafe {
             WebPFreeDecBuffer(self.0);
         }
@@ -33,6 +37,10 @@ pub(crate) fn decode_static_webp(
     decode_static_webp_bytes(&data, max_texture_side)
 }
 
+/// Byte-slice core of [`decode_static_webp`]: rejects animated bitstreams
+/// (`has_animation`), checks the source budget before allocating, lets libwebp scale to
+/// `LoadedImage::target_dimensions`, decodes into an external RGBA buffer, and verifies the
+/// reported output dims match the request. Returns `(src_w, src_h, out_w, out_h, rgba)`.
 pub(crate) fn decode_static_webp_bytes(
     data: &[u8],
     max_texture_side: Option<u32>,
@@ -42,13 +50,15 @@ pub(crate) fn decode_static_webp_bytes(
     }
 
     let mut features_uninit = MaybeUninit::<WebPBitstreamFeatures>::uninit();
-    // SAFETY: `data` is a valid slice for `data.len()` bytes and `features_uninit` is writable.
+    // SAFETY: `data` is a valid slice for `data.len()` bytes (non-empty is checked above)
+    // and `features_uninit` is writable storage; libwebp only reads `data`.
     let status =
         unsafe { WebPGetFeatures(data.as_ptr(), data.len(), features_uninit.as_mut_ptr()) };
     if status != VP8_STATUS_OK {
         return Err(format!("WebPGetFeatures failed with status {}", status));
     }
-    // SAFETY: `WebPGetFeatures` returned `VP8_STATUS_OK`, initializing `features_uninit`.
+    // SAFETY: libwebp's `GetFeatures` calls `DefaultFeatures` before parsing, so after
+    // `VP8_STATUS_OK` every field of `features_uninit` is initialized.
     let features = unsafe { features_uninit.assume_init() };
 
     if features.has_animation != 0 {
@@ -84,11 +94,13 @@ pub(crate) fn decode_static_webp_bytes(
     let _large = LargeDecodePermit::for_dimensions(src_w, src_h);
 
     let mut config_uninit = MaybeUninit::<WebPDecoderConfig>::uninit();
-    // SAFETY: `config_uninit` points to valid writable storage for `WebPDecoderConfig`.
+    // SAFETY: `config_uninit` is writable storage; libwebp memsets and initializes it on
+    // success (returns 1), leaves it uninitialized on 0.
     if unsafe { WebPInitDecoderConfig(config_uninit.as_mut_ptr()) } == 0 {
         return Err("WebPInitDecoderConfig version mismatch".to_string());
     }
-    // SAFETY: `WebPInitDecoderConfig` succeeded and initialized `config_uninit`.
+    // SAFETY: `WebPInitDecoderConfig` returned nonzero, so `config_uninit` is fully
+    // initialized (memset + DefaultFeatures + WebPInitDecBuffer).
     let mut config = unsafe { config_uninit.assume_init() };
     let _guard = DecBufferGuard(&mut config.output);
 
@@ -97,6 +109,7 @@ pub(crate) fn decode_static_webp_bytes(
         config.options.scaled_width = out_w_cint;
         config.options.scaled_height = out_h_cint;
     }
+    // libwebp's own worker threads only pay off on frames big enough to matter (2 MP+).
     if u64::from(src_w).saturating_mul(u64::from(src_h)) >= 2 * 1024 * 1024 {
         config.options.use_threads = 1;
     }
@@ -110,8 +123,9 @@ pub(crate) fn decode_static_webp_bytes(
         size: buf_len,
     };
 
-    // SAFETY: `data` is valid for `data.len()` bytes and `config.output.u.RGBA` points to
-    // `pixels` with exact `buf_len` capacity and `stride_cint` row stride for the decode call.
+    // SAFETY: `data` is valid for `data.len()` bytes; `config` is initialized and its
+    // `output.u.RGBA` points at `pixels` (stable `buf_len` capacity, untouched until this
+    // returns); stride/size match the RGBA output contract.
     let decode_status = unsafe { WebPDecode(data.as_ptr(), data.len(), &mut config) };
     if decode_status != VP8_STATUS_OK {
         return Err(format!("WebPDecode failed with status {}", decode_status));

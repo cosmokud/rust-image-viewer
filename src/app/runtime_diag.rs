@@ -5,6 +5,7 @@
 use crate::app::*;
 use crate::prelude::*;
 
+/// One-shot (`OnceLock`) tracing + puffin init: `RIV_LOG` (diag::setting) or `RUST_LOG`, default `warn`; `RIV_PUFFIN` enables scopes.
 pub(crate) fn init_runtime_diagnostics() {
     pub(crate) static INIT: OnceLock<()> = OnceLock::new();
 
@@ -28,6 +29,8 @@ pub(crate) fn init_runtime_diagnostics() {
     });
 }
 
+/// One-shot (`OnceLock`) panic hook: payload/location/thread/forced backtrace/timestamp to
+/// `<temp_dir>/rust-image-viewer/panic.log`, then chains to the previous hook (install before `diag::init`).
 pub(crate) fn install_panic_report_hook() {
     pub(crate) static INIT: OnceLock<()> = OnceLock::new();
 

@@ -1,4 +1,6 @@
-//! File-level operations (menus, marks, rename, clipboard, delete).
+//! File-level operations, glob re-exported into `crate::app`: action menu + metadata viewer,
+//! marks/stash/prepared clipboard, rename, cut/copy/paste/delete, open-location/default-app/
+//! Open With, shortcuts, file-size probe, rubber-band selection, video-resource teardown.
 
 #![allow(unused_imports)]
 

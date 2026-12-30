@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 /// Reject probed dimensions a corrupt/garbage header can produce.
 ///
-/// A 0 or absurd side clamps the texture request target to ~1, which the loader then treats as
+/// A 0 or absurd side clamps the texture request target to 1, which the loader then treats as
 /// "satisfied" and never re-requests; the tile stays a placeholder for good.
 pub(crate) fn sanitize_probed_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
     if width < 1 || height < 1 || width > MAX_PROBED_SIDE || height > MAX_PROBED_SIDE {
@@ -54,7 +54,7 @@ pub(crate) fn sanitize_probed_dimensions(width: u32, height: u32) -> Option<(u32
     Some((width, height))
 }
 
-/// Probed dimensions, or the media-type placeholder when the probe was unusable.
+/// Sanitized probed dims, or the media-type fallback (`FALLBACK_VIDEO_DIMENSIONS`/`FALLBACK_IMAGE_DIMENSIONS`).
 pub(crate) fn probed_or_fallback_dimensions(
     dims: Option<(u32, u32)>,
     media_type: MangaMediaType,

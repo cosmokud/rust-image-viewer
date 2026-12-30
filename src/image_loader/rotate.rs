@@ -31,6 +31,9 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
+/// Rotate a row-major `old_width * old_height` grid 90 degrees cw/ccw. Returns an empty
+/// `Vec` when a dimension is zero or `src.len()` does not match the grid, so malformed frames
+/// fail closed.
 fn rotate_pixels_90<T: Copy>(
     src: &[T],
     old_width: usize,
@@ -43,7 +46,6 @@ fn rotate_pixels_90<T: Copy>(
     let new_width = old_height;
     let new_height = old_width;
     let mut dst = Vec::with_capacity(new_width * new_height);
-    // SAFETY: Every index in `0..new_width * new_height` is written once below before `set_len`.
     let out = dst.spare_capacity_mut();
     for y in 0..old_height {
         for x in 0..old_width {
@@ -55,13 +57,22 @@ fn rotate_pixels_90<T: Copy>(
             out[new_y * new_width + new_x].write(src[y * old_width + x]);
         }
     }
-    // SAFETY: All `new_width * new_height` elements were initialized.
+    // SAFETY: both dims are nonzero (checked above) and `new_width * new_height` equals
+    // `old_width * old_height`, which cannot overflow a 64-bit `usize` for u32 frame dims.
+    // `Vec::with_capacity(new_width * new_height)` reserved exactly that many slots; the
+    // loops above write every index in `0..new_width * new_height` exactly once (both
+    // rotations are bijections on the grid) and `T: Copy` has no drop glue, so all slots are
+    // initialized.
     unsafe {
         dst.set_len(new_width * new_height);
     }
     dst
 }
 
+/// Rotate one frame 90 degrees: both the RGBA `pixels` and the cached `color_image` (rotated
+/// when its size matches, otherwise rebuilt from the rotated pixels). A malformed `pixels`
+/// buffer (`len != w * h * 4`) yields an empty pixel buffer instead of panicking; width/height
+/// always swap.
 fn rotate_frame_90(frame: &ImageFrame, clockwise: bool) -> ImageFrame {
     let old_width = frame.width as usize;
     let old_height = frame.height as usize;

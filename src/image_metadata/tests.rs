@@ -1,5 +1,6 @@
-//! Unit tests for the metadata pipeline: orientation math, option gating, every
-//! supported container, and adversarial inputs.
+//! Unit tests for the metadata pipeline: orientation/apply math, option gating, every
+//! container extractor (JPEG/PNG/WebP/GIF/TIFF/ISOBMFF), summary-cache keys, and
+//! adversarial/truncated inputs.
 
 use std::io::Write;
 
@@ -43,7 +44,8 @@ fn undefined_entry(tag: u16, data: Vec<u8>) -> LoadedEntry {
     loaded(tag, 7, count, data)
 }
 
-/// A Canon-style maker note IFD (no signature) carrying Orientation = 6.
+/// Little-endian Canon-style maker note IFD (no signature) carrying Orientation = 6; reused
+/// both as the EXIF MakerNote tag body and as CR3 `CMT3`.
 fn canon_maker_note() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(1u16.to_le_bytes()); // entry count
@@ -331,7 +333,8 @@ fn iso_box(ty: &[u8; 4], content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Little-endian IFD with out-of-line values appended after the entry table.
+/// Little-endian IFD with out-of-line values appended after the entry table. Values are not
+/// word-aligned (the slice-based CR3 parser resolves them by explicit offset).
 fn ifd_le(entries: &[(u16, u16, u32, Vec<u8>)]) -> Vec<u8> {
     let count = entries.len() as u16;
     let ifd_size = 2 + entries.len() * 12 + 4;
@@ -486,7 +489,7 @@ fn all_eight_orientations_transform_exact_pixels() {
             (expected_w, expected_h)
         );
     }
-    // Out-of-range orientations are a no-op.
+    // Orientation 0 is out of range: pixels and dims both treat it as identity.
     let (_, nw, nh) = apply_orientation_rgba8(source.clone(), w, h, 0);
     assert_eq!((nw, nh), (w, h));
 }
@@ -1014,7 +1017,8 @@ fn adversarial_inputs_never_panic() {
         jpeg_with_segments(vec![(0xE2, app2)]),
     ));
 
-    // Cyclic TIFF IFD chain.
+    // Cyclic TIFF IFD chain: IFD0's ExifIFD pointer (0x8769) points back at IFD0. Extraction
+    // follows a fixed one-hop structure, so the cycle cannot recurse.
     let mut cyclic = b"II*\0".to_vec();
     cyclic.extend(8u32.to_le_bytes());
     cyclic.extend(1u16.to_le_bytes());
@@ -1063,7 +1067,7 @@ fn adversarial_inputs_never_panic() {
         jpeg_with_segments(vec![xmp_app1(broken_xml)]),
     ));
 
-    // Truncated JUMBF and CBOR.
+    // Truncated JUMBF, then structurally invalid CBOR.
     let mut truncated = c2pa_jumbf();
     truncated.truncate(40);
     cases.push((
@@ -1213,7 +1217,7 @@ fn jpeg_icc_multi_chunk_assembly() {
     let summary = probe_metadata_from_bytes(&jpeg, &opts);
     assert_eq!(summary.icc.as_ref().unwrap().profile_bytes, icc);
 
-    // A chunk claiming a different total is rejected entirely.
+    // Mismatched totals (3 vs 2) reject the whole ICC assembly.
     let mut odd = b"ICC_PROFILE\0".to_vec();
     odd.extend([1u8, 3u8]);
     odd.extend_from_slice(&icc);
@@ -1299,7 +1303,8 @@ fn summary_cache_keys_on_options_and_file_identity() {
         "the XMP-enabled probe is not served by the EXIF-only entry"
     );
 
-    // Rewriting the file changes its identity: the cached EXIF summary must not survive.
+    // Rewriting the file changes its identity (size + mtime nanos): the cached EXIF summary
+    // must not survive.
     std::fs::write(&path, jpeg_with_segments(Vec::new())).unwrap();
     let after = probe_metadata_cached(&path, &exif_only);
     assert!(after.exif.is_none(), "stale summary after the file changed");

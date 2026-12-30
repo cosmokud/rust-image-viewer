@@ -1,4 +1,6 @@
-//!
+//! Manga loader tests: demand/prefetch windows and priority ordering, retry/re-arm pacing,
+//! video probe gating and cooldowns, dimension batching, texture-cache budget/eviction, and
+//! coordinator dispatch.
 
 #![allow(unused_imports)]
 
@@ -45,8 +47,7 @@ mod tests {
             .collect()
     }
 
-    /// `_cached` is kept in the signature so callers can describe what the cache holds; the
-    /// demand plan no longer evicts by window, so it is unused.
+    /// `_cached` is unused (demand no longer evicts by window); kept for call-site readability.
     pub(crate) fn demand<'a>(
         list: &'a [PathBuf],
         visible: &'a [usize],
@@ -105,8 +106,8 @@ mod tests {
         (start, end)
     }
 
-    /// Drain the decode queue in service order (lowest priority first). Draining is the test
-    /// equivalent of the coordinator popping a wave.
+    /// Drain the decode queue in service order (lowest numeric priority first, FIFO on ties).
+    /// Stand-in for the coordinator's single-slot `pop_one` dispatch loop.
     pub(crate) fn preload_requests(loader: &MangaLoader) -> Vec<LoadRequest> {
         loader
             .probe
@@ -129,7 +130,7 @@ mod tests {
             .peek()
     }
 
-    /// Queued entries that are visible-repair requests (`retry_visible`).
+    /// Drain the queue, returning only urgent visible-repair entries; the rest are re-enqueued.
     pub(crate) fn urgent_requests(loader: &MangaLoader) -> Vec<Scheduled<LoadRequest>> {
         let mut urgent = Vec::new();
         let mut rest = Vec::new();
@@ -438,7 +439,7 @@ mod tests {
             "only on-screen tiles may own the negative priority band"
         );
 
-        // The runway ahead of the viewport is nearer than the region behind it.
+        // Ties favor the runway ahead: its first request is never farther than the first behind.
         let first_ahead = requests
             .iter()
             .find(|req| req.item.index > 62)
@@ -463,9 +464,8 @@ mod tests {
         let queued = peek_requests(&loader).len();
         let dropped = loader.screen_priority_stats().dropped;
 
-        // The same viewport again: nothing to re-key, and above all nothing to drop. The keep
-        // window has to be a superset of the prefetch window on both sides, or a pass would drop
-        // the runway it just queued and the next pass would queue it again.
+        // Same viewport again: nothing re-keyed or dropped. The keep window must stay a
+        // superset of the prefetch window, or a pass drops the runway the next pass re-queues.
         loader.demand(&demand);
         assert_eq!(
             loader.screen_priority_stats().dropped,
@@ -528,8 +528,7 @@ mod tests {
             .priority;
         assert!(speculative >= PRIORITY_OFF_SCREEN_BASE);
 
-        // The frame-path sync sees the viewport land on 110: the queued entry must jump bands
-        // without being decoded twice.
+        // Frame-path sync lands on 110: the queued entry jumps bands without a second decode.
         let screen = ScreenView {
             visible: &[110],
             anchor: 110,
@@ -606,7 +605,7 @@ mod tests {
 
         let mut loader = MangaLoader::without_workers();
         loader.demand(&demand(&list, &visible, &[], 0, MangaLayoutMode::LongStrip));
-        // 300 (512 draws off, use 300) -> next bucket; 512 is already a bucket.
+        // 512 is already an LOD bucket; 300 lies between buckets and rounds up to 384.
         assert_eq!(
             preload_requests(&loader)
                 .iter()
@@ -673,21 +672,21 @@ mod tests {
         let list = paths(10);
         let visible = [0usize, 1, 2];
 
-        // Grid rows 3, zoom 0.8 -> visible 3 * 6 * 2 = 36 -> clamped up to 64.
+        // Grid rows 3, zoom 0.8 (zoom factor 2): 3 visible * (3+3) density * 2 = 36 -> 64 floor.
         let mut loader = MangaLoader::without_workers();
         let mut grid = demand(&list, &visible, &[], 1, MangaLayoutMode::Masonry);
         grid.zoom = 0.8;
         let plan = loader.demand(&grid);
         assert_eq!(plan.cache_capacity, 64);
 
-        // Strip zoom 0.8 -> visible 3 * 5 * 1 = 15 -> clamped up to 64.
+        // Strip zoom 0.8 (zoom factor 1): 3 visible * 5 * 1 = 15 -> 64 floor.
         let mut loader = MangaLoader::without_workers();
         let mut strip = demand(&list, &visible, &[], 1, MangaLayoutMode::LongStrip);
         strip.zoom = 0.8;
         let plan = loader.demand(&strip);
         assert_eq!(plan.cache_capacity, 64);
 
-        // Strip zoom 0.4 -> factor 3: 6 visible * 5 * 3 = 90.
+        // Strip zoom 0.4 (zoom factor 3): 6 visible * 5 * 3 = 90.
         let mut loader = MangaLoader::without_workers();
         let six: Vec<usize> = (0..6).collect();
         let mut strip = demand(&list, &six, &[], 1, MangaLayoutMode::LongStrip);
@@ -704,12 +703,12 @@ mod tests {
         dense.masonry_rows = 10;
         dense.zoom = 0.3;
 
-        // Side 512: density target clamps to 1024, byte budget allows 512.
+        // target_texture_side 512: density target clamps to 1024, byte budget allows 512.
         let mut loader = MangaLoader::without_workers();
         let plan = loader.demand(&dense);
         assert_eq!(plan.cache_capacity, 512);
 
-        // Side 4096: byte budget collapses to the 64-entry floor.
+        // target_texture_side 4096: byte budget collapses to the 64-entry floor.
         dense.target_texture_side = 4096;
         let mut loader = MangaLoader::without_workers();
         let plan = loader.demand(&dense);
@@ -821,7 +820,7 @@ mod tests {
         assert_eq!(cache.resident_bytes(), cpu_bytes + gpu_bytes);
         assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
 
-        // Keep only slot 1: the single slot here is released back to its CPU-only size.
+        // Keep only slot 1..=1: slot 0 (the only one present) drops back to CPU-only bytes.
         assert_eq!(cache.evict_tiled_gpu_handles_except(0, Some(1..=1)), 1);
         assert_eq!(cache.resident_bytes(), cpu_bytes);
         assert_eq!(cache.resident_bytes(), cache.recomputed_resident_bytes());
@@ -1243,7 +1242,7 @@ mod tests {
         loader.loaded_levels.write().insert(0, TARGET_SIDE);
         assert!(!loader.demand_outstanding(&list, &[0], MAX_SIDE, TARGET_SIDE));
 
-        // Retry ceiling reached -> satisfied, so a failed item lets the app go idle.
+        // Retry ceiling on an image -> satisfied; a video stays outstanding while a revive is due.
         loader.loaded_levels.write().clear();
         loader.retry_state.write().insert(
             1,
@@ -1411,7 +1410,7 @@ mod tests {
         assert!(!decoding.contains(&3));
         assert!(!probing.is_empty());
 
-        // Popping the entry is what makes it a live decode.
+        // Popped entry is still in loading_indices but gone from scheduler -> reads as decoding.
         let _ = preload_requests(&loader);
         let (decoding, _) = loader.decoding_index_snapshot();
         assert!(decoding.contains(&3));
@@ -1451,8 +1450,7 @@ mod tests {
         );
         loader.loaded_levels.write().insert(0, TARGET_SIDE);
 
-        // Rewritten: the window pass clears the failure and its loaded level together, so the
-        // decode can be queued again.
+        // Rewritten: the pass clears the failure and its loaded level together so it can re-queue.
         std::fs::write(&path, b"a different file").unwrap();
         let rearmed = loader.rearm_failed_in_window(&list, 0, 1);
         assert_eq!(rearmed, 1, "the rewritten file must be re-armed");
@@ -1524,8 +1522,8 @@ mod tests {
             RetryState {
                 attempts: PRELOAD_RETRY_MAX_ATTEMPTS,
                 next_retry_at: Instant::now(),
-                // No stamp recorded: the first recheck of a missing path clears nothing, and
-                // the interval then keeps every following frame off that file.
+                // Fresh `stamp_checked_at` + no stamp: the recheck is inside the interval, so
+                // rearm skips it before stat'ing and the index stays blocked.
                 stamp: None,
                 stamp_checked_at: Instant::now(),
             },
@@ -1560,8 +1558,7 @@ mod tests {
         let list = vec![PathBuf::from("clip0001.mp4")];
         let mut loader = MangaLoader::without_workers();
 
-        // Many passes blocked by the gate: no attempt may be recorded, so the tile stays
-        // requestable forever instead of settling on a placeholder for the session.
+        // Many gate-blocked passes: no attempt may be recorded, so the tile stays requestable.
         for _ in 0..PRELOAD_RETRY_MAX_ATTEMPTS * 4 {
             loader.note_probe_blocked(0);
         }
@@ -1580,8 +1577,7 @@ mod tests {
             "an index that is not gate-blocked is not waiting on the gate"
         );
 
-        // Nothing pacing at all: the frame loop must be able to park, or every settled screen
-        // keeps its 250ms wake-up for the session.
+        // Nothing pacing: the frame loop must park instead of keeping a 250ms wake-up forever.
         let settled = MangaLoader::without_workers();
         assert!(settled
             .probe_blocked_visible_wake(&[0, 1, 2], Instant::now())
@@ -2025,9 +2021,8 @@ mod tests {
 
     #[test]
     pub(crate) fn coordinator_loop_dispatches_urgent_item_without_waiting_for_full_wave() {
-        // Verify single-slot dispatch: when 1 of 2 workers finishes, the coordinator immediately
-        // pops and processes the highest-priority item from WorkQueue instead of blocking on a
-        // wave barrier.
+        // Both queued items fit the 2-worker pool: pins dispatch, loading_indices clear,
+        // urgent_in_flight back to 0, clean join. Does not exercise single-slot refill.
         let (scheduler, wake_rx) = WorkQueue::<usize, LoadRequest>::new();
         let (result_tx, _result_rx) = crossbeam_channel::bounded::<DecodedImage>(16);
         let loading_indices = Arc::new(RwLock::new(HashMap::new()));
@@ -2549,8 +2544,8 @@ mod tests {
         .expect("RAW thumbnail decodes");
         assert!(thumbnail.original_width > 0 && thumbnail.original_height > 0);
 
-        // Tiled path: metadata is applied before tiles are sliced, so the buffer is the
-        // oriented display size, not the stored frame size.
+        // Tiled path: orientation/metadata is applied inside the raw decode, so source_* and
+        // pixels describe the upright display image, not the stored frame layout.
         let (source_w, source_h, _, _, pixels) =
             LoadedImage::load_static_raw_rgba_with_options(&sample, Some(512), &opts, true, None)
                 .expect("RAW tiled decode");

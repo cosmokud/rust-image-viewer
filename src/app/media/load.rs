@@ -1,4 +1,4 @@
-//! The media open path (`load_media` and its internals).
+//! Media open path (`load_media`/`load_image`), solo view-state save, and pending-load cancellation.
 
 #![allow(unused_imports)]
 
@@ -6,23 +6,24 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Load an image from path
+    /// Open `path` as any media type without retaining the previous solo frame (alias of `load_media`).
     pub(crate) fn load_image(&mut self, path: &PathBuf) {
         self.load_media_internal(path, false);
     }
 
-    /// Load any media (image or video) from path
+    /// Explicit open of `path` (any supported media); supersedes pending loads and clears failure/memo state.
     pub(crate) fn load_media(&mut self, path: &PathBuf) {
         self.load_media_internal(path, false);
     }
 
+    /// Shared open path; in solo, `retain_visible_media_until_ready` keeps the previous frame/player up.
     pub(crate) fn load_media_internal(
         &mut self,
         path: &PathBuf,
         retain_visible_media_until_ready: bool,
     ) {
-        // A new explicit load supersedes a deferred Strip -> Floating exit placement; its
-        // same-item async completion is the only `image_changed` that keeps it armed.
+        // A new explicit load supersedes a deferred Strip -> Floating exit placement by clearing
+        // its armed layout/dims snapshot; only that item's own async completion stays on it.
         if self
             .pending_floating_layout
             .is_some_and(|p| p.from_strip_exit)
@@ -31,15 +32,13 @@ impl ImageViewer {
             self.strip_exit_placeholder_dims = None;
         }
         let load_media_start = Instant::now();
-        // An explicit open is the retry the failure memo exists to allow. Navigation loads
-        // (next/previous) keep the dimension memo so the prefetched neighbor's computed
-        // texture side and cache key stay a pure RAM lookup instead of re-probing the header.
+        // An explicit open is the retry the decode-failure memo must allow; always clear it.
         self.clear_solo_decode_failure(path);
         if !retain_visible_media_until_ready {
             let options_mask = self.metadata_options().options_mask();
-            // The startup prewarm has just probed this exact path under these options and
-            // seeded the memo from that probe: keep it for the startup load so its target
-            // texture side is a RAM hit instead of a UI-thread re-probe.
+            // Retaining navigation loads skip this block, keeping the prefetched neighbour's
+            // memo/probe and momentum warm. Explicit opens clear them except when the startup
+            // prewarm already probed this exact path/options and seeded the memo.
             if !crate::app::startup_prewarm::has_seeded_probe_for(path.as_path(), options_mask) {
                 self.solo_dim_memo
                     .borrow_mut()
@@ -51,7 +50,7 @@ impl ImageViewer {
             self.set_solo_preload_momentum(SoloPreloadMomentum::Neutral);
         }
         self.pending_solo_navigation = None;
-        // An explicit media open supersedes a folder card/breadcrumb jump still scanning.
+        // Supersede any pending Grid/Masonry folder-jump scan.
         self.cancel_pending_folder_navigation();
 
         if self.mode().is_solo()
@@ -66,8 +65,8 @@ impl ImageViewer {
         let retain_solo_media =
             retain_visible_media_until_ready && self.mode().is_solo() && !is_folder_entry;
         if retain_solo_media {
-            // Cancel a superseded load without dropping the previous frame/video that is still
-            // standing on screen until the newest target is ready.
+            // Cancel the superseded load but keep the previous frame/video visible until the
+            // newest target is ready (retained/deferred flags stay set for the swap).
             self.cancel_pending_media_load_keeping_retained_media();
         } else {
             self.clear_pending_media_load();
@@ -80,14 +79,13 @@ impl ImageViewer {
         self.pending_file_size_probe = None;
         self.pending_file_size_probe_path = None;
 
-        // Update the native window title (taskbar title) using Unicode-safe conversion.
+        // Stage the native window title (taskbar); path conversion is lossy-UTF-8 safe.
         self.pending_window_title = Some(self.compute_window_title_for_path(path));
 
-        // Preserve outgoing solo video's resume timestamp when navigating to another
-        // item in solo mode (unconditionally, like the animation sync below — a
-        // session opened straight into Solo has no strip cache, but navigating away
-        // and back must still resume where playback stopped). Its last-frame texture
-        // only transfers while a strip/grid cache is resident to receive it.
+        // Preserve the outgoing solo video's resume position (unconditional, like the animation
+        // sync below — a session opened straight into Solo must still resume when navigating
+        // back). Its last frame (CPU texture or Solo GPU surface) is handed to the strip/grid
+        // only when a resident masonry cache or strip-return layout will receive it.
         let outgoing_solo_video_texture = if self.mode().is_solo()
             && (self.video_player.is_some()
                 || matches!(self.current_media_type, Some(MediaType::Video)))
@@ -167,12 +165,10 @@ impl ImageViewer {
                 matches!(media_type, Some(MediaType::Video)).then(|| path.clone());
         }
 
-        // Clear previous media state.
-        // When a placeholder was captured above we immediately restore it after clearing
-        // the current decode state so the visible frame stays on screen during navigation.
-        // MEMORY OPTIMIZATION: Explicitly drop textures to release GPU memory immediately.
-        // Setting to None allows Rust to drop the TextureHandle, which signals egui to
-        // free the underlying GPU texture on the next frame.
+        // Clear previous decode state; captured placeholders are restored below so the old frame
+        // stays up during navigation. Dropping a TextureHandle frees its GPU texture via egui later.
+        // Keep the Solo GPU surface alive while the live video or a GpuVideoSurface placeholder
+        // still references it (the placeholder move below needs it present).
         let preserve_solo_gpu = retaining_live_video
             || matches!(
                 transition_placeholder.as_ref().map(|p| &p.payload),
@@ -262,7 +258,7 @@ impl ImageViewer {
             }
         }
 
-        // Cancel any in-flight background animation stream.
+        // Drop any in-flight fullscreen animation stream/upgrade and its resume gate.
         self.reset_fullscreen_anim_stream_state();
 
         // Reset GIF playback state for new media
@@ -280,6 +276,7 @@ impl ImageViewer {
             self.reset_media_view_for_swap();
             self.defer_media_view_reset = false;
 
+            // Mode-switch placeholder needs a layout pass; navigation placeholders are already laid out.
             if used_mode_switch_placeholder {
                 self.image_changed = true;
             }
@@ -358,7 +355,7 @@ impl ImageViewer {
                     return;
                 }
 
-                // Mark GStreamer as initialized (it will be lazily initialized on first use)
+                // Write-only flag (no readers); GStreamer itself initializes lazily in `VideoPlayer`.
                 self.gstreamer_initialized = true;
 
                 if let Some(mut handoff) = pending_solo_video_handoff {
@@ -425,10 +422,9 @@ impl ImageViewer {
                     return;
                 }
 
-                // Load as image with configured filters.
-                // For animated WebP we only decode the FIRST frame here so the
-                // window appears instantly, then start streaming remaining frames
-                // in the background so the animation begins playing progressively.
+                // Load as image with the configured filters. Streamable animations (WebP, plus
+                // GIF/APNG under the full-decode budget) decode frame 1 here; the rest stream in
+                // from a background worker.
                 let downscale_filter = self.config.downscale_filter.to_image_filter();
                 let gif_filter = self.config.gif_resize_filter.to_image_filter();
                 let target_lod_side =
@@ -436,9 +432,9 @@ impl ImageViewer {
                 let max_tex =
                     Self::solo_image_load_texture_side(target_lod_side, self.max_texture_side);
 
-                // Strip->Solo animation handoff first: the focused strip animation (frames
-                // + live stream) moves over untouched, so Solo continues at the parked
-                // frame with no re-decode pause, like the video player handoff.
+                // Strip->Solo animation handoff first: the focused strip animation's frames and
+                // live stream move over untouched, so Solo resumes at the parked frame without
+                // a re-decode pause.
                 if self.try_install_solo_anim_handoff(path, max_tex, false) {
                     crate::app::startup_prewarm::discard();
                     self.schedule_solo_probe_window(path, media_type);
@@ -476,8 +472,6 @@ impl ImageViewer {
             .record(Metric::LoadMediaPrepareMs, load_media_start.elapsed());
     }
 
-    /// Save the current view state for the current image (fullscreen only).
-    /// This allows restoring zoom, pan, and rotation when returning to this image.
     /// The camera the current solo-media view is showing right now.
     pub(crate) fn current_fullscreen_view_state(&self) -> FullscreenViewState {
         FullscreenViewState {
@@ -492,6 +486,7 @@ impl ImageViewer {
         }
     }
 
+    /// Persist the solo fullscreen camera for the current image when the config allows.
     pub(crate) fn save_current_fullscreen_view_state(&mut self) {
         // The state is the solo camera: saving it from the strip or the grid stored a zoom and a
         // pan that belonged to no image on screen, and restoring it later moved their camera.
@@ -502,10 +497,9 @@ impl ImageViewer {
             return;
         }
 
-        // While a retained placeholder is what is on screen, or a pending load has nothing
-        // rendered yet, `image_list[current_index]` names the incoming file while the camera
-        // still belongs to the previous media or a pre-layout default. Saving that under the
-        // incoming path would poison its remembered view state.
+        // A retained placeholder, or a pending load with nothing rendered, means
+        // `image_list[current_index]` already names the incoming file while the camera still
+        // belongs to the previous media or a pre-layout default; saving would poison that file.
         if self.retained_media_placeholder_visible
             || (self.pending_media_load.is_some()
                 && self.image.is_none()
@@ -522,6 +516,7 @@ impl ImageViewer {
         self.fullscreen_view_states.insert(path, state);
     }
 
+    /// Full reset (unlike `cancel_pending_media_load_keeping_retained_media`): pending/prewarm/staged/retained.
     pub(crate) fn clear_pending_media_load(&mut self) {
         self.pending_media_load = None;
         self.startup_prewarm_rx = None;

@@ -31,7 +31,7 @@ pub enum SettingsTab {
     Shortcuts,
 }
 
-/// Whether a changed value needs the app restarted, and whether anything reads the key at all.
+/// Whether a changed value takes effect immediately or needs an app restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applies {
     Live,
@@ -41,9 +41,9 @@ pub enum Applies {
 #[derive(Clone, Copy, Debug)]
 pub enum SettingKind {
     Bool,
-    /// Slider bounds, plus the range a typed or hand-edited value is clamped into. A bound that
-    /// exists only to make the slider usable (`slider_only`) clamps the slider and nothing else,
-    /// so a number typed into the box or written into `config.ini` is honoured as it stands.
+    /// `min`/`max` bound the slider and, unless `slider_only`, clamp written values. `slider_only`
+    /// keeps the slider on `min..=max` but clamps values only to `hard_min` (the high end
+    /// saturates in the field's integer type), so typed or INI values above `max` are honoured.
     Int {
         min: u64,
         max: u64,
@@ -65,8 +65,7 @@ pub enum SettingKind {
     BindingList,
 }
 
-/// What the settings dialog draws for one row. The dialog matches this, never `SettingKind`,
-/// so a new kind is a registry change only.
+/// What the settings dialog draws for one row; the dialog dispatches on this, not `SettingKind`.
 #[derive(Clone, Copy, Debug)]
 pub enum RowControl {
     Slider { min: f64, max: f64, decimals: usize },
@@ -79,7 +78,7 @@ pub enum RowControl {
     BindingListText,
 }
 
-/// App-side effects a registry write must trigger; the only place `main` inspects ids for them.
+/// App-side effects a registry write must trigger; `apply_app_consequences` is the only matcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppConsequence {
     FullscreenMode,
@@ -97,8 +96,8 @@ pub enum AppConsequence {
     InvalidateMetadata,
 }
 
-/// `Text` carries the raw INI string for `Rgb`/`Key`/`Modifier`/`Binding`/`BindingList`
-/// (and for the `remember` words of the tri-state video keys).
+/// Raw INI spelling for `Enum`/`Rgb`/`Key`/`Modifier`/`Binding`/`BindingList`; `muted_by_default`
+/// is always `Text` (`true`/`false`/`remember`), `default_volume` only for `remember` else `Num`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingValue {
     Bool(bool),
@@ -139,7 +138,7 @@ impl Setting {
         }
     }
 
-    /// Digits shown for numeric rows; `0` renders integer text.
+    /// Digits shown for numeric rows; `0` renders integer text (`default_volume` hardcodes 2).
     pub fn decimals(&self) -> usize {
         if self.key == "default_volume" {
             return 2;
@@ -150,9 +149,8 @@ impl Setting {
         }
     }
 
-    /// Whether the integer range is a slider convenience instead of a bound on the value. The
-    /// number box and `config.ini` take anything such a setting accepts; only the slider stops at
-    /// `max`.
+    /// True when the integer range is slider-only: the slider stops at `max`, while the number
+    /// box is unbounded above and `config.ini`/presets may set any value (floored at `hard_min`).
     pub fn slider_only(&self) -> bool {
         matches!(
             self.kind,
@@ -163,7 +161,7 @@ impl Setting {
         )
     }
 
-    /// Empty for live keys; the modal appends this to the row tooltip.
+    /// Suffix the settings row tooltip appends: unused warning, else restart note, else "" (live).
     pub fn status_hint(&self) -> &'static str {
         if self.unused {
             return "No reader: changing this has no effect.";

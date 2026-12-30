@@ -1,6 +1,6 @@
-//! Viewer presentation mode: what the viewer currently is, plus the latches that
-//! mode transitions set. Decisions only; effects (loaders, texture caches, scroll
-//! restore, window commands) live in `src/app/` and read from the returned mode.
+//! Viewer mode state machine and the latches its transitions set. Decisions only; effects
+//! (loaders, texture caches, scroll restore, window commands) live in `src/app/` and read
+//! the mode returned here.
 
 use crate::folder_travel_cache::FolderTravelLayoutMode;
 
@@ -35,8 +35,8 @@ pub enum TitlebarToggleReturnMode {
     Manga(MangaLayoutMode),
 }
 
-/// Sticky strip layout is carried by every variant: it survives solo/fullscreen
-/// excursions and is what the next strip entry and the runtime caches decide on.
+/// Every variant carries the sticky strip layout: it survives solo/fullscreen excursions
+/// and drives the next strip entry and the runtime caches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     FloatingSolo(MangaLayoutMode),
@@ -122,7 +122,7 @@ impl Mode {
         Some(self.layout().travel_layout())
     }
 
-    // Stationary floating solo keeps the user's zoom/pan on exit unless reset is requested.
+    // Exiting solo fullscreen keeps the stored floating view (zoom/pan) unless reset is requested.
     pub fn preserves_floating_view_on_exit(self, reset_fit_on_mode_switch: bool) -> bool {
         self.is_solo_fullscreen() && !reset_fit_on_mode_switch
     }
@@ -138,7 +138,7 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StripReturn {
     pub layout: MangaLayoutMode,
-    // Only the strip layout button may re-enter strip; generic fullscreen toggles stay solo.
+    // When true, only the strip layout button may re-enter strip; generic fullscreen toggles stay solo.
     pub button_only: bool,
 }
 
@@ -169,13 +169,11 @@ impl Default for ModeState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeEvent {
-    /// Enter strip with the already selected layout.
-    ///
-    /// Strip is fullscreen-only (`Mode::Strip` reports `is_fullscreen()`), so the caller must
-    /// already be fullscreen: the window commands that make it true are theirs to have issued.
-    /// No production path calls this from a floating mode, and the state machine asserts that.
+    /// Enter strip with the selected layout. Strip reports `is_fullscreen()`, so callers must
+    /// already be fullscreen (the window commands are theirs to have issued): no production
+    /// path enters from floating, and a `debug_assert!` guards the contract.
     EnterStrip,
-    /// Leave strip, keeping the current windowed/fullscreen placement.
+    /// Leave strip, keeping its layout and current placement (normally fullscreen solo).
     LeaveStrip,
     /// Floating solo -> fullscreen solo. Already fullscreen or in strip: noop.
     EnterFullscreen,
@@ -186,9 +184,11 @@ pub enum ModeEvent {
         layout: MangaLayoutMode,
         button_only: bool,
     },
-    /// Single-instance file handoff: force the next media into floating mode.
+    /// Single-instance file handoff: force floating mode and clear strip/titlebar latches and
+    /// pending layout flags.
     Handoff,
-    /// Title-bar maximize/restore asked to re-enter fullscreen (or a strip layout).
+    /// Title-bar maximize/restore re-entry: latch `Manga(layout)` for post-maximize restore or
+    /// clear the latch for anything else; clears `titlebar_previous`, leaves `mode` unchanged.
     RequestTitlebarReentry(Option<TitlebarToggleReturnMode>),
 }
 
@@ -292,9 +292,8 @@ impl ModeState {
         if self.mode.is_manga() {
             TitlebarToggleReturnMode::Manga(self.mode.layout())
         } else {
-            // A solo fullscreen opened from a strip is still solo fullscreen: restoring to
-            // floating and maximizing again must return to that solo state, not force the
-            // strip layout. The strip return context stays latched for the explicit strip
+            // Solo fullscreen opened from a strip stays solo: restore + maximize must return
+            // to solo, not force strip. `strip_return` stays latched for the explicit strip
             // return path (right-click / layout button).
             TitlebarToggleReturnMode::Fullscreen
         }
@@ -442,8 +441,8 @@ mod tests {
         assert!(state.mode().is_fullscreen());
     }
 
-    /// Every caller enters fullscreen first, so a floating source is a caller bug rather than a
-    /// supported shorthand -- it would produce a strip that claims a placement it never got.
+    /// Every caller enters fullscreen first; a floating source would produce a strip claiming
+    /// a placement it never got, so it is a caller bug (and a `debug_assert!`).
     #[test]
     #[should_panic(expected = "EnterStrip requires a fullscreen mode")]
     fn enter_strip_from_floating_is_a_contract_violation() {
@@ -850,8 +849,7 @@ mod tests {
         }
     }
 
-    /// Gallery scrolls as a grid, so it shares masonry's travel key -- the same rule the
-    /// old `is_masonry_mode()` applied when it meant "layout is grid".
+    /// Gallery scrolls as a grid, so it shares masonry's travel key.
     #[test]
     fn travel_layout_maps_every_grid_layout_to_masonry_keys() {
         assert_eq!(

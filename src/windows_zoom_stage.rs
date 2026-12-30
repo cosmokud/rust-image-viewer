@@ -1,4 +1,5 @@
-//! Win32 layered zoom stage (`WS_EX_LAYERED` + `UpdateLayeredWindow`) for zero-flicker floating zoom.
+//! Win32 layered zoom stage (`WS_EX_LAYERED` + `UpdateLayeredWindow`) for zero-flicker floating
+//! zoom. All rects are physical pixels; owned by the UI thread.
 
 #![cfg(target_os = "windows")]
 
@@ -44,9 +45,11 @@ static ZOOM_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 /// Packed physical screen `(x, y)` cursor position from the latest `WM_MOUSEWHEEL` (`x` low 32, `y` high 32).
 static ZOOM_WHEEL_CURSOR: AtomicU64 = AtomicU64::new(0);
 static ZOOM_WHEEL_CURSOR_VALID: AtomicBool = AtomicBool::new(false);
-/// Set on pointer button press over `zoom_hwnd` or focus loss to trigger immediate settle/handoff.
+/// Set on button press/double-click over `zoom_hwnd`, a non-captured modifier wheel during a
+/// session, or focus loss, to trigger immediate settle/handoff.
 static ZOOM_INTERRUPT: AtomicBool = AtomicBool::new(false);
-/// Ordered queue of mouse events captured by `zoom_stage_wndproc` for lossless reveal handoff.
+/// Ordered, 64-entry-capped (oldest dropped) queue of mouse events from `zoom_stage_wndproc`
+/// awaiting reveal handoff.
 static PENDING_MOUSE_EVENTS: Mutex<VecDeque<ZoomStageMouseEvent>> = Mutex::new(VecDeque::new());
 /// Cloned `egui::Context` so WndProc hooks can wake an idle winit/eframe loop immediately.
 static EGUI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
@@ -92,6 +95,8 @@ pub fn is_zoom_capture_armed() -> bool {
     ZOOM_CAPTURE_ARMED.load(Ordering::SeqCst)
 }
 
+/// Marks a floating zoom session active; clearing it also drops the `windows_env` settle
+/// target rect so later geometry passes stop treating the zoom target as authoritative.
 pub fn set_zoom_session_active(active: bool) {
     ZOOM_SESSION_ACTIVE.store(active, Ordering::SeqCst);
     if !active {
@@ -125,6 +130,8 @@ pub fn drain_mouse_events() -> Vec<ZoomStageMouseEvent> {
 pub fn double_click_time_and_tolerance(pixels_per_point: f32) -> (Duration, (i32, i32)) {
     let ppp = pixels_per_point.max(0.5);
     let min_tol = (12.0 * ppp).round() as i32;
+    // SAFETY: `GetDoubleClickTime`/`GetSystemMetrics` take no pointers or handles and are
+    // valid on any thread; `SM_CXDOUBLECLK`/`SM_CYDOUBLECLK` return integer metrics.
     unsafe {
         let ms = GetDoubleClickTime();
         let interval = if ms == 0 {
@@ -144,6 +151,8 @@ pub fn click_drag_tolerance(pixels_per_point: f32) -> (i32, i32) {
 }
 
 fn current_modifiers() -> ZoomStageModifiers {
+    // SAFETY: `GetKeyState` takes a virtual-key constant and returns a SHORT; called from the
+    // stage WndProc/message path on the UI thread that owns this thread's input state.
     unsafe {
         ZoomStageModifiers {
             ctrl: GetKeyState(VK_CONTROL) < 0,
@@ -170,6 +179,9 @@ fn push_mouse_event(event: ZoomStageMouseEvent, interrupt: bool) {
     }
 }
 
+/// Arms/disarms wheel capture and stores the Ctrl+wheel flag. Disarming also clears session
+/// state, wheel delta/cursor validity, interrupt, and queued mouse events (full cancel path;
+/// use `set_zoom_capture_armed_preserving_queues` on reveal/idle sync).
 pub fn set_zoom_capture_armed(armed: bool, allow_ctrl_wheel: bool) {
     ZOOM_CAPTURE_CTRL_WHEEL.store(allow_ctrl_wheel, Ordering::SeqCst);
     ZOOM_CAPTURE_ARMED.store(armed, Ordering::SeqCst);
@@ -189,9 +201,8 @@ pub fn set_zoom_capture_armed_preserving_queues(armed: bool, allow_ctrl_wheel: b
     ZOOM_CAPTURE_ARMED.store(armed, Ordering::SeqCst);
 }
 
-/// Disarms wheel capture and clears interrupt flags WITHOUT clearing queued mouse events or
-/// wheel deltas, so the reveal path can drain all clicks and wheel ticks that arrived during
-/// `dwm_flush()` + `hide()`.
+/// Test helper mirroring the reveal handoff: disarms capture and clears `ZOOM_INTERRUPT` while
+/// preserving queued mouse events and wheel deltas for draining after `dwm_flush()` + `hide()`.
 #[cfg(test)]
 pub fn disarm_zoom_capture_preserving_mouse_events() {
     ZOOM_CAPTURE_CTRL_WHEEL.store(false, Ordering::SeqCst);
@@ -208,6 +219,8 @@ pub fn try_consume_main_wheel(wparam: WPARAM, lparam: LPARAM) -> bool {
     record_wheel_wparam(wparam, lparam)
 }
 
+/// Swaps `ZOOM_WHEEL_DELTA` to 0 and returns it with the last packed wheel cursor if valid.
+/// Cursor validity stays latched until `set_zoom_capture_armed(false)`.
 pub fn take_wheel_delta_and_cursor() -> (i32, Option<(i32, i32)>) {
     let delta = ZOOM_WHEEL_DELTA.swap(0, Ordering::SeqCst);
     let cursor = if ZOOM_WHEEL_CURSOR_VALID.load(Ordering::SeqCst) {
@@ -221,6 +234,8 @@ pub fn take_wheel_delta_and_cursor() -> (i32, Option<(i32, i32)>) {
 
 pub fn cursor_screen_point() -> Option<(i32, i32)> {
     let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: `pt` is a live, properly aligned stack `POINT`; `GetCursorPos` writes it on
+    // success and its return value is checked before reading.
     if unsafe { GetCursorPos(&mut pt) } != 0 {
         Some((pt.x, pt.y))
     } else {
@@ -240,6 +255,8 @@ fn record_wheel_wparam(wparam: WPARAM, lparam: LPARAM) -> bool {
     let keys = wparam & 0xFFFF;
     let ctrl = (keys & MK_CONTROL) != 0;
     let shift = (keys & MK_SHIFT) != 0;
+    // SAFETY: `GetKeyState` takes the `VK_MENU` constant and has no pointer/handle preconditions;
+    // this runs on the UI thread from the wheel message handlers.
     let alt = unsafe { GetKeyState(VK_MENU) < 0 };
     if shift || alt || (ctrl && !ZOOM_CAPTURE_CTRL_WHEEL.load(Ordering::SeqCst)) {
         if ZOOM_SESSION_ACTIVE.load(Ordering::SeqCst) {
@@ -261,6 +278,10 @@ fn record_wheel_wparam(wparam: WPARAM, lparam: LPARAM) -> bool {
     true
 }
 
+// SAFETY: Valid `WNDPROC` for the class registered in `ZoomStageWindow::new`: USER32 calls it on
+// the UI thread with the live window HWND and message params. The implicit-unsafe body only
+// passes constants or nullable handles to Win32 (`LoadCursorW`/`SetCursor`, `GetKeyState`,
+// `GetCursorPos`, `DefWindowProcW`) and never dereferences `wparam`/`lparam` as pointers.
 unsafe extern "system" fn zoom_stage_wndproc(
     hwnd: HWND,
     msg: UINT,
@@ -422,6 +443,8 @@ impl DibSurface {
         if cap_w == 0 || cap_h == 0 {
             return None;
         }
+        // SAFETY: `BITMAPINFO` is a C POD struct of integers; all-zero is valid and `bmiHeader`
+        // is fully overwritten immediately below.
         let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -436,6 +459,11 @@ impl DibSurface {
             biClrUsed: 0,
             biClrImportant: 0,
         };
+        // SAFETY: cap_w/cap_h are non-zero. `CreateCompatibleDC(NULL)` and null hSection/offset
+        // are allowed; `bmi` is a valid 32bpp top-down BITMAPINFO outside the call, and `bits`
+        // is a writable stack out-pointer. On success `bits` addresses cap_w*cap_h*4 bytes owned
+        // by `bitmap`; on failure every created object is deleted. `SelectObject` stores the old
+        // bitmap so `Drop` restores it before deleting the DIB (never deletes a selected bitmap).
         unsafe {
             let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
             if mem_dc.is_null() {
@@ -471,12 +499,19 @@ impl DibSurface {
 
     fn as_slice_mut(&mut self) -> &mut [u8] {
         let len = self.cap_w as usize * self.cap_h as usize * 4;
+        // SAFETY: `self.bits` is the live non-null DIB pointer from `CreateDIBSection`, valid
+        // for exactly `cap_w * cap_h * 4` bytes until `Drop` deletes `bitmap`; `&mut self`
+        // guarantees unique access for the returned lifetime and `u8` needs no stronger align.
         unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
     }
 }
 
 impl Drop for DibSurface {
     fn drop(&mut self) {
+        // SAFETY: `mem_dc` and `bitmap` are live GDI handles created and owned by
+        // `DibSurface::create` (not selected/deleted elsewhere); `old_bitmap` is the object that
+        // was selected before `bitmap`, restored here without deletion. Restoring before
+        // `DeleteObject(bitmap)` avoids deleting a selected object; `DeleteDC` frees `mem_dc`.
         unsafe {
             if !self.old_bitmap.is_null() {
                 SelectObject(self.mem_dc, self.old_bitmap);
@@ -499,6 +534,12 @@ pub(crate) struct ZoomStageWindow {
 impl ZoomStageWindow {
     pub(crate) fn new() -> Option<Self> {
         let class_w = wide(ZOOM_STAGE_CLASS);
+        // SAFETY: `class_w` is a live NUL-terminated UTF-16 buffer until the block returns, and
+        // `wc` is a zeroed-then-filled WNDCLASSEXW whose class-name pointer and `WNDPROC` match
+        // its `cbSize` and stay valid for the call. `GetModuleHandleW(NULL)` returns this
+        // process's HINSTANCE; null create args are documented optionals. The `CreateWindowExW`
+        // HWND is checked for null before use; `ZoomStageWindow` holds raw HWNDs (so `!Send`),
+        // keeping creation and Drop's `DestroyWindow` on the creating UI thread.
         unsafe {
             let hinstance = winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null());
             REGISTER_CLASS.call_once(|| {
@@ -554,6 +595,10 @@ impl ZoomStageWindow {
         if self.hwnd.is_null() || main_hwnd.is_null() {
             return;
         }
+        // SAFETY: both HWNDs were checked non-null and are live windows used on the UI thread.
+        // `GetWindowLongPtrW`/`GetWindow` accept any live HWND and may return null
+        // (checked/handled); `SetWindowPos` with NOMOVE|NOSIZE|NOACTIVATE ignores x/y/cx/cy, and
+        // `insert_after` is HWND_NOTOPMOST/HWND_TOPMOST/HWND_TOP or a live `GetWindow` result.
         unsafe {
             let main_topmost =
                 (GetWindowLongPtrW(main_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize) != 0;
@@ -629,9 +674,10 @@ impl ZoomStageWindow {
         self.present(left, top, width, height)
     }
 
-    /// Re-presents the pixels already in the DIB at a new position/size without
-    /// repainting: a pure window move (same DIB size, same picture) skips the whole
-    /// CPU resample and only pays the `UpdateLayeredWindow` call.
+    /// Re-presents the DIB already painted for the same `(width, height)` at `(left, top)`
+    /// without repainting: a pure window move skips the CPU resample and only pays
+    /// `UpdateLayeredWindow`. Returns `false` if no surface or the size differs from the last
+    /// commit.
     pub(crate) fn reposition(&mut self, left: i32, top: i32, width: u32, height: u32) -> bool {
         if self.hwnd.is_null() || width == 0 || height == 0 {
             return false;
@@ -660,6 +706,12 @@ impl ZoomStageWindow {
             AlphaFormat: AC_SRC_ALPHA,
         };
 
+        // SAFETY: `self.hwnd` is the live WS_EX_LAYERED window owned by `self` (callers checked
+        // non-null), and `surface.mem_dc` is a compatible DC with a live top-down 32bpp DIB
+        // selected. `dst_pt`/`size`/`src_pt`/`blend` are initialized stack structs alive for the
+        // call; width/height are positive and within `surface`'s cap_w/cap_h (`commit` allocates
+        // them, `reposition` requires matching last_w/last_h). `ShowWindow` uses the same live
+        // HWND with a valid show command.
         unsafe {
             let ok = UpdateLayeredWindow(
                 self.hwnd,
@@ -682,12 +734,14 @@ impl ZoomStageWindow {
 
     pub(crate) fn hide(&mut self) {
         if !self.hwnd.is_null() && self.visible {
+            // SAFETY: `self.hwnd` is a live window owned by `self` (checked non-null) and
+            // `ShowWindow(SW_HIDE)` is valid on any live HWND on its owning UI thread.
             unsafe {
                 ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
         }
-        // Reclaim oversized DIB capacity when idle if allocated area is >4x last used area.
+        // Reclaim DIB capacity when idle if cap area > max(4x last used area, 512x512 px).
         if let Some(surface) = self.surface.as_ref() {
             let cap_area = u64::from(surface.cap_w).saturating_mul(u64::from(surface.cap_h));
             let used_area = u64::from(self.last_w).saturating_mul(u64::from(self.last_h));
@@ -703,6 +757,9 @@ impl Drop for ZoomStageWindow {
         self.hide();
         self.surface = None;
         if !self.hwnd.is_null() {
+            // SAFETY: `self.hwnd` is the live HWND created in `new`, exclusively owned here;
+            // `ZoomStageWindow` is !Send so this `Drop` runs on the creating UI thread, and the
+            // field is nulled immediately after so it is destroyed once.
             unsafe {
                 DestroyWindow(self.hwnd);
             }
@@ -711,7 +768,8 @@ impl Drop for ZoomStageWindow {
     }
 }
 
-/// Places `main_hwnd` directly underneath `zoom_hwnd` at `(left, top, width, height)` without activating.
+/// Places `main_hwnd` directly underneath `zoom_hwnd` at `(left, top, width, height)` without
+/// activating; a null `zoom_hwnd` behaves as `HWND_TOP`.
 pub(crate) fn place_main_under_stage(
     main_hwnd: HWND,
     zoom_hwnd: HWND,
@@ -723,6 +781,9 @@ pub(crate) fn place_main_under_stage(
     if main_hwnd.is_null() || width <= 0 || height <= 0 {
         return false;
     }
+    // SAFETY: `main_hwnd` is non-null (checked) and width/height are positive; a null
+    // `zoom_hwnd` is allowed (= HWND_TOP), otherwise it is the live stage HWND. Both are
+    // app windows driven from the UI thread; `SWP_NOACTIVATE` keeps focus unchanged.
     unsafe {
         SetWindowPos(
             main_hwnd,
@@ -740,6 +801,8 @@ pub(crate) fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
     if hwnd.is_null() {
         return None;
     }
+    // SAFETY: `hwnd` was checked non-null and `rect` is a live zeroed stack `RECT`; the call
+    // writes it on success, and the non-zero return is checked before reading fields.
     unsafe {
         let mut rect: RECT = std::mem::zeroed();
         if GetClientRect(hwnd, &mut rect) == 0 {
@@ -750,6 +813,8 @@ pub(crate) fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
 }
 
 pub(crate) fn dwm_flush() {
+    // SAFETY: `DwmFlush` takes no arguments or handles; an unavailable composition returns an
+    // error HRESULT which is ignored.
     unsafe {
         winapi::um::dwmapi::DwmFlush();
     }
@@ -758,6 +823,9 @@ pub(crate) fn dwm_flush() {
 /// Returns DWM's monotonically increasing desktop composition refresh counter (`cRefresh`),
 /// or `None` if DWM composition timing is unavailable.
 pub(crate) fn dwm_composition_refresh_count() -> Option<u64> {
+    // SAFETY: `DWM_TIMING_INFO` is a POD struct and all-zero is valid before `cbSize` is set;
+    // `DwmGetCompositionTimingInfo(NULL, &mut info)` targets desktop composition with a valid
+    // writable out pointer, and `cRefresh` is read only when the returned HRESULT >= 0.
     unsafe {
         let mut info: winapi::um::dwmapi::DWM_TIMING_INFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<winapi::um::dwmapi::DWM_TIMING_INFO>() as u32;
@@ -773,6 +841,9 @@ pub(crate) fn ensure_foreground(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    // SAFETY: `hwnd` was checked non-null and is a live window used on the UI thread. Both
+    // calls take only an HWND (or none) and `SetForegroundWindow`'s BOOL result is intentionally
+    // ignored; the OS may refuse focus, which is not UB.
     unsafe {
         if GetForegroundWindow() != hwnd {
             SetForegroundWindow(hwnd);

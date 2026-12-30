@@ -1,11 +1,10 @@
-//! Keyboard navigation across the stash grid.
-//!
-//! Left/Right walk the flat order, Up/Down jump one row at a time, Page Up/Page Down jump one
-//! visible screen, Home/End go to the first and last file, Enter opens the selection in the
-//! viewer, Delete drops it from the stash, and Shift+Delete deletes the files themselves through
-//! the usual confirmation (they go to the Recycle Bin). Ctrl+C / Ctrl+X put the selection on the
-//! clipboard. Ctrl+A selects every visible file; Ctrl+Shift+A clears the selection (Esc belongs to
-//! the menu and the window, and Ctrl+D is a text-field shortcut elsewhere in the app).
+//! Keyboard navigation across the stash grid. Defaults are `Action::Stash*` bindings (rebindable).
+//! Left/Right step the filtered flat order, Up/Down one row (`columns`), Page Up/Page Down one
+//! visible screen (`columns * rows_visible`), Home/End the first/last tile, Enter opens `selected`
+//! in the viewer, Delete removes the selection from the stash, Shift+Delete deletes the selected
+//! files through the usual confirmation (Recycle Bin). Ctrl+C/Ctrl+X copy/cut the selection;
+//! Ctrl+A selects the filtered gallery; Ctrl+Shift+A clears `selection` (Esc belongs to the menu
+//! and window; Ctrl+D is a text-field shortcut elsewhere in the app).
 
 #![allow(unused_imports)]
 
@@ -26,7 +25,7 @@ impl ImageViewer {
             return;
         }
 
-        // The filter box owns the arrows while it has focus.
+        // Any focused widget (normally the filter box) owns the keyboard; arrows would edit it.
         if ctx.memory(|memory| memory.focused().is_some()) {
             return;
         }

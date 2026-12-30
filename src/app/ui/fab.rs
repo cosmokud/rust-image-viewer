@@ -1,4 +1,4 @@
-//! Floating action button target selection.
+//! Rounded-corner convex polygon fill for transport glyphs.
 
 #![allow(unused_imports)]
 
@@ -6,9 +6,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
-    /// Filled convex polygon with softened corners. The interior is inset along
-    /// each edge and no corner discs are added, so a transport triangle keeps its
-    /// points instead of bulging into a rounded blob.
+    /// Filled convex polygon, corners softened by replacing each vertex with two points
+    /// `radius.min(edge_len * 0.5)` toward neighbours (no corner discs): no rounded-blob bulge.
     pub(crate) fn fill_round_polygon(
         painter: &egui::Painter,
         points: &[egui::Pos2],

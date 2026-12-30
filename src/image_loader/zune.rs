@@ -33,10 +33,16 @@ use zune_core::options::DecoderOptions;
 use zune_core::result::DecodingResult;
 use zune_image::image::Image as ZuneImage;
 
+/// `true` when the extension belongs to `ZUNE_STATIC_EXTENSIONS` (jpg/jpeg/png/bmp/psd); the
+/// `image` crate handles the rest (WebP fallback, ICO, TIFF).
 pub(crate) fn should_decode_static_with_zune(path: &Path) -> bool {
     extension_matches(path, ZUNE_STATIC_EXTENSIONS)
 }
 
+/// Decoder options shared by the direct fast paths and the generic zune-image path: fast
+/// mode, inflate bounded by `max_alloc_usize`, PNG animation disabled (static first frame
+/// only), JPEG output forced to RGBA, and width/height caps from the header (0 = probe
+/// failed, leave uncapped).
 pub(crate) fn static_zune_decoder_options(
     path: &Path,
     max_alloc_usize: usize,
@@ -103,8 +109,9 @@ pub(crate) fn decode_static_with_zune_limits(path: &Path) -> Result<(u32, u32, V
     decode_static_with_zune_image(path, options)
 }
 
-/// Generic `zune-image` static decode (JPEG/PNG/WebP/BMP/PSD) with the existing planar
-/// deinterleave, RGBA conversion and re-interleave.
+/// Generic `zune-image` static decode with planar deinterleave, RGBA conversion and
+/// re-interleave. The enabled codecs are JPEG/PNG/BMP/PSD only; zune-image's WebP codec is
+/// deliberately not compiled in (see Cargo.toml).
 fn decode_static_with_zune_image(
     path: &Path,
     options: DecoderOptions,
@@ -151,9 +158,10 @@ fn decode_static_with_zune_image(
     Ok((width, height, pixels))
 }
 
-/// Decodes a JPEG straight to interleaved RGBA with `zune-jpeg` using the exact options the
-/// `zune-image` path builds. Returns `Ok(None)` on anything unusual so the caller can fall
-/// back to the generic path.
+/// Decodes a JPEG straight to interleaved RGBA with `zune-jpeg` using the shared options
+/// (zune-image's JPEG codec is a re-export of the same decoder). Returns `Ok(None)` on
+/// anything unusual (non-RGBA output, missing dims, short buffer) so the caller falls back
+/// to the generic path; header and decoded dims are both budget-checked.
 pub(crate) fn decode_static_jpeg_direct(
     path: &Path,
     options: DecoderOptions,
@@ -259,8 +267,8 @@ fn expand_png_u8_to_rgba(
             if data.len() != pixels.checked_mul(3)? {
                 return None;
             }
-            // Four pixels per iteration: one 12-byte load and one 16-byte store the compiler
-            // can lower to a single shuffled vector width.
+            // Expand four RGB pixels per 12-byte chunk (one 16-byte store) so LLVM can
+            // vectorize the widening; the remainder (0-3 pixels) is handled 3 bytes at a time.
             let mut out = Vec::with_capacity(pixels * 4);
             let mut chunks = data.chunks_exact(12);
             for c in &mut chunks {

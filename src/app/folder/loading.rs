@@ -1,26 +1,30 @@
-//! Async folder-jump polling and the delayed full-screen loading modal.
+//! Async Gallery/Masonry folder-jump polling and the delayed full-screen loading modal.
 
 use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// `solo_navigation_loading_delay_ms` (u32 ms) as a Duration; also delays the Gallery/Masonry loading modal.
     pub(crate) fn folder_loading_delay(&self) -> Duration {
         Duration::from_millis(self.config.solo_navigation_loading_delay_ms as u64)
     }
 
-    /// True once a pending Gallery/Masonry folder jump has waited past the configured
-    /// Navigation loading overlay delay and the blocking modal should own the screen.
+    /// True once the pending jump has waited `folder_loading_delay()`; from then on the modal blocks viewer input.
     pub(crate) fn folder_loading_overlay_visible(&self) -> bool {
         self.pending_folder_navigation
             .as_ref()
             .is_some_and(|pending| pending.started_at.elapsed() >= self.folder_loading_delay())
     }
 
+    /// Drop the pending jump; previous folder/list/scroll stay untouched (nothing applied yet).
+    /// Returns true if one was pending.
     pub(crate) fn cancel_pending_folder_navigation(&mut self) -> bool {
         self.pending_folder_navigation.take().is_some()
     }
 
-    /// Apply a finished background folder scan, or drop it if the request was superseded.
+    /// Apply a finished background folder scan. Disconnect, a mismatched directory, a mode that
+    /// left Gallery/Masonry, or an empty scan all drop the request (empty scan sets error_message);
+    /// elapsed wait is recorded once a result lands, and every consumed-result path repaints.
     pub(crate) fn poll_pending_folder_navigation(&mut self, ctx: &egui::Context) {
         let try_result = match self.pending_folder_navigation.as_ref() {
             Some(pending) => pending.receiver.try_recv(),
@@ -43,6 +47,7 @@ impl ImageViewer {
         self.perf_metrics
             .record(Metric::MediaIndexAsyncScanMs, pending.started_at.elapsed());
 
+        // Stale result (user jumped elsewhere or left Gallery/Masonry): drop without caching/applying.
         if result.directory != pending.directory || !self.mode().is_masonry() {
             ctx.request_repaint();
             return;
@@ -69,8 +74,9 @@ impl ImageViewer {
         ctx.request_repaint();
     }
 
-    /// Full-screen dim + centered loading card with a Back button that cancels the jump and
-    /// leaves the previous folder/list/scroll exactly as it was.
+    /// Full-screen dim + centered loading card; Back click or Escape cancels the pending jump and
+    /// leaves the previous folder/list/scroll untouched. Order::Tooltip + a click_and_drag
+    /// allocate_rect make the overlay swallow pointer input aimed at the viewer underneath.
     pub(crate) fn draw_folder_loading_overlay(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_folder_navigation.as_ref() else {
             return;

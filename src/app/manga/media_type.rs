@@ -1,4 +1,4 @@
-//! Manga media classification and dimension caching.
+//! Manga media-type classification, loader dimension-cache updates, and strip-entry state prep.
 
 #![allow(unused_imports)]
 
@@ -6,6 +6,13 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Classify the currently viewed media and record `(w, h, MangaMediaType)` in the loader's
+    /// index-keyed dimension cache. Returns whether the entry changed.
+    ///
+    /// False without a loader, missing dims/type, or while masonry's authoritative dimension
+    /// lock is active. Video guard: a smaller-pixel Video entry with the same aspect (<= 0.01)
+    /// never replaces a cached Video entry (probe/coded dimensions can come in below the
+    /// display dimensions and must not shrink the layout).
     pub(crate) fn cache_current_media_dimensions_for_manga(
         &mut self,
         current_media_dims: Option<(u32, u32)>,
@@ -54,9 +61,14 @@ impl ImageViewer {
         false
     }
 
+    /// Prepare state for entering strip/masonry (callers must already be fullscreen; the
+    /// `EnterStrip` transition asserts it). Captures the strip-entry placeholder, stops wheel
+    /// scroll/autoscroll and GIF seek, pauses masonry metadata preload (masonry layout) or resets
+    /// it (other layouts), transitions to strip, enables the metadata cache, stops fullscreen
+    /// video playback/anim streaming, resets manga video user prefs, and ensures the loader.
     pub(crate) fn prepare_enter_manga_mode_state(&mut self, current_media_type: Option<MediaType>) {
         // Strip is fullscreen-only: `Mode::Strip` reports `is_fullscreen()`, so the window must
-        // already be fullscreen here. All three callers are gated on it; `ModeState` asserts it.
+        // already be fullscreen here. Production callers are gated on it; `ModeState` asserts it.
         self.set_strip_entry_placeholder_from_current_media(current_media_type);
         self.stop_manga_wheel_scroll();
         self.stop_manga_autoscroll();

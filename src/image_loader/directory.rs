@@ -31,7 +31,14 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_image::image::Image as ZuneImage;
 
-/// Get all media files (images and videos) in the same directory as the given path
+/// List the directory containing `path` (or `path` itself when it is a directory): supported
+/// media files (images, videos, RAW extensions), subdirectories, symlinked dirs and `.lnk`
+/// folder shortcuts that resolve to a directory. A synthetic parent entry
+/// (`FOLDER_UP_ENTRY_NAME`) is prepended when the directory has a parent and no real entry
+/// carries that name. Non-recursive (`max_depth(1)`).
+///
+/// Sort order: parent entry first, then folders, then files; `natord::compare` on the file
+/// name within each group (non-UTF-8 names compare as `""`). Unstable parallel sort.
 pub fn get_media_in_directory(path: &Path) -> Vec<PathBuf> {
     let directory = if path.is_dir() {
         path.to_path_buf()
@@ -88,6 +95,7 @@ pub fn get_media_in_directory(path: &Path) -> Vec<PathBuf> {
         }
     }
 
+    // Parent entry first, then folders before files, natural order within each group.
     media.par_sort_unstable_by(|a, b| {
         let a_name = a
             .path

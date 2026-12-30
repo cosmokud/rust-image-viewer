@@ -5,7 +5,8 @@
 use crate::app::*;
 use crate::prelude::*;
 
-/// Longest side a stash preview texture is downscaled to before upload.
+/// Longest side of the CPU-uploaded fallback texture; the GPU-surface path instead requests
+/// bounds from `max_video_output_side(max_texture_side)`.
 pub(crate) const STASH_PREVIEW_TEXTURE_SIDE: u32 = 720;
 
 impl ImageViewer {
@@ -35,6 +36,8 @@ impl ImageViewer {
         is_supported_video(hovered.as_path()).then_some(hovered)
     }
 
+    /// Switches the single hover player to `stash_hovered_video_path()` (tearing down the old
+    /// player and GPU surface on a change), then polls and uploads.
     pub(crate) fn update_stash_video_preview(&mut self, ctx: &egui::Context) {
         let target = self.stash_hovered_video_path();
         if target != self.stash.preview.requested_path {

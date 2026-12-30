@@ -1,4 +1,5 @@
-//! Priority shortcuts (video, marked files).
+//! Shortcut binding tests (key/mouse/wheel), main-key vs numpad separation,
+//! wheel-step config interpretation, discrete scroll ticks and mouse hold-to-repeat.
 
 #![allow(unused_imports)]
 
@@ -6,7 +7,9 @@ use crate::app::*;
 use crate::prelude::*;
 
 /// Per-axis wheel interpretation from config: power multiplier, per-event clamp,
-/// trackpad points-per-tick, and app-side direction flip.
+/// trackpad points-per-tick, and app-side direction flip. `apply` clamps to +/-max
+/// steps (0.5..=100, fallback 6.0) before multiplying by power (0.05..=100, fallback
+/// 1.0) and flipping; `points_per_tick` is consumed by the caller's normalizer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WheelAxisTuning {
     pub power: f32,
@@ -37,8 +40,9 @@ impl WheelAxisTuning {
     }
 }
 
-/// One frame's raw wheel travel in detents (1.0 = one physical notch), split by axis
-/// and held modifier. Positive is up (vertical) / right (horizontal).
+/// One frame's wheel travel in detents (1.0 = one physical notch), split by axis
+/// and the modifier set carried on each wheel event. Positive is up (vertical) /
+/// right (horizontal) after the per-axis clamp, power and direction flip.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WheelSteps {
     pub y: f32,
@@ -135,7 +139,8 @@ impl WheelSteps {
         .any(|value| *value != 0.0)
     }
 
-    /// Signed magnitude of one modifier bucket in `direction`'s positive axis.
+    /// Magnitude (> 0) of the modifier bucket's travel along `direction` (Up/Right
+    /// need positive y/x, Down/Left negative), or None when not scrolled that way.
     fn magnitude(&self, direction: ScrollDirection, modifiers: ShortcutModifier) -> Option<f32> {
         let y = self.y_for(modifiers);
         let x = self.x_for(modifiers);
@@ -148,9 +153,10 @@ impl WheelSteps {
         }
     }
 
-    /// Signed magnitude of this frame's wheel travel in the positive direction of
-    /// `binding`'s token (`ScrollDown`/`ScrollLeft` match their negative axes), or None
-    /// when the binding is not a wheel token or its direction was not scrolled.
+    /// Magnitude (> 0) of this frame's travel in `binding`'s token direction
+    /// (`ScrollDown`/`ScrollLeft` match the negative axes), or None when `binding` is
+    /// not a wheel token or was not scrolled that way. `wheel_action_steps` re-applies
+    /// the action's own sign.
     pub(crate) fn token_magnitude(&self, binding: &InputBinding) -> Option<f32> {
         let (direction, modifiers) = match binding {
             InputBinding::ScrollUp => (ScrollDirection::Up, ShortcutModifier::NONE),
@@ -173,15 +179,17 @@ impl WheelSteps {
 }
 
 impl ImageViewer {
-    /// True while the Settings → Shortcuts "Capture Input" modal is armed. All other
-    /// app shortcuts (viewer, Stash, Settings dialog) are disabled until it closes so
-    /// the keys pressed for a binding cannot fire anything else.
+    /// True while a settings row's "Capture Input" capture is armed (row menu →
+    /// Capture Input, `settings.capture`). Viewer, Stash, marked-file, history and
+    /// Settings-dialog shortcut paths check this so keys pressed for a binding cannot
+    /// fire anything else until it closes.
     pub(crate) fn input_capture_active(&self) -> bool {
         self.settings.capture.is_some()
     }
 
-    /// Is the main-keyboard `key` pressed without the press coming from its
-    /// numpad counterpart (egui merges both into the same `Key`)?
+    /// Is the main-keyboard `key` pressed without the press coming from its numpad
+    /// counterpart (egui merges both into the same `Key`)? Includes key-repeat frames
+    /// (`input.key_pressed` counts repeats); false during input capture.
     pub(crate) fn main_key_pressed(&self, key: egui::Key, input: &egui::InputState) -> bool {
         if self.input_capture_active() {
             return false;
@@ -203,6 +211,7 @@ impl ImageViewer {
                 .any(|numpad| numpad.matches_egui_key(key) && self.numpad_input.down(*numpad))
     }
 
+    /// Single-key press test: `Main` excludes numpad presses, `Numpad` reads the hook.
     pub(crate) fn shortcut_key_pressed(&self, key: ShortcutKey, input: &egui::InputState) -> bool {
         if self.input_capture_active() {
             return false;
@@ -233,9 +242,10 @@ impl ImageViewer {
         }
     }
 
-    /// Applies the configured power multiplier and direction flip to a signed wheel
-    /// amount on one axis. This is the single interpretation point for smooth-scroll,
-    /// synthesized zoom-delta, and raw Win32 wheel paths that bypass event extraction.
+    /// Applies one axis's `WheelAxisTuning::apply` (per-event clamp, power multiplier,
+    /// direction flip) to a signed wheel amount; returns 0.0 for zero/non-finite input.
+    /// Single interpretation point for smooth-scroll deltas, synthesized zoom-deltas,
+    /// and raw Win32 wheel paths (raw delta / 120.0) that bypass event extraction.
     pub(crate) fn interpreted_wheel_delta(&self, vertical: bool, steps: f32) -> f32 {
         if !steps.is_finite() || steps == 0.0 {
             return 0.0;
@@ -243,13 +253,13 @@ impl ImageViewer {
         self.wheel_axis_tuning(vertical).apply(steps)
     }
 
-    /// Extracts one frame's raw wheel travel into per-axis, per-modifier detent steps.
-    /// Positive values are up (vertical) / right (horizontal), matching the signs of
-    /// `ScrollUp` and `ScrollRight`. Modifier events are split into every ctrl/shift/alt
-    /// combination so every wheel binding (including multi-modifier combos) can be
-    /// evaluated from the same buckets. Each axis applies its own trackpad
-    /// points-per-tick, per-event max-step clamp, power multiplier, and direction flip
-    /// from config.
+    /// Extracts this frame's `Event::MouseWheel` events into per-axis, per-modifier
+    /// detent steps: positive is up (vertical) / right (horizontal), matching
+    /// `ScrollUp`/`ScrollRight`. Each event is bucketed by its own carried ctrl/shift/
+    /// alt flags (all 8 combinations) so every wheel binding reads the same buckets,
+    /// and each axis applies its own config tuning (points-per-tick via `normalize`,
+    /// then clamp, power and flip in `WheelAxisTuning::apply`). Zero/non-finite deltas
+    /// and non-finite normalized values are skipped.
     pub(crate) fn wheel_steps_from_input(
         &self,
         input: &egui::InputState,
@@ -286,9 +296,10 @@ impl ImageViewer {
         wheel
     }
 
-    /// Signed wheel amount for an action's bound wheel tokens this frame: positive for
-    /// the up/right/in direction (ScrollUp, PanUp, PanRight, ZoomIn, ...) and negative
-    /// for the opposite direction. Actions without a matching wheel binding return 0.
+    /// Signed wheel amount for an action's bound wheel tokens this frame: sums the
+    /// token magnitudes (each in the token's own direction), then negates for
+    /// down/left/zoom-out actions (`MangaScrollDown`, `PanLeft`, `ZoomOut`, ...).
+    /// Positive means up/right/in; actions with no matching wheel binding return 0.
     /// This is what makes `scroll_left`/`scroll_right` interchangeable with
     /// `scroll_up`/`scroll_down` on every wheel-driven action.
     pub(crate) fn wheel_action_steps(&self, wheel: &WheelSteps, action: Action) -> f32 {
@@ -358,6 +369,12 @@ impl ImageViewer {
         (up, down)
     }
 
+    /// Trigger test for one binding; modifier variants compare the caller-supplied
+    /// `ctrl`/`shift`/`alt` exactly. Keys exclude numpad presses; plain mouse gestures
+    /// need no modifiers, `MouseWithModifiers` compares the passed flags (not
+    /// `input.modifiers`). Plain `Scroll*` only tests `smooth_scroll_delta`'s sign after
+    /// config flip (modifiers ignored); modified wheel tokens always return false here
+    /// (see `wheel_steps_from_input`). False during input capture.
     pub(crate) fn binding_triggered(
         &self,
         binding: &InputBinding,
@@ -447,6 +464,10 @@ impl ImageViewer {
         }
     }
 
+    /// Held test for one binding; modifier variants compare the caller-supplied
+    /// `ctrl`/`shift`/`alt` exactly. Keys use `main_key_down`, numpad keys the hook's
+    /// `down` mask; single-click mouse bindings read egui's `button_down`. Multi-click
+    /// and all wheel tokens return false. False during capture.
     pub(crate) fn binding_down(
         &self,
         binding: &InputBinding,
@@ -557,6 +578,7 @@ impl ImageViewer {
         }
     }
 
+    /// Static mouse-only held test reading `input.modifiers`; no capture check here.
     pub(crate) fn mouse_binding_down(binding: &InputBinding, input: &egui::InputState) -> bool {
         let held = Self::mouse_binding_modifiers(input);
         match binding {
@@ -582,6 +604,7 @@ impl ImageViewer {
         }
     }
 
+    /// Static mouse-only trigger test reading `input.modifiers`; no capture check here.
     pub(crate) fn mouse_binding_triggered(
         binding: &InputBinding,
         input: &egui::InputState,
@@ -622,6 +645,10 @@ impl ImageViewer {
         }
     }
 
+    /// Hold-to-repeat for a mouse-bound page/prev/next action: false on the `pressed`
+    /// frame (arms the first repeat after `MANGA_PAGE_NAV_REPEAT_INITIAL_DELAY_MS`),
+    /// true once per `MANGA_PAGE_NAV_REPEAT_INTERVAL_MS` while held, cleared on release;
+    /// schedules `ctx.request_repaint_after` so the repeat wakes the idle window.
     pub(crate) fn manga_page_mouse_repeat_trigger(
         repeat_at: &mut Option<Instant>,
         mouse_down: bool,

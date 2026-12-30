@@ -1,4 +1,4 @@
-//! Animated (GIF/WebP) playback timing helpers.
+//! Animated-image classification (GIF/WebP/APNG), custom-FPS defaults/sync, and probe cache.
 
 #![allow(unused_imports)]
 
@@ -19,12 +19,12 @@ impl ImageViewer {
     }
 
     pub(crate) fn path_uses_animated_fps_override(path: &Path) -> bool {
-        // Extension-based on purpose: this is consulted per UI frame, and only ever
-        // consulted for images that already decoded as animated (PNG included — a static
-        // PNG never reaches the animated seekbar this gates).
+        // Extension-only (no probe), per UI frame: seekbars gate on `is_animated` (PNG included
+        // — static PNGs never reach them), but `update_texture`'s FPS sync also calls this.
         Self::path_is_webp(path) || Self::path_is_gif(path) || Self::path_is_png(path)
     }
 
+    /// Default custom FPS: clamped rounded average, else 12 (GIF) or 30.
     pub(crate) fn animated_media_default_custom_fps(
         path: &Path,
         frame_count: usize,
@@ -50,6 +50,7 @@ impl ImageViewer {
     ) -> u32 {
         let default_fps =
             Self::animated_media_default_custom_fps(path, frame_count, total_duration_ms);
+        // Reset only on path change: streamed frame/duration growth must not clobber the user's FPS.
         let should_reset_for_new_media = self
             .webp_fps_custom_media_path
             .as_ref()
@@ -87,6 +88,7 @@ impl ImageViewer {
             return true;
         }
 
+        // GIF assumed animated without I/O; WebP/PNG cached per file stamp so rewritten files re-probe.
         let probe = if Self::path_is_webp(path) {
             LoadedImage::is_animated_webp as fn(&Path) -> bool
         } else if Self::path_is_png(path) {
@@ -119,6 +121,7 @@ impl ImageViewer {
             return false;
         }
 
+        // GIF/WebP/PNG trust the path probe (visible frame may be stale); others use decoded state.
         if let Some(path) = self.current_media_path() {
             if Self::path_is_gif(path.as_path())
                 || Self::path_is_webp(path.as_path())

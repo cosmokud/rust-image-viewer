@@ -1,4 +1,5 @@
-//! Window geometry, displays, fullscreen and dragging.
+//! Window geometry, display/monitor queries, fullscreen and floating layout, drag, startup
+//! reveal and title helpers.
 
 #![allow(unused_imports)]
 

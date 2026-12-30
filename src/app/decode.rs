@@ -1,11 +1,12 @@
-//! Decoder preferences, filter choice and texture upload policy inputs.
+//! Upload-policy inputs, decoder preferences, egui shortcut defaults, and startup init.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
-/// First policy inputs: config filters + mipmap masters, no display-size or nav hints.
+/// Config-only policy inputs (filters + hardware-gated mipmap masters); callers fill in
+/// `display_min_side`, `navigation_active`, and `frame_budget_tight` (all neutral here).
 pub(crate) fn base_upload_policy_inputs(
     viewer: &ImageViewer,
 ) -> crate::texture_upload::PolicyInputs {
@@ -77,14 +78,13 @@ pub(crate) fn even_video_dimension(value: f64, source_limit: u32) -> u32 {
 
 /// Largest video surface the native-resolution GPU path may be asked for, per side.
 ///
-/// `d3d12upload`/`d3d12convert` accept a 4096x6216 H.264 stream and then deliver no sample at
-/// all: the zero-copy pipeline plays nothing and the decoder-demotion retry spends its whole
-/// budget on it (measured with `--probe-gpu-play`, see `probe_gpu.rs`). The same file decodes
-/// at 2698x4096 through the CPU `videoscale`/`videoconvert` path. Capping the requested side
-/// here keeps every video that fits (4096x2160 included) on zero-copy at native resolution and
-/// scales only what the GPU path cannot carry.
-///
-/// The bound is also what keeps a 25 MP frame from becoming a 101 MiB GPU texture per buffer.
+/// `d3d12upload`/`d3d12convert` accept a 4096x6216 H.264 stream and deliver no sample:
+/// zero-copy plays nothing and the decoder-demotion retry burns its whole budget on it
+/// (measured with `--probe-gpu-play`, see `probe_gpu.rs`); the same file decodes at 2698x4096
+/// through CPU `videoscale`/`videoconvert`. Capping the side keeps every fitting video
+/// (4096x2160 included) on zero-copy at native resolution, and scales only what the GPU path
+/// cannot carry. It also caps the BGRA texture at 4096x4096 (64 MiB per buffer) instead of
+/// the ~97 MiB (101.8 MB) a 25 MP 4096x6216 frame would take.
 pub(crate) const MAX_VIDEO_GPU_SIDE: u32 = 4096;
 
 /// The adapter limit, capped at [`MAX_VIDEO_GPU_SIDE`], for callers that request native video
@@ -116,14 +116,11 @@ pub(crate) fn video_output_dimensions_for_bounds(
     ))
 }
 
-/// Turn off egui's built-in keyboard shortcuts that are not part of this app's
-/// configurable binding table. Without this:
-/// - `Ctrl+Q` sends `ViewportCommand::Close` (egui's default `quit_shortcuts`, shown
-///   as Cmd+Q/Ctrl+Q), closing the focused window / app even while capturing a binding.
-/// - `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` rescale the whole egui UI
-///   (`zoom_with_keyboard`), colliding with image zoom / `reset_zoom` bindings and
-///   changing the UI scale while capturing.
-/// Exit stays an explicit `Action::Exit` binding (`ctrl+w`, `escape` by default).
+/// Clears egui's built-in global shortcuts that are not in this app's binding table:
+/// `quit_shortcuts` (default `Cmd/Ctrl+Q` sends `ViewportCommand::Close`, closing the window
+/// even mid-capture) and `zoom_with_keyboard` (`Cmd/Ctrl+Plus`/`Minus`/`0` rescale the whole
+/// UI, colliding with image zoom/`reset_zoom`). Exit stays an explicit `Action::Exit` binding
+/// (`ctrl+w`, `escape` by default).
 pub(crate) fn disable_egui_default_shortcuts(ctx: &egui::Context) {
     ctx.options_mut(|opt| {
         opt.quit_shortcuts.clear();
@@ -153,6 +150,9 @@ impl ImageViewer {
         detect_video_acceleration_capabilities().hardware_decode_available
     }
 
+    /// `(prefer_hardware_decode, disable_hardware_decode, enable_d3d12_decode)`.
+    /// Hardware acceleration off -> `(false, true, false)`. `disable` is returned raw (callers
+    /// give it precedence); `d3d12` also requires `config.enable_d3d12` and cached `gstd3d12`.
     pub(crate) fn effective_video_decoder_preferences(&self) -> (bool, bool, bool) {
         if !self.use_hardware_acceleration_enabled() {
             return (false, true, false);
@@ -185,8 +185,10 @@ impl ImageViewer {
         self.config.manga_mipmap_video_thumbnails && self.config.use_hardware_acceleration
     }
 
-    /// Create new viewer with an image path
-    /// `start_visible`: true if window was created visible (no-file), false if hidden (media)
+    /// Creates the viewer and runs `init_viewer`; the Windows overload also stores the
+    /// single-instance `file_receiver`. `start_visible`: true when the window starts visible
+    /// (no file, unknown type, or video without GStreamer), false when it stays cloaked/hidden
+    /// until the first frame (image/video launch).
     #[cfg(target_os = "windows")]
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
@@ -236,16 +238,15 @@ impl ImageViewer {
             });
         }
 
-        // If window started visible, mark it as shown already
+        // A window created visible skips the startup hide/reveal path.
         viewer.startup_window_shown = start_visible;
 
-        // Mark the start of the hidden startup period.
+        // Starts the 2 s `startup_ready_to_show` warm-up budget (also for visible launches).
         viewer.startup_hide_started_at = Instant::now();
 
-        // Determine the maximum texture size supported by the active wgpu device;
-        // oversized textures can trigger wgpu validation errors. Read before the scaling
-        // warm-up below: the startup scaling prediction needs the same texture budget the
-        // prewarm decode used.
+        // Device texture-side limit (oversized uploads fail wgpu validation). Queried before
+        // the scaling warm-up so `predicted_startup_scaling_tier` uses the same
+        // `max_texture_side` the image load will; < 512 means "unknown" -> 8192.
         let queried_max_texture_side = cc
             .wgpu_render_state
             .as_ref()
@@ -255,9 +256,10 @@ impl ImageViewer {
         // Fall back to a modern-safe default when the backend cannot report limits.
         viewer.max_texture_side = queried_max_texture_side.unwrap_or(8192);
 
-        // Predict which scaling pipeline tier the startup image will draw with so a heavy
-        // (Lanczos3 / Lanczos2) FXC compile can run in the background alongside the fast-tier
-        // compile instead of synchronously on the first scaled frame.
+        // Predict the startup image's scaling tier under the floating layout so a heavy
+        // Lanczos3/Lanczos2 FXC compile runs alongside the fast-tier compile instead of
+        // synchronously on the first scaled frame. A wrong prediction (e.g. startup fullscreen)
+        // only misses the warm-up; `ensure_heavy_pipeline` still builds the tier lazily on demand.
         let warm_scaling_tier = path.as_ref().map_or(
             crate::wgpu_shaders::scaling::ScalingPipelineTier::Fast,
             |path| {
@@ -270,24 +272,26 @@ impl ImageViewer {
             },
         );
 
-        // Capture egui-wgpu render state and register custom WGSL scaling, NV12, and D3D zero-copy pipelines.
+        // Capture egui-wgpu render state; warm the scaling pipeline, log the adapter, and arm
+        // device-loss diagnostics before frame 1.
         viewer.wgpu_render_state = cc.wgpu_render_state.clone();
         if let Some(ref render_state) = viewer.wgpu_render_state {
             // Compile the fast-tier scaling pipeline on a worker thread now that the device
-            // exists, while the window is still hidden: the first painted image never blocks
-            // on FXC, and `paint_scaled_image` falls back to egui's quad until it lands. When
-            // the startup draw is predicted to need Lanczos, its pipeline is compiled on a
-            // concurrent heavy warm-up thread using the same layout handles.
+            // exists, while the window is still hidden: the first painted image never blocks on
+            // FXC, and `paint_scaled_image` falls back to egui's quad until it lands. A predicted
+            // Lanczos startup draw also spawns a concurrent heavy warm-up using the same layouts.
             let wake_ctx = cc.egui_ctx.clone();
             crate::wgpu_shaders::scaling::start_fast_scaling_warmup(
                 render_state,
                 move || wake_ctx.request_repaint(),
                 warm_scaling_tier,
             );
-            // The backend decides whether the zero-copy D3D12 interop and the DXGI diagnostics
-            // are available at all, and the two backends fail differently; name it in the log
-            // before the first frame.
+            // Name the active backend before frame 1: zero-copy D3D12 interop and the DXGI
+            // diagnostics only exist on DX12, and Vulkan/GL fail differently.
             let info = render_state.adapter.get_info();
+            // SAFETY: `as_hal` only lends the HAL device behind a guard; it is checked with
+            // `is_some()` and dropped immediately without being touched or retained, and the
+            // wgpu device outlives the call, so no wgpu-hal safety requirement is relied on.
             let dx12 =
                 unsafe { render_state.device.as_hal::<eframe::wgpu::hal::api::Dx12>() }.is_some();
             crate::diag::write_line(&format!(
@@ -298,35 +302,33 @@ impl ImageViewer {
                 dx12,
                 render_state.device.limits().max_texture_dimension_2d
             ));
-            // Custom scaling, NV12, and D3D zero-copy video pipelines all initialize lazily on
-            // first use inside their respective upload/prepare paths so startup does not block
-            // Frame 1 compiling unused WGSL shaders.
+            // NV12 and D3D zero-copy video pipelines initialize lazily on first use in their
+            // upload/prepare paths, so frame 1 does not compile unused WGSL shaders.
+            // `device_loss::install` arms the device-lost callback and OOM capture.
             crate::app::device_loss::install(render_state);
         }
 
-        // Configure visuals for both Dark and Light OS themes up front. Neither carries the
-        // viewer canvas background in `window_fill`/`panel_fill`: egui fills default-framed
-        // popups, menus, and tooltips from `window_fill`, so copying `background_rgb` there
-        // leaked the canvas colour into the hamburger menu, breadcrumb popups, and tooltips in
-        // dark mode. The main viewer CentralPanel paints `self.background_color32()` explicitly.
+        // Install both theme visual sets up front: neither puts `background_rgb` into
+        // `window_fill`/`panel_fill` (egui's default popup/menu/tooltip frames fill from
+        // `window_fill`, which leaked the canvas colour into chrome in dark mode); the viewer's
+        // `CentralPanel` paints `background_color32()` explicitly.
         install_viewer_visuals(&cc.egui_ctx);
         cc.egui_ctx
             .set_theme(viewer.config.theme.to_egui_theme_preference());
 
-        // egui keeps the *native* window theme in sync with its theme preference by snapping
-        // the window with `ViewportCommand::SetTheme`, which lands in winit's
-        // `SetWindowCompositionAttribute(WCA_USEDARKMODECOLORS)` — a different switch from the
-        // DWM attribute this app sets for its detached windows. Both are honoured, whichever
-        // ran last wins, and egui re-sends one per viewport on every pass, so a themed caption
-        // bar flips back to the OS theme continuously. The app owns the native frame theme
-        // itself (`windows_env::set_window_dark_titlebar`, per frame, per detached window),
-        // so the automatic sync is turned off here.
+        // Turn off egui's automatic per-viewport theme sync: it drives winit's `try_theme`
+        // (`SetWindowTheme` + `SetWindowCompositionAttribute(WCA_USEDARKMODECOLORS)`, not the
+        // DWM `DWMWA_USE_IMMERSIVE_DARK_MODE` attribute), and winit never records the app's
+        // preferred theme, so its `WM_SETTINGCHANGE` handler re-themes every window to the OS
+        // theme. The app owns the native frame itself (`windows_env::set_window_dark_titlebar`,
+        // per frame per window, writing all three switches and repairing after WM_SETTINGCHANGE).
         cc.egui_ctx.options_mut(|opt| {
             opt.sync_window_theme = false;
         });
         disable_egui_default_shortcuts(&cc.egui_ctx);
 
-        // Give users a Windows-grade forgiving double-click detection window and click radius.
+        // Initial input options: config grace period and a 12 px click radius (egui defaults
+        // 0.3 s / 6 px); `app_loop` re-clamps the delay to 0.1..1.5 s and pins the radius.
         cc.egui_ctx.options_mut(|opt| {
             opt.input_options.max_double_click_delay = viewer.config.double_click_grace_period;
             opt.input_options.max_click_dist = 12.0;
@@ -374,10 +376,10 @@ impl ImageViewer {
         }
 
         if let Some(path) = path {
-            // Startup image prewarm: wake this thread as soon as the prewarm thread sends a
-            // result, then seed the RAM dimension memo from the probe it already ran so
-            // `solo_target_texture_side_for_path(..., true)` is a memo hit (no UI-thread
-            // `lod_sync_probe`). The metadata cache stays disabled: nothing was written.
+            // Prewarm handoff: wake the UI when the prewarm result lands; seed the RAM dimension
+            // memo from its probe so `solo_target_texture_side_for_path(..., true)` is a memo hit
+            // (no UI-thread `lod_sync_probe`). The metadata cache is off at startup, so the probe
+            // record enqueue is a no-op; `load_image` below consumes (or discards) the handoff.
             let egui_ctx = cc.egui_ctx.clone();
             let wake: MediaLoadWakeCallback = Arc::new(move || egui_ctx.request_repaint());
             if crate::app::startup_prewarm::register_prewarm_wake_callback(&path, wake) {
@@ -385,7 +387,7 @@ impl ImageViewer {
             }
             let _ = crate::app::startup_prewarm::seed_dim_memo_from_prewarm(viewer, &path);
             viewer.load_image(&path);
-            // Consumed by the load above (adopted or rejected); never leave it stale.
+            // The load adopts or rejects it (early exits discard it too); never leave it stale.
             crate::app::startup_prewarm::discard();
         }
     }

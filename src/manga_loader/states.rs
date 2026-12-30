@@ -35,14 +35,14 @@ use std::time::{Duration, Instant};
 /// What happened to a dimension chunk hand-off.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DimSend {
-    /// Accepted by the channel.
     Flushed,
-    /// Channel still full: the chunk is queued for the next pass, never dropped.
+    /// Channel full: parked for the next pass (dropped only on disconnect).
     Parked,
+    /// Receiver gone: the chunk (and parked queue) is dropped.
     Disconnected,
 }
 
-/// Decode-queue waits above this are worth a diag line: a fast probe should never queue long.
+/// Queue wait above which the coordinator emits a `decode-queue` diag trace.
 pub(crate) const DECODE_QUEUE_WAIT_TRACE: Duration = Duration::from_millis(100);
 
 /// Decode wall time above which the diag forensics line names the file.
@@ -54,7 +54,7 @@ pub(crate) const PRELOAD_RETRY_BASE_DELAY_MS: u64 = 250;
 /// Cap retry backoff so visible items recover quickly once they come into view.
 pub(crate) const PRELOAD_RETRY_MAX_DELAY_MS: u64 = 4000;
 
-/// Stop retrying media that repeatedly fails to decode; broken GIFs should not spin forever.
+/// Retry ceiling for failed decodes; images stay blocked, videos re-open via `VIDEO_THUMBNAIL_REVIVE_*`.
 pub(crate) const PRELOAD_RETRY_MAX_ATTEMPTS: u8 = 3;
 
 /// Video thumbnails are a preview, not a requirement: a video whose first frame cannot be decoded
@@ -67,20 +67,19 @@ pub(crate) const VIDEO_THUMBNAIL_REVIVE_MAX_DELAY: Duration = Duration::from_sec
 
 pub(crate) const VIDEO_THUMBNAIL_REVIVE_MAX: u32 = 2;
 
-/// Verification re-reads allowed for a file that keeps failing at the *same* stamp.
-/// A GIF that decodes but cannot be rendered keeps failing until it is rewritten, and the
-/// file stamp is the only re-arm signal there is: one re-read per this interval, only for
-/// failed indices, keeps the tile dead on every frame in between.
+/// Minimum interval between `FileStamp` re-reads for an index at the retry ceiling
+/// (`rearm_failed_indices`). A rewritten file re-arms on the first recheck after this; an
+/// unchanged corrupt file costs one stat per interval and is never re-decoded in between.
 pub(crate) const FAILED_STAMP_RECHECK: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RetryState {
     pub(crate) attempts: u8,
     pub(crate) next_retry_at: Instant,
-    /// Shape of the file when it failed. A rewritten file re-arms the index immediately;
-    /// while the stamp is unchanged the tile stays dead (no frame-by-frame re-decode).
+    /// Latest known file stamp (`None` inherits prior); checked at most once per
+    /// `FAILED_STAMP_RECHECK` at the ceiling; a changed stamp re-arms, unchanged stays dead.
     pub(crate) stamp: Option<FileStamp>,
-    /// Last time the stamp of a stamp-blocked index was re-read.
+    /// Stamp-recheck rate limiter (failure time or last ceiling recheck).
     pub(crate) stamp_checked_at: Instant,
 }
 
@@ -96,18 +95,21 @@ pub(crate) struct ProbeBlockedState {
 }
 
 impl ProbeBlockedState {
-    /// Consecutive misses that only slow the probe down; there is deliberately no ceiling.
+    /// Consecutive misses cap; pacing never stops (backoff saturates at `MAX_DELAY`) and never
+    /// spends the retry budget.
     pub(crate) const MISS_LIMIT: u32 = 16;
 
     pub(crate) const BASE_DELAY: Duration = Duration::from_millis(250);
 
     pub(crate) const MAX_DELAY: Duration = Duration::from_millis(2500);
 
+    /// Arm `next_probe_at` from the current miss count, then increment it (capped at `MISS_LIMIT`).
     pub(crate) fn note_miss(&mut self, now: Instant) {
         self.next_probe_at = now + Self::backoff_for_misses(self.misses);
         self.misses = self.misses.saturating_add(1).min(Self::MISS_LIMIT);
     }
 
+    /// `BASE_DELAY << min(misses, 4)`, capped at `MAX_DELAY` (250, 500, 1000, 2000, 2500 ms).
     pub(crate) fn backoff_for_misses(misses: u32) -> Duration {
         let factor = 1u64 << misses.min(4);
         Self::BASE_DELAY
@@ -128,6 +130,7 @@ pub(crate) struct VideoReviveState {
 }
 
 impl VideoReviveState {
+    /// Count the revive (capped) and arm the next window from `delay_for_revives(revives - 1)`.
     pub(crate) fn note_revive(&mut self, now: Instant) {
         self.revives = self
             .revives
@@ -136,6 +139,7 @@ impl VideoReviveState {
         self.next_revive_at = now + Self::delay_for_revives(self.revives.saturating_sub(1));
     }
 
+    /// `BASE_DELAY << min(revives, 3)`, capped at `MAX_DELAY` (1s, 2s, 4s, 8s -> 10s cap).
     pub(crate) fn delay_for_revives(revives: u32) -> Duration {
         let factor = 1u64 << revives.min(3);
         VIDEO_THUMBNAIL_REVIVE_BASE_DELAY
