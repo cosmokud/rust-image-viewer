@@ -2795,6 +2795,35 @@ pub(crate) fn settings_tab_strip_puts_image_left_of_video() {
     assert_eq!(SettingsTabSlot::Tab(SettingsTab::Image).label(), "IMAGE");
 }
 
+/// Work areas shorter than `SETTINGS_WINDOW_MIN_SIZE.y / 0.9` (~444 px) used to make the
+/// settings-window height `clamp` invert and panic; the floor now caps at 90% of the work area.
+#[test]
+pub(crate) fn settings_window_size_survives_short_work_areas() {
+    let ctx = egui::Context::default();
+    // One frame initializes the fonts `settings_tab_strip_width` lays the tab labels out with;
+    // clear the texture delta so epaint 0.37 does not panic when the output drops.
+    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    out.textures_delta.clear();
+
+    for h in [0.0_f32, 0.5, 300.0, 400.0, 420.0, 444.0, 444.5, 1080.0] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, h));
+        let size = settings_window_size(&ctx, screen);
+        assert!(size.y.is_finite(), "h={h}: {size:?} must be finite");
+        assert!(
+            size.y >= 0.0 && size.y <= h * 0.9 + 1e-5,
+            "h={h}: height {} must stay within [0, 90% of {h}]",
+            size.y
+        );
+        if h == 1080.0 {
+            assert!(
+                size.y >= 400.0,
+                "h={h}: height {} must keep the 400 px floor",
+                size.y
+            );
+        }
+    }
+}
+
 /// A metadata toggle reaches the app: the loader and the metadata options follow the
 /// registry write through its `AppConsequence`.
 #[test]

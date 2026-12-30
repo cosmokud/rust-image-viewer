@@ -144,7 +144,8 @@ pub(crate) fn settings_search_results(query: &str) -> Vec<usize> {
 }
 
 /// Smallest inner size the settings dialog asks for (`with_min_inner_size`); also the floor
-/// `settings_window_size` clamps against (unless the screen itself is smaller).
+/// `settings_window_size` clamps against, capped at 90% of the monitor work area so a short
+/// screen lowers the height floor instead of inverting the clamp.
 pub(crate) const SETTINGS_WINDOW_MIN_SIZE: egui::Vec2 = egui::vec2(560.0, 400.0);
 
 /// Fraction of the monitor work area *height* the settings window occupies. The width
@@ -203,18 +204,20 @@ pub(crate) fn settings_screen_rect(ctx: &egui::Context) -> egui::Rect {
 
 /// Settings dialog size: `settings_tab_strip_width` + both `SETTINGS_CONTENT_MARGIN_X` + 16 px
 /// slack, clamped to 90% of the screen width (tabs wrap when narrow); half the screen tall,
-/// clamped between `SETTINGS_WINDOW_MIN_SIZE` (or the screen) and 90% of its height. A work
-/// area shorter than ~444 px makes the height `clamp` bounds invert (panics).
+/// clamped between `SETTINGS_WINDOW_MIN_SIZE.y` and 90% of its height, with the floor capped
+/// at that 90% ceiling (and kept at 0 for negative heights) so a work area shorter than
+/// ~444 px still yields a finite height instead of inverting the `clamp` bounds.
 pub(crate) fn settings_window_size(ctx: &egui::Context, screen: egui::Rect) -> egui::Vec2 {
     let tab_width = settings_tab_strip_width(ctx);
     // 16px of slack so a rounding difference cannot push the last tab onto a second row.
     let width = (tab_width + SETTINGS_CONTENT_MARGIN_X * 2.0 + 16.0)
         .max(SETTINGS_WINDOW_MIN_SIZE.x)
         .min(screen.width() * 0.9);
-    let height = (screen.height() * SETTINGS_WINDOW_HEIGHT_FRACTION).clamp(
-        SETTINGS_WINDOW_MIN_SIZE.y.min(screen.height()),
-        screen.height() * 0.9,
-    );
+    // Cap the floor at the ceiling (and never let it go below 0) so `f32::clamp` can never see
+    // `min > max` on a work area shorter than `SETTINGS_WINDOW_MIN_SIZE.y / 0.9` (~444 px).
+    let max_height = (screen.height() * 0.9).max(0.0);
+    let min_height = SETTINGS_WINDOW_MIN_SIZE.y.min(max_height);
+    let height = (screen.height() * SETTINGS_WINDOW_HEIGHT_FRACTION).clamp(min_height, max_height);
     egui::vec2(width, height)
 }
 

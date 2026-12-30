@@ -39,7 +39,8 @@ use zune_image::image::Image as ZuneImage;
 // The per-decode ceiling is derived from the published megapixel limit
 // (`max_decoded_rgba_bytes`), not a constant. `decode_alloc_budget` derives the decoder
 // `max_alloc` from the header and clamps it into
-// `[MIN_DECODE_ALLOC_BYTES, max_decoded_rgba_bytes()]`.
+// `[MIN_DECODE_ALLOC_BYTES.min(max_decoded_rgba_bytes()), max_decoded_rgba_bytes()]`, so a low
+// published limit lowers the floor to the ceiling instead of inverting the clamp.
 
 /// One "megapixel" in this module's budget, the unit the error text quotes.
 pub(crate) const MEGAPIXEL: u64 = 1_000_000;
@@ -66,9 +67,9 @@ pub(crate) const MAX_DECODED_RGBA_SCRATCH_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const DECODE_SCRATCH_ALLOWANCE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Floor of the header-derived `max_alloc` window: even a tiny header grants 256 MiB so decoder
-/// scratch always fits. Must stay `<= max_decoded_rgba_bytes()`, otherwise
-/// `decode_alloc_budget`'s `clamp` panics (it does for any published limit under ~34 MP; see
-/// that function).
+/// scratch always fits. `decode_alloc_budget` caps it at `max_decoded_rgba_bytes()`, so a
+/// published limit under ~34 MP (where the ceiling is below 256 MiB) lowers the floor to the
+/// ceiling instead of inverting the clamp.
 pub(crate) const MIN_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The live `max_decode_megapixels` value, so decode workers with no `&Config` see it.
@@ -132,20 +133,18 @@ pub(crate) fn decode_budget_error(width: u32, height: u32) -> Option<String> {
 }
 
 /// Header-derived `max_alloc`: declared frame + `DECODE_SCRATCH_ALLOWANCE_BYTES`, clamped to
-/// `[MIN_DECODE_ALLOC_BYTES, max_decoded_rgba_bytes()]`. The upper clamp is unreachable after
-/// `decode_budget_error` accepted the header (`px * 4 + 64 MiB < limit * 4 + 128 MiB`).
-///
-/// KNOWN BUG (code change out of comment scope): `u64::clamp` panics when `min > max`, i.e.
-/// for any published limit under 33_554_432 px (~34 MP) where `MIN_DECODE_ALLOC_BYTES`
-/// exceeds `max_decoded_rgba_bytes()`. Settings allow down to 1 MP (`hard_min: 1`, registry
-/// id 66, slider min 8), so static decodes at such a limit panic. Code fix: cap the floor at
-/// `max_decoded_rgba_bytes()` or floor the pixel limit.
+/// `[MIN_DECODE_ALLOC_BYTES.min(max_decoded_rgba_bytes()), max_decoded_rgba_bytes()]`. The
+/// floor is capped at the ceiling so a published limit under ~34 MP (ceiling below 256 MiB,
+/// allowed down to 1 MP by Settings) lowers the floor instead of making `u64::clamp` panic on
+/// `min > max`. The upper clamp is unreachable after `decode_budget_error` accepted the header
+/// (`px * 4 + 64 MiB < limit * 4 + 128 MiB`).
 pub(crate) fn decode_alloc_budget(width: u32, height: u32) -> u64 {
     let estimated = (width as u64)
         .saturating_mul(height as u64)
         .saturating_mul(4)
         .saturating_add(DECODE_SCRATCH_ALLOWANCE_BYTES);
-    estimated.clamp(MIN_DECODE_ALLOC_BYTES, max_decoded_rgba_bytes())
+    let ceiling = max_decoded_rgba_bytes();
+    estimated.clamp(MIN_DECODE_ALLOC_BYTES.min(ceiling), ceiling)
 }
 
 /// Final gate on an RGBA payload about to leave the module: rejects buffers above

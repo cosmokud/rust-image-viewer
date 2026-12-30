@@ -311,17 +311,29 @@ impl LoadedImage {
             let chunk_type = &header[4..8];
             match chunk_type {
                 b"IHDR" => {
+                    // The arm reads 8 payload bytes and then skips `len - 8` + 4 CRC bytes; a
+                    // hostile `len < 8` would underflow `len - 8`, so reject it up front.
+                    if len < 8 {
+                        return None;
+                    }
                     let mut dims = [0u8; 8];
                     if !read_exact(reader, &mut dims) {
                         return None;
                     }
                     width = u32::from_be_bytes([dims[0], dims[1], dims[2], dims[3]]);
                     height = u32::from_be_bytes([dims[4], dims[5], dims[6], dims[7]]);
+                    // With `len >= 8` and `len <= u32::MAX`, `len - 8 + 4` neither underflows
+                    // nor exceeds the `i64` seek offset in `skip`.
                     if !skip(reader, len - 8 + 4) {
                         return None;
                     }
                 }
                 b"acTL" => {
+                    // Same guard as IHDR: the 8-byte payload read and `len - 8 + 4` skip need
+                    // `len >= 8`.
+                    if len < 8 {
+                        return None;
+                    }
                     let mut data = [0u8; 8];
                     if !read_exact(reader, &mut data) {
                         return None;

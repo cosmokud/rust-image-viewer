@@ -134,6 +134,42 @@ pub(crate) fn decode_budget_follows_the_configured_megapixel_ceiling() {
     assert_eq!(max_decoded_pixels(), DEFAULT_MAX_DECODED_PIXELS);
 }
 
+/// A published ceiling under ~34 MP puts `max_decoded_rgba_bytes()` below the 256 MiB floor;
+/// `decode_alloc_budget` must cap the floor at the ceiling rather than invert `u64::clamp`.
+#[test]
+pub(crate) fn decode_alloc_budget_caps_the_floor_at_a_low_ceiling() {
+    // Restore the shipped default even on panic: the ceiling is process-wide, so a leaked
+    // 1/8 MP limit would make sibling tests fail for the wrong reason.
+    struct RestoreDefaultDecodeLimit;
+    impl Drop for RestoreDefaultDecodeLimit {
+        fn drop(&mut self) {
+            set_max_decoded_pixels(DEFAULT_MAX_DECODED_PIXELS);
+        }
+    }
+
+    let _limits = decode_limit_guard();
+    let _restore = RestoreDefaultDecodeLimit;
+    set_max_decoded_pixels(DEFAULT_MAX_DECODED_PIXELS);
+
+    for megapixels in [1u64, 8] {
+        set_max_decoded_pixels(megapixels * MEGAPIXEL);
+        assert!(
+            max_decoded_rgba_bytes() < MIN_DECODE_ALLOC_BYTES,
+            "{megapixels} MP must put the ceiling below the 256 MiB floor"
+        );
+        assert_eq!(
+            decode_budget_error(1, 1),
+            None,
+            "{megapixels} MP must admit a 1x1 header"
+        );
+        assert_eq!(
+            decode_alloc_budget(1, 1),
+            max_decoded_rgba_bytes(),
+            "{megapixels} MP must cap the floor at the ceiling"
+        );
+    }
+}
+
 /// The oversized-decode gate must be a no-op for ordinary photos and bounded above the
 /// threshold, so a masonry sweep cannot hold several gigabyte-sized frames at once.
 #[test]
@@ -1163,6 +1199,42 @@ pub(crate) fn apng_probe_distinguishes_static_png() {
         .save(&still)
         .unwrap();
     assert!(!LoadedImage::is_animated_png(&still));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Hostile `IHDR`/`acTL` chunks shorter than the 8 payload bytes the walker reads must be
+/// rejected instead of underflowing `len - 8`.
+#[test]
+pub(crate) fn apng_probe_rejects_short_ihdr_and_actl_chunks() {
+    const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    let root = unique_temp_dir("image_loader_apng_short_chunks");
+    fs::create_dir_all(&root).unwrap();
+
+    // len = 0 IHDR: the arm used to read 8 dummy bytes as dimensions and underflow len - 8.
+    let short_ihdr = root.join("short_ihdr.png");
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&[0u8; 16]);
+    fs::write(&short_ihdr, bytes).unwrap();
+    assert_eq!(LoadedImage::apng_canvas_info(&short_ihdr), None);
+    assert!(!LoadedImage::is_animated_png(&short_ihdr));
+
+    // Valid IHDR followed by len = 4 acTL: the acTL arm must reject the short chunk too.
+    let short_actl = root.join("short_actl.png");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&8u32.to_be_bytes());
+    ihdr.extend_from_slice(&8u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    bytes.extend_from_slice(&test_png_chunk(b"IHDR", &ihdr));
+    bytes.extend_from_slice(&4u32.to_be_bytes());
+    bytes.extend_from_slice(b"acTL");
+    bytes.extend_from_slice(&[0u8; 8]);
+    fs::write(&short_actl, bytes).unwrap();
+    assert_eq!(LoadedImage::apng_canvas_info(&short_actl), None);
+    assert!(!LoadedImage::is_animated_png(&short_actl));
 
     let _ = fs::remove_dir_all(&root);
 }
