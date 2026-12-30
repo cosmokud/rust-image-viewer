@@ -947,21 +947,22 @@ pub(crate) fn take_warm_scaling_resources() -> Option<ScalingPipelineResources> 
     resources
 }
 
-/// Takes the prebuilt heavy-tier pipeline for `tier` and clears the shared slot so it is
-/// adopted exactly once; a ready warm-up for the other tier is taken and dropped (NOTE:
-/// the slot clears on any tier, which discards a ready Lanczos2 warm-up; see `prepare`).
+/// Takes the prebuilt heavy-tier pipeline for `tier` and clears the shared slot once that
+/// tier's warm-up is finished (a pipeline was handed out, or the warm-up is ready with no
+/// pipeline left), so it is adopted exactly once. A warm-up for the other tier is left in
+/// the slot untouched for its own query in the same `prepare` pass or a later
+/// `ensure_heavy_pipeline` call.
 fn take_warm_heavy_pipeline(tier: ScalingPipelineTier) -> Option<wgpu::RenderPipeline> {
     let mut slot = SCALING_HEAVY_WARMUP.lock();
     let warmup = slot.clone()?;
+    if warmup.tier != tier {
+        return None;
+    }
     let pipeline = warmup.take_pipeline();
     if pipeline.is_some() || warmup.is_ready() {
         *slot = None;
     }
-    if warmup.tier == tier {
-        pipeline
-    } else {
-        None
-    }
+    pipeline
 }
 
 struct ScalingPaintCallback {
@@ -1003,11 +1004,10 @@ impl egui_wgpu::CallbackTrait for ScalingPaintCallback {
             .get_mut::<ScalingPipelineResources>()
             .expect("ScalingPipelineResources inserted above");
         // Adopt a finished background heavy pipeline into its matching slot (or drop it
-        // when that slot already holds one).
-        // KNOWN BUG: Lanczos3 is queried first and `take_warm_heavy_pipeline` clears the
-        // single slot on any tier, so a ready Lanczos2 warm-up is dropped here (a pending one
-        // is never adopted either) and `ensure_heavy_pipeline` below compiles Lanczos2
-        // synchronously on the render thread.
+        // when that slot already holds one). `take_warm_heavy_pipeline` leaves a warm-up
+        // for the other tier in place, so the Lanczos3 query first does not discard a
+        // Lanczos2 warm-up: the Lanczos2 iteration here and `ensure_heavy_pipeline` below
+        // still see it.
         for tier in [ScalingPipelineTier::Lanczos3, ScalingPipelineTier::Lanczos2] {
             let existing = match tier {
                 ScalingPipelineTier::Lanczos3 => resources.lanczos3_pipeline.is_some(),
@@ -1864,6 +1864,61 @@ mod tests {
         assert!(
             worst_new < 6.94,
             "mipmapped scaling {worst_new:.3} ms/frame exceeds the 144 FPS budget (6.94 ms)"
+        );
+    }
+
+    /// Serializes the tests that touch the process-global `SCALING_HEAVY_WARMUP` slot.
+    static WARMUP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores the global warm-up slot on drop so a failed assertion cannot leak state.
+    struct ResetHeavyWarmupSlot;
+
+    impl Drop for ResetHeavyWarmupSlot {
+        fn drop(&mut self) {
+            *SCALING_HEAVY_WARMUP.lock() = None;
+        }
+    }
+
+    #[test]
+    fn take_warm_heavy_pipeline_keeps_pending_warmup_for_other_tier() {
+        let _serialized = WARMUP_TEST_LOCK.lock();
+        let _reset = ResetHeavyWarmupSlot;
+
+        let pending = Arc::new(ScalingHeavyWarmup::new(ScalingPipelineTier::Lanczos2));
+        *SCALING_HEAVY_WARMUP.lock() = Some(Arc::clone(&pending));
+
+        assert!(take_warm_heavy_pipeline(ScalingPipelineTier::Lanczos3).is_none());
+        assert!(
+            SCALING_HEAVY_WARMUP.lock().is_some(),
+            "a Lanczos3 query must leave a pending Lanczos2 warm-up in the slot"
+        );
+
+        assert!(take_warm_heavy_pipeline(ScalingPipelineTier::Lanczos2).is_none());
+        assert!(
+            SCALING_HEAVY_WARMUP.lock().is_some(),
+            "a pending Lanczos2 warm-up must stay in the slot until it is ready"
+        );
+    }
+
+    #[test]
+    fn take_warm_heavy_pipeline_clears_ready_warmup_only_for_matching_tier() {
+        let _serialized = WARMUP_TEST_LOCK.lock();
+        let _reset = ResetHeavyWarmupSlot;
+
+        let ready = Arc::new(ScalingHeavyWarmup::new(ScalingPipelineTier::Lanczos2));
+        ready.finished.store(true, Ordering::Release);
+        *SCALING_HEAVY_WARMUP.lock() = Some(Arc::clone(&ready));
+
+        assert!(take_warm_heavy_pipeline(ScalingPipelineTier::Lanczos3).is_none());
+        assert!(
+            SCALING_HEAVY_WARMUP.lock().is_some(),
+            "a Lanczos3 query must leave a ready Lanczos2 warm-up in the slot"
+        );
+
+        assert!(take_warm_heavy_pipeline(ScalingPipelineTier::Lanczos2).is_none());
+        assert!(
+            SCALING_HEAVY_WARMUP.lock().is_none(),
+            "a ready warm-up whose pipeline is gone must clear the slot"
         );
     }
 }

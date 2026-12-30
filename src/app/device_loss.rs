@@ -126,9 +126,9 @@ fn removal_reason_name(code: u32) -> &'static str {
         0x887A0007 => "DXGI_ERROR_DEVICE_RESET",
         0x887A0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
         0x8007000E => "E_OUTOFMEMORY",
-        // BUG (the string is code, left as-is): 0x887A000A is DXGI_ERROR_WAS_STILL_DRAWING,
-        // not a subdevice removal reason.
-        0x887A000A => "DXGI_ERROR_DEVICE_REMOVED (subdevice)",
+        // `DXGI_ERROR_WAS_STILL_DRAWING` is a status HRESULT, not a removal reason that
+        // `GetDeviceRemovedReason` normally returns; named for completeness.
+        0x887A000A => "DXGI_ERROR_WAS_STILL_DRAWING",
         _ => "unknown reason",
     }
 }
@@ -232,5 +232,26 @@ impl ImageViewer {
 
         self.begin_fast_app_exit();
         Self::send_fast_close_viewport_commands(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_reason_name_decodes_dxgi_codes() {
+        assert_eq!(
+            removal_reason_name(0x887A000A),
+            "DXGI_ERROR_WAS_STILL_DRAWING"
+        );
+        assert_eq!(removal_reason_name(0x887A0005), "DXGI_ERROR_DEVICE_REMOVED");
+        assert_eq!(removal_reason_name(0x887A0006), "DXGI_ERROR_DEVICE_HUNG");
+        assert_eq!(
+            removal_reason_name(0x887A0020),
+            "DXGI_ERROR_DRIVER_INTERNAL_ERROR"
+        );
+        assert_eq!(removal_reason_name(0x8007000E), "E_OUTOFMEMORY");
+        assert_eq!(removal_reason_name(0xDEADBEEF), "unknown reason");
     }
 }
