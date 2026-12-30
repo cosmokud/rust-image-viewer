@@ -23,29 +23,27 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Video player using GStreamer
 /// Blocking work handed to the video control thread. Every `play`/`pause` a UI thread site
 /// issues lands here: a wedged decoder used to hold that thread for the full 5s timeout.
 #[derive(Clone, Debug)]
 pub(crate) enum ControlCommand {
-    /// Seek to the start and resume: the end-of-stream loop path.
+    /// Seek to ZERO (`FLUSH | ACCURATE`) then resume `Playing`: the end-of-stream loop path.
     Restart,
-    /// Resume, fire-and-forget.
+    /// Resume `Playing`; the UI returns immediately, a failure arrives as `ControlEvent`.
     Play,
-    /// Pause, fire-and-forget.
+    /// Pause; same fire-and-forget contract as `Play`.
     Pause,
-    /// Every `playbin` write a subtitle pick needs, in one serialized step: run inline on the
-    /// UI thread, `current-text` deadlocked inside `gst_play_bin_set_current_text_stream`
-    /// whenever a flush seek held the subtitle pad. The flush seek that makes a switch render is
-    /// part of this command, so a rapid burst of picks reaches the pipeline as one switch.
+    /// Every `playbin` write a subtitle pick needs (font desc, flags, stream ids, flush seek) as
+    /// one serialized step on the control thread: `current-text` deadlocked inside
+    /// `gst_play_bin_set_current_text_stream` while a flush seek held the subtitle pad. Bursts
+    /// coalesce via `supersedes`; `sync=true` (replacement pipelines) runs it inline instead.
     SetSubtitle(Box<SubtitleSwitch>),
-    /// The same for an audio pick (`current-audio`).
+    /// Audio counterpart: `current-audio` (legacy) or `select-streams` (playbin3), no flush seek.
     SetAudio(Box<AudioSwitch>),
-    /// A position request, run on the control thread like every other blocking `playbin` call.
-    /// `paused` is the play state the UI saw when it enqueued the seek: a paused pipeline gets
-    /// its post-seek frame primed once the seek succeeds. `has_video` selects the plain
-    /// audio-only seek instead of the video decode-through path. `gen` is assigned by
-    /// [`ControlQueue::send`] so the control thread can abort a superseded seek immediately.
+    /// A position request run on the control thread. `paused` is the UI's play state at enqueue
+    /// (`!is_playing`): a paused pipeline primes its post-seek frame. `has_video=false` takes the
+    /// plain audio-only seek instead of the video decode-through path. `gen` is assigned by
+    /// [`ControlQueue::send`] so the control thread aborts a superseded seek immediately.
     Seek {
         target: gst::ClockTime,
         mode: VideoSeekMode,
@@ -77,7 +75,7 @@ pub(crate) struct AudioSwitch {
     pub(crate) streams: Option<Vec<String>>,
 }
 
-/// What one control-thread command did, so the UI thread can report or retry it.
+/// What one control command did: mapped to an error (`note_command_outcome`) or a `ControlEvent`.
 pub(crate) enum CommandOutcome {
     Done,
     Failed(String),
@@ -93,7 +91,7 @@ pub(crate) const WEDGED_PIPELINE_ERROR: &str = "Video pipeline is unresponsive";
 pub(crate) const WEDGE_SUBTITLE_SWITCH: &str = "subtitle switch";
 pub(crate) const WEDGE_AUDIO_SWITCH: &str = "audio switch";
 
-/// What a queued state change is trying to reach, for the failure message.
+/// Target of a queued `Play`/`Pause`: picks the helper-thread name and the failure/wedge wording.
 #[derive(Clone, Copy)]
 pub(crate) enum StateTarget {
     Playing,
@@ -102,8 +100,7 @@ pub(crate) enum StateTarget {
 
 /// Outcome of a queued command, drained by the UI thread once per frame.
 pub(crate) enum ControlEvent {
-    /// The pipeline stopped answering; nothing can recover it. Carries the command that
-    /// timed out, so the notice says which operation wedged instead of just "video".
+    /// The pipeline stopped answering; carries the command name so the notice names the operation.
     Wedged(&'static str),
     Failed(String),
     /// A queued seek failed. Unlike [`ControlEvent::Failed`] this is transient: the pipeline
@@ -138,9 +135,8 @@ impl ControlCommand {
         )
     }
 
-    /// Queued state changes supersede each other (latest wins). A `Seek` is a position request,
-    /// not a state: a newer one supersedes an older one (latest-wins scrubbing), but it never
-    /// coalesces with a state change or a track switch.
+    /// Queued state changes supersede each other (latest wins). A `Seek` is not a state: newer
+    /// seeks supersede older ones, but never coalesce with a state change or track switch.
     pub(crate) fn is_state_change(&self) -> bool {
         matches!(
             self,
@@ -148,8 +144,8 @@ impl ControlCommand {
         )
     }
 
-    /// Whether running this command can block `playbin` for a whole timeout: the UI thread must
-    /// not touch `playbin` while one is queued or running.
+    /// Whether this command counts as blocking `playbin` work (`pending_blocking`, active flags
+    /// that gate UI reads). `Play`/`Pause` are excluded: a state change does not block reads.
     pub(crate) fn blocks_pipeline(&self) -> bool {
         matches!(
             self,
@@ -160,10 +156,9 @@ impl ControlCommand {
         )
     }
 
-    /// Whether this command replaces the still-queued `pending` one: a newer subtitle pick
-    /// supersedes the previous pick (with the flush seek it would have needed), a newer audio
-    /// pick supersedes the previous one, and a newer seek supersedes an older one. Only the
-    /// latest choice runs.
+    /// Whether this command replaces the still-queued `pending` one: newer subtitle picks, newer
+    /// audio picks and newer seeks each supersede the previous same-kind command (with its flush
+    /// seek); only the latest choice runs.
     fn supersedes(&self, pending: &ControlCommand) -> bool {
         matches!(
             (self, pending),
@@ -176,20 +171,17 @@ impl ControlCommand {
     }
 }
 
-/// Latest-wins command queue for the control thread.
-///
-/// Coalescing instead of a bounded channel: a burst of state changes replaces the still-queued
-/// one, so the queue can never fill up and refuse the command that actually starts playback.
+/// Latest-wins command queue for the control thread: coalescing replaces still-queued same-kind
+/// commands instead of a bounded channel that could refuse the command that starts playback.
 pub(crate) struct ControlQueue {
     pub(crate) commands: Arc<Mutex<VecDeque<ControlCommand>>>,
-    /// Number of queued commands that can block `playbin`. Kept in step under the `commands`
-    /// lock, read lock-free: the UI thread asks this every frame. Shared with the control
-    /// thread, which pops from the same queue.
+    /// Number of queued `blocks_pipeline` commands, kept in step under the `commands` lock and
+    /// read lock-free by `has_pending_blocking_work` (UI per-frame reads).
     pub(crate) pending_blocking: Arc<AtomicUsize>,
     /// The state the queue publishes its queued/active flags into; shared with the control
     /// thread, which sets the active ones as it pops.
     pub(crate) state: Arc<VideoState>,
-    // Dropping this ends the control thread; bounded(1) so a pending wake coalesces.
+    // Dropping this ends the worker once buffered wakes drain; bounded(1) coalesces a pending wake.
     pub(crate) wake_tx: crossbeam_channel::Sender<()>,
 }
 
@@ -229,27 +221,23 @@ impl ControlQueue {
         )
     }
 
-    /// The command the control thread runs next, keeping the shared flags in step.
-    /// The control thread pops with [`pop_queued_command`] directly (it shares the queue, not
-    /// the `ControlQueue` object), so this is the test-facing entry point.
+    /// Test-facing pop; the control thread calls [`pop_queued_command`] directly (it shares the
+    /// queue, not the `ControlQueue` object).
     #[cfg(test)]
     pub(crate) fn pop_front(&self) -> Option<ControlCommand> {
         pop_queued_command(&self.state, &self.commands, &self.pending_blocking)
     }
 
-    /// Whether a blocking command is queued right now. Lock-free: the UI thread reads it per
-    /// frame to decide whether `playbin` may be touched at all.
+    /// Whether a `blocks_pipeline` command is queued right now (Acquire load, lock-free).
     pub(crate) fn has_pending_blocking_work(&self) -> bool {
         self.pending_blocking.load(Ordering::Acquire) > 0
     }
 }
 
-/// Pop the next command while keeping the shared flags in step with the queue.
-///
-/// The flags are written under the `commands` lock by both the UI-side queue and the control
-/// thread, so the UI never reads a stale value. The popped command is marked active before the
-/// lock is released: without that, the window between the pop and the blocking call itself
-/// let the UI thread read `playbin` while the control thread was about to hold it.
+/// Pop the next command while keeping the shared flags in step with the queue. Flags are written
+/// under the `commands` lock by both the UI-side queue and the control thread. The popped command
+/// is marked active before the lock is released, so the UI cannot read `playbin` in the window
+/// between the pop and the blocking call.
 pub(crate) fn pop_queued_command(
     state: &VideoState,
     commands: &Mutex<VecDeque<ControlCommand>>,
@@ -282,6 +270,7 @@ fn publish_queued_flags(state: &VideoState, queued: &VecDeque<ControlCommand>) {
     );
 }
 
+/// Recompute `pending_blocking` from the remaining queue contents (caller holds `commands` lock).
 fn publish_pending_blocking(pending: &AtomicUsize, queued: &VecDeque<ControlCommand>) {
     pending.store(
         queued

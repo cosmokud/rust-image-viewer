@@ -1,4 +1,4 @@
-//! Limited-range (16-235) RGBA detection and expansion.
+//! Limited-range (16-235) RGB detection and expansion inside RGBA8 buffers.
 
 #![allow(unused_imports)]
 
@@ -24,8 +24,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(crate) fn guess_limited_range_rgba(pixels: &[u8]) -> bool {
-    // Heuristic for cases where upstream fails to signal limited range.
-    // We sample pixels and look for values largely confined to ~[16..235].
+    // Fallback when caps do not signal range: <64 px -> false; sample <=20_000 pixels and
+    // require every R/G/B in [12..=243] plus one channel <=20 or >=235 (alpha/tail ignored).
     let pixel_count = pixels.len() / 4;
     if pixel_count < 64 {
         return false;
@@ -69,8 +69,7 @@ pub(crate) fn guess_limited_range_rgba(pixels: &[u8]) -> bool {
     let min_all = *min_rgb.iter().min().unwrap_or(&0);
     let max_all = *max_rgb.iter().max().unwrap_or(&255);
 
-    // Conservative: require confinement + at least some content near one of the edges.
-    // This avoids falsely expanding mid-tone-only images/videos.
+    // Confinement + a near-edge sample; mid-tone-only content must not expand.
     let confined = min_all >= 12 && max_all <= 243;
     let touched_edges = saw_near_black || saw_near_white;
 
@@ -78,8 +77,8 @@ pub(crate) fn guess_limited_range_rgba(pixels: &[u8]) -> bool {
 }
 
 pub(crate) fn expand_limited_range_channel_simd_8(values: [u16; 8]) -> [u8; 8] {
-    // Integer mapping from limited-range [16..235] to full-range [0..255].
-    // Keep this math equivalent to the scalar formula used in fallback path.
+    // Integer map [16..235] -> [0..255]: round((clamp(v,16)-16)*255+109)/219, cap 255. Inputs
+    // are u8-derived (<=255; `u16x8` mul wraps above that). Keep in sync with the scalar loop.
     pub(crate) const OFFSET: u16 = 16;
     pub(crate) const SCALE_NUM: u16 = 255;
     pub(crate) const SCALE_DEN: u16 = 219;
@@ -98,8 +97,8 @@ pub(crate) fn expand_limited_range_channel_simd_8(values: [u16; 8]) -> [u8; 8] {
 }
 
 pub(crate) fn expand_limited_range_rgba_in_place(pixels: &mut [u8]) {
-    // Map limited-range (TV) RGB [16..235] to full-range [0..255].
-    // Process 8 pixels per batch with SIMD lane math, then finish remainder scalar.
+    // RGB only (alpha untouched), TV [16..235] -> full [0..255]: 32-byte batches (8 px) run in
+    // parallel via `u16x8`; remaining complete pixels use scalar math (1..3 tail bytes untouched).
     pub(crate) const PIXELS_PER_BATCH: usize = 8;
     pub(crate) const BATCH_BYTES: usize = PIXELS_PER_BATCH * 4;
 

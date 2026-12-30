@@ -1,4 +1,4 @@
-//! Human-readable track labels and subtitle font fallbacks.
+//! Track labels, subtitle font fallbacks, CPU pixel conversion and appsink sample intake.
 
 #![allow(unused_imports)]
 
@@ -31,10 +31,8 @@ where
     tags.get::<T>().map(|value| value.get().to_string())
 }
 
-/// ISO 639-1 / 639-2 pairs for the languages whose script often needs a font fallback.
-///
-/// Kept as the single canonical table: the UI's own language labels are derived from here
-/// too, so an unknown 3-letter tag can never turn into an invented 2-letter code.
+/// `(ISO 639-1, ISO 639-2/T, English name)` rows: the single canonical table behind UI language
+/// labels and font profiles ([`LEGACY_LANGUAGE_CODES`] maps 639-2/B; unknown codes invent nothing).
 const KNOWN_LANGUAGES: &[(&str, &str, &str)] = &[
     ("ja", "jpn", "Japanese"),
     ("en", "eng", "English"),
@@ -103,7 +101,7 @@ const KNOWN_LANGUAGES: &[(&str, &str, &str)] = &[
     ("ps", "pus", "Pashto"),
 ];
 
-/// Legacy ISO 639-2/B codes GStreamer tags still use.
+/// Legacy ISO 639-2/B codes GStreamer tags still use, mapped to their ISO 639-1 primary.
 const LEGACY_LANGUAGE_CODES: [(&str, &str); 8] = [
     ("chi", "zh"),
     ("cze", "cs"),
@@ -115,6 +113,8 @@ const LEGACY_LANGUAGE_CODES: [(&str, &str); 8] = [
     ("may", "ms"),
 ];
 
+/// Canonical ISO 639-1 primary for a language hint: trimmed/lowercased first subtag before
+/// `-`, `_` or space; accepts 639-1, 639-2/T, legacy 639-2/B codes or the English name.
 fn canonical_language_primary(value: &str) -> Option<&'static str> {
     let normalized = value.trim().to_ascii_lowercase();
     let primary = normalized.split(['-', '_', ' ']).next().unwrap_or_default();
@@ -139,10 +139,8 @@ fn canonical_language_primary(value: &str) -> Option<&'static str> {
         .map(|(iso1, _, _)| *iso1)
 }
 
-/// Two-letter display code for a language tag, or `None` when the tag is not a known language.
-///
-/// `und`/`zxx`/`mul` (undetermined, no linguistic content, multiple) intentionally return
-/// `None` instead of a made-up code, and an unknown 3-letter tag is never truncated.
+/// Two-letter upper-case display code for a language tag, or `None` when unknown; `und`/`zxx`/
+/// `mul`/`mis`/`unc` return `None` rather than a made-up code, unknown 3-letter tags are kept whole.
 pub fn short_language_tag(value: &str) -> Option<String> {
     let normalized = value.trim().to_ascii_lowercase();
     let primary = normalized.split(['-', '_', ' ']).next().unwrap_or_default();
@@ -153,7 +151,7 @@ pub fn short_language_tag(value: &str) -> Option<String> {
     canonical_language_primary(value).map(|primary| primary.to_ascii_uppercase())
 }
 
-/// Full display name for a language tag, or `None` when it is unknown.
+/// Full English display name for a language tag (inputs as [`canonical_language_primary`]).
 pub fn language_display_name(value: &str) -> Option<&'static str> {
     let primary = canonical_language_primary(value)?;
     KNOWN_LANGUAGES
@@ -162,6 +160,7 @@ pub fn language_display_name(value: &str) -> Option<&'static str> {
         .map(|(_, _, name)| *name)
 }
 
+/// Font profile for a hint: CJK ja/zh/ko, Arabic ar/fa/ur, Hebrew he, Thai th, Vietnamese vi.
 pub(crate) fn subtitle_font_fallback_profile_for_hint(
     value: &str,
 ) -> Option<SubtitleFontFallbackProfile> {
@@ -176,7 +175,7 @@ pub(crate) fn subtitle_font_fallback_profile_for_hint(
     }
 }
 
-/// Font fallback for a track, from its language tags only (never from its title).
+/// Font fallback from a track's tags (`LanguageCode` then `LanguageName`, never `Title`).
 pub(crate) fn subtitle_font_fallback_profile_from_tags(
     tags: &gst::TagList,
 ) -> Option<SubtitleFontFallbackProfile> {
@@ -188,17 +187,12 @@ pub(crate) fn subtitle_font_fallback_profile_from_tags(
         })
 }
 
-/// Font fallback from a sidecar filename stem.
-///
-/// Only spelled-out language names and full 3-letter ISO 639-2 codes count: a 2-letter token
-/// is usually something else entirely (`Rocky.VI.srt` is Rocky 6, not Vietnamese), and a word
-/// inside the title is not a language tag.
+/// Font fallback from a sidecar filename stem: scans from the end, skips non-alphabetic tokens
+/// and tokens under 3 chars (digits like `1080p`, `Rocky.VI`), and resolves the first remaining
+/// word as a language name or 3-letter 639-2 code, else `None` (a suffix like `WEB` hides `Thai`).
 pub(crate) fn subtitle_font_fallback_profile_from_filename_stem(
     stem: &str,
 ) -> Option<SubtitleFontFallbackProfile> {
-    // Only the trailing token after the title: `Movie.Thai.1080p` carries a tag, the words of a
-    // title ("Thai lessons") do not, and a 2-letter token is a Roman numeral as often as a
-    // language (`Rocky.VI`). Resolution/codec noise is skipped; the first real word decides.
     for token in stem.rsplit(|c: char| !c.is_ascii_alphanumeric()) {
         let lower = token.to_ascii_lowercase();
         let alphabetic = !lower.is_empty() && lower.chars().all(|c| c.is_ascii_alphabetic());
@@ -220,8 +214,9 @@ pub(crate) fn subtitle_font_desc_for_profile(profile: SubtitleFontFallbackProfil
     }
 }
 
+/// Push the language label (never both): `LanguageName` tag, else `LanguageCode` display name,
+/// else its 2-letter code.
 pub(crate) fn push_language_label_parts(parts: &mut Vec<String>, tags: &gst::TagList) {
-    // Prefer the spelled-out name, fall back to the short code: never both.
     push_unique_label_part(
         parts,
         tag_string_from_list::<gst::tags::LanguageName>(tags).or_else(|| {
@@ -249,7 +244,7 @@ pub(crate) fn push_unique_label_part(parts: &mut Vec<String>, value: Option<Stri
     parts.push(value);
 }
 
-/// Appends the codec to the last part as `(ASS)`, so a row reads `Subtitle 1 / Japanese (ASS)`.
+/// Appends the codec as `(ASS)` to the last part unless that part already mentions it.
 fn push_codec_suffix(parts: &mut [String], last: usize, codec: Option<String>) {
     let Some(codec) = codec.filter(|codec| !codec.trim().is_empty()) else {
         return;
@@ -261,6 +256,7 @@ fn push_codec_suffix(parts: &mut [String], last: usize, codec: Option<String>) {
     parts[last] = format!("{} ({})", parts[last], codec);
 }
 
+/// `<Prefix> <index + 1>`, deduped language/title parts joined by ` / `, codec suffixed on the last.
 fn format_track_label(
     prefix: &str,
     index: i32,
@@ -274,7 +270,7 @@ fn format_track_label(
         push_unique_label_part(&mut parts, tag_string_from_list::<gst::tags::Title>(tags));
     }
 
-    // An untagged row keeps its codec: `Subtitle 1 (ASS)` says more than `Subtitle 1`.
+    // Codec suffixes tagged rows (`Subtitle 1 / Japanese (ASS)`) and is all an untagged row has.
     let codec = tags.and_then(|tags| {
         codec_tag(tags).or_else(|| tag_string_from_list::<gst::tags::Codec>(tags))
     });
@@ -295,6 +291,8 @@ pub(crate) fn format_subtitle_track_label(index: i32, tags: Option<&gst::TagList
     })
 }
 
+/// 0-based [`VideoTrackInfo`] per `stream_type` stream with a `stream_id`; label is
+/// `label_builder(index, tags)`.
 pub(crate) fn track_infos_from_stream_collection(
     collection: &gst::StreamCollection,
     stream_type: gst::StreamType,
@@ -323,8 +321,8 @@ pub(crate) fn track_infos_from_stream_collection(
     tracks
 }
 
-/// Extracts the color matrix from GStreamer [`gst_video::VideoInfo`], falling back to
-/// BT.709 for HD (`width >= 1280 || height >= 720`) and BT.601 for SD.
+/// Matrix from [`gst_video::VideoInfo`]: Bt601/Fcc -> 601, Bt709/Smpte240m -> 709, Bt2020;
+/// else BT.709 for HD (`width >= 1280 || height >= 720`), BT.601 for SD.
 pub(crate) fn color_matrix_from_video_info(video_info: &gst_video::VideoInfo) -> VideoColorMatrix {
     match video_info.colorimetry().matrix() {
         gst_video::VideoColorMatrix::Bt601 | gst_video::VideoColorMatrix::Fcc => {
@@ -344,8 +342,7 @@ pub(crate) fn color_matrix_from_video_info(video_info: &gst_video::VideoInfo) ->
     }
 }
 
-/// Extracts the YUV quantization range from GStreamer [`gst_video::VideoInfo`], defaulting to
-/// [`VideoColorRange::Limited`] unless explicitly `Range0_255`.
+/// Range from [`gst_video::VideoInfo`]: `Range0_255` -> `Full`, else `Limited`.
 pub(crate) fn color_range_from_video_info(video_info: &gst_video::VideoInfo) -> VideoColorRange {
     match video_info.colorimetry().range() {
         gst_video::VideoColorRange::Range0_255 => VideoColorRange::Full,
@@ -353,9 +350,9 @@ pub(crate) fn color_range_from_video_info(video_info: &gst_video::VideoInfo) -> 
     }
 }
 
-/// Packs strided/slice-padded NV12 `Y` and `UV` planes into contiguous tight rows inside `dst`.
-///
-/// Returns `(y_stride, uv_offset, uv_stride)` on success, or `None` when strides/slices are invalid.
+/// Packs strided/slice-padded NV12 `Y`/`UV` planes into tight rows in `dst` (`y_stride = width`,
+/// `uv_stride = width.div_ceil(2) * 2`, UV after Y); returns `(y_stride, uv_offset, uv_stride)`
+/// for [`VideoPixelFormat::Nv12`], or `None` on zero dims, short stride/source or overflow.
 pub(crate) fn repack_nv12_planes(
     src_y: &[u8],
     src_y_stride: usize,
@@ -417,7 +414,8 @@ pub(crate) fn repack_nv12_planes(
     Some((y_row_bytes as u32, y_packed_len, uv_row_bytes as u32))
 }
 
-/// Packs a strided RGBA plane into contiguous tight rows inside `dst`.
+/// Packs strided RGBA into tight rows in `dst` (resized to `width * 4 * height`); `false` on
+/// zero dims, short stride/source or overflow.
 pub(crate) fn repack_rgba_plane(
     src: &[u8],
     src_stride: usize,
@@ -462,8 +460,7 @@ pub(crate) fn repack_rgba_plane(
     true
 }
 
-/// Converts normalized `[0.0, 1.0]` Y, U, V samples into clamped `[0.0, 1.0]` RGB using the
-/// specified ITU-R matrix and quantization range.
+/// Normalized `[0.0, 1.0]` Y/U/V -> clamped RGB for the ITU-R matrix and quantization range.
 pub fn yuv_to_rgb_f32(
     y_raw: f32,
     u_raw: f32,
@@ -502,7 +499,8 @@ pub fn yuv_to_rgb_f32(
     [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
 }
 
-/// Swizzles a strided BGRA8 plane into tightly packed RGBA8 bytes inside `dst`.
+/// Swizzles strided BGRA8 into packed RGBA8 in `dst` (must hold `width * 4 * height` bytes);
+/// `false` on zero dims, short stride/source/dst or overflow.
 pub(crate) fn repack_bgra_to_rgba_slice(
     src: &[u8],
     src_stride: usize,
@@ -546,7 +544,7 @@ pub(crate) fn repack_bgra_to_rgba_slice(
     true
 }
 
-/// Downloads a shared GPU BGRA sample via GStreamer readable mapping into packed CPU RGBA8.
+/// Reads a shared GPU BGRA sample via readable mapping into packed CPU RGBA8; empty on failure.
 fn shared_gpu_frame_to_rgba(shared: &SharedGpuVideoFrame) -> Vec<u8> {
     let Some(buffer) = shared.sample.buffer() else {
         return Vec::new();
@@ -589,8 +587,8 @@ fn shared_gpu_frame_to_rgba(shared: &SharedGpuVideoFrame) -> Vec<u8> {
     out
 }
 
-/// CPU fallback converter returning packed RGBA8 pixels for any [`VideoFrame`]
-/// (including `Rgba`, `Nv12`, and on-demand CPU readback of `SharedGpu` frames).
+/// CPU fallback: packed RGBA8 for any [`VideoFrame`] (`Rgba`/`Nv12`/CPU `SharedGpu`); empty when
+/// [`VideoFrame::has_valid_pixels`] is false.
 pub fn video_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
     if !frame.has_valid_pixels() {
         return Vec::new();
@@ -639,15 +637,18 @@ pub fn video_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
     }
 }
 
-/// CPU fallback converter returning packed RGBA8 pixels for any [`VideoFrame`].
-///
-/// Used when `wgpu` rendering is unavailable (headless tests) or by CPU pixel consumers such
-/// as the Windows layered floating-zoom stage.
+/// `#[cfg(test)]` alias of [`video_frame_to_rgba`] kept for the NV12 conversion tests.
 #[cfg(test)]
 pub fn nv12_frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
     video_frame_to_rgba(frame)
 }
 
+/// `AppSink` sample body (`new_sample`/`new_preroll`): converts one sample into a [`VideoFrame`]
+/// and pushes it to `state`. PTS uses segment stream time (fallback raw PTS); display dims apply
+/// PAR only (rotation 0). Windows BGRA tries D3D12 then D3D11 shared NT-handle before CPU mapping;
+/// CPU paths take NV12/RGBA/BGRA, expanding limited-range RGBA once (cached in
+/// `state.needs_range_expand`), BGRA only for caps `Range16_235`. Bad caps/format return; accepted
+/// frames bump `state.samples`, store display dims and resize the queue.
 pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
     let sample = Arc::new(sample);
     let Some(buffer) = sample.buffer() else {
@@ -675,8 +676,7 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
         0,
     );
 
-    // Stream time, not the raw buffer PTS: a container start_time or an edit list shifts the
-    // raw PTS away from the 0-based timeline a subtitle file is written on.
+    // Stream time, not raw PTS: container start_time/edit list shifts raw PTS off the subtitle clock.
     let pts = buffer.pts();
     let pts = sample
         .segment()
@@ -685,6 +685,7 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
         .or(pts)
         .map(|clock_time| Duration::from_nanos(clock_time.nseconds()));
 
+    // Windows BGRA: try the D3D12, then D3D11, shared NT-handle path before CPU-mapping.
     #[cfg(target_os = "windows")]
     if video_info.format() == gst_video::VideoFormat::Bgra {
         let shared = extract_d3d12_shared_frame_from_sample(&sample).or_else(|| {
@@ -785,7 +786,7 @@ pub(crate) fn process_video_sample(sample: gst::Sample, state: &VideoState) {
                         _ => None,
                     };
 
-                    // If caps don't clearly say, infer from first frame.
+                    // Caps don't say: infer from frame 1, cache in `state.needs_range_expand`.
                     let inferred = by_caps.unwrap_or_else(|| guess_limited_range_rgba(&data));
                     state.needs_range_expand.store(
                         if inferred {

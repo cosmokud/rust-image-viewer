@@ -1,4 +1,4 @@
-//! Optional-property helpers for playbin elements.
+//! Optional-property helpers for playbin/source elements (pspec type and flags guarded).
 
 #![allow(unused_imports)]
 
@@ -23,10 +23,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// The pspec of `name` when `element` can be written now.
-///
-/// Never read the property to decide: `playbin`'s `subtitle-font-desc` is write-only, and
-/// `property_value` on it panics inside `glib`.
+/// `name`'s pspec when writable now (`WRITABLE`, not `CONSTRUCT_ONLY`). Never read the value:
+/// `playbin`'s `subtitle-font-desc` is write-only and `property_value` on it panics in `glib`.
 fn writable_pspec(element: &gst::Element, name: &str) -> Option<gst::glib::ParamSpec> {
     element.find_property(name).filter(|pspec| {
         let flags = pspec.flags();
@@ -46,6 +44,7 @@ pub(crate) fn set_optional_bool_property(element: &gst::Element, name: &str, val
     }
 }
 
+/// Readable i32/u32 property as i32 (`u32` above `i32::MAX` wraps negative); `None` otherwise.
 pub(crate) fn get_optional_i32_or_u32_property(element: &gst::Element, name: &str) -> Option<i32> {
     let pspec = element.find_property(name)?;
     if !pspec.flags().contains(gst::glib::ParamFlags::READABLE) {
@@ -59,6 +58,7 @@ pub(crate) fn get_optional_i32_or_u32_property(element: &gst::Element, name: &st
         .or_else(|| property.get::<u32>().ok().map(|value| value as i32))
 }
 
+/// Set an i64/u64 property (u64 clamps negatives to 0); missing/wrong-type/unwritable is a no-op.
 pub(crate) fn set_optional_i64_or_u64_property(element: &gst::Element, name: &str, value: i64) {
     let Some(pspec) = writable_pspec(element, name) else {
         return;
@@ -72,6 +72,7 @@ pub(crate) fn set_optional_i64_or_u64_property(element: &gst::Element, name: &st
     }
 }
 
+/// Set i32/u32/i64/u64 property (unsigned target clamps negatives to 0); other types no-op.
 pub(crate) fn set_optional_i32_or_u32_property(element: &gst::Element, name: &str, value: i32) {
     let Some(pspec) = writable_pspec(element, name) else {
         return;
@@ -89,6 +90,8 @@ pub(crate) fn set_optional_i32_or_u32_property(element: &gst::Element, name: &st
     }
 }
 
+/// Read playbin's `flags` as u64 via `g_value_get_flags` (integer `Value` conversions can fail
+/// for custom flags types); `None` if absent, unreadable, or not a GLib flags type.
 pub(crate) fn get_playbin_flags(playbin: &gst::Element) -> Option<u64> {
     let pspec = playbin.find_property("flags")?;
     if !pspec.flags().contains(gst::glib::ParamFlags::READABLE)
@@ -100,8 +103,9 @@ pub(crate) fn get_playbin_flags(playbin: &gst::Element) -> Option<u64> {
     }
 
     let property = playbin.property_value("flags");
-    // "flags" is a GLib flags type. Read it via g_value_get_flags so we don't
-    // depend on integer Value conversions that can fail for custom flags types.
+    // SAFETY: `property` is an owned `glib::Value` for the readable `flags` property, whose
+    // type was checked to derive from `G_TYPE_FLAGS` via `pspec.value_type().is_a(FLAGS)`;
+    // `g_value_get_flags` only reads that live GValue for the duration of the call.
     let bits = unsafe {
         gst::glib::gobject_ffi::g_value_get_flags(
             gst::glib::translate::ToGlibPtr::to_glib_none(&property).0,
@@ -110,6 +114,8 @@ pub(crate) fn get_playbin_flags(playbin: &gst::Element) -> Option<u64> {
     Some(bits as u64)
 }
 
+/// Write playbin's `flags` preserving its dynamic flags type; high 32 bits of `flags` are
+/// discarded (GstPlayFlags is 32-bit). No-op unless writable and a flags type.
 pub(crate) fn set_playbin_flags(playbin: &gst::Element, flags: u64) {
     let Some(pspec) = writable_pspec(playbin, "flags") else {
         return;
@@ -118,8 +124,10 @@ pub(crate) fn set_playbin_flags(playbin: &gst::Element, flags: u64) {
         return;
     }
 
-    // Keep the property's dynamic flags type and set bits through GLib flags API.
     let mut property = gst::glib::Value::from_type(pspec.value_type());
+    // SAFETY: `property` was initialized by `Value::from_type` with `pspec.value_type()`,
+    // checked to derive from `G_TYPE_FLAGS`; `to_glib_none_mut` yields the live GValue and
+    // `g_value_set_flags` writes its 32 bits; `set_property_from_value` copies from it.
     unsafe {
         gst::glib::gobject_ffi::g_value_set_flags(
             gst::glib::translate::ToGlibPtrMut::to_glib_none_mut(&mut property).0,
@@ -173,14 +181,11 @@ pub(crate) fn configure_local_file_playback_buffering(playbin: &gst::Element, ur
         return;
     }
 
-    // A local file has nothing to download and nothing to buffer for: enabling these made
-    // `multiqueue` oscillate 1 <-> 100 on high-bitrate scenes, and every dip paused the audio
-    // sink. `playbin3` defaults PLAY_FLAG_BUFFERING on, so it is cleared explicitly rather
-    // than only left unset.
+    // A local file needs no download buffering: `multiqueue` oscillated 1 <-> 100 on high-bitrate
+    // scenes; every dip paused the audio sink. `playbin3` defaults buffering on: clear explicitly.
     disable_playbin_flags(playbin, PLAY_FLAG_BUFFERING | PLAY_FLAG_DOWNLOAD);
     set_optional_bool_property(playbin, "use-buffering", false);
-    // The bounded window stays as pure source read-ahead: with buffering off it caps how far
-    // ahead the source reads, but never pauses playback when it fills.
+    // Pure source read-ahead: with buffering off it caps read-ahead but never pauses playback.
     set_optional_i32_or_u32_property(playbin, "buffer-size", LOCAL_FILE_BUFFER_SIZE_BYTES);
     set_optional_i64_or_u64_property(playbin, "buffer-duration", LOCAL_FILE_BUFFER_DURATION_NS);
     set_optional_i64_or_u64_property(
@@ -203,8 +208,8 @@ pub(crate) fn configure_local_file_source_read_behavior(playbin: &gst::Element, 
             return None;
         };
 
-        // Use moderately sized reads: large enough to reduce syscall churn, small enough that
-        // scrubbing does not wait behind multi-megabyte stale reads.
+        // Moderate reads: cut syscall churn, but scrubbing is not stuck behind stale
+        // multi-megabyte reads.
         set_optional_i32_or_u32_property(&source, "blocksize", LOCAL_FILE_SOURCE_BLOCK_SIZE_BYTES);
         None
     });

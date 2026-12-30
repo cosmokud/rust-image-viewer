@@ -1,4 +1,4 @@
-//! The stream/shared state the bus and appsink callbacks write into.
+//! Shared player state, the decode-through gate and its probes, and timeout/format constants.
 
 #![allow(unused_imports)]
 
@@ -23,20 +23,20 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Shared state between GStreamer callbacks and the main application
+/// Shared state for bus/appsink callbacks, the control thread and the UI (atomics + mutexes).
 pub(crate) struct VideoState {
     // Adaptive bounded queue keeps freshest frames and avoids hard-coding one depth.
     pub(crate) frame_queue: Mutex<VecDeque<VideoFrame>>,
     pub(crate) frame_queue_capacity: AtomicUsize,
     pub(crate) buffer_pool: ArrayQueue<BytesMut>,
+    /// Display dims (PAR-corrected, rotation 0) of the newest frame (`process_video_sample`).
     pub(crate) video_width: AtomicU32,
     pub(crate) video_height: AtomicU32,
-    /// The pipeline stopped answering: a blocking GStreamer call timed out. The control thread
-    /// sets this the instant it happens, so every reader sees it immediately.
+    /// The pipeline stopped answering: a blocking call timed out. Set by `run_control_gst`,
+    /// play/pause/query/seek timeouts and stall detection; only a replacement player clears it.
     pub(crate) wedged: AtomicBool,
-    /// Synchronous seeks in flight (`seek_to_clock_time` off the UI thread). A counter, and
-    /// only ever changed in matched pairs: coalescing is what leaked the old counter, so a
-    /// coalesced control-thread seek no longer touches it.
+    /// Sync seeks in flight (`seek_to_clock_time` off the UI thread), matched begin/end pairs;
+    /// control-thread seeks use `control_seek_active`/`queued_seek` instead.
     pub(crate) sync_seek_in_progress: AtomicUsize,
     /// A seek-like command (`Seek`/`Restart`) is running on the control thread.
     pub(crate) control_seek_active: AtomicBool,
@@ -46,43 +46,37 @@ pub(crate) struct VideoState {
     pub(crate) queued_seek: AtomicBool,
     /// A track switch is still queued. Written under the control queue lock, read here.
     pub(crate) queued_track_switch: AtomicBool,
-    /// A paused seek primed a frame into the queue: the UI repaints once to show it, even if
-    /// the seek finished between its frame poll and its repaint scheduling.
+    /// A paused seek primed a frame: the UI repaints once, even if the seek finished first.
     pub(crate) seek_frame_primed: AtomicBool,
     // -1 unknown, 0 full-range (no expand), 1 limited-range (expand)
     pub(crate) needs_range_expand: AtomicI8,
-    /// Samples the appsink callbacks accepted; `--probe-video` reads it over a fixed window.
+    /// Samples the appsink callbacks accepted (`process_video_sample` bumps it); read by
+    /// `samples_delivered`, `delivers_no_frames_with_timeout` and `--probe-video`.
     pub(crate) samples: AtomicU64,
     /// Cached D3D11 fence for flushing/waiting before D3D12 reads a shared NT handle.
     pub(crate) d3d11_sync_fence: Mutex<Option<D3D11SyncFence>>,
-    /// Video keyframe timestamps (ns, stream time) from the container's index (Matroska
-    /// Cues or MP4 `stss`), when the file carries one. Empty for containers without an
-    /// index; those snap to the preceding keyframe in the demuxer instead.
+    /// Video keyframe timestamps (ns, stream time, sorted) from Matroska Cues or MP4 `stss`;
+    /// empty without an index (the demuxer snaps to the preceding keyframe instead).
     pub(crate) seek_keyframes_ns: Arc<Vec<u64>>,
-    /// Generation of the newest position-affecting command (seek, restart, track switch,
-    /// close). Bumped when the command is enqueued so an in-flight decode-through seek
-    /// aborts immediately instead of finishing into the newer command.
+    /// Generation of the newest position-affecting command (seek, restart, track switch, close),
+    /// bumped on enqueue so an in-flight decode-through seek aborts instead of finishing.
     pub(crate) seek_generation: AtomicU64,
-    /// End-of-stream seen on the bus, shared with the control thread's decode-through
-    /// seek wait so it can stop waiting without draining the bus.
+    /// EOS marker for the decode-through seek wait: set by the bus drain and the gate probe,
+    /// cleared before every seek/restart/play so a stale EOS cannot abort a wait.
     pub(crate) eos_seen: AtomicBool,
-    /// A decode-through seek paused a playing pipeline and intended to resume it. A track
-    /// switch or plain seek that supersedes the seek restores `Playing` while this holds;
-    /// explicit state changes clear it so an explicit `Pause` still wins.
+    /// A decode-through seek paused a playing pipeline and owes a resume: a superseding seek or
+    /// track switch restores `Playing`, explicit state changes clear it (Pause wins).
     pub(crate) pending_resume_after_seek: AtomicBool,
-    /// Whether the sink-bin ghost pads carry the decode-through probe that enforces
-    /// [`SeekDecodeGate`]. Off for test pipelines without a real video sink bin.
+    /// Whether the sink-bin ghost pads carry the decode-through probe; false in test pipelines.
     pub(crate) seek_decode_gate_attached: bool,
     /// Downstream-only decode-through seek gate, read by the sink-bin ghost pad probes.
     pub(crate) seek_decode_gate: Mutex<SeekDecodeGate>,
 }
 
-/// Downstream-only decode-through seek gate, protected by a tiny mutex on [`VideoState`].
-///
-/// While armed, the sink-bin ghost pad probes rewrite the first segment event so the target
-/// time becomes the segment start, then drop pre-target video/audio buffers until the first
-/// buffer at (video) or spanning (audio) the target. Both flags disarm as soon as the target
-/// buffer passes, so the probes pass through for the rest of the seek.
+/// Downstream-only decode-through gate (mutex on [`VideoState`]). While armed, the sink-bin
+/// ghost pad probes rewrite each stream's first segment so the target becomes segment start, then
+/// drop pre-target video/audio buffers until the first buffer at (video) or spanning (audio) the
+/// target; each drop flag disarms once its target passes, so the rest of the seek passes through.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SeekDecodeGate {
     pub(crate) active: bool,
@@ -100,8 +94,7 @@ pub(crate) struct SeekDecodeGate {
 }
 
 impl SeekDecodeGate {
-    /// Arm for one seek generation: both streams must rewrite their next segment and drop
-    /// buffers before the target.
+    /// Arm for one generation: both streams rewrite their next segment and drop pre-target buffers.
     pub(crate) fn arm(&mut self, generation: u64, target_ns: u64) {
         self.active = true;
         self.generation = generation;
@@ -118,24 +111,23 @@ impl SeekDecodeGate {
         self.active = false;
     }
 
-    /// Disarm only when the gate still belongs to `generation`: a stale seek must never wipe
-    /// a newer seek's freshly armed gate.
+    /// Disarm only if `generation` still owns the gate: a stale seek must not wipe a newer gate.
     pub(crate) fn disarm_if_generation(&mut self, generation: u64) {
         if self.generation == generation {
             self.active = false;
         }
     }
 
-    /// Whether the video probe has seen the segment and passed a buffer at/after the target.
-    /// The seek wait requires this before treating a `Paused` state as a real preroll: a
-    /// paused pipeline reports `VoidPending` for a few milliseconds after a flush seek starts.
+    /// Whether the video probe saw the segment and passed a buffer at/after target. The seek wait
+    /// requires this before accepting `Paused`: a flushed pipeline reports `VoidPending` briefly.
     pub(crate) fn video_target_seen(&self) -> bool {
         self.video_seg_rewritten && !self.video_drop_active
     }
 
-    /// Decide one buffer for the active decode-through gate; `true` means drop it. The first
-    /// kept video buffer at/after the target disarms video drops, and the first kept audio
-    /// buffer (including the one spanning the target) disarms audio drops.
+    /// Decide one buffer for the active gate (`true` = drop). First kept video buffer at/after
+    /// target disarms video drops; first kept audio buffer (incl. spanning the target) disarms
+    /// audio drops. A video buffer without PTS is kept without disarming; an audio one is kept
+    /// and disarms audio drops.
     pub(crate) fn drop_buffer(
         &mut self,
         is_video: bool,
@@ -183,6 +175,7 @@ pub(crate) const MAX_FRAME_QUEUE_CAPACITY: usize = 6;
 
 pub(crate) const FRAME_BUFFER_POOL_CAPACITY: usize = 16;
 
+// `GstPlayFlags` bits of playbin `flags` (audio 1<<1, text 1<<2, download 1<<7, buffering 1<<8).
 pub(crate) const PLAY_FLAG_AUDIO: u64 = 1 << 1;
 
 pub(crate) const PLAY_FLAG_TEXT: u64 = 1 << 2;
@@ -205,11 +198,9 @@ pub(crate) const KEYFRAME_SEEK_PREROLL_TIMEOUT_MS: u64 = 20;
 
 pub(crate) const ACCURATE_SEEK_PREROLL_TIMEOUT_MS: u64 = 75;
 
-// Bounds for blocking GStreamer calls. A wedged decoder (e.g. d3d12av1dec with a
-// driver-side hang) can make `gst_element_set_state`/`gst_element_seek`/queries
-// block forever, which would permanently freeze the media-load worker thread and
-// make file navigation appear dead while the UI stays responsive. Every blocking
-// call therefore runs on a helper thread with a hard timeout.
+// Bounds for blocking GStreamer calls: a hung decoder (e.g. d3d12av1dec) can block set_state/
+// seek/queries forever and freeze the media worker or UI. Long calls go through
+// `run_gst_with_timeout`; only short `pipeline.state(...)` waits (5-500 ms) stay inline.
 pub(crate) const STATE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Any blocking GStreamer call this long on the UI thread is a freeze worth a diag line.
@@ -218,11 +209,12 @@ pub(crate) const UI_BLOCKING_WARN_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) static UI_THREAD: std::sync::OnceLock<std::thread::ThreadId> =
     std::sync::OnceLock::new();
 
-/// Called once from `main` so a synchronous state change on the frame path can be detected.
+/// Called once from the app entry point (`app::bootstrap::main`) to detect frame-path blocking calls.
 pub fn mark_ui_thread() {
     let _ = UI_THREAD.set(std::thread::current().id());
 }
 
+/// True when the current thread is the UI thread registered via [`mark_ui_thread`].
 pub(crate) fn on_ui_thread() -> bool {
     UI_THREAD.get() == Some(&std::thread::current().id())
 }
@@ -231,18 +223,16 @@ pub(crate) const SEEK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Bounded queue for control-thread results drained once per frame. A wedged decoder used to hold
-/// the frame for the full 3-5 s timeout; now the UI thread only enqueues and polls.
+/// Bound of the control-thread `ControlEvent` channel, drained per frame (`try_send` drops when
+/// full); the UI thread only enqueues and polls instead of waiting out a 3-5 s timeout.
 pub(crate) const CONTROL_QUEUE_CAPACITY: usize = 8;
 
-// Stall detection: a playing pipeline that delivers no frame for this long is almost
-// certainly a wedged hardware decoder (a freeze, not a slow start). Detecting it early
-// lets us demote the broken decoder BEFORE the user navigates, so the next file
-// loads without a state-change timeout delay.
+// Stall detection: a playing pipeline with no frame this long is almost certainly a wedged
+// hardware decoder (a freeze, not a slow start); demoting it early lets the next file load
+// without a state-change timeout delay.
 pub(crate) const STALL_DETECTION_NO_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
-// Grace period after play() begins before stall detection kicks in, to avoid flagging
-// legitimate startup/buffering transients.
+// Grace after play() begins before stall detection kicks in, avoiding startup/buffering transients.
 pub(crate) const STALL_DETECTION_START_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) const SUBTITLE_FONT_DESC_FALLBACK_CJK: &str =
@@ -261,6 +251,7 @@ pub(crate) const SUBTITLE_FONT_DESC_FALLBACK_VIETNAMESE: &str =
     "Noto Sans, Be Vietnam Pro, Arial, Tahoma, Segoe UI, Sans";
 
 impl VideoState {
+    /// Target queue depth by pixel count: 2 >= 3840x2160, 3 >= 2560x1440, 4 >= 1920x1080, else 5.
     pub(crate) fn adaptive_capacity_for_dims(width: u32, height: u32) -> usize {
         let pixels = (width as u64).saturating_mul(height as u64);
 
@@ -275,6 +266,7 @@ impl VideoState {
         }
     }
 
+    /// Store the adaptive depth (clamp 2..=6; table tops out at 5) and recycle extra queued frames.
     pub(crate) fn update_queue_capacity(&self, width: u32, height: u32) {
         let target = Self::adaptive_capacity_for_dims(width, height)
             .clamp(2, MAX_FRAME_QUEUE_CAPACITY.max(2));
@@ -291,6 +283,7 @@ impl VideoState {
         }
     }
 
+    /// Pooled buffer cleared for reuse, with capacity for at least `len` bytes.
     pub(crate) fn take_buffer(&self, len: usize) -> BytesMut {
         let mut buffer = self
             .buffer_pool
@@ -303,6 +296,7 @@ impl VideoState {
         buffer
     }
 
+    /// Return a uniquely-owned buffer to the pool; shared, empty or pool-overflow ones are dropped.
     pub(crate) fn recycle_buffer(&self, bytes: Bytes) {
         if bytes.is_empty() {
             return;
@@ -397,14 +391,14 @@ impl VideoState {
             || self.queued_seek.load(Ordering::Acquire)
     }
 
+    /// Whether a track switch is running or still queued.
     pub(crate) fn track_switch_in_progress(&self) -> bool {
         self.control_track_switch_active.load(Ordering::Acquire)
             || self.queued_track_switch.load(Ordering::Acquire)
     }
 
-    /// Whether the control thread has blocking work running or queued. The UI keeps polling
-    /// (and repainting) while this holds, so a seek's primed frame or a fresh track list paints
-    /// as soon as it is ready.
+    /// Whether the control thread has blocking work running or queued; the UI keeps polling and
+    /// repainting so primed frames and track lists paint as soon as ready.
     pub(crate) fn has_active_control_work(&self) -> bool {
         self.seek_in_progress() || self.track_switch_in_progress()
     }
@@ -442,7 +436,7 @@ impl VideoState {
         self.eos_seen.store(false, Ordering::Release);
     }
 
-    /// Record that the bus delivered EOS while a decode-through seek is waiting.
+    /// Record EOS from the bus drain or a gate-probe downstream EOS during a decode-through seek.
     pub(crate) fn note_eos_seen(&self) {
         self.eos_seen.store(true, Ordering::Release);
     }
@@ -464,19 +458,15 @@ impl VideoState {
     }
 }
 
-/// Clamp a decode-through target to a segment's stop so a past-EOF target never rewrites a
-/// segment into `start > stop` (which would make every running-time query invalid).
+/// Clamp a decode-through target to the segment stop so a rewrite never yields `start > stop`.
 pub(crate) fn effective_seek_target_ns(target_ns: u64, stop_ns: Option<u64>) -> u64 {
     stop_ns.map_or(target_ns, |stop| target_ns.min(stop))
 }
 
-/// Convert a seek target in stream time to the segment's own position coordinate (raw buffer
-/// PTS space), clamped to non-negative values and to `stop` when the segment has one.
-///
-/// A segment carries `start` (position time where the segment starts) separately from `time`
-/// (stream time at that start), so a demuxer that shifts timestamps — MP4 B-frame offsets /
-/// edit-list shifts make qtdemux emit `start > time` — maps `position = stream + (start -
-/// time)`. Segments with `start == time` (e.g. Matroska) map identity.
+/// Convert a stream-time seek target to the segment's own position coordinate (raw PTS space),
+/// clamped non-negative and to `stop`. A segment carries `start` (position time) separately from
+/// `time` (stream time), so demuxers that shift timestamps (MP4 B-frame/elst: qtdemux emits
+/// `start > time`) map `position = stream + (start - time)`; `start == time` (Matroska) is identity.
 pub(crate) fn segment_position_target_ns(
     segment: &gst::FormattedSegment<gst::ClockTime>,
     stream_target_ns: u64,
@@ -491,11 +481,9 @@ pub(crate) fn segment_position_target_ns(
     position
 }
 
-/// Rewrite a time-formatted segment so the decode-through target becomes its start.
-///
-/// Returns `None` when the (clamped) target is already at or before the segment start, i.e.
-/// there is nothing to skip ahead past. The rewritten segment keeps `base`, `stop`, `offset`,
-/// `rate`, `flags` and `position`; callers preserve the event's seqnum when rebuilding it.
+/// Rewrite a time-formatted segment so the decode-through target becomes its start; `None` when
+/// the clamped target is already at/before segment start. Keeps `base`, `stop`, `offset`, `rate`,
+/// `flags` and `position`; callers preserve the event's seqnum when rebuilding it.
 pub(crate) fn rewrite_segment_for_target(
     segment: &gst::FormattedSegment<gst::ClockTime>,
     target_ns: u64,
@@ -519,11 +507,9 @@ pub(crate) fn should_drop_video_buffer(pts_ns: Option<u64>, target_ns: u64) -> b
     pts_ns.is_some_and(|pts| pts < target_ns)
 }
 
-/// Whether an audio buffer ends at or before the decode-through target and must be dropped.
-///
-/// A buffer spanning the target (`pts < target <= pts + duration`) is kept so `audioresample`
-/// trims it cleanly and the audio sink starts at the exact target. A buffer without a
-/// duration falls back to comparing its PTS.
+/// Whether an audio buffer ends at/before target and must be dropped. A buffer spanning the target
+/// (`pts < target <= pts + duration`) is kept so `audioresample` trims it and the sink starts at
+/// target; without a duration it compares PTS, and a missing PTS is kept.
 pub(crate) fn should_drop_audio_buffer(
     pts_ns: Option<u64>,
     duration_ns: Option<u64>,
@@ -538,12 +524,11 @@ pub(crate) fn should_drop_audio_buffer(
     }
 }
 
-/// Downstream pad probe handler for the sink-bin ghost pads during a decode-through seek.
-///
-/// `EVENT_DOWNSTREAM`: rewrite the first time-formatted segment event so its start (and the
-/// matching `time`) align with the gate target, preserving the event's seqnum.
-/// `BUFFER`: drop pre-target buffers for each stream until its first target buffer passes.
-/// `GAP`/`EOS` and every other event pass through untouched.
+/// Downstream pad probe for the sink-bin ghost pads during a decode-through seek.
+/// `EVENT_DOWNSTREAM`: rewrite each stream's first time-formatted segment so start (and `time`)
+/// align with the gate target (seqnum preserved); `EOS` passes through but records
+/// `state.note_eos_seen()` for the seek wait. `BUFFER`: drop pre-target buffers per stream until
+/// its first target buffer passes. `GAP` and other events pass through untouched.
 pub(crate) fn handle_seek_decode_probe(
     state: &VideoState,
     is_video: bool,
@@ -566,8 +551,7 @@ pub(crate) fn attach_seek_decode_probe(pad: &gst::Pad, state: Arc<VideoState>, i
     );
 }
 
-/// Rewrite the segment of a downstream event so `target_ns` becomes its start, preserving
-/// the event's seqnum. `None` when the event is not a time segment or needs no rewrite.
+/// Rewrite a time-segment event so `target_ns` is its start (seqnum preserved); `None` otherwise.
 pub(crate) fn rewrite_segment_event_for_target(
     event: &gst::Event,
     target_ns: u64,
@@ -604,8 +588,8 @@ fn handle_seek_decode_event(state: &VideoState, is_video: bool, info: &mut gst::
             if already_rewritten {
                 None
             } else {
-                // The target arrives in stream time; each stream's segment carries its own
-                // start/time offset, so convert once here for this stream's rewrite and drops.
+                // Target is stream time; convert once through this stream's segment offset for
+                // rewrite and drops.
                 let stream_target_ns = gate.target_ns;
                 let position_target_ns = segment_event
                     .segment()
@@ -632,7 +616,6 @@ fn handle_seek_decode_event(state: &VideoState, is_video: bool, info: &mut gst::
             saw_eos = true;
             None
         }
-        // GAP and every other event pass through untouched.
         _ => None,
     };
     drop(gate);
@@ -666,8 +649,7 @@ fn handle_seek_decode_buffer(
         gate.audio_seg_rewritten
     };
     if !seg_rewritten {
-        // Buffers before this generation's segment belong to the old streaming cycle; the
-        // flushing seek discards them downstream before the new segment arrives.
+        // Pre-segment buffers belong to the old streaming cycle; the flushing seek discards them.
         return gst::PadProbeReturn::Ok;
     }
     let drop_active = if is_video {

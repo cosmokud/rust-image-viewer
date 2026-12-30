@@ -1,4 +1,4 @@
-//! GStreamer environment setup on Windows (plugin paths, runtime discovery).
+//! Windows GStreamer runtime discovery and env setup (PATH, plugin dirs, scanner, registry).
 
 #![allow(unused_imports)]
 
@@ -34,7 +34,8 @@ pub(crate) fn configure_gstreamer_env_windows() {
         match std::env::var_os(var) {
             None => std::env::set_var(var, path_os),
             Some(existing) => {
-                // Avoid duplicates; simple substring check is fine for Windows paths here.
+                // Best-effort dedupe only: case-sensitive substring, so case-only duplicates are
+                // missed and an entry merely containing this path as a substring skips it.
                 let existing_s = existing.to_string_lossy();
                 let path_s = path.to_string_lossy();
                 if existing_s.contains(path_s.as_ref()) {
@@ -50,6 +51,9 @@ pub(crate) fn configure_gstreamer_env_windows() {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    // SAFETY: takes any `&OsStr`; `wide` builds a NUL-terminated UTF-16 name valid for the
+    // `GetModuleHandleW` call, the returned HMODULE is null-checked, and `GetModuleFileNameW`
+    // receives a buffer with its real capacity; truncation (len >= capacity) is rejected first.
     unsafe fn get_module_path(module_name: &OsStr) -> Option<PathBuf> {
         use winapi::shared::minwindef::HMODULE;
         use winapi::um::libloaderapi::{GetModuleFileNameW, GetModuleHandleW};
@@ -65,7 +69,7 @@ pub(crate) fn configure_gstreamer_env_windows() {
             return None;
         }
 
-        // If len reaches buffer capacity, the path may be truncated.
+        // Return value == capacity means the path was truncated (buffer too small): reject.
         if len as usize >= buf.len() {
             return None;
         }
@@ -161,14 +165,16 @@ pub(crate) fn configure_gstreamer_env_windows() {
         None
     }
 
-    // Prefer an app-local runtime bundle first (AppData/exe-adjacent), then a prefix derived
-    // from an already loaded DLL, and only after that use PATH/common install locations.
+    // Order: app-local bundle (AppData, exe-adjacent) > prefix of the already-loaded gstreamer
+    // DLL (`GetModuleHandleW` finds loaded modules only) > PATH > common install locations.
     let mut candidates: Vec<PathBuf> = Vec::new();
 
     candidates.extend(appdata_prefixes());
     candidates.extend(exe_neighbor_prefixes());
 
     let dll_name = OsStr::new("gstreamer-1.0-0.dll");
+    // SAFETY: `get_module_path` accepts any `&OsStr` and validates its own Win32 buffers; it
+    // returns an owned `PathBuf` and retains no pointer or module reference.
     if let Some(dll_path) = unsafe { get_module_path(dll_name) } {
         if let Some(bin_dir) = dll_path.parent() {
             if let Some(prefix) = prefix_from_bin_dir(bin_dir) {
@@ -181,23 +187,21 @@ pub(crate) fn configure_gstreamer_env_windows() {
     candidates.extend(common_prefixes());
 
     let Some(prefix) = choose_prefix(candidates) else {
-        // Nothing we can do automatically.
         return;
     };
 
     let plugin_dir = plugin_dir_for_prefix(&prefix);
     let [scanner_path_primary, scanner_path_fallback] = scanner_paths_for_prefix(&prefix);
 
-    // Make sure GStreamer's bin directory is on PATH. This is critical for plugin DLLs and
-    // their transitive dependencies when the app is launched from a parent process with a
-    // stale/sanitized PATH (common when opening files from browsers).
+    // Put the runtime's bin dir first on PATH: plugin DLLs resolve their transitive dependencies
+    // through PATH, which is why a stale/sanitized parent PATH (browser-spawned app) breaks them.
     let bin_dir = prefix.join("bin");
     if bin_dir.exists() {
         prepend_env_path("PATH", &bin_dir);
     }
 
     if plugin_dir.exists() {
-        // Versioned vars are preferred; set both system+non-system for maximum compatibility.
+        // Versioned vars win in GStreamer; unversioned GST_PLUGIN_PATH kept for older plugins.
         prepend_env_path("GST_PLUGIN_SYSTEM_PATH_1_0", &plugin_dir);
         prepend_env_path("GST_PLUGIN_PATH_1_0", &plugin_dir);
         prepend_env_path("GST_PLUGIN_PATH", &plugin_dir);
@@ -210,8 +214,8 @@ pub(crate) fn configure_gstreamer_env_windows() {
         }
     }
 
-    // Ensure the registry path is writable (some setups can end up pointing at a non-writable
-    // location, which breaks plugin discovery and makes factories "disappear").
+    // Keep the plugin registry in app-local data unless GST_REGISTRY is set: a non-writable
+    // default breaks plugin discovery ("disappearing" factories); create_dir_all errors ignored.
     if std::env::var_os("GST_REGISTRY").is_none() {
         if let Some(local_data_dir) = app_dirs::app_local_data_dir() {
             let dir = local_data_dir.join("gstreamer");

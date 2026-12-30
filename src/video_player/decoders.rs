@@ -1,4 +1,4 @@
-//! Decoder preference/rank policy for the installed GStreamer factories.
+//! Decoder rank environment policy, decoder family tables and live fallback lookups.
 
 #![allow(unused_imports)]
 
@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// Decoder preference captured at config load, applied before `gst::init()`: hardware off or
+/// `disable_hardware_decode` zeroes hardware ranks; `enable_d3d12` needs `d3d12_available`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingDecoderPreference {
     pub use_hardware_acceleration: bool,
@@ -33,8 +35,8 @@ pub(crate) struct PendingDecoderPreference {
 
 static PENDING_DECODER_PREFERENCE: Mutex<Option<PendingDecoderPreference>> = Mutex::new(None);
 
-/// Stores the user's video decoder preference so it can be applied lazily right before the first
-/// `gst::init()` call without loading GStreamer DLLs during still-image startup.
+/// Store the user's decoder preference for lazy application right before the first `gst::init()`,
+/// without loading GStreamer DLLs during still-image startup.
 pub(crate) fn set_pending_decoder_preference(pref: PendingDecoderPreference) {
     *PENDING_DECODER_PREFERENCE.lock() = Some(pref);
 }
@@ -44,8 +46,8 @@ pub(crate) fn pending_decoder_preference() -> Option<PendingDecoderPreference> {
     *PENDING_DECODER_PREFERENCE.lock()
 }
 
-/// Applies any stored decoder preference to `GST_PLUGIN_FEATURE_RANK` immediately before
-/// `gst::init()` runs. Safe to call from any thread (including probe workers).
+/// Apply any stored decoder preference to `GST_PLUGIN_FEATURE_RANK` immediately before
+/// `gst::init()` (any thread, incl. probe workers); hardware off/unavailable => disable all.
 pub(crate) fn apply_pending_decoder_preference_before_gst_init() {
     let Some(pref) = *PENDING_DECODER_PREFERENCE.lock() else {
         return;
@@ -72,30 +74,28 @@ pub(crate) fn apply_decoder_preference_windows(
 ) {
     pub(crate) const D3D12_DECODE_RANKS: &str =
         "d3d12h264dec:1024,d3d12h265dec:1024,d3d12vp8dec:1024,d3d12vp9dec:1024,d3d12av1dec:1024";
-    // Keep software `avdec_*` decoders at MARGINAL (64) rather than NONE (0): D3D12 (1024) and
-    // D3D11 (512) still win normal autoplugging, while `force-sw-decoders=true` (first-frame
-    // thumbnails) and hardware-demotion fallbacks can still autoplug `avdec_h265` etc.
+    // Software `avdec_*` stay MARGINAL (64), not NONE (0): D3D12 (1024)/D3D11 (512) still win
+    // autoplug, while `force-sw-decoders=true` (thumbnails) and demotions can still pick them.
     pub(crate) const D3D11_DECODE_RANKS: &str =
         "d3d11h264dec:512,d3d11h265dec:512,d3d11vp8dec:512,d3d11vp9dec:512,d3d11av1dec:512,\
 avdec_h264:64,avdec_h265:64,avdec_hevc:64,avdec_vp8:64,avdec_vp9:64,avdec_av1:64";
     // Interlaced MPEG-2 from the DXVA/NVDEC hardware decoders is blocky and strips the
-    // `INTERLACED|TFF` buffer flags `deinterlace` needs; `avdec_mpeg2video` decodes it
-    // correctly and preserves the flags. Keep the hardware decoders at lower positive ranks
-    // so one can still take over when `avdec_mpeg2video` is not installed.
+    // `INTERLACED|TFF` flags `deinterlace` needs; `avdec_mpeg2video` decodes it correctly and keeps
+    // the flags. Hardware decoders keep positive ranks so one takes over without avdec_mpeg2video.
     pub(crate) const MPEG2_HARDWARE_DECODE_RANKS: &str =
         "d3d12mpeg2dec:1024,d3d12mpeg2device1dec:257,d3d11mpeg2dec:512,d3d11mpeg2device1dec:256,nvmpeg2videodec:256";
     pub(crate) const MPEG2_SOFTWARE_DECODE_RANK: &str = "avdec_mpeg2video:2048";
+    // Zeroes D3D12/D3D11 tiers + nvmpeg2videodec (flagged gap: nvh264/nvh265/nvav1 omitted).
     pub(crate) const DISABLE_HW_DECODE_RANKS: &str =
         "d3d12h264dec:0,d3d12h265dec:0,d3d12vp8dec:0,d3d12vp9dec:0,d3d12av1dec:0,d3d12mpeg2dec:0,d3d12mpeg2device1dec:0,\
 d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpeg2dec:0,d3d11mpeg2device1dec:0,nvmpeg2videodec:0";
-    // The D3D12 AV1 decoder (d3d12av1dec) has been observed to hang the entire GStreamer
-    // pipeline on some NVIDIA driver configurations, freezing video navigation. Prefer the
-    // more battle-tested D3D11 AV1 decoder whenever both are present; D3D12 remains
-    // available (rank PRIMARY) as a fallback. GST_PLUGIN_FEATURE_RANK is applied in order
-    // with later entries winning, so this is appended after the D3D12 ranks.
+    // d3d12av1dec has hung the whole pipeline on some NVIDIA drivers; keep the D3D11 AV1 decoder
+    // ahead of it (512 > 256 = PRIMARY) when both exist. Later GST_PLUGIN_FEATURE_RANK entries
+    // win, so this is appended after D3D12_DECODE_RANKS.
     pub(crate) const AV1_D3D12_STABILITY_RANK: &str = "d3d12av1dec:256";
 
     if disable_hardware_decode {
+        // Overwrites any pre-existing var: explicit disable wins over external rank lists.
         std::env::set_var(
             "GST_PLUGIN_FEATURE_RANK",
             format!("{DISABLE_HW_DECODE_RANKS},{MPEG2_SOFTWARE_DECODE_RANK}"),
@@ -119,13 +119,8 @@ d3d11h264dec:0,d3d11h265dec:0,d3d11vp8dec:0,d3d11vp9dec:0,d3d11av1dec:0,d3d11mpe
     rank_overrides.push(MPEG2_HARDWARE_DECODE_RANKS);
     rank_overrides.push(MPEG2_SOFTWARE_DECODE_RANK);
     if prefer_hardware_decode {
-        // The D3D12 AV1 decoder (d3d12av1dec) has been observed to hang the entire
-        // GStreamer pipeline on some NVIDIA driver configurations, freezing video
-        // navigation. Prefer the more battle-tested D3D11 AV1 decoder whenever both are
-        // present; D3D12 remains available (rank PRIMARY) as a fallback.
-        // GST_PLUGIN_FEATURE_RANK is applied in order with later entries winning, so this
-        // is appended after the D3D12 ranks. Only applied in the hardware-preferred mode
-        // to avoid surprising users who explicitly chose software decoding.
+        // Last so it wins over D3D12_DECODE_RANKS; hardware-preferred mode only, so an explicit
+        // software choice is never overridden.
         rank_overrides.push(AV1_D3D12_STABILITY_RANK);
     }
 
@@ -142,6 +137,7 @@ pub(crate) fn apply_decoder_preference_windows(
 ) {
 }
 
+/// D3D12 hardware-decoder tier; flagged gap: omits `d3d12mpeg2device1dec`.
 pub(crate) const D3D12_DECODER_FACTORIES: &[&str] = &[
     "d3d12h264dec",
     "d3d12h265dec",
@@ -151,6 +147,7 @@ pub(crate) const D3D12_DECODER_FACTORIES: &[&str] = &[
     "d3d12mpeg2dec",
 ];
 
+/// D3D11 hardware-decoder tier; flagged gap: omits `d3d11mpeg2device1dec` (and `nvmpeg2videodec`).
 pub(crate) const D3D11_DECODER_FACTORIES: &[&str] = &[
     "d3d11h264dec",
     "d3d11h265dec",
@@ -208,18 +205,18 @@ pub(crate) fn family_of(factory_name: &str) -> Option<&'static DecoderFamily> {
     })
 }
 
-/// A codec's software decoder: the only kind a demotion may never touch.
+/// A codec's software decoder; `demote_decoder_factory` refuses these, only
+/// `demote_silent_software_decoder` may replace one.
 pub(crate) fn is_software_decoder(factory_name: &str) -> bool {
     DECODER_FAMILIES
         .iter()
         .any(|family| family.software.contains(&factory_name))
 }
 
-/// Installed software fallback for `factory_name`'s codec.
-///
-/// Probed on the live registry (`ElementFactory::find`), never on the rank table: the whole point
-/// is to keep decoding when the rank table no longer offers a workable decoder. `None` means this
-/// bundle ships no software decoder for that codec, so the demotion must be refused.
+/// Installed software fallback for `factory_name`'s codec (first `installed` entry in
+/// `DecoderFamily::software`). Probed on the live registry, never the rank table: the point is to
+/// keep decoding when the rank table no longer offers a workable decoder. `None` means no family
+/// or no installed software decoder, so `demote_decoder_factory` must refuse the demotion.
 pub(crate) fn software_fallback_for<F>(factory_name: &str, installed: F) -> Option<&'static str>
 where
     F: Fn(&str) -> bool,

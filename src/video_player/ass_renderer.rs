@@ -1,8 +1,8 @@
 //! Exact ASS/SSA subtitle rendering through GStreamer's `assrender` (libass).
 //!
-//! The main playback pipeline never sees this: `PLAY_FLAG_TEXT` stays off, so the D3D12
-//! zero-copy path, the `stream_time` clock and 0 ms track switching are untouched. This is a
-//! tiny, self-contained micro-pipeline driven from the UI thread instead:
+//! Standalone micro-pipeline driven from the UI thread; the main playback pipeline never sees
+//! it (`PLAY_FLAG_TEXT` stays off for sidecars and sparse-container text), so the D3D12
+//! zero-copy path, the `stream_time` clock and 0 ms track switching are untouched:
 //!
 //! ```text
 //! video_appsrc (RGBA, transparent) -> assrender -> appsink (RGBA)
@@ -10,11 +10,11 @@
 //! ```
 //!
 //! Each call pushes the ASS events that started at or before the requested time, waits until
-//! `assrender` has consumed them (a marker buffer queued behind them, observed and dropped by
-//! a pad probe on `text_sink`: buffers are chained in order on one streaming thread, so the
-//! marker can only be seen after every event before it was processed), then pushes one
-//! transparent video frame and pulls the composited result back. A track that cannot render falls back to the app's own text overlay: the
-//! renderer records why and returns `None` from then on, never blocking playback.
+//! `assrender` consumed them (a marker buffer queued behind them, dropped by a pad probe on
+//! `text_sink`: one streaming thread chains buffers in order, so the marker is seen only after
+//! every earlier event ran through `ass_process_chunk`), then pushes one transparent video
+//! frame and pulls the composited result back. Failures are non-fatal: the app keeps drawing
+//! its egui text overlay, and `MAX_CONSECUTIVE_FAILURES` abandons a track that never renders.
 
 #![allow(unused_imports)]
 
@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 /// Longest edge of the render canvas: 1080p renders 1:1, 4K is scaled down.
 const MAX_CANVAS_EDGE: u32 = 1920;
 
-/// How long one video frame may take to come back from `appsink` before the track is
-/// declared unrenderable. Bounded so a stuck micro-pipeline can never stall the UI.
+/// How long one video frame may take to come back from `appsink` before the attempt fails.
+/// One timeout is not fatal (`MAX_CONSECUTIVE_FAILURES`); it bounds the UI-thread stall.
 const FRAME_TIMEOUT: gst::ClockTime = gst::ClockTime::from_mseconds(500);
 
 /// How long the text buffers may take to reach `assrender` before giving up.
@@ -39,8 +39,7 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// PTS values this close to `u64::MAX` mark a sync buffer, never a real ASS event.
 const MARKER_RANGE: u64 = 1_000_000;
 
-/// Consecutive render failures after which the current track is abandoned: one transient
-/// timeout keeps exact rendering, a track that always fails does not retry every frame.
+/// Consecutive render failures that abandon the track (one transient timeout still retries).
 const MAX_CONSECUTIVE_FAILURES: u8 = 2;
 
 /// One rendered ASS overlay frame, in straight (non-premultiplied) RGBA.
@@ -53,8 +52,9 @@ pub struct AssRenderedFrame {
     pub generation: u64,
 }
 
-/// What a cached frame was rendered from: the same inputs can reuse it (a paused video
-/// redraws the same frame every repaint without touching GStreamer).
+/// Inputs of a cached frame: canvas, header hash, event count and exact time (a paused video
+/// redraws the same frame every repaint without touching GStreamer). Payload changes are only
+/// noticed through the header hash or the event count, not the events or fonts themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
     canvas: (u32, u32),
@@ -68,14 +68,13 @@ struct CachedFrame {
     frame: AssRenderedFrame,
 }
 
-/// Exact ASS overlay renderer with a transparent-background micro-pipeline.
-///
-/// Every failure is non-fatal: [`Self::last_error`] says what happened and the caller keeps
-/// drawing the egui text overlay.
+/// Exact ASS overlay renderer with a transparent-background micro-pipeline. The app calls
+/// `render_frame` from the UI paint path and falls back to its egui text overlay on `None`;
+/// [`Self::last_error`] is diagnostics/tests only.
 #[derive(Default)]
 pub struct AssOverlayRenderer {
     pipeline: Option<AssPipeline>,
-    /// Header hash of a track that already failed: no retry every frame.
+    /// Header hash of the track that hit `MAX_CONSECUTIVE_FAILURES`: no retry every frame.
     failed_for: Option<u64>,
     last_error: Option<String>,
     generation: u64,
@@ -110,7 +109,7 @@ impl AssOverlayRenderer {
         self.failed_for.is_some()
     }
 
-    /// Drop the micro-pipeline and every cached frame (media change, toggle off).
+    /// Drop the micro-pipeline, cached frame and failure state (media change, toggle off).
     pub fn reset(&mut self) {
         self.pipeline = None;
         self.failed_for = None;
@@ -119,10 +118,10 @@ impl AssOverlayRenderer {
         self.consecutive_failures = 0;
     }
 
-    /// Render the ASS overlay active at `time` for a `video_size` video.
-    ///
-    /// Returns `None` when nothing is on screen at `time`, when the plugin is missing, or
-    /// when rendering failed; the caller then falls back to its own text overlay.
+    /// Render the ASS overlay active at `time` for a `video_size` video; a cache hit costs no
+    /// GStreamer call. `None` when no event covers `time`, when `assrender` is missing, for an
+    /// abandoned track (`failed_for`), or when this render failed; the caller falls back to
+    /// its own text overlay.
     pub fn render_frame(
         &mut self,
         payload: &AssTrackPayload,
@@ -214,9 +213,10 @@ struct AssPipeline {
     last_pushed_event: Option<AssRawEvent>,
     /// Start of the last pushed event: a backward seek invalidates the track state.
     last_pushed_start: Option<Duration>,
-    /// Font attachments already injected into libass.
+    /// Number of font attachments injected at build time (`needs_rebuild` compares the count).
     fonts_count: usize,
-    /// Id of the last sync marker sent, and the highest one the probe has seen.
+    /// Last sync marker id issued (marker PTS `u64::MAX - sync_id`); `sync` holds the highest
+    /// id the `text_sink` probe has seen plus its condvar.
     sync_id: u64,
     sync: Arc<(Mutex<u64>, Condvar)>,
 }
@@ -354,7 +354,9 @@ impl AssPipeline {
         Ok(this)
     }
 
-    /// Whether this pipeline can no longer serve `payload` at `time`.
+    /// Whether this pipeline can no longer serve `payload` at `time`: canvas, header or SSA
+    /// kind changed, `payload` shrank or its last pushed event changed, `time` moved before
+    /// the last pushed event, or the font count changed.
     fn needs_rebuild(
         &self,
         payload: &AssTrackPayload,
@@ -386,10 +388,10 @@ impl AssPipeline {
         false
     }
 
-    /// Hand every embedded font to libass through a tag event on the text branch.
-    ///
-    /// Sent before any text buffer: the downstream pad forwards it in order, and the sync
-    /// marker that follows the buffers confirms it was consumed before a frame is rendered.
+    /// Hand every embedded font to libass through a tag event on the text branch, sent before
+    /// any text buffer: the downstream pad forwards it in order and the sync marker after the
+    /// buffers confirms consumption before a frame renders. `push_event`'s result is ignored
+    /// and `fonts_count` is set unconditionally (a failed push still suppresses rebuilds).
     fn send_fonts(&mut self, fonts: &[AssFontAttachment]) {
         if fonts.is_empty() {
             return;
@@ -440,12 +442,10 @@ impl AssPipeline {
         Ok(())
     }
 
-    /// Wait until `assrender` chained every text buffer pushed so far.
-    ///
-    /// A marker buffer with an impossible PTS is queued behind them: the pad probe on
-    /// `text_sink` sees it only once the streaming thread has run `ass_process_chunk` for
-    /// everything queued before it, which is exactly the ordering guarantee needed before a
-    /// video frame is rendered. The probe drops it, so it never reaches libass.
+    /// Wait until `assrender` chained every text buffer pushed so far: a marker buffer with an
+    /// impossible PTS is queued behind them and dropped by the `text_sink` pad probe, which
+    /// sees it only once the streaming thread ran `ass_process_chunk` for everything queued
+    /// before it. Times out after `SYNC_TIMEOUT`.
     fn wait_for_text(&mut self) -> Result<(), String> {
         self.sync_id += 1;
         let id = u64::MAX - self.sync_id;
@@ -562,9 +562,8 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// The MIME type `assrender` recognises for an attached font, by the attachment's own type
-/// and its file extension. libass only loads the ones it knows, so anything else is mapped
-/// to its closest supported spelling instead of being silently ignored.
+/// The MIME type `assrender` recognises for an attached font, from the attachment's MIME type
+/// and file extension; libass only loads types it knows, so anything else maps to a known one.
 pub fn font_mime_type(mime_type: &str, filename: &str) -> &'static str {
     let lower_mime = mime_type.to_ascii_lowercase();
     let lower_name = filename.to_ascii_lowercase();
@@ -578,9 +577,9 @@ pub fn font_mime_type(mime_type: &str, filename: &str) -> &'static str {
     "application/x-truetype-font"
 }
 
-/// The canvas to render on: the video's own size (1080p renders 1:1), capped at 1920 px on
-/// the longer edge so a 4K frame never costs 33 MB per overlay, with the exact aspect ratio
-/// kept and both dimensions even.
+/// The canvas to render on: the video's own size (1080p renders 1:1) capped at
+/// `MAX_CANVAS_EDGE` on the longer edge (4K costs 33 MB per overlay vs ~8 MB), aspect ratio
+/// kept, both sides even; a too-small video size falls back to the header's `PlayRes`, then 720p.
 pub fn canvas_size(video_size: (u32, u32), header: &[u8]) -> (u32, u32) {
     let (mut width, mut height) = if video_size.0 > 1 && video_size.1 > 1 {
         video_size
@@ -639,11 +638,10 @@ fn normalized_header(payload: &AssTrackPayload, canvas: (u32, u32)) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Normalize a composited RGBA frame to straight alpha.
-///
-/// `assrender` blends the libass coverage over the frame, which premultiplies the colour on
-/// a transparent canvas. When the frame looks premultiplied (`rgb <= a` everywhere) it is
-/// un-premultiplied; an already straight frame is left untouched.
+/// Normalize a composited RGBA frame to straight alpha: `assrender` blends libass coverage
+/// over the transparent canvas, which premultiplies the colour. A frame whose semi-transparent
+/// pixels all have `rgb <= a` is un-premultiplied (rounded); an already straight frame is
+/// left untouched.
 fn straight_alpha_rgba(data: &[u8]) -> Vec<u8> {
     let mut out = data.to_vec();
     let mut premultiplied_looking = true;
@@ -688,13 +686,10 @@ mod tests {
     #[test]
     fn canvas_keeps_1080p_and_caps_the_long_edge() {
         assert_eq!(canvas_size((1920, 1080), b""), (1920, 1080));
-        // 4K is scaled down to the cap with its aspect ratio kept, both sides even.
         let (width, height) = canvas_size((3840, 2160), b"");
         assert_eq!(width, 1920);
         assert_eq!(height, 1080);
-        // A portrait 4K frame caps its height instead.
         assert_eq!(canvas_size((2160, 3840), b""), (1080, 1920));
-        // Odd sizes are rounded down to even ones.
         assert_eq!(canvas_size((1281, 721), b""), (1280, 720));
     }
 
@@ -850,8 +845,8 @@ mod tests {
         );
     }
 
-    /// GStreamer criticals logged while the ASS stress test runs, filtered to the teardown
-    /// race's signature: the rest of the test binary runs other GStreamer tests in parallel.
+    /// Run `body`, counting GStreamer criticals mentioning `ass`/`mini_object` (the teardown
+    /// race's signature; other parallel tests may log unrelated criticals).
     fn with_ass_critical_capture<T>(body: impl FnOnce() -> T) -> (T, usize) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CRITICALS: AtomicUsize = AtomicUsize::new(0);
@@ -888,8 +883,8 @@ mod tests {
 
     /// The teardown race: dropping a pipeline whose streaming thread still chains a frame
     /// corrupted the heap (`gst_mini_object_unref` on the pending subtitle `assrender` freed on
-    /// FLUSH_STOP). Rapid build -> push ASS event + in-flight video frame -> backward seek
-    /// (rebuild) -> drop cycles must stay silent.
+    /// FLUSH_STOP). Rapid build -> push ASS events + in-flight frames -> rebuild/drop cycles
+    /// must log no critical.
     #[test]
     fn rapid_ass_rebuild_and_drop_cycles_do_not_corrupt_the_heap() {
         if !gst_ready() {
@@ -919,9 +914,9 @@ mod tests {
                     .push_events(&heavy, Duration::from_secs(10))
                     .expect("the ASS events are consumed");
                 // Never pulled: the video streaming thread is still inside `chain_video` with
-                // the subtitle it took when the pipeline is torn down below.
-                // Four frames: the appsink holds two, so the third push blocks inside
-                // `chain_video` while it still holds the pending subtitle.
+                // the subtitle it took when the pipeline is torn down below. Four frames: the
+                // appsink holds two, so the third blocks `chain_video` while it still holds the
+                // pending subtitle.
                 for index in 0..4u64 {
                     push_blank_frame(
                         &pipeline.video_appsrc,
@@ -932,7 +927,8 @@ mod tests {
                 if iteration % 2 == 0 {
                     drop(pipeline);
                 } else {
-                    // A backward seek rebuilds the pipeline: the old one drops in flight.
+                    // `payload` has fewer events than the pipeline pushed, so render_frame
+                    // rebuilds: the old pipeline drops in flight (the teardown race).
                     let mut renderer = AssOverlayRenderer {
                         pipeline: Some(pipeline),
                         ..Default::default()

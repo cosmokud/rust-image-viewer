@@ -1,11 +1,10 @@
-//! Pure-Rust subtitle engine: encoding detection, SRT/WebVTT/ASS parsing and
-//! overlap-aware cue lookup against the frame clock.
+//! Pure-Rust subtitle engine: encoding detection, SRT/WebVTT/ASS parsing and overlap-aware
+//! cue lookup against the frame clock.
 //!
-//! External subtitles are no longer handed to `playbin` as a `suburi`: `subparse` +
-//! `streamsynchronizer` shifted or starved them against the video clock, and switching one
-//! meant rebuilding the whole pipeline. Parsing them here keeps them on the same
-//! `stream_time` timeline as [`VideoFrame::pts`](super::VideoFrame) and makes a sidecar swap
-//! a plain in-memory lookup.
+//! External subtitles are parsed here instead of handed to `playbin` as a `suburi` (`subparse` +
+//! `streamsynchronizer` shifted/starved them against the video clock and a switch rebuilt the
+//! pipeline): cues share [`VideoFrame::pts`](super::VideoFrame)'s `stream_time` timeline and a
+//! sidecar swap is an in-memory lookup.
 
 #![allow(unused_imports)]
 
@@ -82,9 +81,9 @@ pub struct AssTrackPayload {
 
 /// A parsed subtitle file, sorted by start time and indexed for active-cue lookup.
 ///
-/// Lookup is `O(log N + k)` in the number of active cues: a binary search over the sorted
-/// starts followed by a backwards walk bounded by a prefix maximum of the end times, so a
-/// cue overlapping many later ones is still found without scanning the whole track.
+/// Lookup binary-searches the sorted starts, then walks backwards while `max_end_prefix`
+/// exceeds `time`: the prefix bound skips cue ranges that cannot overlap `time`, but a long
+/// early cue overlapping `time` keeps the maximum high, so the walk can reach it in O(N).
 #[allow(dead_code)] // The app-side subtitle overlay consumes these next.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedSubtitleTrack {
@@ -166,8 +165,8 @@ impl ParsedSubtitleTrack {
     }
 }
 
-/// The CJK blocks the UI's font loader covers, so a track that needs those fonts is
-/// recognised here with the same ranges.
+/// The CJK blocks `app/window/startup.rs::text_needs_cjk_fonts` also covers; keep these 8 ranges
+/// in sync so a track needing those fonts is recognised here.
 fn is_cjk_char(ch: char) -> bool {
     let c = ch as u32;
     (0x3400..=0x4DBF).contains(&c) // CJK Unified Ideographs Extension A
@@ -261,10 +260,9 @@ fn decode_bomless_utf16(bytes: &[u8]) -> Option<String> {
     (printable && !decoded.contains('\u{FFFD}') && !decoded.trim().is_empty()).then_some(decoded)
 }
 
-/// Decode subtitle bytes to text, from their BOM or their shape, never failing.
-///
-/// Subtitle files in the wild are UTF-8 (often with a BOM), UTF-16 (usually with a BOM) or a
-/// single-byte legacy encoding; Windows-1252 is the superset of Latin-1 those really use.
+/// Decode subtitle bytes to text from their BOM or their shape, never failing. Real files are
+/// UTF-8 (often BOM'd), UTF-16 (usually BOM'd) or a single-byte legacy encoding; Windows-1252
+/// is the Latin-1 superset those use, and BOM-less UTF-16 is sniffed before UTF-8/1252.
 pub(crate) fn decode_subtitle_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
@@ -291,8 +289,9 @@ pub(crate) fn decode_subtitle_bytes(bytes: &[u8]) -> String {
     }
 }
 
-/// A subtitle timestamp: `[H:]MM:SS[.,]fraction]`, the fraction scaled by its digit count
-/// (`.5` is half a second, `.50` too, `.500` is 500 ms).
+/// A subtitle timestamp: `[H:]MM:SS` (or `MM:SS`, `SS`) with an optional `.`/`,` fraction scaled
+/// by digit count (`.5` = `.50` = half a second, `.500` = 500 ms). Fields are not range-checked
+/// (minutes/seconds > 59 accepted) and a fraction past 9 digits is truncated.
 fn parse_subtitle_time(token: &str) -> Option<Duration> {
     let token = token.trim();
     if token.is_empty() {
@@ -540,7 +539,7 @@ fn parse_markup_line(line: &str) -> (Vec<SubtitleSpan>, bool) {
     (spans, top_aligned)
 }
 
-/// Build a cue from its raw text lines, dropping empty lines and degenerate ranges.
+/// Build a cue from raw text lines, dropping blank lines and degenerate (`end <= start`) ranges.
 pub(crate) fn cue_from_text_lines(
     start: Duration,
     end: Duration,
@@ -693,8 +692,7 @@ impl AssEventFormat {
     }
 }
 
-/// One ASS/SSA script: its header (up to and including `[Events] Format:`), its raw
-/// events and the styled cues the egui overlay can fall back to.
+/// One ASS/SSA script: header through the `[Events] Format:` line, raw events, fallback cues.
 struct AssScript {
     header: Vec<u8>,
     events: Vec<AssRawEvent>,
@@ -702,12 +700,11 @@ struct AssScript {
     is_ssa: bool,
 }
 
-/// Parse an ASS/SSA script once for both renderers.
-///
-/// The header is the text libass needs before any event: every line up to and including the
-/// `[Events]` `Format:` line. Each `Dialogue:` line becomes one [`AssRawEvent`] with a
-/// sequential `ReadOrder`, in the `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,
-/// Text` layout `ass_process_chunk` expects; `Comment:` lines are dropped.
+/// Parse an ASS/SSA script once for both renderers. The header is the text libass needs before
+/// any event: every line through the `[Events]` `Format:` line (one is synthesized if a
+/// `Dialogue:` arrives without it). Each `Dialogue:` line becomes one [`AssRawEvent`] with a
+/// sequential `ReadOrder` in the `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
+/// layout `ass_process_chunk` expects; `Comment:` lines are dropped.
 fn parse_ass_script(content: &str) -> AssScript {
     let mut header = String::new();
     let mut header_done = false;
@@ -807,6 +804,7 @@ fn parse_ass_script(content: &str) -> AssScript {
     }
 }
 
+/// Whether `content` is plausibly text: under 5% replacement/control chars in the first 4096.
 fn looks_like_text(content: &str) -> bool {
     let mut total = 0usize;
     let mut bad = 0usize;
@@ -819,14 +817,14 @@ fn looks_like_text(content: &str) -> bool {
     total > 0 && bad * 20 < total
 }
 
-/// What one format parser produced: plain cues, or an ASS script that also carries the
-/// exact-render payload.
+/// What one format parser produced: plain cues, or an ASS script carrying the exact-render payload.
 enum ParsedBody {
     Cues(Vec<SubtitleCue>),
     Ass(AssScript),
 }
 
-/// Parse subtitle text, using `ext` when it names a format and sniffing otherwise.
+/// Parse subtitle text, using `ext` when it names a format and sniffing otherwise (`WEBVTT`,
+/// `[Script Info]`/`[Events]`, else SRT when it looks like text); no valid cue is an error.
 pub fn parse_subtitle_str(content: &str, ext: Option<&str>) -> Result<ParsedSubtitleTrack, String> {
     let content = content.replace("\r\n", "\n").replace('\r', "\n");
     let ext = ext.map(|ext| ext.trim_start_matches('.').to_ascii_lowercase());
@@ -866,7 +864,7 @@ pub fn parse_subtitle_str(content: &str, ext: Option<&str>) -> Result<ParsedSubt
     Ok(ParsedSubtitleTrack::from_cues_with_ass(cues, ass_payload))
 }
 
-/// Parse a subtitle file, detecting its encoding and format from the path's extension.
+/// Parse a subtitle file: bytes decoded by BOM/shape, format from the path extension (or sniffed).
 pub fn parse_subtitle_file(path: &Path) -> Result<ParsedSubtitleTrack, String> {
     let bytes = std::fs::read(path)
         .map_err(|err| format!("Failed to read subtitle file {:?}: {}", path, err))?;
@@ -972,7 +970,7 @@ mod tests {
 
     #[test]
     fn parses_flexible_srt_timestamps() {
-        // Dot separator, one fractional digit (tenths) and the short MM:SS form.
+        // Dot separator, tenths/hundredths fraction digits and the short MM:SS form.
         let content = "1\n00:00:01.5 --> 00:00:02.25\na\n\n2\n01:02,500 --> 01:03,000\nb\n";
         let track = parse_subtitle_str(content, Some("srt")).expect("parsed");
         assert_eq!(track.cue_count(), 2);

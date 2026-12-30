@@ -1,14 +1,12 @@
 //! Cheap ISO-BMFF structure guard run before a file reaches `qtdemux`.
 //!
-//! `qtdemux` walks nested boxes recursively on its streaming thread. A file
-//! whose boxes nest thousands of levels deep overflows that thread's stack and
-//! takes the whole process down with `STATUS_STACK_OVERFLOW`, which no Rust
-//! panic handler or GStreamer bus error can catch. This walk is iterative and
-//! bounded, and rejects the file before a pipeline exists.
+//! `qtdemux` walks nested boxes recursively on its streaming thread; boxes nested thousands
+//! deep overflow that stack (`STATUS_STACK_OVERFLOW`) before any Rust panic handler or GStreamer
+//! bus error runs. This walk is iterative and bounded (depth and box count), rejecting the file
+//! before a pipeline exists.
 //!
-//! Only ISO-BMFF files are walked: the first box has to be one of the known
-//! QuickTime/MP4 types, so Matroska, AVI, Ogg and friends pay one 8-byte read
-//! and are passed through untouched.
+//! Only files whose first box is a known QuickTime/MP4 type are walked, so Matroska, AVI, Ogg
+//! and friends pay one header read and pass through untouched.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -18,13 +16,13 @@ use std::path::Path;
 pub(crate) const PATHOLOGICAL_CONTAINER_MESSAGE: &str =
     "This video's container is nested too deeply to open safely.";
 
-/// Deepest box nesting accepted. Real files stay below ten; the demuxer's
-/// stack gives out in the low thousands.
+/// Deepest container nesting accepted (`moov` counting as level 1). Real files stay
+/// below ten; the demuxer's stack gives out in the low thousands.
 const MAX_CONTAINER_DEPTH: usize = 64;
 
-/// Boxes visited before the walk gives up. `qtdemux` walks a flat box list
-/// iteratively, so a long list is not itself dangerous; stopping keeps a
-/// hostile file from turning the guard into the expensive part of opening it.
+/// Boxes visited before the walk stops and accepts. `qtdemux` walks a flat box list
+/// iteratively, so a long list is not itself dangerous; stopping keeps a hostile file
+/// from turning the guard into the expensive part of opening it.
 const MAX_CONTAINER_BOXES: usize = 200_000;
 
 /// First-box types that identify an ISO-BMFF file.
@@ -41,10 +39,8 @@ const CONTAINER_TYPES: &[&[u8; 4]] = &[
     b"matt", b"rmra", b"rmda", b"gmhd", b"load", b"imap", b"wave",
 ];
 
-/// `Err` when the file is an ISO-BMFF container nested past the limit.
-///
-/// Unreadable files and everything that does not look like ISO-BMFF are left
-/// for GStreamer to report: this is a stack-safety guard, not a validator.
+/// `Err` when the file is an ISO-BMFF container nested past the limit. Unreadable files and
+/// non-ISO-BMFF input are left for GStreamer to report: a stack-safety guard, not a validator.
 pub(crate) fn reject_pathological_container(path: &Path) -> Result<(), String> {
     let Ok(file) = File::open(path) else {
         return Ok(());
@@ -81,8 +77,8 @@ fn starts_like_iso_bmff<R: Read + Seek>(reader: &mut R, length: u64) -> bool {
     ISO_TOP_LEVEL_TYPES.iter().any(|known| **known == kind)
 }
 
-/// Iterative depth-first walk with an explicit stack, so the guard itself
-/// cannot recurse.
+/// Explicit-stack walk over container boxes only, so the guard itself cannot recurse.
+/// `true` once container nesting exceeds `MAX_CONTAINER_DEPTH`.
 fn container_nesting_exceeds_limit<R: Read + Seek>(reader: &mut R, length: u64) -> bool {
     let mut stack: Vec<(u64, u64, usize)> = vec![(0, length, 0)];
     let mut visited = 0usize;
@@ -125,7 +121,9 @@ fn first_child_offset(kind: &[u8; 4]) -> u64 {
     }
 }
 
-/// `(size, type, header length)` for the box at `position`, bounded by `end`.
+/// `(size, type, header length)` for the box at `position`, bounded by `end`; `None` for
+/// truncated, malformed or type-implausible headers. A 32-bit size of 0 means the box runs to
+/// the end of the enclosing box (the file for top-level boxes).
 fn read_box_header<R: Read + Seek>(
     reader: &mut R,
     position: u64,
@@ -172,6 +170,7 @@ fn plausible_box_type(kind: &[u8; 4]) -> bool {
     rest.iter().all(|byte| (0x20..=0x7E).contains(byte))
 }
 
+/// Seek to `position` and read exactly `buffer.len()` bytes; `false` on any I/O error.
 fn read_at<R: Read + Seek>(reader: &mut R, position: u64, buffer: &mut [u8]) -> bool {
     reader.seek(SeekFrom::Start(position)).is_ok() && reader.read_exact(buffer).is_ok()
 }
