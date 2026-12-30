@@ -1,4 +1,5 @@
-//! Solo-mode texture cache and upload bookkeeping.
+//! Solo texture/decoded-image caches, dim memo, known-dimension lookups, decoded-cache loads,
+//! and the animation handoff/upgrade lifecycle.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Drop the live image texture handle and reset upload tracking (`texture_frame =
+    /// usize::MAX` means no frame is uploaded for the current image).
     pub(crate) fn clear_current_image_texture_upload(&mut self) {
         if let Some(texture) = self.texture.take() {
             drop(texture);
@@ -15,6 +18,8 @@ impl ImageViewer {
         self.texture_frame = usize::MAX;
     }
 
+    /// Texture-cache lookup with LRU touch: Some((handle, dims, mipmap_enabled)), or None after
+    /// evicting the entry when the file stamp is missing or changed.
     pub(crate) fn cached_solo_image_texture_entry(
         &mut self,
         path: &PathBuf,
@@ -41,6 +46,9 @@ impl ImageViewer {
         Some((texture, dims, mipmap_enabled))
     }
 
+    /// [`Self::cached_solo_image_texture_entry`] validated against `frame`: rejects + evicts when
+    /// the handle's pixel size no longer matches the recorded dims, or the dims differ from the
+    /// frame's.
     pub(crate) fn cached_solo_image_texture_entry_for_frame(
         &mut self,
         path: &PathBuf,
@@ -65,9 +73,9 @@ impl ImageViewer {
     }
 
     /// Whether an image upload must allocate a fresh texture instead of mutating `self.texture`
-    /// in place: the handle is still the retained placeholder, was restored for another
-    /// path/frame, or is shared with a `solo_image_texture_cache` entry whose recorded
-    /// dimensions/mipmap state would go stale.
+    /// in place: the handle is still the retained placeholder, no valid frame has been uploaded
+    /// yet (`texture_frame == usize::MAX`), or the handle is shared with a
+    /// `solo_image_texture_cache` entry whose recorded dimensions/mipmap state would go stale.
     pub(crate) fn solo_image_texture_upload_needs_fresh_handle(&self) -> bool {
         self.retained_media_placeholder_visible
             || self.texture_frame == usize::MAX
@@ -78,6 +86,9 @@ impl ImageViewer {
             })
     }
 
+    /// Upload a cached neighbour decode into the solo texture cache. Skipped for streamed
+    /// animations, empty frames, existing valid entries, and missing/changed file stamps. Uses the
+    /// StaticImage upload policy with the expected display min side, named `solo-image-preload:{key}`.
     pub(crate) fn preload_solo_image_texture(
         &mut self,
         ctx: &egui::Context,
@@ -129,7 +140,9 @@ impl ImageViewer {
             &policy,
         );
         if texture.used_placeholder {
-            // The GPU refused the payload: do not cache a texture that cannot be shown.
+            // Defensive only: under egui 0.37 `used_placeholder` never becomes true on the
+            // create path (`TextureId::default()` is the font atlas, not a returned handle), so
+            // this guard currently cannot fire.
             return;
         }
 
@@ -145,6 +158,15 @@ impl ImageViewer {
         );
     }
 
+    /// Load the current solo image from the decoded cache keyed `TextureSide(max_texture_side)`.
+    /// GIF paths always miss (invalidate + drop the texture entry + count a miss). Missing entry,
+    /// missing file or changed stamp -> miss (invalidate decoded entry; drop texture entry when
+    /// the stamp changed/missing file). On a hit: installs a single-frame `LoadedImage`; reuses a
+    /// valid cached texture when present, else for a streamed animation with a parked resume
+    /// frame > 0 holds the retained placeholder, else drops the texture and counts a texture-cache
+    /// miss. Non-preserved loads consume the deferred view reset and mark the layout for apply;
+    /// streamed animations start their stream (skip 1) with the resume frame pending and set the
+    /// seekbar total. Returns true on a hit.
     pub(crate) fn try_load_image_from_decoded_cache(
         &mut self,
         path: &PathBuf,
@@ -303,6 +325,10 @@ impl ImageViewer {
         true
     }
 
+    /// Start a solo-resolution upgrade stream when the transferred first frame is below
+    /// `LoadedImage::target_dimensions(display, Some(max_texture_side))`: resets upgrade state and
+    /// opens a skip-0 stream (`anim_upgrade_rx`); the drain in the autosize path swaps the whole
+    /// frame vec in once it covers the playhead.
     fn start_anim_upgrade_if_needed(&mut self, path: &PathBuf, max_texture_side: u32) {
         self.anim_upgrade_rx = None;
         self.anim_upgrade_frames.clear();
@@ -331,6 +357,9 @@ impl ImageViewer {
         }
     }
 
+    /// Decoded cache entry exists for `(path, TextureSide(max_texture_side))` and its stamp matches
+    /// the file's current stamp; a missing file or changed stamp invalidates the decoded entry and
+    /// drops the texture-cache entry.
     pub(crate) fn has_valid_decoded_image_cache_entry(
         &mut self,
         path: &PathBuf,
@@ -360,6 +389,10 @@ impl ImageViewer {
         true
     }
 
+    /// Store the image's current (first) frame in the decoded cache keyed
+    /// `TextureSide(max_texture_side)`. Requires a file stamp; skips frames above
+    /// `DECODED_IMAGE_CACHE_SKIP_ENTRY_BYTES` (256 MiB) and non-streamed animations (windowed
+    /// GIFs would freeze to one frame).
     pub(crate) fn cache_loaded_image_first_frame(
         &mut self,
         path: &PathBuf,
@@ -400,6 +433,7 @@ impl ImageViewer {
         );
     }
 
+    /// Dims memo lookup keyed `(path, metadata options mask)`.
     pub(crate) fn solo_dim_memo_get(&self, path: &Path, options_mask: u16) -> Option<(u32, u32)> {
         self.solo_dim_memo
             .borrow()
@@ -407,6 +441,7 @@ impl ImageViewer {
             .copied()
     }
 
+    /// Dims memo insert keyed `(path, metadata options mask)`; zero dims are rejected.
     pub(crate) fn solo_dim_memo_store(&self, path: &Path, options_mask: u16, dims: (u32, u32)) {
         if dims.0 == 0 || dims.1 == 0 {
             return;
@@ -416,13 +451,15 @@ impl ImageViewer {
             .insert((path.to_path_buf(), options_mask), dims);
     }
 
+    /// Clear the dims memo and the in-flight `solo_dim_pending` stamp map.
     pub(crate) fn clear_solo_dim_memo(&mut self) {
         self.solo_dim_memo.borrow_mut().clear();
         self.solo_dim_pending.borrow_mut().clear();
     }
 
-    /// Asks the background probe worker for header dimensions, at most once per second per
-    /// (path, mask): a batch replaced before it ran must not pin the path forever.
+    /// Asks the background probe worker for header dimensions (appended to any queued batch),
+    /// rate-limited to one pending request per `(path, mask)` per second so a batch replaced
+    /// before it ran cannot pin the path forever.
     pub(crate) fn request_async_solo_dim_probe(&self, path: &Path, options_mask: u16) {
         const RETRY_AFTER: Duration = Duration::from_secs(1);
         let key = (path.to_path_buf(), options_mask);
@@ -445,8 +482,8 @@ impl ImageViewer {
             }]);
     }
 
-    /// Dimensions already in RAM: the loaded frame, the memo, then the metadata cache.
-    /// Never touches the file system. `None` means "not known yet".
+    /// Dimensions available without probing the image file: the loaded image's display dims (if
+    /// it is the same path), the dims memo, then the metadata cache. `None` means "not known yet".
     pub(crate) fn solo_known_media_dimensions_cached(
         &self,
         path: &PathBuf,
@@ -479,6 +516,11 @@ impl ImageViewer {
         Some(cached)
     }
 
+    /// Dimensions with optional synchronous header probe. RAM-only hit returns; non-image misses
+    /// return cached (possibly None). An image miss with `allow_sync_image_probe == false` queues
+    /// `request_async_solo_dim_probe` and returns None; with `true` it probes the header, stores a
+    /// `CachedProbedDims` record (identity + raw/crop/orientation fields) in the metadata cache and
+    /// memos the display dims.
     pub(crate) fn solo_known_media_dimensions(
         &self,
         path: &PathBuf,

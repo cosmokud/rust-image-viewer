@@ -1,11 +1,13 @@
-//! Right-click menu for a settings row: "Reset to Default" (with the value it restores) plus
-//! "Capture Input" on rows that hold a binding, key, or modifier.
+//! Settings row context menu (Reset to Default with its restored value; Capture Input on
+//! binding/key/modifier rows) and the input-capture modal that records one row's binding.
 
 #![allow(unused_imports)]
 
 use crate::app::*;
 use crate::prelude::*;
 
+// Logical egui units. ROW_MENU_ENTRY_PAD = text inset (0.8x as vertical pad when stacked);
+// ROW_MENU_ENTRY_GAP = minimum label/value gap required for the one-line layout.
 pub(crate) const ROW_MENU_WIDTH: f32 = 232.0;
 pub(crate) const ROW_MENU_ITEM_HEIGHT: f32 = 30.0;
 pub(crate) const ROW_MENU_MARGIN: f32 = 6.0;
@@ -13,17 +15,15 @@ pub(crate) const ROW_MENU_ENTRY_GAP: f32 = 12.0;
 pub(crate) const ROW_MENU_ENTRY_PAD: f32 = 10.0;
 
 impl ImageViewer {
-    /// Starts a fresh row-rect collection for this frame's settings body.
+    /// Clears `row_rects`; rows push their rects while drawing, so hit tests see only this frame.
     pub(crate) fn begin_settings_row_rects(&mut self) {
         self.settings.row_rects.clear();
     }
 
-    /// Opens the row menu when this frame's right-click landed on a row. Runs after the body, so
-    /// `row_rects` already holds every row drawn above it.
-    ///
-    /// The hit test walks the rects by distance and takes the closest, which is how egui's own
-    /// hit test compensates for the small gap between two rows: a click a few pixels outside a
-    /// row still lands on it instead of doing nothing.
+    /// Opens the row menu when this frame's right-click lands on a row that allows one. Runs
+    /// after the body, so `row_rects` already holds every row drawn this frame; `settings_row_at`
+    /// picks the closest rect grown by 4 px that contains the pointer, so a click in the gap
+    /// between two rows still lands on one.
     pub(crate) fn open_settings_row_menu(&mut self, ctx: &egui::Context) {
         // A capture in progress owns the dialog: no new row menu opens behind it.
         if self.settings.capture.is_some() {
@@ -35,7 +35,7 @@ impl ImageViewer {
         let Some(pos) = ctx.input(|input| input.pointer.interact_pos()) else {
             return;
         };
-        // The built-in preset is a read-only reference, and so is a pending confirmation.
+        // Read-only: built-in preset is a reference; a pending confirmation owns the dialog.
         let editable = self.settings.pending_confirm.is_none()
             && self
                 .settings
@@ -45,7 +45,7 @@ impl ImageViewer {
         if !editable {
             return;
         }
-        // A right-click inside the open menu keeps it anchored where it is.
+        // A right-click inside last frame's menu rect keeps it anchored where it is.
         if self
             .settings
             .row_menu_rect
@@ -58,7 +58,7 @@ impl ImageViewer {
         }
     }
 
-    /// The row under `pos`: the closest one whose rect (grown by the interaction radius) holds it.
+    /// Row under `pos`: closest rect grown by 4 px that contains it (ties keep the earlier row).
     pub(crate) fn settings_row_at(rows: &[(usize, egui::Rect)], pos: egui::Pos2) -> Option<usize> {
         let radius = egui::Vec2::splat(4.0);
         rows.iter()
@@ -72,8 +72,9 @@ impl ImageViewer {
             .map(|(id, _)| *id)
     }
 
-    /// Draws the open row menu and applies its one action. Runs after the body so the menu paints
-    /// above every card, in the top-most layer.
+    /// Draws the open row menu and applies its single action (reset or capture). Runs after the
+    /// body in `Order::Tooltip` (above the dialog's `Order::Foreground` UI, same layer as the
+    /// confirm/capture cards), so it paints above every card.
     pub(crate) fn draw_settings_row_menu(&mut self, ctx: &egui::Context) {
         let Some(menu) = self.settings.row_menu else {
             return;
@@ -100,6 +101,8 @@ impl ImageViewer {
                 | crate::settings_registry::RowControl::ModifierText
         );
         let item_count: f32 = if show_capture { 2.0 } else { 1.0 };
+        // Clamp inside `screen` (8 px margin), reserving item_count * (ROW_MENU_ITEM_HEIGHT + 2)
+        // + 16; `constrain_to(screen)` pulls the area back in when a wrapped value is taller.
         let pos = egui::pos2(
             menu.pos.x.clamp(
                 screen.min.x + 8.0,
@@ -134,6 +137,7 @@ impl ImageViewer {
                             .inner_margin(ROW_MENU_MARGIN)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                // Entry width: width - 2x1 px border - 2x6 px margin (= 14).
                                 if settings_row_menu_item(
                                     ui,
                                     "Reset to Default",
@@ -173,8 +177,9 @@ impl ImageViewer {
             self.begin_settings_capture(ctx, menu.id);
             return;
         }
-        // Any click outside the menu closes it. A click inside the menu lands on the entry, and a
-        // right-click on another row is handled after this call by `open_settings_row_menu`.
+        // Any click outside `menu_rect` closes the menu; a click inside lands on the entry. A
+        // right-click on another row was already re-anchored by `open_settings_row_menu` (run
+        // before this draw), so a clamp that moved `menu_rect` off the click point dismisses it.
         let clicked = ctx.input(|input| {
             input
                 .pointer
@@ -193,7 +198,7 @@ impl ImageViewer {
         self.settings.row_menu_rect = None;
     }
 
-    /// Writes one key back to the value `default.ini` ships and persists the active preset.
+    /// Resets one key to its `default.ini` value and saves the preset (`set` runs cross-guards).
     pub(crate) fn reset_setting_to_default(&mut self, ctx: &egui::Context, id: usize) {
         let Some(default) = crate::settings_registry::default_value(id).cloned() else {
             return;
@@ -203,7 +208,7 @@ impl ImageViewer {
             Ok(()) => {
                 self.refresh_settings_mirrors();
                 self.apply_app_consequences(ctx, std::iter::once(id));
-                // A row reset is one discrete edit: there is no drag to debounce.
+                // Discrete edit, no drag to debounce.
                 self.finish_settings_edit(true);
                 self.load_selected_preset_values();
                 let text = crate::settings_registry::value_text(setting, &default);
@@ -214,11 +219,10 @@ impl ImageViewer {
     }
 }
 
-/// One menu entry: a left-aligned label with an optional detail value beside it. A short detail
-/// (`30`, `true`, `Alpha`) sits right-aligned on the same line; a long one (a binding list) wraps
-/// under the label and the entry grows taller, both lines centred against each other. A plain
-/// `egui::Button` would bring its own outline stroke, the aliasing source the dialog avoids
-/// everywhere, so the entry is a filled rect with explicitly painted text.
+/// One menu entry: left-aligned label plus optional detail value. Short details (`30`, `true`,
+/// `Alpha`) sit right-aligned on the label's line; long ones (binding lists) wrap on a full second
+/// line, both left-aligned in a taller entry. Painted as a filled rect + galleys instead of an
+/// `egui::Button`, avoiding Button's outline stroke (the aliased edge look the cards avoid).
 pub(crate) fn settings_row_menu_item(
     ui: &mut egui::Ui,
     label: &str,
@@ -246,8 +250,8 @@ pub(crate) fn settings_row_menu_item(
             fonts.layout_no_wrap(detail.to_owned(), detail_font.clone(), detail_color)
         })
     });
-    // One line when label + gap + value fit, otherwise the value takes a full second line and
-    // wraps inside it: `photo/2024/**` style values stay readable instead of being clipped.
+    // One line when label + gap + value fit; otherwise the value wraps on its own line
+    // (long binding lists stay readable instead of being clipped horizontally).
     let detail_width = detail_galley.as_ref().map_or(0.0, |galley| galley.size().x);
     let same_line = detail_galley.is_none()
         || label_galley.size().x + ROW_MENU_ENTRY_GAP + detail_width
@@ -256,7 +260,7 @@ pub(crate) fn settings_row_menu_item(
         if same_line {
             galley
         } else {
-            // Re-layout wrapping at the entry's inner width, so nothing is cut horizontally.
+            // Re-layout with wrapping at the entry's inner width so nothing is clipped.
             ui.fonts_mut(|fonts| {
                 fonts.layout(
                     detail.to_owned(),
@@ -339,13 +343,13 @@ pub(crate) fn settings_row_menu_item(
 }
 
 impl ImageViewer {
-    /// Starts awaiting input for one row (row menu → Capture Input). Any text field
-    /// holding focus behind the coming modal gives it up, so keystrokes cannot leak
-    /// into a row while capture is armed.
+    /// Starts awaiting input for one row (row menu → Capture Input, or the row's capture button).
+    /// Stops text input so a field behind the modal cannot take keystrokes; clears viewer gestures
+    /// (below); seeds `prev_macro_mask` with held macro keys so a held F13-F24 is not captured.
     pub(crate) fn begin_settings_capture(&mut self, ctx: &egui::Context, id: usize) {
         ctx.memory_mut(|memory| memory.stop_text_input());
-        // Drop any in-progress viewer gesture (pan, resize, autoscroll, scrollbar drag,
-        // mark selection, wheel inertia) so nothing keeps moving behind the capture modal.
+        // Drop any in-progress viewer gesture (pan, resize, autoscroll, scrollbar drag, mark
+        // selection, wheel inertia/velocity, fractional solo scroll ticks) so nothing keeps moving.
         self.is_panning = false;
         self.pan_drag_button = None;
         self.pan_drag_moves_window = false;
@@ -372,8 +376,8 @@ impl ImageViewer {
         });
     }
 
-    /// Bitmask of macro keys F13–F24 (VK_F13–VK_F24) physically down right now.
-    /// Polled because some macro tools send these in ways egui/winit may drop.
+    /// Bitmask of macro keys F13–F24 (VK_F13–VK_F24 = 0x7C..0x87) down via `GetAsyncKeyState`
+    /// (always 0 off Windows); polled because macro tools can send keys egui/winit drops.
     fn capture_macro_key_mask() -> u32 {
         let mut mask = 0u32;
         for bit in 0..12u32 {
@@ -401,15 +405,14 @@ impl ImageViewer {
         }
     }
 
-    /// The binding a key press records: the full held modifier combination
-    /// (e.g. `ctrl+shift+a` or `ctrl+shift+alt+f3`), single modifiers keeping their
-    /// dedicated `KeyWith*` variants and no modifier mapping to a plain key.
+    /// Binding a main-key press records: held ctrl/shift/alt folded in (single modifiers keep their
+    /// `KeyWith*` variants, no modifier gives plain `Key`; canonical order ctrl+shift+alt).
     fn capture_binding_for_key(key: egui::Key, modifiers: egui::Modifiers) -> InputBinding {
         Self::capture_binding_for_shortcut_key(ShortcutKey::Main(key), modifiers)
     }
 
-    /// Same as `capture_binding_for_key`, but keeps a numpad key distinct from the
-    /// main-keyboard key egui maps it onto.
+    /// Binding for a `ShortcutKey`: a numpad key stays `NumpadKey` (distinct from the egui key it
+    /// shares with the main keyboard), a main key goes through `key_with_modifiers`.
     fn capture_binding_for_shortcut_key(
         key: ShortcutKey,
         modifiers: egui::Modifiers,
@@ -424,8 +427,8 @@ impl ImageViewer {
         )
     }
 
-    /// Physical modifier keys are emitted as `Event::Key` presses by egui; they drive
-    /// the modifier flags but never become a captured binding on their own.
+    /// Physical modifier keys arrive as `Event::Key` presses; they update modifier flags and must
+    /// never become a captured binding on their own.
     fn is_capture_modifier_key(key: egui::Key) -> bool {
         matches!(
             key,
@@ -441,8 +444,8 @@ impl ImageViewer {
         )
     }
 
-    /// The binding a wheel event records, on its dominant axis, with the full
-    /// held ctrl/shift/alt modifier combination folded in.
+    /// Binding a wheel event records on its dominant axis (ties go to y; zero delta returns
+    /// None), with the full held ctrl/shift/alt combination folded in by `scroll_with_modifiers`.
     fn capture_binding_for_wheel(
         delta: egui::Vec2,
         modifiers: egui::Modifiers,
@@ -471,18 +474,17 @@ impl ImageViewer {
         ))
     }
 
-    /// The first non-mouse input captured this frame, in event order: key presses
-    /// and wheel events from the raw stream, then newly pressed macro keys from the
-    /// polled fallback. Mouse clicks are handled separately by `poll_mouse_area_click`
-    /// because they need the Mouse Area hit test and the multi-click delay.
+    /// First non-mouse binding captured this frame. Precedence: physically newly pressed numpad
+    /// keys (hook edge mask), then raw key presses (non-repeat; modifier keys skipped) and wheel
+    /// events in event order, then newly pressed macro keys from the polled mask. Mouse clicks
+    /// live in `poll_mouse_area_click` (Mouse Area hit test + multi-click settle delay).
     fn poll_settings_capture_candidate(
         &self,
         ctx: &egui::Context,
         prev_macro_mask: &mut u32,
     ) -> Option<InputBinding> {
-        // Physical numpad presses come first: egui would render the same event as
-        // its main-keyboard counterpart (`numpad1` as `num1`, `numpad_enter` as
-        // `enter`), and this frame's edge mask is what keeps them distinct.
+        // Numpad first: egui reports the same event as its main-key counterpart (`Num1`, `Enter`);
+        // this frame's hook edge mask is what keeps `numpad1`/`numpad_enter` distinct.
         if let Some(numpad) = self.numpad_input.newly_pressed().next() {
             let modifiers = ctx.input(|input| input.modifiers);
             return Some(Self::capture_binding_for_shortcut_key(
@@ -528,8 +530,8 @@ impl ImageViewer {
         None
     }
 
-    /// Applies the captured text: binding lists append (deduplicated by the
-    /// registry setter), single-binding/key/modifier rows replace.
+    /// Writes the captured token into the row. `BindingListText` appends `, <token>` (skipped if a
+    /// trimmed token matches, replaced when empty; setter also dedups); other rows replace.
     fn apply_settings_capture(&mut self, ctx: &egui::Context, capture: &SettingsCapture) {
         let Some(captured) = capture.captured.as_ref() else {
             return;
@@ -572,11 +574,10 @@ impl ImageViewer {
         }
     }
 
-    /// The full-screen dimmed capture modal (same backdrop/card pattern as the
-    /// preset confirmation): waits for any input, then stays open showing the
-    /// captured binding with icon buttons. Mouse clicks only count inside the big
-    /// Mouse Area, where single/double/triple clicks are told apart by a short
-    /// settling delay. Clicks on the card itself never count as captured input.
+    /// Full-screen dimmed capture modal (Foreground backdrop + Tooltip card, same as the preset
+    /// confirmation). Mouse clicks count only inside the Mouse Area (single/double/triple settle
+    /// delay), so the card's buttons never capture themselves; modifier rows track held modifiers,
+    /// other rows also record keys/wheel from anywhere.
     pub(crate) fn draw_settings_capture(&mut self, ctx: &egui::Context) {
         let Some(mut capture) = self.settings.capture.clone() else {
             return;
@@ -593,17 +594,16 @@ impl ImageViewer {
             alt: input.modifiers.alt,
         });
         let now = ctx.input(|input| input.time);
-        // Grace window on the opening frames: the click that picked "Capture Input"
-        // from the row menu is still in this frame's events and must never count as
-        // a click inside the Mouse Area when the cursor happens to land there.
+        // Opening grace: the click that picked "Capture Input" is still in this frame's events
+        // and must never count as a Mouse Area click when the cursor happens to land on it.
         let armed_at = *capture.armed_at.get_or_insert(now);
         let within_start_grace = now - armed_at < CAPTURE_START_GRACE_SECS;
         let live = capture.captured.is_some()
             || capture.pending.is_some()
             || !modifiers.is_empty()
             || capture.pending_click.is_some();
-        // One status string drives both the hint above the Mouse Area and the text
-        // painted inside it, so the inner text never vanishes while the outer one stays.
+        // One `status_text` feeds both the label above the Mouse Area and the text painted
+        // inside it, so the two can never disagree.
         let status_text = match &capture.captured {
             Some(captured) => captured.clone(),
             None => capture_live_hint(
@@ -687,9 +687,8 @@ impl ImageViewer {
                                         }
                                     }
                                     ui.add_space(12.0);
-                                    // Big click target: clicks inside this area are the
-                                    // shortcut input, so the modal's own controls can never
-                                    // capture themselves.
+                                    // Big click target: only clicks inside this rect are captured,
+                                    // so the modal's controls outside it never capture themselves.
                                     let (area, area_response) = ui.allocate_exact_size(
                                         egui::vec2(ui.available_width(), 176.0),
                                         egui::Sense::click(),
@@ -841,15 +840,15 @@ impl ImageViewer {
             return;
         }
         if retry {
-            // Back to the waiting stage with a clean slate; re-seed the macro
-            // poll so a still-held F13–F24 key does not capture immediately.
+            // Back to the waiting stage with a clean slate; re-seed the macro poll so a still-held
+            // F13–F24 key does not capture immediately (`reset_for_retry` also re-arms the grace).
             capture.reset_for_retry(Self::capture_macro_key_mask());
             self.settings.capture = Some(capture);
             ctx.request_repaint();
             return;
         }
-        // Captured stage: further input is ignored, except Esc discards (the
-        // dialog's own Esc handling stays out of the way while capture is armed).
+        // Captured stage: further input is ignored except Esc discards it (the settings dialog
+        // skips its own Esc handling while capture is armed).
         if capture.captured.is_some() {
             if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
                 self.settings.capture = None;
@@ -858,12 +857,11 @@ impl ImageViewer {
             self.settings.capture = Some(capture);
             return;
         }
-        // Modifier rows record on release; other rows record a key chord with its
-        // modifiers and wait for every ctrl/shift/alt to be released before locking it in.
+        // Both branches wait for every ctrl/shift/alt to be released before locking in; they
+        // differ in what they record while held.
         if matches!(control, crate::settings_registry::RowControl::ModifierText) {
-            // Modifier rows record on release: track the full combo seen while the
-            // keys are held (releasing Ctrl before Shift must not drop Ctrl from the
-            // recorded chord), and capture it once every modifier is up.
+            // Track the peak combo across the hold: releasing keys one by one must not shrink
+            // the recorded chord (releasing Ctrl before Shift keeps ctrl+shift); capture on all-up.
             capture.pending_click = None;
             if !modifiers.is_empty() {
                 capture.held_modifiers = Some(match capture.held_modifiers {
@@ -874,9 +872,8 @@ impl ImageViewer {
                 capture.captured = Some(held.as_str());
             }
         } else {
-            // A waiting click settles into single/double once its delay lapses;
-            // a new click extends the sequence (a third click locks in triple at once).
-            // Clicks are ignored during the opening grace window.
+            // A pending click settles after its delay; a new click inside the delay extends the
+            // sequence (a third locks triple at once). Clicks are ignored during opening grace.
             let mut binding = None;
             if !within_start_grace {
                 binding = expire_pending_mouse_click(&mut capture, now);
@@ -894,7 +891,7 @@ impl ImageViewer {
             } else if let Some(binding) =
                 self.poll_settings_capture_candidate(ctx, &mut capture.prev_macro_mask)
             {
-                // A deliberate key/wheel action overrides a click still settling.
+                // A deliberate key/wheel action discards any click still settling.
                 capture.pending_click = None;
                 let text = capture_binding_text(control, binding);
                 if !text.is_empty() {
@@ -906,6 +903,7 @@ impl ImageViewer {
                     capture.captured = Some(pending);
                 }
             }
+            // Repaint until a pending click's settle delay expires so it locks in without input.
             if let Some(pending) = capture.pending_click {
                 let remaining = CAPTURE_MULTI_CLICK_DELAY_SECS - (now - pending.last_time);
                 if remaining > 0.0 {
@@ -948,8 +946,8 @@ fn capture_mouse_binding(
     InputBinding::mouse_with_modifiers(gesture, modifiers)
 }
 
-/// Converts a captured binding to the text a row stores. Key rows accept a single
-/// key only and reject mouse/wheel bindings.
+/// Text stored for a captured binding: `KeyText` keeps only the key (modifiers dropped) and
+/// returns "" for mouse/wheel bindings (caller ignores them); other controls use binding_to_string.
 fn capture_binding_text(
     control: crate::settings_registry::RowControl,
     binding: InputBinding,
@@ -968,7 +966,7 @@ fn capture_binding_text(
     }
 }
 
-/// Settles an expired click sequence into its single/double binding.
+/// Settles `pending_click` after `CAPTURE_MULTI_CLICK_DELAY_SECS`: clears it, returns its binding.
 fn expire_pending_mouse_click(capture: &mut SettingsCapture, now: f64) -> Option<InputBinding> {
     let pending = capture.pending_click?;
     if now - pending.last_time >= CAPTURE_MULTI_CLICK_DELAY_SECS {
@@ -983,12 +981,12 @@ fn expire_pending_mouse_click(capture: &mut SettingsCapture, now: f64) -> Option
     }
 }
 
-/// Watches clicks inside the Mouse Area. Left/right/middle clicks feed the
-/// multi-click counter; the third click locks in a triple immediately, while
-/// single/double waits for the delay handled by `expire_pending_mouse_click`.
-/// A click sequence only extends while the same modifiers stay held (a combo
-/// change settles the previous click and starts a new sequence). Extra mouse
-/// buttons record as single clicks right away, with held modifiers folded in.
+/// Watches clicks inside the Mouse Area. Left/right/middle clicks feed the multi-click counter:
+/// the third click returns a triple binding immediately, while single/double wait for the delay
+/// handled by `expire_pending_mouse_click`. A click extends a pending sequence only with the same
+/// button/modifiers, within the delay and `CAPTURE_CLICK_MAX_DIST`; otherwise the previous click
+/// settles at once and consumes the new click (the next click starts a fresh sequence). Extra
+/// buttons (mouse4/mouse5) record right away, only when no click sequence is pending.
 fn poll_mouse_area_click(
     ctx: &egui::Context,
     capture: &mut SettingsCapture,
@@ -1028,8 +1026,8 @@ fn poll_mouse_area_click(
                 });
                 return None;
             }
-            // Different button/modifiers, moved too far or the delay already lapsed:
-            // settle the previous click before this new one can start.
+            // Different button/modifiers, moved too far or delay already lapsed: settle the
+            // previous click now; this new click is consumed by the settle.
             capture.pending_click = None;
             return Some(capture_mouse_binding(
                 pending.button,
@@ -1063,7 +1061,7 @@ fn poll_mouse_area_click(
     None
 }
 
-/// Whether a capture row accepts only a single key or full modifier/mouse/wheel combos.
+/// Capability hint shown under the row label for capture-accepting controls; empty otherwise.
 fn capture_capability_note(control: crate::settings_registry::RowControl) -> &'static str {
     match control {
         crate::settings_registry::RowControl::KeyText => {
@@ -1080,8 +1078,8 @@ fn capture_capability_note(control: crate::settings_registry::RowControl) -> &'s
     }
 }
 
-/// The placeholder text while armed: reflects held modifiers / a pending chord /
-/// a mouse click sequence still waiting to settle live.
+/// Live hint shown while armed. Precedence: pending click sequence (button count + modifier
+/// prefix), pending chord awaiting modifier release, held modifiers, control-specific prompt.
 fn capture_live_hint(
     control: crate::settings_registry::RowControl,
     pending: Option<&str>,

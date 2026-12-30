@@ -1,4 +1,5 @@
-//! Authoritative masonry dimension bookkeeping and folder snapshots.
+//! Masonry authoritative dimension lock, folder metadata snapshots, session snapshot restore,
+//! pointer-activity / focus-loss reset, and list-swap cache invalidation.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,8 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// If every non-folder-nav list entry already has non-zero loader dimensions, stamp
+    /// `manga_dimension_cache_list_signature` with the current list signature and return true.
     pub(crate) fn mark_manga_dimension_cache_current_if_complete(&mut self) -> bool {
         if self.manga_dimension_cache_covers_current_list() {
             self.manga_dimension_cache_list_signature = self.image_list_signature;
@@ -15,6 +18,9 @@ impl ImageViewer {
         }
     }
 
+    /// Folder key for metadata snapshots: parent of the current media path (unless it is a
+    /// folder-navigation entry), else parent of the first non-folder-nav list entry; None when
+    /// no such entry/parent exists.
     pub(crate) fn current_masonry_metadata_folder_key(&self) -> Option<PathBuf> {
         self.current_media_path()
             .filter(|path| !self.is_folder_navigation_entry_path(path.as_path()))
@@ -27,6 +33,10 @@ impl ImageViewer {
             })
     }
 
+    /// Collect `(folder, path -> (w, h, manga_media_type))` from loader dimensions for
+    /// non-folder-nav entries that live in the current folder, skipping synthetic fallback
+    /// dimensions (`is_fallback_dimension`), missing entries and zero dims. None if no folder
+    /// key, no loader, or nothing usable.
     pub(crate) fn collect_current_masonry_folder_metadata_snapshot(
         &self,
     ) -> Option<(PathBuf, HashMap<PathBuf, (u32, u32, MangaMediaType)>)> {
@@ -67,6 +77,8 @@ impl ImageViewer {
         }
     }
 
+    /// Re-sync the RAM snapshot cache budget from config (`masonry_metadata_ram_cache_limit_bytes`),
+    /// then insert the current folder's collected snapshot (LRU-evicting other folders).
     pub(crate) fn persist_current_masonry_folder_metadata_snapshot(&mut self) {
         self.masonry_folder_metadata_ram_cache
             .set_max_bytes(self.masonry_metadata_ram_cache_limit_bytes());
@@ -84,9 +96,11 @@ impl ImageViewer {
     /// Lock Masonry layout geometry to the currently warmed dimension set so late thumbnail
     /// decodes or video probes never shift tiles around after warmup completes.
     ///
-    /// Never locks while any cached dimension is still a synthetic fallback (e.g. `1920x1080`
-    /// from a stall seed or failed probe), so real thumbnail decodes can replace fallback slots
-    /// with true aspect ratios.
+    /// Requires masonry mode, non-empty list, non-zero list signature, and no cached synthetic
+    /// fallback dimension (e.g. `1920x1080` stall seed / failed probe), so real thumbnail decodes
+    /// can still replace fallback slots. Persists the folder snapshot, then records signature +
+    /// folder (only when a folder key resolves) and stamps the dim-cache list signature when the
+    /// cache covers the list.
     pub(crate) fn activate_masonry_authoritative_dimension_lock(&mut self) {
         if !self.mode().is_masonry() || self.image_list.is_empty() || self.image_list_signature == 0
         {
@@ -109,6 +123,13 @@ impl ImageViewer {
         }
     }
 
+    /// Restore the current folder's snapshot dims into the loader's dimension cache. Clears the
+    /// authoritative lock first (re-armed below only on a full restore). Inserts each
+    /// non-folder-nav path present in the snapshot at its current index. When every
+    /// non-folder-nav entry was restored, records the authoritative signature + folder; when all
+    /// were restored or the cache otherwise covers the list, stamps the dim-cache list signature.
+    /// In grid mode marks the masonry runtime cache resident. Returns the number restored (0 on
+    /// missing folder/snapshot/entries/loader, with the lock still cleared).
     pub(crate) fn restore_masonry_folder_metadata_snapshot(&mut self) -> usize {
         self.masonry_folder_metadata_ram_cache
             .set_max_bytes(self.masonry_metadata_ram_cache_limit_bytes());
@@ -205,6 +226,17 @@ impl ImageViewer {
         });
     }
 
+    /// Restore the saved `masonry_mode_session_snapshot` into the grid view. Rejected (false)
+    /// when there is no snapshot, its list is empty, or `preferred_path`'s parent differs from
+    /// the snapshot folder key. Swaps in the snapshot list via `set_image_list_raw`, then
+    /// selects `preferred_path` (ignored if folder-nav) or the snapshot path/index. The layout
+    /// is adopted only when compatible (valid, same gallery flag, matching list + layout list
+    /// signatures, layout len, items len and items_per_row); a compatible snapshot at the same
+    /// rounded screen width (<= 1.0 px) reuses the saved rects, otherwise the layout is cleared
+    /// and dimensions are hydrated from the snapshot so it re-lays out at the new width.
+    /// Restores clamped zoom/offset and clamped scroll, clears velocity/wheel inertia, stamps the
+    /// dim-cache list signature and marks the runtime cache resident. False on layout mismatch
+    /// (after the list/index restore already ran).
     pub(crate) fn try_restore_masonry_mode_session_snapshot(
         &mut self,
         preferred_path: Option<PathBuf>,
@@ -329,6 +361,12 @@ impl ImageViewer {
         true
     }
 
+    /// Seed the loader's dimension cache from the session snapshot's layout rects when the list
+    /// signature and item count still match: for each list entry with a media-type hint and
+    /// non-zero `source_width/height`, inserts the layout dims with the loader's recorded media
+    /// type (else Video/StaticImage from the hint). A full restore records the authoritative
+    /// signature + folder; a full restore or complete dim cache stamps the dim-cache list
+    /// signature. Returns the number of entries inserted.
     pub(crate) fn hydrate_masonry_dimensions_from_session_snapshot(&mut self) -> usize {
         let Some(snapshot) = self.masonry_mode_session_snapshot.as_ref() else {
             return 0;
@@ -399,6 +437,12 @@ impl ImageViewer {
         restored_entries.len()
     }
 
+    /// Re-assert the locked dimension set into the loader's dimension cache: locked folder
+    /// snapshot entries overwrite differing loader entries (skipping folder-nav paths). When
+    /// the RAM snapshot is missing/evicted but the locked layout is valid for this list, falls
+    /// back to the layout's own `source_width/height` (media type from the loader cache, else
+    /// `is_supported_video`) so tiles never jump on late decodes; the lock is cleared only when
+    /// no such layout exists. Returns the number of corrections.
     pub(crate) fn sync_masonry_authoritative_dimensions(&mut self) -> usize {
         if !self.masonry_authoritative_dimension_lock_active() {
             return 0;
@@ -413,9 +457,7 @@ impl ImageViewer {
             .masonry_folder_metadata_ram_cache
             .peek_entries_for_folder(folder.as_path())
         else {
-            // Fall back to the already-locked layout geometry when the RAM cache evicted or
-            // disabled snapshots, rather than dropping the authoritative lock and letting tiles
-            // jump on late decodes.
+            // RAM snapshot missing (evicted/disabled): keep the lock via the layout geometry.
             if self.masonry_layout_valid && self.masonry_layout_items.len() == self.image_list.len()
             {
                 let mut layout_corrections: Vec<(usize, (u32, u32, MangaMediaType))> = Vec::new();
@@ -496,6 +538,9 @@ impl ImageViewer {
         corrections.len()
     }
 
+    /// Stamp `last_pointer_activity_at` when any raw pointer event arrived (`PointerMoved`,
+    /// `PointerButton`, `MouseWheel`) or the hover position changed since the last frame
+    /// (including entering/leaving the window); stores the hover position for the next diff.
     pub(crate) fn update_pointer_activity_tracking(&mut self, ctx: &egui::Context) {
         let (pointer_pos, pointer_event_seen) = ctx.input(|input| {
             let pointer_pos = input.pointer.hover_pos();
@@ -523,6 +568,11 @@ impl ImageViewer {
         self.last_pointer_hover_pos = pointer_pos;
     }
 
+    /// While masonry metadata preload is active and the viewport lost focus (`focused: None`
+    /// counts as focused), clear interaction latches that can stick when a focus change drops
+    /// key/pointer release events, so warmup keeps advancing in the background: zoom keys, video
+    /// seek/volume drag, GIF seek, scrollbar drag (+ motion stamp), panning, last mouse pos,
+    /// wheel scroll and autoscroll.
     pub(crate) fn handle_masonry_preload_focus_loss(&mut self, ctx: &egui::Context) {
         if !(self.mode().is_manga()
             && self.mode().is_masonry()
@@ -536,8 +586,6 @@ impl ImageViewer {
             return;
         }
 
-        // Losing focus can drop key/pointer release events. Clear transient interaction
-        // latches so masonry warmup keeps advancing while the app is in the background.
         self.manga_zoom_plus_held = false;
         self.manga_zoom_minus_held = false;
         self.manga_video_seeking = false;
@@ -551,6 +599,13 @@ impl ImageViewer {
         self.stop_manga_autoscroll();
     }
 
+    /// Install a new list + its signature. Only when the signature changes: reset the masonry
+    /// runtime-cache signature and authoritative dimension lock, clear the solo texture cache +
+    /// LRU order, solo dim memo, solo decode-failure memo and `manga_unloadable_media`
+    /// (index-keyed X marks belong to the old list). If any manga video textures/GPU
+    /// surfaces/texture paths exist and the list is empty or a cached video path's parent differs
+    /// from the new directory (first non-folder-nav entry, else first entry), clears the video
+    /// textures plus video preview resume and anim resume maps.
     pub(crate) fn set_image_list_raw(&mut self, files: Vec<PathBuf>) {
         let new_signature = Self::compute_image_list_signature(&files);
         if self.image_list_signature != new_signature {

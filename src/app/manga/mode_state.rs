@@ -1,8 +1,11 @@
-//! State prepared when entering manga/strip mode.
+//! Masonry metadata-preload state reset.
 
 use crate::app::*;
 
 impl ImageViewer {
+    /// Clear all masonry metadata-preload state: active flag, totals/cursor, list signature,
+    /// restore index, overlay-hold deadline, defer-first-tick flag, stall timestamp, and any
+    /// pending folder-travel restore.
     pub(crate) fn reset_masonry_metadata_preload(&mut self) {
         self.masonry_metadata_preload_active = false;
         self.masonry_metadata_preload_total = 0;

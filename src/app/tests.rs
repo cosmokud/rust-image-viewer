@@ -4181,7 +4181,7 @@ pub(crate) fn long_strip_deferred_mipmaps_upgrade_on_settle_one_per_frame_withou
     viewer.manga_visible_mipmap_upgrade_pending = pending_after;
     assert!(!viewer.manga_should_fast_poll_background(false, 0, 0));
 
-    // 4) Unloadable or policy-disabled deferred entries clear cleanly without idle spin.
+    // 4) Policy-disabled deferred entries (mipmaps off) clear cleanly without idle spin.
     viewer.manga_scroll_offset = 1400.0;
     viewer.manga_scroll_target = 1400.0;
     viewer
@@ -4299,9 +4299,8 @@ pub(crate) fn upload_byte_budgets_large_caps_no_midscroll_upgrades_and_frame_bac
     assert_eq!(viewer.manga_upload_byte_budget(true), 14 * mib);
     assert_eq!(viewer.manga_upload_byte_budget(false), 24 * mib);
 
-    // 2) Active scrolling caps >2 MiB uploads to at most 1 blank visible tile per frame,
-    // even if that single tile exceeds the byte budget (e.g. 7.68 MiB > 6.94 MiB @ 144Hz),
-    // and never uploads a resolution upgrade for an already-cached tile while navigating.
+    // 2) Active scrolling uploads only blank visible large (>2 MiB) tile 1 (3.2 MB),
+    // defers cached upgrade 0 mid-scroll, and leaves offscreen blank 2 queued.
     viewer.fps_display_refresh_hz = Some(144.0);
     set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::Gallery));
     viewer.masonry_ensure_layout_cache();
@@ -4319,13 +4318,13 @@ pub(crate) fn upload_byte_budgets_large_caps_no_midscroll_upgrades_and_frame_bac
         (512 * 512 * 4) * 4 / 3
     );
 
-    // Activate scroll: make pages 0, 1, 2 visible in Gallery/Long Strip.
+    // Activate scroll at offset 400 (viewport 400..1100; 700 px pages make pages 0-1 visible).
     set_test_mode(&mut viewer, Mode::Strip(MangaLayoutMode::LongStrip));
     viewer.manga_scroll_offset = 400.0;
     viewer.manga_scroll_target = 400.0;
     viewer.manga_wheel_scroll_active = true;
 
-    // Push an upgrade for already-cached index 0, plus two blank large tiles (1000x800 = 3.2 MB > 2 MB) at 1 & 2.
+    // Push cached upgrade 0, visible blank 1, and offscreen blank 2 (1000x800 = 3.2 MB > 2 MiB).
     viewer
         .manga_decoded_mailbox
         .push_back(make_test_decoded_page(0, paths[0].clone(), 1600, 1200));
@@ -4337,7 +4336,7 @@ pub(crate) fn upload_byte_budgets_large_caps_no_midscroll_upgrades_and_frame_bac
         .push_back(make_test_decoded_page(2, paths[2].clone(), 1000, 800));
     viewer.manga_process_pending_loads(&ctx);
 
-    // Only 1 blank >2 MiB tile (index 1) should upload; index 2 & upgrade 0 remain queued in mailbox!
+    // Only blank 1 uploads (1 per pass); cached 0 keeps 512x512 and offscreen 2 stays queued.
     assert_eq!(viewer.manga_uploads_last_pass, 1);
     assert!(viewer
         .manga_texture_cache
@@ -4367,7 +4366,7 @@ pub(crate) fn upload_byte_budgets_large_caps_no_midscroll_upgrades_and_frame_bac
     assert_eq!(viewer.manga_uploads_last_pass, 0);
     assert!(!viewer.manga_should_backoff_uploads());
 
-    // 4) Settled pass caps total RGBA bytes and allows at most 1 >2 MiB mipmapped upload per frame.
+    // 4) Settled pass allows at most 1 >2 MiB mipmapped upload per frame; the second stays queued.
     viewer.manga_wheel_scroll_active = false;
     viewer.manga_decoded_mailbox.clear();
     viewer
@@ -4452,7 +4451,7 @@ pub(crate) fn masonry_static_respects_caps_hysteresis_and_settle_debounce() {
     );
 
     // 3) Masonry StaticImage upgrade hysteresis ignores trivial (<15% and <96px) growth,
-    // accepts meaningful LOD growth, and skips quality upgrades during nav or settle debounce.
+    // accepts meaningful LOD growth, and defers quality upgrades while settle debounce is active.
     assert!(!viewer.manga_texture_upgrade_needed(512, 512, 520, 520, MangaMediaType::StaticImage));
     assert!(viewer.manga_texture_upgrade_needed(512, 512, 768, 768, MangaMediaType::StaticImage));
     assert!(viewer.manga_texture_upgrade_needed(160, 160, 256, 256, MangaMediaType::StaticImage));
@@ -4467,7 +4466,6 @@ pub(crate) fn masonry_static_respects_caps_hysteresis_and_settle_debounce() {
         false,
     ));
 
-    // Once debounce expires, quality upgrade requests run cleanly.
     viewer.last_manga_nav_active_at =
         Some(Instant::now() - Duration::from_millis(ImageViewer::MANGA_SETTLE_DEBOUNCE_MS + 20));
     assert!(viewer.manga_settle_debounce_remaining().is_none());
@@ -4511,7 +4509,7 @@ pub(crate) fn long_strip_caps_unzoomed_lod_and_settle_debounce_wakes_without_spi
     viewer.manga_wheel_scroll_active = false;
     assert!(viewer.manga_target_texture_side_for_preload(0, &[0]) > 4096);
 
-    // Settle debounce holds deferred-mipmap upgrades and arms single wake timer until 350ms elapses.
+    // Settle debounce holds deferred-mipmap upgrades and arms a single wake until 600ms elapses.
     viewer.zoom = 1.0;
     viewer.screen_size = egui::vec2(1000.0, 700.0);
     viewer.max_texture_side = 2048;
@@ -4962,7 +4960,7 @@ pub(crate) fn wheel_bottom_edge_settles_cleanly_at_large_max_scroll() {
 
 #[test]
 pub(crate) fn wheel_slow_tiny_scroll_on_huge_folder_glides_without_deadzone_or_ulp_clamp() {
-    // 2,000,000 px virtual folder height (like huge collections where `4*EPSILON*max_scroll > 0.9px`).
+    // ~2.16M px virtual folder (2000 pages at 1080 px -> max_scroll >= 2M, 4*EPSILON*max_scroll > 0.9 px).
     let mut viewer = long_strip_scroll_test_viewer(2000);
     viewer.manga_loader = Some(MangaLoader::without_workers());
     viewer.invalidate_manga_layout_cache();
@@ -4983,8 +4981,8 @@ pub(crate) fn wheel_slow_tiny_scroll_on_huge_folder_glides_without_deadzone_or_u
     assert!((target - (100_000.0 + delta_px)).abs() < 0.25);
 
     let dt = 1.0 / 144.0;
-    // Frame 1 moves cleanly (> 3% of delta_px) with zero deadzone AND does NOT prematurely snap
-    // despite huge `max_scroll` ULP (~0.95 px > 0.05).
+    // Frame 1 moves cleanly (>3% of delta_px, no deadzone) and does NOT prematurely snap
+    // despite boundary epsilon 4*EPSILON*max_scroll (~1.03 px) exceeding the 0.05 interior snap.
     assert!(viewer.manga_tick_scroll_animation(dt));
     let frame1_move = viewer.manga_scroll_offset - 100_000.0;
     assert!(
@@ -5020,7 +5018,7 @@ pub(crate) fn wheel_slow_tiny_scroll_on_huge_folder_glides_without_deadzone_or_u
     assert!(!viewer.manga_wheel_scroll_active);
 }
 
-/// Long Strip test folder whose `max_scroll` reaches `deep_max_scroll` (pages are 1080 px tall).
+/// Long Strip test folder with max_scroll >= deep_max_scroll (1920x1080 screen clamps pages to 1080 px).
 fn deep_strip_scroll_test_viewer(deep_max_scroll: f32) -> ImageViewer {
     let pages = ((deep_max_scroll + 1080.0) / 1080.0).ceil().max(2.0) as usize + 1;
     let mut viewer = long_strip_scroll_test_viewer(pages);
@@ -5242,11 +5240,11 @@ pub(crate) fn wheel_nav_grace_and_600ms_settle_debounce_hold_heavy_work_between_
     assert!(viewer.manga_navigation_active_for_heavy_work());
     assert!(viewer.manga_settle_upgrade_wake().is_some());
 
-    // After 150ms wheel grace expires, nav settles and note_navigation_state enforces 600ms debounce.
+    // After 150ms wheel grace expires nav settles; the 600ms settle debounce still gates quality refine.
     viewer.last_manga_wheel_input_at = Some(Instant::now() - Duration::from_millis(200));
     assert!(!viewer.manga_navigation_active_for_heavy_work());
     viewer.last_manga_nav_active_at = Some(Instant::now() - Duration::from_millis(450));
-    // Slow wheel clicks (~450ms apart) still see active settle debounce (< 600ms) -> no refine!
+    // Slow wheel clicks (~450ms apart) leave debounce active (< 600ms) -> no refine.
     assert!(viewer.manga_settle_debounce_remaining().is_some());
     viewer.masonry_navigation_was_active = false;
     viewer.masonry_quality_refine_due_at = Some(Instant::now() - Duration::from_millis(10));
@@ -5580,8 +5578,7 @@ pub(crate) fn manga_paint_placeholder_spinner_records_missing_since_and_spins_af
     let ctx = egui::Context::default();
     let tile_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
 
-    // First draw: records `manga_texture_missing_since` immediately, but does NOT paint spinner
-    // before `MANGA_PLACEHOLDER_SPINNER_AFTER` (300ms).
+    // First draw records missing-since immediately but paints no spinner before 300ms.
     let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
         viewer.manga_paint_placeholder_spinner(ui, 0, tile_rect);
     });
@@ -5665,7 +5662,7 @@ pub(crate) fn masonry_warmup_completion_locks_authoritative_dimensions_against_l
 #[test]
 pub(crate) fn cancelling_masonry_warmup_to_gallery_preserves_resume_progress() {
     let mut viewer = masonry_test_viewer(1920.0, 6);
-    // Simulate a warmup interrupted partway: only indices 0..3 have probed dimensions.
+    // Simulate a warmup interrupted partway: indices 0-3 have dims (4 persisted), loaded/cursor at 3.
     if let Some(loader) = viewer.manga_loader.as_mut() {
         loader.dimension_cache.remove(&4);
         loader.dimension_cache.remove(&5);
@@ -5777,8 +5774,7 @@ pub(crate) fn continuous_loading_spinner_persists_across_low_res_until_full_qual
         Instant::now() - ImageViewer::MANGA_PLACEHOLDER_SPINNER_AFTER - Duration::from_millis(50),
     );
 
-    // `manga_repair_visible_textures` must keep the timer alive while low-res is awaiting upgrade,
-    // without triggering a placeholder-miss heal budget entry.
+    // Repair keeps the timer alive while low-res awaits upgrade, without charging heal budget.
     let _ = viewer.manga_repair_visible_textures(&[0]);
     assert!(
         viewer.manga_texture_missing_since.contains_key(&0),
@@ -6300,7 +6296,7 @@ pub(crate) fn menus_scroll_only_when_the_window_has_no_room() {
         "the file action menu must not scroll when the window has room: {rect:?}"
     );
 
-    // The stash menu: a selection long enough for every entry to be drawn.
+    // The stash menu: an active selection draws the full entry list.
     fn stash_menu_viewer(screen_pos: egui::Pos2) -> ImageViewer {
         let mut viewer = ImageViewer::default();
         viewer.stash.menu_pos = Some(screen_pos);
@@ -6330,9 +6326,8 @@ pub(crate) fn menus_scroll_only_when_the_window_has_no_room() {
         "the stash menu must not scroll when the window has room: {rect:?}"
     );
 
-    // A visible seekbar takes the bottom strip out of the menus' room, in floating solo and
-    // in fullscreen solo alike: the menu must end at the top of the bar and scroll there
-    // instead of sliding underneath it.
+    // A visible seekbar removes the bottom strip from menu room in both floating and
+    // fullscreen solo: the menu ends at the bar top and scrolls there, never underneath.
     for mode in [
         Mode::FloatingSolo(MangaLayoutMode::LongStrip),
         Mode::FullscreenSolo(MangaLayoutMode::LongStrip),
@@ -6703,13 +6698,13 @@ pub(crate) fn metadata_viewer_reprobes_when_the_options_mask_changes() {
         );
     }
 
-    // Same mask: the cached probe is kept as it is.
+    // Same mask: cache_for reuses the cached probe.
     assert_eq!(
         state.cache_for(&exif_only).options_mask,
         exif_only.options_mask()
     );
 
-    // A Settings toggle changes the mask: the next frame probes with the new standards.
+    // New mask (XMP on, then all off): cache_for re-probes under the new standards.
     let with_xmp = MetadataOptions {
         xmp: true,
         ..exif_only
@@ -6834,8 +6829,8 @@ pub(crate) fn chrome_copy_takes_a_selection_that_spans_the_whole_chrome_run() {
 
 #[test]
 pub(crate) fn chrome_copy_takes_a_run_that_starts_and_ends_inside_a_segment() {
-    // A hand rarely lands exactly on a label edge: this run starts two characters into the name
-    // and stops inside the position, so neither it nor the clicked label contains the other.
+    // A hand rarely lands exactly on a label edge: this run starts one character into the name
+    // and stops one character short of the position end, so neither string contains the other.
     const RUN: &str = "ample - 2024-01-01 - ABC123.mp4 1280x720 100%[3/1";
 
     let viewer = viewer_with_title_bar_selection(RUN);
@@ -6855,7 +6850,7 @@ pub(crate) fn chrome_copy_falls_back_to_the_label_when_the_selection_is_elsewher
     let viewer = viewer_with_title_bar_selection("Harbor");
     // A selection inside one label is copied as it stands.
     assert_eq!(viewer.chrome_copy_text("Harbor.jpg"), "Harbor");
-    // A selection with nothing to do with this label never stands in for its whole text.
+    // An unrelated selection falls back to the clicked label text.
     assert_eq!(viewer.chrome_copy_text("1280x720"), "1280x720");
 }
 
@@ -6892,7 +6887,7 @@ pub(crate) fn title_bar_drag_covers_what_the_drag_crossed() {
         "sample.mp4 100%[3/12]"
     );
 
-    // A drag that stops in the gap keeps only what it covered.
+    // A drag that stops 10 px before the first segment's end keeps only that segment.
     let first = ImageViewer::drag_ranges(&ctx, &segments, &font, 2.0, 90.0);
     assert_eq!(ImageViewer::ranges_text(&segments, &first), "sample.mp4");
 
@@ -6907,8 +6902,7 @@ pub(crate) fn title_bar_drag_covers_what_the_drag_crossed() {
     assert!(ImageViewer::drag_ranges(&ctx, &segments, &font, -50.0, -10.0).is_empty());
 }
 
-/// One frame of the real chrome bar, on a fixed 900x400 screen so the title bar's text lands in
-/// predictable pixels.
+/// Draws the real chrome bar for one frame; `chrome_bar_input()` fixes the 900x400 screen for stable pixels.
 fn chrome_bar_frame(ctx: &egui::Context, viewer: &mut ImageViewer, input: egui::RawInput) {
     let mut out = ctx.run_ui(input, |ui| {
         viewer.show_controls = true;
@@ -6958,8 +6952,7 @@ fn chrome_bar_viewer(ctx: &egui::Context) -> ImageViewer {
     viewer
 }
 
-/// First x where the title bar reports text under the pointer, found by sweeping, so the test
-/// does not depend on the font's metrics.
+/// First x where `mouse_over_title_text` flips true, found by 5 px sweep so tests do not depend on font metrics.
 fn chrome_bar_text_start(ctx: &egui::Context, viewer: &mut ImageViewer) -> f32 {
     let mut start = 0.0;
     for step in 1..=80 {
@@ -7043,8 +7036,7 @@ pub(crate) fn chrome_menu_copies_a_drag_that_spans_the_title_bar_segments() {
     let menu = chrome_bar_right_click(&ctx, &mut viewer, start + 2.0)
         .expect("right-click on the file name opens its menu");
 
-    // The clicked label alone would be the file name; the copy holds the segments the drag
-    // crossed as well.
+    // The clicked label alone would be the file name; the copy holds every segment the drag crossed.
     assert!(
         menu.copy_text.contains("2.4 MB") && menu.copy_text.contains("100%"),
         "copied `{}`, which is not the dragged run",
@@ -7084,8 +7076,7 @@ pub(crate) fn chrome_menu_hides_on_the_next_click_on_the_title_text() {
 
 #[test]
 pub(crate) fn chrome_menu_stays_open_when_the_click_lands_in_one_frame() {
-    // The event loop is reactive: a quick right-click can arrive as a press and a release in the
-    // same pass, so the click that opens the menu is also this frame's input.
+    // Reactive loop: a quick right-click may arrive as press+release in one pass, so this frame opens the menu.
     let ctx = egui::Context::default();
     let mut viewer = chrome_bar_viewer(&ctx);
     let start = chrome_bar_text_start(&ctx, &mut viewer);
@@ -7140,8 +7131,7 @@ pub(crate) fn chrome_menu_copies_a_partial_selection_inside_the_file_name() {
     assert!(!menu.copy_text.trim().is_empty(), "copied nothing");
 }
 
-/// Screen x of the start of `word` inside the title bar's segment `index`, measured with the
-/// same font the bar drew it in.
+/// Screen x where `word` starts inside title-bar segment `index`, measured with the bar's recorded font.
 fn title_bar_word_x(viewer: &ImageViewer, ctx: &egui::Context, index: usize, word: &str) -> f32 {
     let segment = &viewer.title_bar_text_segments[index];
     let font = viewer
@@ -7514,8 +7504,7 @@ pub(crate) fn solo_to_masonry_and_gallery_handoff_installs_surface_and_live_play
         assert!(viewer.manga_video_gpu_surfaces.contains_key(&0));
         assert_eq!(viewer.manga_focused_video_index, Some(0));
 
-        // When cursor is NOT hovering the tile, manga_update_video_focus records resume position,
-        // clears focus, and keeps both live player and last-frame surface intact.
+        // Unhovered tile: manga_update_video_focus records resume position, clears focus, keeps player + surface.
         viewer.manga_hovered_media_index = None;
         viewer.manga_update_video_focus(&egui::Context::default());
         assert_eq!(viewer.manga_focused_video_index, None);

@@ -1,4 +1,5 @@
-//! Entering manga mode from the preserved strip cache.
+//! Solo-fullscreen -> strip/grid return (`return_to_strip_mode_from_fullscreen_toggle`) from the
+//! preserved runtime caches, plus the triangle-filter override for masonry/navigation LOD.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,14 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Return from solo fullscreen to the layout remembered in `mode_state.strip_return_layout()`.
+    /// No-op unless currently fullscreen solo. Grid restores the saved list when its snapshot
+    /// signature matches and keeps the resident masonry cache; long strip reuses the strip cache.
+    /// A preserved return goes through `enter_manga_mode_from_preserved_strip_cache` (capturing
+    /// and installing the solo animation around it); otherwise the grid cache is cleared and
+    /// `toggle_manga_mode` re-enters. Then restores masonry zoom/offset/scroll (following the
+    /// viewed item when its identity or the list changed) or scrolls strip to the viewed item,
+    /// refreshes index/preload, and reinstalls any captured solo video texture/player.
     pub(crate) fn return_to_strip_mode_from_fullscreen_toggle(&mut self) {
         let Some(layout_mode) = self.mode_state.strip_return_layout() else {
             return;
@@ -165,6 +174,9 @@ impl ImageViewer {
         }
     }
 
+    /// True when downscale filters are forced to Triangle: masonry (tiles resize continuously) or
+    /// while strip navigation is active (cheap resample during motion); settled strip views use
+    /// the configured filters.
     pub(crate) fn manga_should_force_triangle_filters(&self) -> bool {
         self.mode().is_masonry() || self.manga_navigation_active_for_heavy_work()
     }

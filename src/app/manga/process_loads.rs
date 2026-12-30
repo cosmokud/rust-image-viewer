@@ -1,9 +1,15 @@
-//! Draining the decode results into textures.
+//! Strip total-height / prefix-offset layout cache (`manga_total_height`).
 
 use crate::app::*;
 
 impl ImageViewer {
-    /// Calculate total height of all images in manga mode
+    /// Total height in screen pixels of the current strip or grid layout at the current zoom.
+    ///
+    /// Empty list: invalidates the layout cache, clears masonry items/total, returns 0. Solo:
+    /// returns 0 without clearing the grid layout. Masonry: rebuilds via
+    /// `masonry_ensure_layout_cache` and returns `masonry_layout_total_height * zoom`. Strip:
+    /// rebuilds prefix-sum `manga_layout_offsets` (len + 1 entries) and drops the strip spatial
+    /// index when invalid or a cache key changed (quantized zoom 1e-4, rounded `screen_y`, len).
     pub(crate) fn manga_total_height(&mut self) -> f32 {
         if self.image_list.is_empty() {
             self.invalidate_manga_layout_cache();
@@ -12,10 +18,9 @@ impl ImageViewer {
             return 0.0;
         }
 
-        // The solo view has no strip to measure, but it must not clear the grid on the way
-        // past: that layout is the cache the next strip entry restores. Dropping it here made
-        // every excursion through the solo view re-probe the folder and re-lay the grid out
-        // while the user was scrolling it.
+        // Solo has no strip to measure but must NOT clear the grid on the way past: that layout
+        // is the cache the next strip entry restores. Dropping it here made every solo excursion
+        // re-probe the folder and re-lay out the grid mid-scroll.
         if self.mode().is_solo() {
             return 0.0;
         }
@@ -25,10 +30,9 @@ impl ImageViewer {
             return self.masonry_layout_total_height * self.zoom.max(0.0001);
         }
 
-        // Quantize inputs used for cache invalidation.
-        // On some platforms/backends, `ctx.screen_rect()` and derived sizes can vary by tiny
-        // sub-pixel amounts frame-to-frame, which would otherwise force an O(n) recompute
-        // every call and make wheel scrolling feel laggy.
+        // Quantize cache keys: `screen_rect()`-derived sizes can jitter by sub-pixel amounts
+        // frame-to-frame on some backends, which would otherwise force an O(n) recompute every
+        // call and make wheel scrolling feel laggy.
         let zoom = (self.zoom * 10_000.0).round() / 10_000.0;
         let screen_y = self.screen_size.y.round();
         let len = self.image_list.len();

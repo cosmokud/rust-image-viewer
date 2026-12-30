@@ -1,4 +1,5 @@
-//! Solo-mode neighbour probing (schedule + poll).
+//! Solo neighbour probing: momentum-biased offset ordering, window scheduling/dedup, result
+//! polling into decoded/texture caches, and cached neighbour texture preload.
 
 #![allow(unused_imports)]
 
@@ -6,6 +7,7 @@ use crate::app::*;
 use crate::prelude::*;
 
 impl ImageViewer {
+    /// Wrapped neighbour index (`rem_euclid`) around `current_index`; None on an empty list.
     pub(crate) fn solo_wrapped_index_with_offset(&self, offset: isize) -> Option<usize> {
         let len = self.image_list.len();
         if len == 0 {
@@ -15,6 +17,8 @@ impl ImageViewer {
         Some((self.current_index as isize + offset).rem_euclid(len as isize) as usize)
     }
 
+    /// Record navigation-direction momentum: Neutral clears the deadline, Forward/Backward arm it
+    /// for `SOLO_PRELOAD_MOMENTUM_LINGER` (1200 ms).
     pub(crate) fn set_solo_preload_momentum(&mut self, momentum: SoloPreloadMomentum) {
         self.solo_preload_momentum = momentum;
         if momentum == SoloPreloadMomentum::Neutral {
@@ -26,6 +30,8 @@ impl ImageViewer {
             Some(Instant::now() + Self::SOLO_PRELOAD_MOMENTUM_LINGER);
     }
 
+    /// Momentum for preload/probe ordering: Neutral outside solo, when unarmed, or once the
+    /// linger deadline passed (which clears the state).
     pub(crate) fn current_solo_preload_momentum(&mut self) -> SoloPreloadMomentum {
         if !self.mode().is_solo() {
             self.solo_preload_momentum = SoloPreloadMomentum::Neutral;
@@ -46,6 +52,9 @@ impl ImageViewer {
         self.solo_preload_momentum
     }
 
+    /// Probe offsets for a window. Neutral alternates +step, -step by depth. Forward/Backward
+    /// push the immediate +1 and -1 first (the first next/prev press after opening must hit a
+    /// ready neighbour), then 2 biased-direction steps per 1 counter-direction step.
     pub(crate) fn build_solo_probe_offsets(
         momentum: SoloPreloadMomentum,
         probe_ahead_count: usize,
@@ -65,9 +74,6 @@ impl ImageViewer {
                 }
             }
             SoloPreloadMomentum::Forward => {
-                // Immediate lookfront AND lookback first: the very first next or previous press
-                // after opening must both hit a ready neighbor. Momentum only biases the
-                // deeper window (two ahead for each one behind).
                 let mut forward_step = 1;
                 let mut backward_step = 1;
                 if probe_ahead_count >= 1 {
@@ -120,6 +126,8 @@ impl ImageViewer {
         offsets
     }
 
+    /// Per-direction decode depth: max(base, neutral 6 / momentum 12), capped at
+    /// `max_neighbor_count` (same value for behind and ahead).
     pub(crate) fn solo_fullscreen_decode_depths(
         momentum: SoloPreloadMomentum,
         base_behind_count: usize,
@@ -139,6 +147,7 @@ impl ImageViewer {
         )
     }
 
+    /// Symmetric texture-preload depth: neutral 2 / momentum 4, capped at `max_neighbor_count`.
     pub(crate) fn solo_image_texture_ready_depths(
         momentum: SoloPreloadMomentum,
         max_neighbor_count: usize,
@@ -154,6 +163,7 @@ impl ImageViewer {
         (target_depth, target_depth)
     }
 
+    /// True when `offset` lies within `ahead_count` (> 0) or `behind_count` (< 0); 0 is outside.
     pub(crate) fn solo_offset_within_depths(
         offset: isize,
         behind_count: usize,
@@ -186,6 +196,20 @@ impl ImageViewer {
         }
     }
 
+    /// Submit the neighbour probe batch for the current solo item. Skipped in manga mode or when
+    /// the list has <= 1 item; deferred (`solo_probe_reschedule_pending`) while the startup window
+    /// is hidden/cloaked.
+    ///
+    /// Window: base depth from `solo_probe_window_counts_for_path` (symmetric), expanded by
+    /// `solo_fullscreen_decode_depths` for momentum and capped at len - 1. Dedup signature =
+    /// current index + list signature + momentum + ahead/behind depths + metadata options mask +
+    /// `solo_dim_memo` len; same signature is skipped while the coordinator still has pending work
+    /// or within 250 ms. RAW neighbour probes are capped at 2 per batch and paused while panning
+    /// or zooming. GIFs and known decode failures are skipped; a changed `unloadable_files` stamp
+    /// revives the path. Image requests whose RAM dims are missing queue a header `Dims` probe and
+    /// are appended after the decode requests; images with a valid decoded cache entry are skipped.
+    /// Image `texture_preload` is set only within the texture-ready depths. Submits only if
+    /// non-empty.
     pub(crate) fn schedule_solo_probe_window(
         &mut self,
         current_path: &PathBuf,
@@ -226,9 +250,9 @@ impl ImageViewer {
         let (texture_ready_behind_count, texture_ready_ahead_count) =
             Self::solo_image_texture_ready_depths(momentum, max_neighbor_count);
 
-        // The same window, twice in a row, has nothing new to submit: only a dimension/decode
-        // result or a texture change can change that, and both request a repaint. While a batch
-        // is active the same signature is deduplicated regardless of its age.
+        // Same signature while the coordinator still has work (or within 250 ms): nothing new to
+        // submit. A landed dims/decode result can grow `solo_dim_memo` and change the signature;
+        // mid-batch duplicates are deduplicated regardless of age.
         let signature = {
             let mut hasher = DefaultHasher::new();
             self.current_index.hash(&mut hasher);
@@ -253,8 +277,8 @@ impl ImageViewer {
         self.solo_probe_window_at = Some(Instant::now());
         self.solo_probe_reschedule_pending = false;
 
-        // Keep the CPU idle while the user is zooming or panning: RAW neighbour preloads are
-        // pure speculation and must never compete with the frame being looked at.
+        // RAW neighbour preloads are speculation and must not compete with panning/zooming;
+        // cheap non-RAW probes still run.
         let raw_preload_paused = self.is_panning
             || (self.zoom - self.zoom_target).abs() > f32::EPSILON
             || self.zoom_velocity != 0.0;
@@ -297,9 +321,11 @@ impl ImageViewer {
                 continue;
             };
 
-            // A neighbour already diagnosed as undrawable must not be re-probed: that decode
-            // ran off the UI thread but the request still poured a full decode of the same
-            // corrupt file into the queue on every window pass.
+            // A neighbour already diagnosed as undrawable must not be re-probed (the request
+            // would pour another full decode of the same corrupt file into the queue on every
+            // window pass). This memo is checked before the `unloadable_files` stamp revival and
+            // has no stamp check of its own: a probe-failed or missing neighbour stays skipped
+            // until the memo is cleared (metadata-option change, list change, or a successful load).
             if self.solo_decode_is_known_failed(&path) {
                 continue;
             }
@@ -317,6 +343,7 @@ impl ImageViewer {
                         .extension()
                         .and_then(|ext| ext.to_str())
                         .map(|ext| ext.to_ascii_lowercase());
+                    // GIFs stream through the animation path, not the single-frame decoded cache.
                     if extension.as_deref() == Some("gif") {
                         continue;
                     }
@@ -382,6 +409,15 @@ impl ImageViewer {
         }
     }
 
+    /// Drain landed probe results into caches/state. `Image` failure pins `unloadable_files` +
+    /// decode-failure memo (only when `get_media_type` matches); success clears the failure, memoizes
+    /// dims, inserts the decoded cache entry (keyed `TextureSide`), optionally preloads the texture,
+    /// and adopts the image into the live solo view when it is still the current image item with no
+    /// image loaded. `Dims` clears the pending stamp and stores dims (+ reschedule) or memoizes a
+    /// failure. `Video` installs `pending_video_thumbnail_placeholder` only for the current video
+    /// with no live solo surface, not retaining a placeholder and not resuming a saved position.
+    /// At the end: rebuild the window once updated dims and the batch drained; request repaint when
+    /// anything changed.
     pub(crate) fn poll_pending_solo_probe(&mut self, ctx: &egui::Context) {
         let mut request_repaint = false;
         let mut dims_updated = false;
@@ -401,9 +437,10 @@ impl ImageViewer {
                     cached,
                 } => {
                     let Some(cached) = cached else {
-                        // Media file that cannot be decoded: remember it so the window probe
-                        // stops queueing the same corrupt bytes. Files that are simply gone
-                        // (thumbnails of deleted neighbours) are not pinned this way.
+                        // Decode failed: remember it so the window probe stops queueing the
+                        // same corrupt bytes. `get_media_type` is extension-only, so a missing
+                        // neighbour with a media extension is pinned + memoized as failed too
+                        // (only non-media/folder-nav entries fall through unpinned).
                         if get_media_type(&path).is_some() {
                             let stamp = FileStamp::of_path(path.as_path());
                             self.unloadable_files.insert(path.clone(), stamp);
@@ -481,7 +518,8 @@ impl ImageViewer {
                         continue;
                     };
 
-                    // FIX: Check if we are seamlessly transitioning or resuming
+                    // Suppress the late thumbnail while a seamless handoff owns the tile: it is
+                    // retaining a mode-switch placeholder, or resuming to a saved position.
                     let is_retaining = self.retained_media_placeholder_visible
                         || self.pending_mode_switch_placeholder.is_some();
                     let is_resuming = self.manga_video_preview_resume_by_path.contains_key(&path);
@@ -534,6 +572,12 @@ impl ImageViewer {
         }
     }
 
+    /// Upload cached decoded neighbours into the solo texture cache ahead of navigation, at most
+    /// `MAX_TEXTURE_UPLOADS_PER_FRAME` (2) uploads per pass and only within the texture-ready
+    /// depths. Skips GIFs, known decode failures, RAM-dim misses, missing decoded cache entries and
+    /// paths already in the texture cache. Same signature (index, list signature, momentum,
+    /// texture-cache generation, zoom + zoom_target bits, depths, dim memo len) within 250 ms is
+    /// skipped as nothing changed. Requests repaint when anything was uploaded.
     pub(crate) fn preload_cached_solo_image_textures_for_current_neighbors(
         &mut self,
         ctx: &egui::Context,
